@@ -1,16 +1,18 @@
 import fs from "node:fs";
 import { parseArgs } from "node:util";
 import { defaultGatewayConfigPath, loadGatewayConfig } from "./config.ts";
-import { beginLogin, pollLogin, renderQrSvg, renderQrTerminal, WebLoginStore } from "./feishu-web/index.ts";
+import { beginLogin, pollLogin, renderQrSvg, renderQrTerminal, WebLoginStore, type EncryptionKeyInspection } from "./feishu-web/index.ts";
+import { initGateway } from "./init.ts";
 import { startGatewayServer } from "./server.ts";
 import { commitGatewayLogin, FeishuGatewayService } from "./service.ts";
 import { GatewayStore } from "./store.ts";
 
 const USAGE = `用法：feishu-gateway <命令> [选项]
 
+  init [--config <gateway.yaml>] [--force-file]     初始化网关配置、0600 本地加密密钥（gw.key）与双令牌（幂等，不修改 shell rc）
   run [--config <gateway.yaml>] [--force-file]      常驻运行独立飞书个人 Web 网关服务
   login [--config <file>] [--out qr.svg] [--force-switch-account]
-                                                    扫码登录并保存 AES-256-GCM 加密凭据（需配置 FEISHU_GW_KEY 或 PA_FEISHU_WEB_KEY）
+                                                    扫码登录并保存 AES-256-GCM 加密凭据（自动读取 gw.key / FEISHU_GW_KEY / LoadCredential）
   status [--config <file>] [--verify]               查看网关凭据、缓存与连接状态（--verify 在线核验飞书会话）
   logout [--config <file>]                          清除网关本地加密凭据（运行中的网关将在数秒内自动断开）
   tokens [--config <file>] [--rotate-read] [--rotate-reply] [--force-file]
@@ -19,6 +21,14 @@ const USAGE = `用法：feishu-gateway <命令> [选项]
 
 function errMsg(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
+}
+
+function formatKeyStatus(keyInfo: EncryptionKeyInspection): string {
+  if (keyInfo.hasKey) {
+    return keyInfo.source === "file" && keyInfo.file ? `file（${keyInfo.file}）` : keyInfo.source;
+  }
+  if (keyInfo.error) return `异常（${keyInfo.error}）`;
+  return "未配置（运行 feishu-gateway init 生成 0600 gw.key，或配置 FEISHU_GW_KEY / LoadCredential）";
 }
 
 async function main(): Promise<void> {
@@ -44,6 +54,41 @@ async function main(): Promise<void> {
 
   const explicitCfg = values.config?.trim() || process.env.FEISHU_GW_CONFIG?.trim();
   const cfgPath = explicitCfg || defaultGatewayConfigPath();
+
+  if (cmd === "init") {
+    const res = initGateway({
+      configPath: cfgPath,
+      forceFile: !!values["force-file"],
+    });
+    const configTag = res.configStatus === "created" ? "已创建（0600）" : "已存在（沿用）";
+    const keyDesc =
+      res.keyStatus === "external"
+        ? `外部注入（${res.keySource}，未生成本地 gw.key）`
+        : `${res.keyStatus === "created" ? "已生成（0600）" : "已存在（沿用）"}：${res.keyFile}`;
+    const tokensDesc =
+      res.tokensStatus === "external"
+        ? `外部注入（read=${res.tokens.readSource}，reply=${res.tokens.replySource}）`
+        : `${res.tokensStatus === "created" ? "已生成（0600）" : "已存在（沿用）"}：${res.tokens.file}（read=${res.tokens.readSource}，reply=${res.tokens.replySource}）`;
+
+    console.log("✅ 飞书个人 Web 网关初始化完成（无需修改 ~/.zshrc 等 shell 配置）");
+    console.log(`配置文件：${res.configFile}（${configTag}）`);
+    console.log(`数据目录：${res.dataDir}`);
+    console.log(`加密密钥：${keyDesc}`);
+    console.log(`读写令牌：${tokensDesc}`);
+    if (res.loggedIn) {
+      console.log(`登录状态：已登录（${res.ownerLabel}）`);
+    } else if (res.credentialStatus === "invalid" || res.credentialStatus === "plaintext_rejected") {
+      console.log(`登录状态：⚠️ 已有凭据异常（${res.credentialStatus}），请核对密钥或重新执行 \`bin/feishu-gateway login\``);
+    } else {
+      console.log("登录状态：尚未扫码登录");
+    }
+    console.log("\n下一步：");
+    if (!res.loggedIn) console.log("  1. bin/feishu-gateway login      # 扫码登录本人飞书网页会话");
+    console.log(`  ${res.loggedIn ? "1" : "2"}. bin/feishu-gateway run        # 启动网关（后台常驻可用 deploy/feishu-gateway-forever.sh）`);
+    console.log(`  ${res.loggedIn ? "2" : "3"}. bin/pa context web-setup      # 自动接入 Avatar 并同步只读令牌`);
+    return;
+  }
+
   const cfg = loadGatewayConfig(cfgPath, { required: !!explicitCfg });
   const store = new GatewayStore(cfg.dataDir);
 
@@ -53,6 +98,8 @@ async function main(): Promise<void> {
         const tokens = store.resolveTokens({
           rejectConflictingFileGeneration: !values["force-file"],
         });
+        const loginStore = new WebLoginStore(cfg.dataDir);
+        const keyInfo = loginStore.inspectEncryptionKey();
         const service = new FeishuGatewayService(cfg, store);
         const server = await startGatewayServer(cfg, service, tokens);
         store.recordTokenSources(tokens);
@@ -61,6 +108,7 @@ async function main(): Promise<void> {
         console.log(`✅ 飞书个人 Web 网关已启动`);
         console.log(`监听地址：${server.address}${server.socketPath ? `（mode ${cfg.listen.socket_mode}）` : ""}`);
         console.log(`数据目录：${cfg.dataDir}`);
+        console.log(`加密密钥：${formatKeyStatus(keyInfo)}`);
         console.log(`回复总闸门（allow_reply）：${cfg.allow_reply ? "已开启" : "已关闭（默认安全模式）"}`);
         console.log(`强制排除规则（deny_chats）：${cfg.deny_chats.length} 条`);
         console.log(`令牌来源：read=${tokens.readSource}，reply=${tokens.replySource}`);
@@ -78,9 +126,12 @@ async function main(): Promise<void> {
       }
 
       case "login": {
-        if (!WebLoginStore.hasEncryptionKey()) {
+        const loginStore = new WebLoginStore(cfg.dataDir);
+        const keyInfo = loginStore.inspectEncryptionKey();
+        if (!keyInfo.hasKey) {
+          const reason = keyInfo.error ? `（${keyInfo.error}）` : "";
           throw new Error(
-            "执行 feishu-gateway login 前必须配置加密密钥（例如 export FEISHU_GW_KEY=$(openssl rand -hex 32) 或 systemd LoadCredential=feishu-gw-key:...），拒绝明文写入会话 Cookie",
+            `执行 feishu-gateway login 前必须配置加密密钥${reason}：请先运行 \`feishu-gateway init\` 生成 0600 密钥文件，或设置 FEISHU_GW_KEY / systemd LoadCredential=feishu-gw-key:...，拒绝明文写入会话 Cookie`,
           );
         }
         console.log("正在向飞书申请个人 Web 登录二维码…");
@@ -104,7 +155,6 @@ async function main(): Promise<void> {
               if (st === "approved") console.log("✅ 已确认，正在验证账号并保存加密凭据…");
             },
           });
-          const loginStore = new WebLoginStore(cfg.dataDir);
           const { saved, switched, previousOwnerId, dbEpoch } = commitGatewayLogin(store, loginStore, login, {
             forceSwitch: !!values["force-switch-account"],
           });
@@ -131,12 +181,15 @@ async function main(): Promise<void> {
       }
 
       case "status": {
+        const loginStore = new WebLoginStore(cfg.dataDir);
+        const keyInfo = loginStore.inspectEncryptionKey();
         const service = new FeishuGatewayService(cfg, store);
         const st = service.status();
         const listenDesc = cfg.socketPath ? `unix://${cfg.socketPath} (mode ${cfg.listen.socket_mode})` : `http://${cfg.listen.host}:${cfg.listen.port}`;
         console.log(`配置文件：${cfg.file}`);
         console.log(`数据目录：${cfg.dataDir}`);
         console.log(`监听目标：${listenDesc}`);
+        console.log(`加密密钥：${formatKeyStatus(keyInfo)}`);
         console.log(`回复开关：allow_reply=${cfg.allow_reply}，网关排除规则=${cfg.deny_chats.length} 条`);
         console.log(`凭据状态：${st.credential_status}${st.logged_in ? `（${st.owner_name || st.owner_id}）` : ""}`);
         console.log(`运行状态：${st.state}，缓存事件 ${st.cached_events} 条（seq ${st.min_seq}..${st.latest_seq}）`);

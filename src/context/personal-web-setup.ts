@@ -519,9 +519,11 @@ export async function runPersonalWebSetup(app: App, opts: PersonalWebSetupOption
         verifyGatewayOwnerForWorkspace(app, st.owner_id);
       }
       if (st.credential_status === "missing_key") {
-        warnings.push("网关缺少解密密钥（FEISHU_GW_KEY / LoadCredential），请在网关侧配置并重启");
+        warnings.push(
+          `网关缺少解密密钥${st.last_error ? `（${st.last_error}）` : ""}：请运行 \`bin/feishu-gateway init\` 生成 0600 gw.key，或配置 FEISHU_GW_KEY / LoadCredential 并重启`,
+        );
       } else if (st.credential_status === "plaintext_rejected" || st.credential_status === "invalid") {
-        warnings.push(`网关凭据状态异常（${st.credential_status}）：${st.last_error || "解密失败"}，请核对 FEISHU_GW_KEY 或重新扫码登录`);
+        warnings.push(`网关凭据状态异常（${st.credential_status}）：${st.last_error || "解密失败"}，请核对加密密钥（gw.key / FEISHU_GW_KEY / LoadCredential）或重新扫码登录`);
       } else if (!st.logged_in || st.state === "needs_login") {
         warnings.push("网关在线但尚未登录，请运行 `bin/feishu-gateway login` 用本人飞书 App 扫码确认");
       }

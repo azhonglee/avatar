@@ -2,7 +2,8 @@
 # 强烈建议以独立 OS 用户或独立容器部署，与 Avatar 主进程和代码 worker 物理隔离。
 
 # 网关独占数据目录（建议 0700，仅网关 OS 用户可访问）：
-# 存放 AES-256-GCM 加密凭据（feishu-web.json）、事件缓存与幂等账本（gateway.db）、以及令牌文件（tokens.json）。
+# 存放本地加密密钥（gw.key，0600，由 feishu-gateway init 生成；生产亦可通过 FEISHU_GW_KEY 或 systemd LoadCredential 注入）、
+# AES-256-GCM 加密凭据（feishu-web.json）、事件缓存与幂等账本（gateway.db）、以及令牌文件（tokens.json）。
 data_dir: ~/.feishu-gateway
 
 listen:
