@@ -9,10 +9,10 @@ on:
 permissions:
   contents: read
 
-# PR 上新推送取消旧的运行；main 上每个提交都要跑完
+# PR 上新推送取消旧的运行；main 的每个提交各自成组，都会跑完
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: true
 
 jobs:
   check:

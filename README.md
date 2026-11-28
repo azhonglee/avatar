@@ -148,7 +148,7 @@ node --experimental-strip-types --disable-warning=ExperimentalWarning web/script
 |---|---|---|
 | `ci.yml` | 每个 PR、推送到 `main` | `npm ci && npm run check` |
 | `claude-review.yml` | 非草稿 PR 创建、重新打开或转为可评审时 | Claude 按 [AGENTS.md](AGENTS.md) 与开发规范审查一次，发行内评论和中文总结；只评论、不改代码 |
-| `claude.yml` | PR / Issue 评论、PR review 里写 `@claude …`（仅限仓库 Owner / 成员 / 协作者，机器人评论不触发） | 在 PR 上按要求修复并把提交推到 PR 分支（随后由 CI 校验）、回答问题或重新 review；在 Issue 上推到新的 `claude/issue-…` 分支，开 PR 后才跑 CI。同一 PR / Issue 的多次 `@claude` 依次执行 |
+| `claude.yml` | PR / Issue 评论、PR review 里写 `@claude …`（仅限对仓库有写权限的 Owner / 成员 / 协作者，机器人评论不触发） | 在 PR 上按要求修复并把提交推到 PR 分支（随后由 CI 校验）、回答问题或重新 review；在 Issue 上推到新的 `claude/issue-…` 分支，开 PR 后才跑 CI。同一 PR / Issue 的多次 `@claude` 依次执行 |
 
 启用 Claude 的两个 workflow：仓库装好 [Claude GitHub App](https://github.com/apps/claude)，再在仓库 Settings → Secrets and variables → Actions 里配置 `ANTHROPIC_API_KEY`，或 Pro / Max 订阅用 `claude setup-token` 生成的 `CLAUDE_CODE_OAUTH_TOKEN`，二选一。本机 Claude Code 的 `/install-github-app` 也能安装 App、配置 Secret，但它会再提一个添加自带 workflow 的 PR；仓库已经有这些 workflow，那个 PR 直接关掉，否则每个 PR 会被 review 两次。
 
