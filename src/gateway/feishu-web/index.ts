@@ -29,12 +29,20 @@ export {
   type VerifiedReplyResult,
 } from "./client.ts";
 export {
+  createGatewayKeyFileIfAbsent,
   defaultCookiePath,
+  GATEWAY_KEY_FILENAME,
+  gatewayKeyFilePath,
   hasSessionCookie,
+  inspectEncryptionKey,
   isAllowedFeishuHost,
   RecordingCookieJar,
   WebLoginStore,
+  writeFile0600IfAbsent,
   type CookieRecord,
+  type EncryptionKeyInspection,
+  type EncryptionKeySource,
+  type KeyFileErrorKind,
   type WebLogin,
   type WebLoginInspectResult,
 } from "./cookies.ts";

@@ -6,6 +6,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 import YAML from "yaml";
 import { WebSocketServer } from "ws";
 import { createApp } from "../src/app.ts";
@@ -25,6 +26,7 @@ import {
   decodeRichText,
   encodePacket,
   encodeRichText,
+  gatewayKeyFilePath,
   parseProto,
   ProtoWriter,
   USER_SENDER_TYPE,
@@ -32,6 +34,7 @@ import {
   type WebEndpoints,
   type WebMessage,
 } from "../src/gateway/feishu-web/index.ts";
+import { initGateway } from "../src/gateway/init.ts";
 import { GatewayHttpError, type GatewayEvent } from "../src/gateway/protocol.ts";
 import { startGatewayServer } from "../src/gateway/server.ts";
 import { commitGatewayLogin, FeishuGatewayService, GATEWAY_BOUND_OWNER_KEY } from "../src/gateway/service.ts";
@@ -1100,6 +1103,289 @@ describe("independent feishu-gateway daemon (Unix socket, scope isolation, SSE c
       else process.env.FEISHU_GW_READ_TOKEN = prevRead;
       if (prevReply === undefined) delete process.env.FEISHU_GW_REPLY_TOKEN;
       else process.env.FEISHU_GW_REPLY_TOKEN = prevReply;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("initGateway idempotently initializes gateway.yaml, 0600 gw.key, and tokens.json without mutating shell rc, while guarding existing sessions and external creds", () => {
+    const dir = makeTmp("pa-gw-init-");
+    const prevHome = process.env.HOME;
+    const prevKey = process.env.FEISHU_GW_KEY;
+    const prevPaKey = process.env.PA_FEISHU_WEB_KEY;
+    const prevCredDir = process.env.CREDENTIALS_DIRECTORY;
+    const prevRead = process.env.FEISHU_GW_READ_TOKEN;
+    const prevReply = process.env.FEISHU_GW_REPLY_TOKEN;
+    const prevCfg = process.env.FEISHU_GW_CONFIG;
+    const prevGwCredFile = process.env.FEISHU_GW_CRED_FILE;
+    const prevPaCredFile = process.env.PA_FEISHU_WEB_CRED_FILE;
+    try {
+      delete process.env.FEISHU_GW_KEY;
+      delete process.env.PA_FEISHU_WEB_KEY;
+      delete process.env.CREDENTIALS_DIRECTORY;
+      delete process.env.FEISHU_GW_READ_TOKEN;
+      delete process.env.FEISHU_GW_REPLY_TOKEN;
+      delete process.env.FEISHU_GW_CONFIG;
+      delete process.env.FEISHU_GW_CRED_FILE;
+      delete process.env.PA_FEISHU_WEB_CRED_FILE;
+
+      // 1) Fresh init creates gateway.yaml (0600), gw.key (0600), and tokens.json (0600) under temp HOME without touching .zshrc
+      const fakeHome = path.join(dir, "home");
+      fs.mkdirSync(fakeHome, { recursive: true });
+      const zshrc = path.join(fakeHome, ".zshrc");
+      fs.writeFileSync(zshrc, "# user zshrc sentinel\n", "utf8");
+      process.env.HOME = fakeHome;
+
+      const freshCfgPath = path.join(dir, "fresh", "gateway.yaml");
+      const first = initGateway({ configPath: freshCfgPath });
+      assert.equal(first.configFile, freshCfgPath);
+      assert.equal(first.configStatus, "created");
+      assert.equal(first.dataDir, path.join(fakeHome, ".feishu-gateway"));
+      assert.equal(first.keyStatus, "created");
+      assert.equal(first.keySource, "file");
+      assert.equal(first.keyFile, gatewayKeyFilePath(first.dataDir));
+      assert.equal(first.tokensStatus, "created");
+      assert.equal(first.loggedIn, false);
+      assert.equal(fs.statSync(freshCfgPath).mode & 0o777, 0o600);
+      assert.equal(fs.statSync(first.keyFile!).mode & 0o777, 0o600);
+      assert.equal(fs.statSync(first.tokens.file).mode & 0o777, 0o600);
+      assert.equal(fs.readFileSync(zshrc, "utf8"), "# user zshrc sentinel\n");
+
+      const firstKey = fs.readFileSync(first.keyFile!, "utf8");
+      const firstReadToken = first.tokens.readToken;
+      const firstReplyToken = first.tokens.replyToken;
+
+      // Second init is fully idempotent
+      const second = initGateway({ configPath: freshCfgPath });
+      assert.equal(second.configStatus, "reused");
+      assert.equal(second.keyStatus, "reused");
+      assert.equal(second.tokensStatus, "reused");
+      assert.equal(fs.readFileSync(first.keyFile!, "utf8"), firstKey);
+      assert.equal(second.tokens.readToken, firstReadToken);
+      assert.equal(second.tokens.replyToken, firstReplyToken);
+
+      // Gateway login + service status work immediately using gw.key without FEISHU_GW_KEY env
+      const gwCfg = loadGatewayConfig(freshCfgPath);
+      const gwStore = new GatewayStore(gwCfg.dataDir);
+      const loginStore = new WebLoginStore(gwCfg.dataDir);
+      const svc = new FeishuGatewayService(gwCfg, gwStore);
+      try {
+        commitGatewayLogin(gwStore, loginStore, {
+          owner_id: "init-owner-1",
+          owner_name: "InitUser",
+          cookies: [{ name: "session", value: "s-init-1", domain: "feishu.cn", path: "/" }],
+        });
+        const st = svc.status();
+        assert.equal(st.logged_in, true);
+        assert.equal(st.owner_id, "init-owner-1");
+      } finally {
+        gwStore.close();
+      }
+      const afterLogin = initGateway({ configPath: freshCfgPath });
+      assert.equal(afterLogin.loggedIn, true);
+      assert.equal(afterLogin.ownerLabel, "InitUser");
+
+      // 2) Reuses manually pre-created 0600 gw.key (e.g. umask 077 && openssl rand -hex 32 > gw.key)
+      const manualDir = path.join(dir, "manual");
+      const manualData = path.join(manualDir, "data");
+      const manualCfg = path.join(manualDir, "gateway.yaml");
+      fs.mkdirSync(manualData, { recursive: true, mode: 0o700 });
+      const manualKeyPath = gatewayKeyFilePath(manualData);
+      fs.writeFileSync(manualKeyPath, "deadbeef".repeat(8) + "\n", { mode: 0o600 });
+      fs.writeFileSync(
+        manualCfg,
+        YAML.stringify({ data_dir: manualData, listen: { socket: path.join(manualDir, "gw.sock"), socket_mode: "0600" } }),
+        "utf8",
+      );
+      const manualRes = initGateway({ configPath: manualCfg });
+      assert.equal(manualRes.keyStatus, "reused");
+      assert.equal(fs.readFileSync(manualKeyPath, "utf8").trim(), "deadbeef".repeat(8));
+
+      // 3) External FEISHU_GW_KEY or CREDENTIALS_DIRECTORY active -> skips creating local gw.key
+      const extDir = path.join(dir, "external");
+      const extData = path.join(extDir, "data");
+      const extCfg = path.join(extDir, "gateway.yaml");
+      fs.mkdirSync(extDir, { recursive: true });
+      fs.writeFileSync(
+        extCfg,
+        YAML.stringify({ data_dir: extData, listen: { socket: path.join(extDir, "gw.sock"), socket_mode: "0600" } }),
+        "utf8",
+      );
+      process.env.FEISHU_GW_KEY = "external-env-key-only";
+      const extRes = initGateway({ configPath: extCfg });
+      assert.equal(extRes.keyStatus, "external");
+      assert.equal(extRes.keySource, "env");
+      assert.equal(fs.existsSync(gatewayKeyFilePath(extData)), false);
+      delete process.env.FEISHU_GW_KEY;
+
+      const extCredDir = path.join(dir, "ext-creds");
+      const extCredData = path.join(dir, "ext-cred-data");
+      const extCredCfg = path.join(dir, "ext-cred-gateway.yaml");
+      fs.mkdirSync(extCredDir, { recursive: true, mode: 0o700 });
+      fs.writeFileSync(path.join(extCredDir, "feishu-gw-key"), "cred-key-secret-0123456789abcdef\n", { mode: 0o600 });
+      fs.writeFileSync(path.join(extCredDir, "read-token"), "cred-read-token-0123456789abcdef\n", { mode: 0o600 });
+      fs.writeFileSync(path.join(extCredDir, "reply-token"), "cred-reply-token-0123456789abcdef\n", { mode: 0o600 });
+      fs.writeFileSync(
+        extCredCfg,
+        YAML.stringify({ data_dir: extCredData, listen: { socket: path.join(dir, "ext-cred.sock"), socket_mode: "0600" } }),
+        "utf8",
+      );
+      process.env.CREDENTIALS_DIRECTORY = extCredDir;
+      const extCredRes = initGateway({ configPath: extCredCfg });
+      assert.equal(extCredRes.keyStatus, "external");
+      assert.equal(extCredRes.keySource, "credential");
+      assert.equal(extCredRes.tokensStatus, "external");
+      assert.equal(fs.existsSync(gatewayKeyFilePath(extCredData)), false);
+      assert.equal(fs.existsSync(path.join(extCredData, "tokens.json")), false);
+      delete process.env.CREDENTIALS_DIRECTORY;
+
+      // 4) Existing encrypted feishu-web.json without gw.key and without env key -> fail-closed without creating gw.key, tokens.json, or gateway.db
+      const orphanDir = path.join(dir, "orphan");
+      const orphanData = path.join(orphanDir, "data");
+      const orphanCfg = path.join(orphanDir, "gateway.yaml");
+      fs.mkdirSync(orphanData, { recursive: true, mode: 0o700 });
+      fs.writeFileSync(
+        orphanCfg,
+        YAML.stringify({ data_dir: orphanData, listen: { socket: path.join(orphanDir, "gw.sock"), socket_mode: "0600" } }),
+        "utf8",
+      );
+      process.env.FEISHU_GW_KEY = "legacy-secret-key";
+      new WebLoginStore(orphanData).save({
+        owner_id: "orphan-1",
+        owner_name: "Orphan",
+        cookies: [{ name: "session", value: "s-orphan", domain: "feishu.cn", path: "/" }],
+      });
+      delete process.env.FEISHU_GW_KEY;
+      assert.throws(() => initGateway({ configPath: orphanCfg }), /feishu-gateway logout/);
+      assert.equal(fs.existsSync(gatewayKeyFilePath(orphanData)), false);
+      assert.equal(fs.existsSync(path.join(orphanData, "tokens.json")), false);
+      assert.equal(fs.existsSync(path.join(orphanData, "gateway.db")), false);
+
+      // 5) Unsafe gw.key permissions (0644) -> fail-closed before touching tokens.json or gateway.db
+      const unsafeDir = path.join(dir, "unsafe");
+      const unsafeData = path.join(unsafeDir, "data");
+      const unsafeCfg = path.join(unsafeDir, "gateway.yaml");
+      fs.mkdirSync(unsafeData, { recursive: true, mode: 0o700 });
+      fs.writeFileSync(gatewayKeyFilePath(unsafeData), "a".repeat(64) + "\n", { mode: 0o644 });
+      fs.chmodSync(gatewayKeyFilePath(unsafeData), 0o644);
+      fs.writeFileSync(
+        unsafeCfg,
+        YAML.stringify({ data_dir: unsafeData, listen: { socket: path.join(unsafeDir, "gw.sock"), socket_mode: "0600" } }),
+        "utf8",
+      );
+      assert.throws(() => initGateway({ configPath: unsafeCfg }), /chmod 600/);
+      assert.equal(fs.existsSync(path.join(unsafeData, "tokens.json")), false);
+      assert.equal(fs.existsSync(path.join(unsafeData, "gateway.db")), false);
+
+      // 6) systemd LoadCredential conflict guard prevents creating gw.key and tokens.json unless forceFile=true
+      const credModeDir = path.join(dir, "cred-mode");
+      const credModeData = path.join(credModeDir, "data");
+      const credModeCfg = path.join(credModeDir, "gateway.yaml");
+      fs.mkdirSync(credModeDir, { recursive: true });
+      fs.writeFileSync(
+        credModeCfg,
+        YAML.stringify({ data_dir: credModeData, listen: { socket: path.join(credModeDir, "gw.sock"), socket_mode: "0600" } }),
+        "utf8",
+      );
+      const credStore = new GatewayStore(credModeData);
+      try {
+        credStore.recordTokenSources({ readSource: "credential", replySource: "credential" });
+      } finally {
+        credStore.close();
+      }
+      assert.throws(() => initGateway({ configPath: credModeCfg }), /--force-file/);
+      assert.equal(fs.existsSync(gatewayKeyFilePath(credModeData)), false);
+      assert.equal(fs.existsSync(path.join(credModeData, "tokens.json")), false);
+
+      const forcedRes = initGateway({ configPath: credModeCfg, forceFile: true });
+      assert.equal(forcedRes.keyStatus, "created");
+      assert.equal(forcedRes.tokensStatus, "created");
+      assert.equal(fs.existsSync(gatewayKeyFilePath(credModeData)), true);
+      assert.equal(fs.existsSync(path.join(credModeData, "tokens.json")), true);
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      if (prevKey === undefined) delete process.env.FEISHU_GW_KEY;
+      else process.env.FEISHU_GW_KEY = prevKey;
+      if (prevPaKey === undefined) delete process.env.PA_FEISHU_WEB_KEY;
+      else process.env.PA_FEISHU_WEB_KEY = prevPaKey;
+      if (prevCredDir === undefined) delete process.env.CREDENTIALS_DIRECTORY;
+      else process.env.CREDENTIALS_DIRECTORY = prevCredDir;
+      if (prevRead === undefined) delete process.env.FEISHU_GW_READ_TOKEN;
+      else process.env.FEISHU_GW_READ_TOKEN = prevRead;
+      if (prevReply === undefined) delete process.env.FEISHU_GW_REPLY_TOKEN;
+      else process.env.FEISHU_GW_REPLY_TOKEN = prevReply;
+      if (prevCfg === undefined) delete process.env.FEISHU_GW_CONFIG;
+      else process.env.FEISHU_GW_CONFIG = prevCfg;
+      if (prevGwCredFile === undefined) delete process.env.FEISHU_GW_CRED_FILE;
+      else process.env.FEISHU_GW_CRED_FILE = prevGwCredFile;
+      if (prevPaCredFile === undefined) delete process.env.PA_FEISHU_WEB_CRED_FILE;
+      else process.env.PA_FEISHU_WEB_CRED_FILE = prevPaCredFile;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("CLI `feishu-gateway init` creates 0600 gw.key without printing secret or touching ~/.zshrc, and `status` / `login` recognize it", () => {
+    const dir = makeTmp("pa-gw-cli-init-");
+    const fakeHome = path.join(dir, "home");
+    const cfgPath = path.join(dir, "gateway.yaml");
+    const dataDir = path.join(dir, "gw-data");
+    const cliFile = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src/gateway/cli.ts");
+    try {
+      fs.mkdirSync(fakeHome, { recursive: true });
+      const zshrc = path.join(fakeHome, ".zshrc");
+      fs.writeFileSync(zshrc, "# untouched\n", "utf8");
+      fs.writeFileSync(
+        cfgPath,
+        YAML.stringify({ data_dir: dataDir, listen: { socket: path.join(dir, "gw.sock"), socket_mode: "0600" } }),
+        "utf8",
+      );
+
+      const cleanEnv: NodeJS.ProcessEnv = { ...process.env, HOME: fakeHome };
+      delete cleanEnv.FEISHU_GW_KEY;
+      delete cleanEnv.PA_FEISHU_WEB_KEY;
+      delete cleanEnv.CREDENTIALS_DIRECTORY;
+      delete cleanEnv.FEISHU_GW_READ_TOKEN;
+      delete cleanEnv.FEISHU_GW_REPLY_TOKEN;
+      delete cleanEnv.FEISHU_GW_CONFIG;
+      delete cleanEnv.FEISHU_GW_CRED_FILE;
+      delete cleanEnv.PA_FEISHU_WEB_CRED_FILE;
+
+      const runCli = (args: string[]) =>
+        spawnSync(process.execPath, ["--experimental-strip-types", "--disable-warning=ExperimentalWarning", cliFile, ...args], {
+          env: cleanEnv,
+          encoding: "utf8",
+        });
+
+      // Before init: login fails closed and guides user to `feishu-gateway init`
+      const loginBefore = runCli(["login", "--config", cfgPath]);
+      assert.notEqual(loginBefore.status, 0);
+      assert.match(loginBefore.stderr, /feishu-gateway init/);
+
+      // Run init
+      const initRun = runCli(["init", "--config", cfgPath]);
+      assert.equal(initRun.status, 0, initRun.stderr);
+      const keyFile = gatewayKeyFilePath(dataDir);
+      assert.equal(fs.existsSync(keyFile), true);
+      assert.equal(fs.statSync(keyFile).mode & 0o777, 0o600);
+      const keySecret = fs.readFileSync(keyFile, "utf8").trim();
+      assert.match(keySecret, /^[0-9a-f]{64}$/);
+      assert.ok(!initRun.stdout.includes(keySecret), "CLI init must never print raw gw.key secret");
+      assert.ok(!initRun.stderr.includes(keySecret), "CLI init must never print raw gw.key secret to stderr");
+      const tokenFileJson = JSON.parse(fs.readFileSync(path.join(dataDir, "tokens.json"), "utf8")) as {
+        read_token: string;
+        reply_token: string;
+      };
+      assert.ok(!initRun.stdout.includes(tokenFileJson.read_token), "CLI init must not print raw read_token");
+      assert.ok(!initRun.stdout.includes(tokenFileJson.reply_token), "CLI init must not print raw reply_token");
+      assert.ok(!initRun.stderr.includes(tokenFileJson.read_token), "CLI init must not print raw read_token to stderr");
+      assert.ok(!initRun.stderr.includes(tokenFileJson.reply_token), "CLI init must not print raw reply_token to stderr");
+      assert.equal(fs.readFileSync(zshrc, "utf8"), "# untouched\n");
+
+      // Status picks up gw.key without FEISHU_GW_KEY env
+      const statusRun = runCli(["status", "--config", cfgPath]);
+      assert.equal(statusRun.status, 0, statusRun.stderr);
+      assert.match(statusRun.stdout, /加密密钥：file（.*gw\.key）/);
+    } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
