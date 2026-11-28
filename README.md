@@ -105,6 +105,7 @@ web/                React + Vite + TypeScript 本机控制台 SPA + scripts/demo
 prompts/            各角色提示词（可直接改）
 deploy/             Avatar 与 feishu-gateway 的 systemd 单元、无 systemd 时的守护脚本、网关容器镜像（Dockerfile.gateway）
 test/               后端单元/引擎/集成/端到端测试（桩程序，不访问飞书和模型）
+.github/workflows/  CI（npm run check）、新 PR 自动 Claude review、@claude 交互
 ```
 
 ## 可靠性与安全边界
@@ -140,6 +141,16 @@ npm run dev:web                        # Vite 开发服务器（代理 /api 到 
 # 无需飞书账号，在本地用桩数据预览完整控制台：
 node --experimental-strip-types --disable-warning=ExperimentalWarning web/scripts/demo-server.ts
 ```
+
+### CI 与 Claude 自动 Review（`.github/workflows/`）
+
+| Workflow | 何时运行 | 做什么 |
+|---|---|---|
+| `ci.yml` | 每个 PR、推送到 `main` | `npm ci && npm run check` |
+| `claude-review.yml` | 非草稿 PR 创建、重新打开或转为可评审时 | Claude 按 [AGENTS.md](AGENTS.md) 与开发规范审查一次，发行内评论和中文总结；只评论、不改代码 |
+| `claude.yml` | PR / Issue 评论、PR review 里写 `@claude …`（仅限有写权限的人） | 按要求修复并把提交推到 PR 分支（随后由 CI 校验），或回答问题、重新 review |
+
+启用 Claude 的两个 workflow：仓库装好 [Claude GitHub App](https://github.com/apps/claude)，再在仓库 Settings → Secrets and variables → Actions 里配置 `ANTHROPIC_API_KEY`，或 Pro / Max 订阅用 `claude setup-token` 生成的 `CLAUDE_CODE_OAUTH_TOKEN`，二选一；也可以在本机 Claude Code 里运行 `/install-github-app` 一并完成。没配置凭据时这两个 workflow 直接跳过，不会报红。来自 fork 的 PR 拿不到 Secret，也会跳过。PR 后续推送不会自动重新 review，需要时评论 `@claude review`。
 
 ## 联调注意
 
