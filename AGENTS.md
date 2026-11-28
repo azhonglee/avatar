@@ -1,0 +1,60 @@
+# AGENTS.md — Avatar 仓库开发硬约束
+
+本文件是面向 AI Coding Agent（Claude Code / Codex / Gemini 等）的精简操作指南。完整规范见 [docs/开发规范.md](docs/开发规范.md)，架构背景见 [docs/可靠性设计.md](docs/可靠性设计.md)、[docs/产品化架构.md](docs/产品化架构.md) 和 [docs/工作上下文.md](docs/工作上下文.md)。
+
+## 1. 技术栈与运行环境
+
+- **后端**：Node.js `>= 22.13` 原生 ESM，直接通过 `node --experimental-strip-types` 运行 `src/**/*.ts`（无编译构建产物），数据库为内置 `node:sqlite`（`DatabaseSync`）。
+- **前端**：`web/` 下 React 19 + Vite + TypeScript，构建产物输出到 `web/dist/`。
+- **零重型工具链**：无 ESLint/Prettier 依赖，格式遵循 `.editorconfig`（UTF-8、LF、2 空格、双引号、分号）。不要随意引入新依赖。
+
+## 2. 不可违反的硬红线
+
+### TypeScript 与模块导入
+- 启用 `strict`、`erasableSyntaxOnly`、`verbatimModuleSyntax`、`allowImportingTsExtensions`：
+  - **禁止** `enum`、`namespace`、构造函数参数属性（`constructor(private x: ...)`）。
+  - 仅导入/再导出类型必须写顶层 `import type` / `export type`；内联 `type` 仅用于值与类型混合导入（避免 `verbatimModuleSyntax` 保留空副作用导入）。
+  - 相对导入必须显式带 `.ts` / `.tsx` 后缀。
+  - Node 内置模块**必须**带 `node:` 前缀（如 `node:fs`、`node:sqlite`、`node:test`、`node:assert/strict`）。
+
+### 架构隔离边界（由 `test/architecture.test.ts` 强制校验）
+- `src/gateway/` **绝对禁止**导入 `src/gateway/` 目录之外的任何仓库源码（独立进程/容器部署边界）。
+- `src/` 下除 `src/gateway/` 外的任何文件若引用 `src/gateway/`，**仅允许**导入 `src/gateway/{client,protocol,config}.ts`；且这三个公开文件自身的本地依赖也必须封闭在该白名单内，禁止直接或间接引入网关服务端与 `feishu-web/` 协议层。
+- 前后端共享类型**只定义在 `src/api/types.ts`**，`web/src/api/types.ts` 仅做顶层 `export type *` 再导出；`web/src/` 禁止任何逃出 `web/src/` 目录的本地导入。
+
+### 账本、命令层与可靠性
+- 一切来自卡片、控制台、私聊、CLI 的写操作统一走 `src/commands.ts`（`Commands.exec`：`zod` 校验 + 审计 + 落账本），禁止绕过命令层直接改状态。
+- 账本状态变更与 outbox `effect` 必须在同一个 `ledger.tx()` 事务里提交，并经 `ledger.transition()` 做租约 fencing；`bus.emit` 必须在事务提交之后触发。
+- 所有 SQL 必须参数化；表结构增量迁移必须幂等。
+- 不可逆决策（如取消派单、发信、覆盖状态）遇到接口失败或未知字段时按「查不清」保守处理（fail-closed）；验证器/审查器故障 ≠ 业务打回。
+
+### 安全与对外副作用
+- 理解/分诊/起草流程不具备写权限，消息内容一律视为不可信输入；以用户本人身份发消息、评论或建文档**只能**在用户确认草稿后经 outbox 投递。
+- 启动子进程一律使用 `src/util.ts` 的 `runProcess()`；其默认 `scrubPersonalWebEnv()` 为显式清单剥离（非前缀通配），且传入自定义 `opts.env` 时会跳过默认剥离——自定义环境必须以 `scrubPersonalWebEnv(process.env)` 为基底，新增敏感环境变量必须显式加入剥离清单或 `registerScrubbedEnvKeys()`。
+- 严禁绕过 `src/guard.ts` 放宽 `lark-cli` 守卫；严禁经 `/api/settings` 允许修改 `data_dir`、`bins` 或网关地址/令牌环境变量名。
+- 涉及排除/静音规则的过滤逻辑在元数据缺失时必须 fail-closed；跨 `await` 发信前再次核验策略防 TOCTOU，且歧义失败禁止盲目自动重发。
+- 严禁提交 `config.yaml`、`gateway.yaml`、`.data/`、`*.log` 或任何真实密钥/Cookie。
+
+## 3. 联动检查清单
+
+- 修改 `src/config.ts` / `src/gateway/config.ts` → 同步检查 `config.example.yaml` / `gateway.example.yaml` 及 `src/settings.ts`（热/冷字段、打码与禁改路径）。
+- 修改 `prompts/*.md` 输出协议 → 同步检查对应解析函数、`zod` schema 与单测。
+- 修复 Bug → 必须先补可复现的回归测试；所有测试必须离线运行，使用 `os.tmpdir()` 并在结束后清理，严禁访问真实飞书、模型或 `~/.personal-agent`。
+
+## 4. 变更后必跑校验与 Subagent Review
+
+提交或向用户汇报完成前，必须按顺序完成以下两道关卡：
+
+1. **全量校验通过**：
+   ```bash
+   npm run check
+   ```
+   分项命令：
+   - `npm run typecheck` — 后端与测试类型检查
+   - `npm run typecheck:web` — 前端与脚本类型检查
+   - `npm test` — 后端测试（含架构边界校验）
+   - `npm run test:web` — 前端 Vitest 测试
+   - `npm run build:web` — 前端生产构建验证
+2. **独立 Subagent Review 闭环**（除非用户明确免审）：
+   - 启动独立、只读的 subagent，对照任务目标与本规范审查相对基线的完整 diff 与新增文件（重点查需求遗漏、边界与竞态、架构隔离、安全红线及冗余复杂度）。
+   - 所有 `high` / `medium`（阻塞性或重要）问题必须修复、补齐回归测试并重跑 `npm run check`（必要时复审），无阻塞项后再交付，并在汇报中简述审查结论。

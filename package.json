@@ -12,6 +12,7 @@
     "feishu-gateway": "bin/feishu-gateway"
   },
   "scripts": {
+    "check": "npm run typecheck && npm run typecheck:web && npm test && npm run test:web && npm run build:web",
     "typecheck": "tsc",
     "test": "node --experimental-strip-types --disable-warning=ExperimentalWarning --test test/*.test.ts",
     "build:web": "vite build --config web/vite.config.ts",

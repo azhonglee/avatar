@@ -4,7 +4,7 @@
 
 入口是**飞书交互卡片**（晨间卡、收尾卡、实时提醒、草稿）和**本机 Web 控制台**（今天 · 项目 · 事项 · 知识 · 动态 · 人 · 草稿；派单、健康、花费、设置在「更多」里）。
 
-设计文档：[工作上下文](docs/工作上下文.md) · [总体方案](docs/方案.md) · [可靠性设计](docs/可靠性设计.md) · [产品化架构](docs/产品化架构.md)。
+设计文档：[工作上下文](docs/工作上下文.md) · [总体方案](docs/方案.md) · [可靠性设计](docs/可靠性设计.md) · [产品化架构](docs/产品化架构.md) · [开发规范](docs/开发规范.md)（AI Agent 速查见 [AGENTS.md](AGENTS.md)）。
 
 ## 快速开始
 
@@ -113,7 +113,7 @@ test/               后端单元/引擎/集成/端到端测试（桩程序，不
 - **完成 = 达标**：派单是否进「待验收」由验收关卡决定（确定性校验 + 结构化审查），未通过/无校验/审查器故障进「需人工介入」。
 - **对外动作只在你确认后发生**：工作上下文的理解与起草都没有工具、没有写权限，消息内容按不可信数据处理；回复 / 评论 / 建文档只在你确认草稿后经 outbox 以你本人身份执行。开启理解会把消息内容发给所选模型服务（`context.understand: false` 可关闭）。
 - **飞书权限守卫**：分诊和 worker 不能调用 `lark-cli`；superagent 作业只放行读和白名单写操作，审计记入 `<data_dir>/logs/guard.log`。机器人和卡片按钮只响应主人本人。
-- **控制台鉴权与边界**：默认监听 `0.0.0.0`（可设为 `127.0.0.1` 仅限本机），访问需令牌（HttpOnly + SameSite=Strict Cookie），写请求校验同源与 JSON，禁止经 API 修改 `data_dir` / `bins`，日志读取限定在 `data_dir` 内。
+- **控制台鉴权与边界**：默认监听 `0.0.0.0`（可设为 `127.0.0.1` 仅限本机），访问需令牌（HttpOnly + SameSite=Lax Cookie），写请求校验同源与 JSON，禁止经 API 修改 `data_dir` / `bins`，日志读取限定在 `data_dir` 内。
 - 守卫不是操作系统级沙箱：`--approve-all` 的 worker 仍可在开发机上执行命令，请只在你信任的仓库上派单。
 - **个人 Web 独立常驻网关边界（可选功能，默认关闭）**：个人 Web 协议、AES-256-GCM 静态加密会话 Cookie（`FEISHU_GW_KEY` / `PA_FEISHU_WEB_KEY` / systemd `LoadCredential`）与长连接已完整拆出到独立进程 `bin/feishu-gateway`（见 [gateway.example.yaml](gateway.example.yaml)、[deploy/feishu-gateway.service](deploy/feishu-gateway.service)、[deploy/Dockerfile.gateway](deploy/Dockerfile.gateway)）。推荐以独立 OS 用户或独立容器部署，通过 `0660` Unix Domain Socket + 读写分离双令牌（`read_token` 只读流与游标补拉，`reply_token` 且网关侧默认 `allow_reply: false` 才允许受控回复）与 Avatar 主进程隔离开，Avatar 及其 `--approve-all` worker 不再接触飞书 Cookie 与加密密钥。边界与运维注意：
   - 与 Avatar 同一 OS 用户的 worker 仍能从 `/proc/<pid>/environ`、`$CREDENTIALS_DIRECTORY` 或 `<data_dir>/gateway.env` 读到网关令牌（`read_token` 可读任意会话历史，`reply_token` 在 `allow_reply: true` 时可发消息；开启 `send_replies` 或未开启但仍暴露 `reply_token` 时，`pa doctor` 都会显式告警），需要真正隔离时请让 worker 以独立 OS 用户或容器运行。
@@ -126,8 +126,11 @@ test/               后端单元/引擎/集成/端到端测试（桩程序，不
 
 ## 开发与本地演示
 
+开发约定、模块边界与提交前清单见 [docs/开发规范.md](docs/开发规范.md) 与 [AGENTS.md](AGENTS.md)。
+
 ```bash
-npm test                               # 后端测试（单元/账本/对账/卡片/交付/平台/用量/个人 Web 网关/集成/端到端）
+npm run check                          # 聚合校验（前后端类型检查 + 全部测试 + 前端构建）
+npm test                               # 后端测试（单元/账本/对账/卡片/交付/平台/用量/个人 Web 网关/架构边界/集成/端到端）
 npm run typecheck                      # 后端类型检查
 npm run build:web                      # 构建前端控制台到 web/dist/
 npm run test:web                       # 前端 Vitest 组件测试
