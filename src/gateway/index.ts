@@ -1,5 +1,6 @@
 export { FeishuGatewayClient, type FeishuGatewayClientOptions, type StreamEventsOptions } from "./client.ts";
 export { defaultGatewayConfigPath, GatewayConfigSchema, loadGatewayConfig, type GatewayConfig } from "./config.ts";
+export { initGateway, type InitGatewayOptions, type InitGatewayResult } from "./init.ts";
 export {
   CID_RE,
   ENV_NAME_RE,

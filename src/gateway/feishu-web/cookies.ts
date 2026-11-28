@@ -36,7 +36,7 @@ export interface WebLogin {
 
 export type WebLoginInspectResult =
   | { status: "ok"; login: WebLogin }
-  | { status: "missing" | "missing_key" | "plaintext_rejected" | "invalid"; login?: undefined };
+  | { status: "missing" | "missing_key" | "plaintext_rejected" | "invalid"; login?: undefined; keyError?: string };
 
 export function isAllowedFeishuHost(host: string, extraAllowed?: Iterable<string>): boolean {
   const h = host.trim().toLowerCase();
@@ -248,21 +248,264 @@ interface EncryptedEnvelope {
   ciphertext: string;
 }
 
-function resolveEncryptionKey(): Buffer | undefined {
+export const GATEWAY_KEY_FILENAME = "gw.key";
+const MAX_KEY_FILE_BYTES = 4096;
+
+export type EncryptionKeySource = "env" | "credential" | "file" | "none";
+export type KeyFileErrorKind = "file_type" | "owner" | "mode" | "empty" | "read_error";
+
+export interface EncryptionKeyInspection {
+  hasKey: boolean;
+  source: EncryptionKeySource;
+  file?: string;
+  error?: string;
+  errorKind?: KeyFileErrorKind;
+}
+
+export function gatewayKeyFilePath(dataDir: string): string {
+  return path.join(path.resolve(dataDir), GATEWAY_KEY_FILENAME);
+}
+
+interface StrictKeyFileReadResult {
+  status: "ok" | "missing" | "unsafe" | "error";
+  file: string;
+  value?: string;
+  kind?: KeyFileErrorKind;
+  error?: string;
+}
+
+function keyFileErrMsg(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
+/**
+ * 读取 `<data_dir>/gw.key` 受限本地加密密钥文件（单 fd 打开后 `fstatSync` 校验，消除 TOCTOU）：
+ *   - 使用 `O_NOFOLLOW` 拒绝符号链接，并在同一 fd 上拒绝目录/FIFO/socket 等非普通文件；
+ *   - 在 POSIX 上要求属主与当前进程一致，且仅属主可访问（mode & 0o077 === 0，如 0600 / 0400）。
+ */
+function readStrictKeyFile(file: string): StrictKeyFileReadResult {
+  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+  let fd: number;
+  try {
+    fd = fs.openSync(file, openFlags);
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return { status: "missing", file };
+    if (code === "ELOOP" || code === "EISDIR") {
+      return {
+        status: "unsafe",
+        file,
+        kind: "file_type",
+        error: `${file} 必须是普通文件（拒绝符号链接或目录）`,
+      };
+    }
+    return { status: "error", file, kind: "read_error", error: `无法访问 ${file}：${keyFileErrMsg(e)}` };
+  }
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) {
+      return {
+        status: "unsafe",
+        file,
+        kind: "file_type",
+        error: `${file} 必须是普通文件（拒绝符号链接、目录或特殊文件）`,
+      };
+    }
+    if (st.size > MAX_KEY_FILE_BYTES) {
+      return {
+        status: "error",
+        file,
+        kind: "read_error",
+        error: `${file} 体积超过上限（${MAX_KEY_FILE_BYTES} 字节），已拒绝加载`,
+      };
+    }
+    if (process.platform !== "win32") {
+      if (typeof process.getuid === "function" && st.uid !== process.getuid()) {
+        return {
+          status: "unsafe",
+          file,
+          kind: "owner",
+          error: `${file} 属主与当前运行用户不一致，拒绝加载`,
+        };
+      }
+      const perm = st.mode & 0o777;
+      if ((perm & 0o077) !== 0) {
+        return {
+          status: "unsafe",
+          file,
+          kind: "mode",
+          error: `${file} 权限过于宽松（当前 ${perm.toString(8).padStart(4, "0")}，必须为 0600），已拒绝加载`,
+        };
+      }
+    }
+    const value = fs.readFileSync(fd, "utf8").trim();
+    if (!value || /[\r\n\0]/.test(value)) {
+      return {
+        status: "error",
+        file,
+        kind: "empty",
+        error: `${file} 内容为空或包含非法换行/控制字符，已拒绝加载`,
+      };
+    }
+    return { status: "ok", file, value };
+  } catch (e) {
+    return { status: "error", file, kind: "read_error", error: `读取 ${file} 失败：${keyFileErrMsg(e)}` };
+  } finally {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+interface ResolvedEncryptionKey {
+  key?: Buffer;
+  source: EncryptionKeySource;
+  file?: string;
+  error?: string;
+  errorKind?: KeyFileErrorKind;
+}
+
+function resolveEncryptionKeyInfo(dataDir?: string): ResolvedEncryptionKey {
   const envKey = process.env.FEISHU_GW_KEY?.trim() || process.env.PA_FEISHU_WEB_KEY?.trim();
-  if (envKey) return crypto.createHash("sha256").update(envKey, "utf8").digest();
+  if (envKey) return { key: crypto.createHash("sha256").update(envKey, "utf8").digest(), source: "env" };
   const credDir = process.env.CREDENTIALS_DIRECTORY?.trim();
   if (credDir) {
     for (const name of ["feishu-gw-key", "feishu-web-key"]) {
       try {
         const raw = fs.readFileSync(path.join(credDir, name), "utf8").trim();
-        if (raw) return crypto.createHash("sha256").update(raw, "utf8").digest();
+        if (raw) return { key: crypto.createHash("sha256").update(raw, "utf8").digest(), source: "credential" };
       } catch {
         // key file absent
       }
     }
   }
-  return undefined;
+  if (dataDir) {
+    const res = readStrictKeyFile(gatewayKeyFilePath(dataDir));
+    if (res.status === "ok" && res.value) {
+      return { key: crypto.createHash("sha256").update(res.value, "utf8").digest(), source: "file", file: res.file };
+    }
+    if (res.status === "unsafe" || res.status === "error") {
+      return { source: "none", file: res.file, error: res.error, errorKind: res.kind };
+    }
+    return { source: "none", file: res.file };
+  }
+  return { source: "none" };
+}
+
+export function inspectEncryptionKey(dataDir?: string): EncryptionKeyInspection {
+  const resolved = resolveEncryptionKeyInfo(dataDir);
+  return {
+    hasKey: resolved.key !== undefined,
+    source: resolved.source,
+    ...(resolved.file ? { file: resolved.file } : {}),
+    ...(resolved.error ? { error: resolved.error } : {}),
+    ...(resolved.errorKind ? { errorKind: resolved.errorKind } : {}),
+  };
+}
+
+/**
+ * 仅在目标文件不存在时原子写入 `0600` 普通文件（绝不覆盖已有文件）：
+ *   - 先经 `O_CREAT | O_EXCL | O_NOFOLLOW` 临时文件写入、`fchmodSync(0600)` 与 `fsyncSync`，再通过 `linkSync` 原子落位，消除半写窗口与并发覆盖竞态；
+ *   - 仅当底层文件系统不支持硬链接（EXDEV / EPERM / ENOTSUP / EOPNOTSUPP）时回退到直接 `O_EXCL` 创建，且若后续写盘失败会自动清理本次新建的半写文件（绝不触碰 `EEXIST` 的既有文件）。
+ */
+export function writeFile0600IfAbsent(target: string, content: string): "created" | "exists" {
+  const dir = path.dirname(target);
+  const rand = crypto.randomBytes(6).toString("hex");
+  const tmp = path.join(dir, `.${path.basename(target)}.${process.pid}.${Date.now()}.${rand}.tmp`);
+  const createFlags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0);
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(tmp, createFlags, 0o600);
+    if (process.platform !== "win32") fs.fchmodSync(fd, 0o600);
+    fs.writeFileSync(fd, content, "utf8");
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = undefined;
+
+    try {
+      fs.linkSync(tmp, target);
+      return "created";
+    } catch (linkErr) {
+      const code = (linkErr as NodeJS.ErrnoException).code;
+      if (code === "EEXIST") return "exists";
+      if (code === "EXDEV" || code === "EPERM" || code === "ENOTSUP" || code === "EOPNOTSUPP") {
+        let directFd: number | undefined;
+        let createdDirect = false;
+        try {
+          directFd = fs.openSync(target, createFlags, 0o600);
+          createdDirect = true;
+          if (process.platform !== "win32") fs.fchmodSync(directFd, 0o600);
+          fs.writeFileSync(directFd, content, "utf8");
+          fs.fsyncSync(directFd);
+          fs.closeSync(directFd);
+          directFd = undefined;
+          return "created";
+        } catch (directErr) {
+          if (directFd !== undefined) {
+            try {
+              fs.closeSync(directFd);
+            } catch {
+              // ignore
+            }
+          }
+          if (createdDirect) {
+            try {
+              fs.rmSync(target, { force: true });
+            } catch {
+              // ignore cleanup failure
+            }
+          }
+          if ((directErr as NodeJS.ErrnoException).code === "EEXIST") return "exists";
+          throw directErr;
+        }
+      }
+      throw linkErr;
+    }
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+    fs.rmSync(tmp, { force: true });
+  }
+}
+
+/**
+ * 幂等创建 `0600` 权限的 `<data_dir>/gw.key`（仅在不存在时生成，绝不覆盖已有密钥）：
+ *   - 若已存在合法 `0600` 密钥文件，直接复用；
+ *   - 若已存在符号链接、权限过宽、属主异常或空文件，fail-closed 拒绝覆盖；
+ *   - 创建时经 `writeFile0600IfAbsent` 原子落位，消除半写窗口与并发覆盖竞态。
+ */
+export function createGatewayKeyFileIfAbsent(dataDir: string): { status: "created" | "reused"; file: string } {
+  const dir = path.resolve(dataDir);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try {
+    fs.chmodSync(dir, 0o700);
+  } catch {
+    // ignore on platforms without POSIX chmod
+  }
+  const keyFile = gatewayKeyFilePath(dir);
+  const existing = readStrictKeyFile(keyFile);
+  if (existing.status === "ok") {
+    return { status: "reused", file: keyFile };
+  }
+  if (existing.status === "unsafe" || existing.status === "error") {
+    throw new Error(existing.error || `本地密钥文件 ${keyFile} 状态异常，拒绝覆盖`);
+  }
+
+  const content = crypto.randomBytes(32).toString("hex") + "\n";
+  const written = writeFile0600IfAbsent(keyFile, content);
+  if (written === "created") {
+    return { status: "created", file: keyFile };
+  }
+  const afterRace = readStrictKeyFile(keyFile);
+  if (afterRace.status === "ok") return { status: "reused", file: keyFile };
+  throw new Error(afterRace.error || `本地密钥文件 ${keyFile} 并发创建后状态异常`);
 }
 
 function isEncryptedEnvelope(v: unknown): v is EncryptedEnvelope {
@@ -292,19 +535,31 @@ function decryptPayload(env: EncryptedEnvelope, key: Buffer): string {
 
 /**
  * Atomic 0600 AES-256-GCM encrypted store for the owner's personal Feishu Web session.
- * Requires `FEISHU_GW_KEY` / `PA_FEISHU_WEB_KEY` or systemd `CREDENTIALS_DIRECTORY/feishu-gw-key`
- * (`feishu-web-key`) so session cookies are never written to disk in plaintext.
+ * Key resolution order: `FEISHU_GW_KEY` / `PA_FEISHU_WEB_KEY` > systemd `CREDENTIALS_DIRECTORY/feishu-gw-key`
+ * (`feishu-web-key`) > strict 0600 local `<data_dir>/gw.key`, so session cookies are never written to disk in plaintext.
  */
 export class WebLoginStore {
+  readonly dataDir: string;
   readonly file: string;
+  readonly keyFile: string;
 
   constructor(dataDir: string, filename = "feishu-web.json") {
+    this.dataDir = path.resolve(dataDir);
+    this.keyFile = gatewayKeyFilePath(this.dataDir);
     const external = process.env.FEISHU_GW_CRED_FILE?.trim() || process.env.PA_FEISHU_WEB_CRED_FILE?.trim();
-    this.file = external ? path.resolve(external) : path.join(dataDir, filename);
+    this.file = external ? path.resolve(external) : path.join(this.dataDir, filename);
   }
 
-  static hasEncryptionKey(): boolean {
-    return resolveEncryptionKey() !== undefined;
+  static hasEncryptionKey(dataDir?: string): boolean {
+    return resolveEncryptionKeyInfo(dataDir).key !== undefined;
+  }
+
+  hasEncryptionKey(): boolean {
+    return resolveEncryptionKeyInfo(this.dataDir).key !== undefined;
+  }
+
+  inspectEncryptionKey(): EncryptionKeyInspection {
+    return inspectEncryptionKey(this.dataDir);
   }
 
   exists(): boolean {
@@ -322,10 +577,12 @@ export class WebLoginStore {
     if (!isEncryptedEnvelope(rawJson)) {
       return { status: "plaintext_rejected" };
     }
-    const key = resolveEncryptionKey();
-    if (!key) return { status: "missing_key" };
+    const resolved = resolveEncryptionKeyInfo(this.dataDir);
+    if (!resolved.key) {
+      return { status: "missing_key", ...(resolved.error ? { keyError: resolved.error } : {}) };
+    }
     try {
-      const parsed = JSON.parse(decryptPayload(rawJson, key)) as Partial<WebLogin>;
+      const parsed = JSON.parse(decryptPayload(rawJson, resolved.key)) as Partial<WebLogin>;
       if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.cookies) || typeof parsed.owner_id !== "string" || !parsed.owner_id) {
         return { status: "invalid" };
       }
@@ -355,10 +612,11 @@ export class WebLoginStore {
   }
 
   private saveUnlocked(login: WebLogin): WebLogin {
-    const key = resolveEncryptionKey();
-    if (!key) {
+    const resolved = resolveEncryptionKeyInfo(this.dataDir);
+    if (!resolved.key) {
+      const reason = resolved.error ? `（${resolved.error}）` : "";
       throw new Error(
-        "保存个人 Web 凭据必须配置加密密钥（设置环境变量 FEISHU_GW_KEY / PA_FEISHU_WEB_KEY，或通过 systemd LoadCredential 提供 feishu-gw-key / feishu-web-key），拒绝明文写入磁盘",
+        `保存个人 Web 凭据必须配置加密密钥${reason}（运行 feishu-gateway init 生成 0600 密钥文件 gw.key，或设置环境变量 FEISHU_GW_KEY / PA_FEISHU_WEB_KEY，或通过 systemd LoadCredential 提供 feishu-gw-key / feishu-web-key），拒绝明文写入磁盘`,
       );
     }
     const dir = path.dirname(this.file);
@@ -372,7 +630,7 @@ export class WebLoginStore {
       cookies: login.cookies,
       updated_at: new Date().toISOString(),
     };
-    const serialized = JSON.stringify(encryptPayload(JSON.stringify(payload), key), null, 2) + "\n";
+    const serialized = JSON.stringify(encryptPayload(JSON.stringify(payload), resolved.key), null, 2) + "\n";
     let fd: number | undefined;
     try {
       fd = fs.openSync(tmp, "w", 0o600);

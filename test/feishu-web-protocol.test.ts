@@ -12,6 +12,7 @@ import {
   CMD_PUSH_PACKET,
   CMD_READ_MESSAGE,
   CMD_RESPONSE,
+  createGatewayKeyFileIfAbsent,
   decodeFrame,
   decodeMessage,
   decodeRichText,
@@ -23,8 +24,11 @@ import {
   encodeRichText,
   encodeQrMatrix,
   fetchWithJar,
+  GATEWAY_KEY_FILENAME,
   GatewayError,
+  gatewayKeyFilePath,
   hasSessionCookie,
+  inspectEncryptionKey,
   isAllowedFeishuHost,
   parseProto,
   ProtoWireError,
@@ -232,6 +236,121 @@ describe("feishu-web cookies & encrypted WebLoginStore (tough-cookie)", () => {
       else process.env.PA_FEISHU_WEB_KEY = prevKey;
       if (prevCredDir === undefined) delete process.env.CREDENTIALS_DIRECTORY;
       else process.env.CREDENTIALS_DIRECTORY = prevCredDir;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("loads strict 0600 local gw.key with env > credential > file priority and rejects loose perms, symlinks, or invalid content", () => {
+    const dir = makeTmp("pa-pw-keyfile-");
+    const credDir = path.join(dir, "creds");
+    const dataDir = path.join(dir, "gw-data");
+    const prevGwKey = process.env.FEISHU_GW_KEY;
+    const prevPaKey = process.env.PA_FEISHU_WEB_KEY;
+    const prevCredDir = process.env.CREDENTIALS_DIRECTORY;
+    const prevGwCredFile = process.env.FEISHU_GW_CRED_FILE;
+    const prevPaCredFile = process.env.PA_FEISHU_WEB_CRED_FILE;
+    try {
+      delete process.env.FEISHU_GW_KEY;
+      delete process.env.PA_FEISHU_WEB_KEY;
+      delete process.env.CREDENTIALS_DIRECTORY;
+      delete process.env.FEISHU_GW_CRED_FILE;
+      delete process.env.PA_FEISHU_WEB_CRED_FILE;
+
+      const store = new WebLoginStore(dataDir);
+      assert.equal(store.keyFile, gatewayKeyFilePath(dataDir));
+      assert.equal(path.basename(store.keyFile), GATEWAY_KEY_FILENAME);
+      assert.equal(store.hasEncryptionKey(), false);
+      assert.equal(inspectEncryptionKey(dataDir).source, "none");
+
+      // 1) Atomic creation produces 0600 64-char hex key and is idempotent
+      const first = createGatewayKeyFileIfAbsent(dataDir);
+      assert.equal(first.status, "created");
+      assert.equal(first.file, store.keyFile);
+      assert.equal(fs.statSync(store.keyFile).mode & 0o777, 0o600);
+      const keyRaw = fs.readFileSync(store.keyFile, "utf8").trim();
+      assert.match(keyRaw, /^[0-9a-f]{64}$/);
+
+      const second = createGatewayKeyFileIfAbsent(dataDir);
+      assert.equal(second.status, "reused");
+      assert.equal(fs.readFileSync(store.keyFile, "utf8").trim(), keyRaw);
+
+      // 2) WebLoginStore encrypts & decrypts using gw.key with no env vars
+      assert.equal(store.hasEncryptionKey(), true);
+      assert.equal(WebLoginStore.hasEncryptionKey(dataDir), true);
+      assert.equal(store.inspectEncryptionKey().source, "file");
+      const saved = store.save({
+        owner_id: "u-keyfile",
+        owner_name: "KeyFile User",
+        cookies: [{ name: "session", value: "cookie-from-gw-key", domain: "feishu.cn", path: "/" }],
+      });
+      assert.equal(saved.owner_id, "u-keyfile");
+      assert.equal(store.load()?.cookies[0]?.value, "cookie-from-gw-key");
+
+      // 3) Priority: CREDENTIALS_DIRECTORY overrides gw.key, FEISHU_GW_KEY overrides both
+      fs.mkdirSync(credDir, { recursive: true, mode: 0o700 });
+      fs.writeFileSync(path.join(credDir, "feishu-gw-key"), "credential-override-key\n", { mode: 0o600 });
+      process.env.CREDENTIALS_DIRECTORY = credDir;
+      assert.equal(store.inspectEncryptionKey().source, "credential");
+      assert.equal(store.inspect().status, "invalid", "credential key differs from file key");
+
+      process.env.FEISHU_GW_KEY = "env-override-key";
+      assert.equal(store.inspectEncryptionKey().source, "env");
+
+      // Removing overrides restores gw.key decryption
+      delete process.env.FEISHU_GW_KEY;
+      delete process.env.CREDENTIALS_DIRECTORY;
+      assert.equal(store.load()?.owner_id, "u-keyfile");
+
+      // 4) Loose permissions (0644) rejected fail-closed
+      fs.chmodSync(store.keyFile, 0o644);
+      const looseInfo = store.inspectEncryptionKey();
+      assert.equal(looseInfo.hasKey, false);
+      assert.equal(looseInfo.errorKind, "mode");
+      assert.match(looseInfo.error ?? "", /0600/);
+      const looseInspect = store.inspect();
+      assert.equal(looseInspect.status, "missing_key");
+      assert.match(looseInspect.keyError ?? "", /0600/);
+      assert.throws(() => createGatewayKeyFileIfAbsent(dataDir), /0600/);
+      assert.throws(
+        () => store.save({ owner_id: "u-keyfile", owner_name: "KeyFile User", cookies: [] }),
+        /0600/,
+      );
+
+      // 5) Empty, whitespace, oversized (>4KB), or multi-line key rejected
+      fs.chmodSync(store.keyFile, 0o600);
+      fs.writeFileSync(store.keyFile, "", { mode: 0o600 });
+      assert.equal(store.inspectEncryptionKey().errorKind, "empty");
+      assert.equal(store.hasEncryptionKey(), false);
+      fs.writeFileSync(store.keyFile, "line1\nline2\n", { mode: 0o600 });
+      assert.equal(store.inspectEncryptionKey().errorKind, "empty");
+      assert.equal(store.hasEncryptionKey(), false);
+      assert.throws(() => createGatewayKeyFileIfAbsent(dataDir), /为空|换行/);
+      fs.writeFileSync(store.keyFile, "x".repeat(5000), { mode: 0o600 });
+      assert.equal(store.inspectEncryptionKey().errorKind, "read_error");
+      assert.equal(store.hasEncryptionKey(), false);
+      assert.throws(() => createGatewayKeyFileIfAbsent(dataDir), /上限/);
+
+      // 6) Symlink rejected via O_NOFOLLOW without modifying target
+      const externalTarget = path.join(dir, "outside.key");
+      fs.writeFileSync(externalTarget, "external-secret-key\n", { mode: 0o600 });
+      fs.rmSync(store.keyFile);
+      fs.symlinkSync(externalTarget, store.keyFile);
+      const symInfo = store.inspectEncryptionKey();
+      assert.equal(symInfo.hasKey, false);
+      assert.equal(symInfo.errorKind, "file_type");
+      assert.throws(() => createGatewayKeyFileIfAbsent(dataDir), /普通文件|符号链接/);
+      assert.equal(fs.readFileSync(externalTarget, "utf8"), "external-secret-key\n");
+    } finally {
+      if (prevGwKey === undefined) delete process.env.FEISHU_GW_KEY;
+      else process.env.FEISHU_GW_KEY = prevGwKey;
+      if (prevPaKey === undefined) delete process.env.PA_FEISHU_WEB_KEY;
+      else process.env.PA_FEISHU_WEB_KEY = prevPaKey;
+      if (prevCredDir === undefined) delete process.env.CREDENTIALS_DIRECTORY;
+      else process.env.CREDENTIALS_DIRECTORY = prevCredDir;
+      if (prevGwCredFile === undefined) delete process.env.FEISHU_GW_CRED_FILE;
+      else process.env.FEISHU_GW_CRED_FILE = prevGwCredFile;
+      if (prevPaCredFile === undefined) delete process.env.PA_FEISHU_WEB_CRED_FILE;
+      else process.env.PA_FEISHU_WEB_CRED_FILE = prevPaCredFile;
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });

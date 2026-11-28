@@ -518,7 +518,7 @@ export async function inspectPersonalWebGateway(
       personalWeb: {
         status: "skip",
         detail: "未启用（当前仅走 lark-cli 定时采集）",
-        fix: `如需秒级响应任意群 @我 与私聊，请先以独立进程/用户部署 ${backtick("bin/feishu-gateway")}（${backtick("feishu-gateway login")} + ${backtick("feishu-gateway run")}），再运行 ${backtick("bin/pa context web-setup")} 自动接入，或手动在 ${backtick("config.yaml")} 中配置 ${backtick("context.personal_web.gateway_socket")}（或 ${backtick("gateway_url")}）并将 ${backtick("enabled")} 设为 true`,
+        fix: `如需秒级响应任意群 @我 与私聊，请先以独立进程/用户部署 ${backtick("bin/feishu-gateway")}（${backtick("feishu-gateway init")} + ${backtick("login")} + ${backtick("run")}），再运行 ${backtick("bin/pa context web-setup")} 自动接入，或手动在 ${backtick("config.yaml")} 中配置 ${backtick("context.personal_web.gateway_socket")}（或 ${backtick("gateway_url")}）并将 ${backtick("enabled")} 设为 true`,
       },
       boundary: inspectPersonalWebBoundary(app, env),
     };
@@ -629,8 +629,8 @@ export async function inspectPersonalWebGateway(
       return {
         personalWeb: {
           status: "fail",
-          detail: `网关缺少凭据解密密钥（${resolved.endpointLabel}）`,
-          fix: `在网关侧配置 ${backtick("FEISHU_GW_KEY")}（或 systemd ${backtick("LoadCredential=feishu-gw-key:...")}）并重启网关`,
+          detail: `网关缺少凭据解密密钥（${resolved.endpointLabel}${st.last_error ? `：${st.last_error}` : ""}）`,
+          fix: `在网关侧运行 ${backtick("bin/feishu-gateway init")} 生成 0600 密钥文件，或配置 ${backtick("FEISHU_GW_KEY")} / systemd ${backtick("LoadCredential=feishu-gw-key:...")} 并重启网关`,
         },
         boundary,
         resolved,
@@ -641,7 +641,7 @@ export async function inspectPersonalWebGateway(
         personalWeb: {
           status: "fail",
           detail: `网关凭据异常（${st.credential_status}）：${st.last_error || "解密失败"}`,
-          fix: `在网关侧核对 ${backtick("FEISHU_GW_KEY")} 或重新运行 ${backtick("bin/feishu-gateway login")}`,
+          fix: `在网关侧核对加密密钥（${backtick("gw.key")} / ${backtick("FEISHU_GW_KEY")} / ${backtick("LoadCredential")}）或重新运行 ${backtick("bin/feishu-gateway login")}`,
         },
         boundary,
         resolved,

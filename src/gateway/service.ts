@@ -320,7 +320,9 @@ export class FeishuGatewayService {
     if (!login) {
       if (inspected.status === "missing_key") {
         state = "needs_login";
-        lastError = "缺少解密密钥（FEISHU_GW_KEY / PA_FEISHU_WEB_KEY 或 CREDENTIALS_DIRECTORY/feishu-gw-key）";
+        lastError = inspected.keyError
+          ? `解密密钥不可用：${inspected.keyError}`
+          : "缺少解密密钥（运行 feishu-gateway init 生成 gw.key，或配置 FEISHU_GW_KEY / PA_FEISHU_WEB_KEY / CREDENTIALS_DIRECTORY/feishu-gw-key）";
       } else if (inspected.status === "plaintext_rejected") {
         state = "needs_login";
         lastError = "检测到未加密旧凭据文件，请设置密钥后在网关侧重新执行 feishu-gateway login";
@@ -453,7 +455,9 @@ export class FeishuGatewayService {
       if (!login) {
         const msg =
           inspected.status === "missing_key"
-            ? "缺少加密密钥（FEISHU_GW_KEY / PA_FEISHU_WEB_KEY 或 CREDENTIALS_DIRECTORY/feishu-gw-key）"
+            ? inspected.keyError
+              ? `加密密钥不可用：${inspected.keyError}`
+              : "缺少加密密钥（运行 feishu-gateway init 生成 gw.key，或配置 FEISHU_GW_KEY / PA_FEISHU_WEB_KEY / CREDENTIALS_DIRECTORY/feishu-gw-key）"
             : inspected.status === "plaintext_rejected"
               ? "检测到明文凭据文件，请配置密钥并运行 `feishu-gateway login`"
               : inspected.status === "invalid"
@@ -872,7 +876,9 @@ export class FeishuGatewayService {
         if (inspected.status !== "ok") {
           const msg =
             inspected.status === "missing_key"
-              ? "网关缺少凭据解密密钥（FEISHU_GW_KEY / PA_FEISHU_WEB_KEY）"
+              ? inspected.keyError
+                ? `网关凭据解密密钥不可用：${inspected.keyError}`
+                : "网关缺少凭据解密密钥（请运行 feishu-gateway init，或配置 FEISHU_GW_KEY / PA_FEISHU_WEB_KEY / LoadCredential）"
               : inspected.status === "invalid"
                 ? "网关凭据解密失败或已损坏，请核对密钥或重新执行 feishu-gateway login"
                 : "网关尚未登录个人 Web，请先在网关侧执行 feishu-gateway login";
