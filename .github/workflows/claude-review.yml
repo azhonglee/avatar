@@ -1,6 +1,6 @@
 # 新 PR 自动 review：非草稿 PR 创建、重新打开或转为可评审时，由 Claude 按 AGENTS.md / docs/开发规范.md 审查一次并发评论。
 # 之后的推送不再自动 review（避免重复评论与反复计费）；需要复审或修复时在 PR 里评论 @claude（见 claude.yml）。
-# 需要仓库 Secret ANTHROPIC_API_KEY 或 CLAUDE_CODE_OAUTH_TOKEN 之一；都未配置时（含 fork PR 拿不到 Secret）跳过，不报红。
+# 需要仓库 Secret ANTHROPIC_API_KEY 或 CLAUDE_CODE_OAUTH_TOKEN 之一；拿不到时（未配置，或 fork PR 不提供 Secret）跳过，不报红。
 name: Claude Review
 
 on:
@@ -25,7 +25,7 @@ jobs:
     steps:
       - name: 未配置 Claude 凭据时跳过
         if: env.HAS_CLAUDE_AUTH != 'true'
-        run: echo "::notice::未配置 ANTHROPIC_API_KEY 或 CLAUDE_CODE_OAUTH_TOKEN，跳过 Claude review"
+        run: echo "::notice::未拿到 ANTHROPIC_API_KEY 或 CLAUDE_CODE_OAUTH_TOKEN（未配置，或 fork PR 不提供 Secret），跳过 Claude review"
 
       - uses: actions/checkout@v7
         if: env.HAS_CLAUDE_AUTH == 'true'
