@@ -10,7 +10,7 @@ After=network-online.target
 
 [Service]
 WorkingDirectory=%h/personal-agent
-ExecStart=%h/personal-agent/bin/pa run
+ExecStart=%h/personal-agent/bin/pa run -v
 Restart=always
 RestartSec=10
 # 让 lark-cli / acpx / 各 harness 的命令行在 PATH 里（按你的安装位置调整）

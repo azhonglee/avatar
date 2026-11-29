@@ -493,7 +493,7 @@ export function SettingsForm({ view, onSaved }: { view: SettingsView; onSaved: (
           <div className="banner-text">
             <strong>需要重启常驻进程</strong>
             <span>
-              有些修改要重启后才生效。在开发机上重启 <code>pa run</code>（例如 <code>systemctl --user restart personal-agent</code>）。
+              有些修改要重启后才生效。在开发机上执行 <code>pa stop &amp;&amp; pa run</code>（或 <code>systemctl --user restart personal-agent</code>）。
             </span>
           </div>
         </div>

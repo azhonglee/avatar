@@ -40,4 +40,4 @@ ENV FEISHU_GW_CONFIG=/etc/feishu-gateway/gateway.yaml
 
 # 直接以 Node 作为 PID 1 启动，避免 Alpine 无 bash 且确保 SIGTERM 直达网关进程
 ENTRYPOINT ["node", "--experimental-strip-types", "--disable-warning=ExperimentalWarning", "/app/src/gateway/cli.ts"]
-CMD ["run"]
+CMD ["run", "-v"]

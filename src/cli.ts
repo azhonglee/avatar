@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { createApp, initApp, runConfiguredJob, runDaemon, runDispatchOnce, sendBrief } from "./app.ts";
 import { loadConfig } from "./config.ts";
@@ -12,9 +13,18 @@ import {
   verifyGatewayOwnerForWorkspace,
 } from "./context/personal-web.ts";
 import { runPersonalWebSetup, type SetupTokenOrigin } from "./context/personal-web-setup.ts";
+import {
+  isPaLockHeld,
+  resolvePaDaemonPaths,
+  runPaSupervisor,
+  startPaDaemon,
+  stopPaDaemon,
+  waitPaLockPid,
+} from "./daemon.ts";
 import { decide, type Profile } from "./guard.ts";
 import { consoleBaseUrl, isLoopbackHost, resolveConsoleHost, serverToken } from "./server/index.ts";
 import { formatReport, runDoctor } from "./doctor.ts";
+import { Store } from "./store.ts";
 import { errMsg } from "./util.ts";
 import { runAgentJob, statusText } from "./workflows/agent.ts";
 import { buildBrief } from "./workflows/brief.ts";
@@ -23,7 +33,8 @@ const USAGE = `用法：pa <命令>
 
   doctor                      检查依赖、登录状态和初始化情况
   init                        建看板清单/分组、知识空间/节点，记录你的 open_id（可重复执行）
-  run                         常驻运行（事件长连接 + 定时任务）
+  run [-v]                    后台常驻运行（单实例锁 + 崩溃自动重启）；加 -v 在当前终端前台输出
+  stop                        优雅停止后台常驻的 personal-agent 进程
   brief [morning|evening]     生成概览并私信给你（--print 只打印不发送）
   capture                     立即识别一轮任务
   dispatch                    立即对账“派给Agent”列并执行派单（含崩溃后未完成的），等待完成
@@ -46,7 +57,7 @@ const USAGE = `用法：pa <命令>
 
 async function main(): Promise<void> {
   const [cmd, ...rest] = process.argv.slice(2);
-  if (!cmd || cmd === "help" || cmd === "--help") return void process.stdout.write(USAGE);
+  if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h") return void process.stdout.write(USAGE);
 
   if (cmd === "guard-check") {
     const [profile, ...args] = rest.filter((a, i) => !(a === "--" && i === 1));
@@ -55,6 +66,96 @@ async function main(): Promise<void> {
   }
 
   const cfg = loadConfig();
+  const cliFile = fileURLToPath(import.meta.url);
+
+  if (cmd === "stop") {
+    const { values } = parseArgs({
+      args: rest,
+      options: {
+        help: { type: "boolean", short: "h" },
+      },
+      allowPositionals: false,
+    });
+    if (values.help) {
+      console.log("用法：pa stop\n\n优雅停止后台常驻的 personal-agent 进程（兼容 `pa run` 与 `deploy/run-forever.sh`）。");
+      return;
+    }
+    const res = await stopPaDaemon({ dataDir: cfg.dataDir });
+    if (res.status === "not_running") {
+      console.log(`personal-agent 后台进程未在运行（锁文件：${res.lockFile}）`);
+    } else {
+      console.log(`✅ personal-agent 后台进程已停止（PID ${res.pid}${res.forced ? "，超时强制终止" : ""}）`);
+    }
+    return;
+  }
+
+  if (cmd === "run") {
+    const { values } = parseArgs({
+      args: rest,
+      options: {
+        help: { type: "boolean", short: "h" },
+        verbose: { type: "boolean", short: "v" },
+        foreground: { type: "boolean" },
+        _supervisor: { type: "boolean" },
+      },
+      allowPositionals: false,
+    });
+
+    if (values.help) {
+      console.log("用法：pa run [-v|--verbose|--foreground]\n\n默认后台常驻运行（单实例锁 + 崩溃自动重启）；加 -v 在当前终端前台输出。");
+      return;
+    }
+
+    if (values._supervisor) {
+      await runPaSupervisor({ dataDir: cfg.dataDir, cliFile });
+      return;
+    }
+
+    if (!values.verbose && !values.foreground) {
+      const { lockFile, logFile } = resolvePaDaemonPaths(cfg.dataDir);
+      if (isPaLockHeld(lockFile)) {
+        const pid = await waitPaLockPid(lockFile, 500, true);
+        console.log(`personal-agent 已在后台运行${pid ? `（PID ${pid}）` : ""}，无需重复启动。`);
+        console.log(`日志文件：${logFile}`);
+        console.log("停止命令：bin/pa stop");
+        return;
+      }
+
+      // 启动后台前先校验初始化状态，避免未初始化时被推迟到后台报错
+      const preflightStore = new Store(cfg.dataDir);
+      try {
+        const ownerId = cfg.owner.open_id || preflightStore.get("owner.open_id") || "";
+        const tasklist = preflightStore.get("board.tasklist");
+        if (!ownerId || !tasklist) throw new Error("尚未初始化，请先运行 pa init");
+      } finally {
+        preflightStore.db.close();
+      }
+
+      const res = await startPaDaemon({ dataDir: cfg.dataDir, cliFile });
+      if (res.status === "already_running") {
+        console.log(`personal-agent 已在后台运行${res.pid ? `（PID ${res.pid}）` : ""}，无需重复启动。`);
+        console.log(`日志文件：${res.logFile}`);
+        console.log("停止命令：bin/pa stop");
+        return;
+      }
+      console.log(`✅ personal-agent 已在后台常驻启动（PID ${res.pid}）`);
+      if (res.timedOutReady) console.log("⚠️  守护进程已启动但等待就绪超时，请检查日志确认运行状态。");
+      console.log(`日志文件：${res.logFile}`);
+      if (cfg.server.enabled) console.log("控制台链接：bin/pa console");
+      console.log(`查看日志：tail -f ${res.logFile}`);
+      console.log("停止命令：bin/pa stop");
+      return;
+    }
+
+    const app = createApp(cfg);
+    try {
+      await runDaemon(app);
+    } finally {
+      app.store.db.close();
+    }
+    return;
+  }
+
   const app = createApp(cfg);
 
   switch (cmd) {
@@ -86,8 +187,6 @@ async function main(): Promise<void> {
       }
       return;
     }
-    case "run":
-      return runDaemon(app);
     case "brief": {
       const { values, positionals } = parseArgs({ args: rest, options: { print: { type: "boolean" } }, allowPositionals: true });
       const mode = positionals[0] === "evening" ? "evening" : "morning";

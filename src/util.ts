@@ -130,11 +130,19 @@ export function scrubPersonalWebEnv(base: NodeJS.ProcessEnv, extraKeys?: Iterabl
   const out: NodeJS.ProcessEnv = { ...base };
   delete out.PA_FEISHU_WEB_KEY;
   delete out.PA_FEISHU_WEB_CRED_FILE;
+  delete out.PA_LOCK;
+  delete out.PA_LOG;
+  delete out.PA_DAEMON_READY_FILE;
+  delete out.PA_RESTART_DELAY_MS;
   delete out.FEISHU_GW_KEY;
   delete out.FEISHU_GW_CRED_FILE;
   delete out.FEISHU_GW_CONFIG;
   delete out.FEISHU_GW_READ_TOKEN;
   delete out.FEISHU_GW_REPLY_TOKEN;
+  delete out.FEISHU_GW_LOCK;
+  delete out.FEISHU_GW_LOG;
+  delete out.FEISHU_GW_DAEMON_READY_FILE;
+  delete out.FEISHU_GW_RESTART_DELAY_MS;
   delete out.CREDENTIALS_DIRECTORY;
   for (const k of extraScrubEnvKeys) delete out[k];
   if (extraKeys) {

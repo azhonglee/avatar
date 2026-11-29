@@ -55,7 +55,7 @@ SupplementaryGroups=feishu-gw
 UMask=0077
 WorkingDirectory=/opt/avatar
 Environment=FEISHU_GW_CONFIG=/etc/feishu-gateway/gateway.yaml
-ExecStart=/opt/avatar/bin/feishu-gateway run
+ExecStart=/opt/avatar/bin/feishu-gateway run -v
 Restart=always
 RestartSec=5
 

@@ -15,6 +15,7 @@ import { loadPrompt } from "./harness.ts";
 import { extractOwnerOpenId, Lark } from "./lark.ts";
 import { Ledger, type WorkItem } from "./ledger.ts";
 import { startServer, type ConsoleServer } from "./server/index.ts";
+import { notifyPaDaemonReady } from "./daemon.ts";
 import { Store } from "./store.ts";
 import { errMsg, log, render, truncate } from "./util.ts";
 import { BotHandler, enqueueJob, jobHandler, type JobPayload } from "./workflows/agent.ts";
@@ -257,6 +258,7 @@ export async function runDaemon(app: App): Promise<void> {
   }
   reconcileSoon(); // 启动时先对一次账：停机期间拖进派单列的卡片、被拖走的卡片
   log("info", "personal-agent 已启动", { owner: ledger.owner, events: subs.map((s) => s.key), jobs: Object.keys(cfg.jobs) });
+  notifyPaDaemonReady();
 
   await new Promise<void>((resolve) => {
     const shutdown = async (sig: string) => {

@@ -387,7 +387,7 @@ export async function runDoctor(app: App, o: DoctorOptions = {}): Promise<Doctor
 
   add("daemon", "常驻进程", async () => {
     const hb = store.get("daemon.heartbeat");
-    const fix = `前台试跑：${code("bin/pa run")}；长期运行见 ${code("deploy/")}（systemd 单元或守护脚本）`;
+    const fix = `后台常驻：${code("bin/pa run")}（前台输出：${code("bin/pa run -v")}，停止：${code("bin/pa stop")}）；systemd 见 ${code("deploy/")}`;
     if (!hb) return warn("从未运行过", fix);
     const [owner, ms] = [hb.slice(0, hb.lastIndexOf("|")), Number(hb.slice(hb.lastIndexOf("|") + 1))];
     const age = now() - ms;
