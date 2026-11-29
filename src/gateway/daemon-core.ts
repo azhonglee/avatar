@@ -670,33 +670,43 @@ function tryAcquireLockOnce(
       holder.stdout?.destroy();
       holder.stderr?.destroy();
       holder.unref();
-      let released = false;
-      const release = async (): Promise<void> => {
-        if (released) return;
-        released = true;
-        if (holder.exitCode !== null || holder.signalCode !== null) return;
-        await new Promise<void>((done) => {
-          const t = setTimeout(() => {
+      let releasePromise: Promise<void> | undefined;
+      const release = (): Promise<void> =>
+        (releasePromise ??= (async () => {
+          if (holder.exitCode !== null || holder.signalCode !== null) return;
+          // 等待锁守护进程退出期间临时 ref 句柄，避免无其他活跃句柄时顶层 await 被事件循环提前以退出码 13 中止
+          holder.ref();
+          await new Promise<void>((done) => {
+            let finished = false;
+            const finish = () => {
+              if (finished) return;
+              finished = true;
+              clearTimeout(t);
+              holder.off("exit", finish);
+              holder.unref();
+              done();
+            };
+            const t = setTimeout(() => {
+              try {
+                holder.kill("SIGKILL");
+              } catch {
+                // ignore
+              }
+              finish();
+            }, 2_000);
+            holder.once("exit", finish);
             try {
-              holder.kill("SIGKILL");
+              holder.stdin?.end();
             } catch {
-              // ignore
+              try {
+                holder.kill("SIGKILL");
+              } catch {
+                // ignore
+              }
+              finish();
             }
-            done();
-          }, 2_000);
-          t.unref?.();
-          holder.once("exit", () => {
-            clearTimeout(t);
-            done();
           });
-          try {
-            holder.stdin?.end();
-          } catch {
-            clearTimeout(t);
-            done();
-          }
-        });
-      };
+        })());
       resolve({ status: "acquired", handle: { lockFile, pid: ownerPid, mode, release } });
     });
 

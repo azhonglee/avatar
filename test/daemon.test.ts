@@ -1187,6 +1187,38 @@ process.exit(0);
     }
   });
 
+  it("regression release-tla: top-level await handle.release() with no other ref'd handles exits 0 instead of 13", async () => {
+    const dir = makeTmp("pa-rel-tla-");
+    const dataDir = path.join(dir, "d");
+    const lockFile = path.join(dataDir, "daemon.lock");
+    fs.mkdirSync(dataDir, { recursive: true });
+
+    const helperScript = path.join(dir, "release-tla.ts");
+    fs.writeFileSync(
+      helperScript,
+      `
+import { acquirePaLock } from ${JSON.stringify(path.join(ROOT, "src", "daemon.ts"))};
+const res = await acquirePaLock({ dataDir: ${JSON.stringify(dataDir)}, ownerPid: process.pid, mode: "foreground" });
+if (res.status !== "acquired") process.exit(2);
+await res.handle.release();
+console.log("RELEASED_OK");
+`,
+      "utf8",
+    );
+    try {
+      const r = spawnSync(
+        process.execPath,
+        ["--experimental-strip-types", "--disable-warning=ExperimentalWarning", helperScript],
+        { encoding: "utf8", timeout: 10_000, env: { ...process.env, PA_LOCK: lockFile } },
+      );
+      assert.equal(r.status, 0, `expected exit 0, got ${r.status}: ${r.stderr}`);
+      assert.match(r.stdout, /RELEASED_OK/);
+      assert.equal(isPaLockHeld(lockFile), false, "lock must be released after release() resolves");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("regression H2/M3-rev2: harness cleanup strictly scopes to owned heartbeat owner, and container PID 1 mode is handled cleanly", async () => {
     const dir = makeTmp("pa-h2m3-");
     const paData = path.join(dir, "pa");
