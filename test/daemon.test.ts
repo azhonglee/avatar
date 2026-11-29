@@ -1187,6 +1187,48 @@ process.exit(0);
     }
   });
 
+  it("regression: lock handle release() settles when the caller has no other ref'd handles (no unsettled top-level await), the lock is free once it resolves, and an unreleased holder never keeps the caller alive", async () => {
+    const dir = makeTmp("pa-release-");
+    try {
+      const helperScript = path.join(dir, "release-helper.ts");
+      fs.writeFileSync(
+        helperScript,
+        `
+import { acquirePaLock, isPaLockHeld } from ${JSON.stringify(path.join(ROOT, "src", "daemon.ts"))};
+import { acquireGatewayLock, isLockHeld } from ${JSON.stringify(path.join(ROOT, "src", "gateway", "daemon.ts"))};
+const dataDir = process.argv[2];
+const pa = await acquirePaLock({ dataDir, ownerPid: process.pid, mode: "foreground" });
+if (pa.status !== "acquired") process.exit(2);
+await pa.handle.release();
+if (isPaLockHeld(pa.handle.lockFile)) process.exit(3);
+const gw = await acquireGatewayLock({ dataDir, ownerPid: process.pid, mode: "foreground" });
+if (gw.status !== "acquired") process.exit(4);
+await gw.handle.release();
+if (isLockHeld(gw.handle.lockFile)) process.exit(5);
+// 故意不 release：持锁期间 holder 须保持 unref，宿主仍应自然退出，锁随 stdin EOF 释放。
+const held = await acquirePaLock({ dataDir, ownerPid: process.pid, mode: "foreground" });
+if (held.status !== "acquired") process.exit(6);
+`,
+        "utf8",
+      );
+      // 无 process.exit(0)：须靠事件循环自然清空正常退出；release() 未 settle 时 Node 以 13 退出，
+      // holder 被误 ref 时宿主挂起直至 spawnSync 超时（status null）。
+      for (let i = 0; i < 5; i++) {
+        const dataDir = path.join(dir, `d${i}`);
+        const paLock = path.join(dataDir, "pa.lock");
+        const res = runNodeCli(helperScript, [dataDir], {
+          ...process.env,
+          PA_LOCK: paLock,
+          FEISHU_GW_LOCK: path.join(dataDir, "gw.lock"),
+        });
+        assert.equal(res.status, 0, `iteration ${i}: exit ${res.status} signal ${res.signal}\n${res.stderr}`);
+        assert.equal(await waitUntil(() => !isPaLockHeld(paLock), 5_000), true, `iteration ${i}: lock must free after caller exits`);
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("regression H2/M3-rev2: harness cleanup strictly scopes to owned heartbeat owner, and container PID 1 mode is handled cleanly", async () => {
     const dir = makeTmp("pa-h2m3-");
     const paData = path.join(dir, "pa");

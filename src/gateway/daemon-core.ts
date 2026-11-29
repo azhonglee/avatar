@@ -675,27 +675,33 @@ function tryAcquireLockOnce(
         if (released) return;
         released = true;
         if (holder.exitCode !== null || holder.signalCode !== null) return;
-        await new Promise<void>((done) => {
-          const t = setTimeout(() => {
+        // 持锁期间 holder 保持 unref（不拖住已完成的宿主进程）；等待释放期间须临时 ref，
+        // 否则调用方无其他活跃句柄时事件循环会在 exit 事件送达前清空，await 永不 settle。
+        holder.ref();
+        try {
+          await new Promise<void>((done) => {
+            const t = setTimeout(() => {
+              try {
+                holder.kill("SIGKILL");
+              } catch {
+                // ignore
+              }
+              done();
+            }, 2_000);
+            holder.once("exit", () => {
+              clearTimeout(t);
+              done();
+            });
             try {
-              holder.kill("SIGKILL");
+              holder.stdin?.end();
             } catch {
-              // ignore
+              clearTimeout(t);
+              done();
             }
-            done();
-          }, 2_000);
-          t.unref?.();
-          holder.once("exit", () => {
-            clearTimeout(t);
-            done();
           });
-          try {
-            holder.stdin?.end();
-          } catch {
-            clearTimeout(t);
-            done();
-          }
-        });
+        } finally {
+          holder.unref();
+        }
       };
       resolve({ status: "acquired", handle: { lockFile, pid: ownerPid, mode, release } });
     });
