@@ -103,6 +103,8 @@ export interface RunOpts {
   input?: string;
   /** 用已打开的文件描述符作为 stdin（普通文件 FD，避免部分程序拒绝 Node spawn 的 Unix socketpair） */
   stdinFd?: number;
+  /** 直接继承当前终端 stdio（仅用于交互式 CLI 登录/扫码/构建，仍默认剥离个人 Web 凭据环境变量） */
+  inheritStdio?: boolean;
   timeoutMs?: number;
   /** 以独立进程组运行：超时/中止时结束整个进程组，崩溃后也能按 pgid 清理。 */
   group?: boolean;
@@ -162,7 +164,7 @@ export function runProcess(cmd: string, args: string[], opts: RunOpts = {}): Pro
     const child = spawn(cmd, args, {
       cwd: opts.cwd,
       env: opts.env ?? scrubPersonalWebEnv(process.env),
-      stdio: [opts.stdinFd ?? "pipe", "pipe", "pipe"],
+      stdio: opts.inheritStdio ? "inherit" : [opts.stdinFd ?? "pipe", "pipe", "pipe"],
       detached: !!opts.group,
     });
     const pid = child.pid;

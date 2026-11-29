@@ -23,14 +23,17 @@ import {
   type PaLockHandle,
 } from "./daemon.ts";
 import { decide, type Profile } from "./guard.ts";
-import { consoleBaseUrl, isLoopbackHost, resolveConsoleHost, serverToken } from "./server/index.ts";
 import { formatReport, runDoctor } from "./doctor.ts";
+import { SetupCancelledError, formatConsoleLinkLines, formatPaRunningModeHint, runPaDown, runPaSetup, runPaUp } from "./setup.ts";
 import { errMsg } from "./util.ts";
 import { runAgentJob, statusText } from "./workflows/agent.ts";
 import { buildBrief } from "./workflows/brief.ts";
 
 const USAGE = `用法：pa <命令>
 
+  setup [选项]                交互式引导配置、飞书登录、可选网关接入并一键后台启动（可重复执行）
+  up [--gateway-config <f>]   一键后台启动（若启用本机个人 Web 网关会一并拉起，并提示控制台地址）
+  down [--gateway-config <f>] 一键优雅停止（先停 Avatar，若启用本机个人 Web 网关则顺带停止）
   doctor                      检查依赖、登录状态和初始化情况
   init                        建看板清单/分组、知识空间/节点，记录你的 open_id（可重复执行）
   run [-v]                    后台常驻运行（单实例锁 + 崩溃自动重启）；加 -v 在当前终端前台输出
@@ -55,16 +58,87 @@ const USAGE = `用法：pa <命令>
   guard-check <profile> -- <lark-cli 参数…>   查看守卫对一条命令的判定
 `;
 
-function formatPaRunningModeHint(mode: PaDaemonMode | undefined): string {
-  if (mode === "systemd") return "停止/重启请使用：systemctl --user stop|restart personal-agent";
-  if (mode === "container") return "当前为容器主进程，请通过容器命令停止或重启";
-  if (mode === "foreground") return "当前正在前台终端运行，请在对应终端按 Ctrl+C 停止";
-  return "停止命令：bin/pa stop";
-}
-
 async function main(): Promise<void> {
   const [cmd, ...rest] = process.argv.slice(2);
   if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h") return void process.stdout.write(USAGE);
+
+  if (cmd === "setup") {
+    const { values } = parseArgs({
+      args: rest,
+      options: {
+        help: { type: "boolean", short: "h" },
+        config: { type: "string" },
+        "gateway-config": { type: "string" },
+        "no-start": { type: "boolean" },
+        yes: { type: "boolean", short: "y" },
+      },
+      allowPositionals: false,
+    });
+    if (values.help) {
+      console.log(`用法：pa setup [选项]
+
+逐一引导检查环境、选择基础配置、完成飞书登录与初始化、按需接入个人 Web 网关（默认只读），并一键后台启动。
+
+  --config <config.yaml>           指定 Avatar 配置文件路径（缺省使用 PA_CONFIG 或仓库根目录 config.yaml）
+  --gateway-config <gateway.yaml>  指定本机 feishu-gateway 配置文件路径
+  --no-start                       仅完成配置与初始化，不自动启动后台守护进程
+  -y, --yes                        非交互快速模式：自动沿用探测/默认选项（不执行交互式登录扫码）`);
+      return;
+    }
+    await runPaSetup({
+      configPath: values.config,
+      gatewayConfig: values["gateway-config"],
+      noStart: values["no-start"],
+      yes: values.yes,
+    });
+    return;
+  }
+
+  if (cmd === "up") {
+    const { values } = parseArgs({
+      args: rest,
+      options: {
+        help: { type: "boolean", short: "h" },
+        config: { type: "string" },
+        "gateway-config": { type: "string" },
+      },
+      allowPositionals: false,
+    });
+    if (values.help) {
+      console.log(`用法：pa up [--config <config.yaml>] [--gateway-config <gateway.yaml>]
+
+一键后台启动 Avatar；若配置启用了本机托管的个人 Web 网关，会先启动 feishu-gateway，再启动 personal-agent 并提示控制台地址。`);
+      return;
+    }
+    await runPaUp({
+      configPath: values.config,
+      gatewayConfig: values["gateway-config"],
+    });
+    return;
+  }
+
+  if (cmd === "down") {
+    const { values } = parseArgs({
+      args: rest,
+      options: {
+        help: { type: "boolean", short: "h" },
+        config: { type: "string" },
+        "gateway-config": { type: "string" },
+      },
+      allowPositionals: false,
+    });
+    if (values.help) {
+      console.log(`用法：pa down [--config <config.yaml>] [--gateway-config <gateway.yaml>]
+
+一键优雅停止 Avatar；若配置启用了本机托管的个人 Web 网关，会顺带停止 feishu-gateway（外部/独立部署网关保持不变）。`);
+      return;
+    }
+    await runPaDown({
+      configPath: values.config,
+      gatewayConfig: values["gateway-config"],
+    });
+    return;
+  }
 
   if (cmd === "guard-check") {
     const [profile, ...args] = rest.filter((a, i) => !(a === "--" && i === 1));
@@ -234,18 +308,9 @@ async function main(): Promise<void> {
     case "status":
       return void console.log(statusText(app.ledger));
     case "console": {
-      const token = serverToken(app, rest.includes("--rotate"));
-      const displayHost = resolveConsoleHost(cfg.server.host);
-      const base = consoleBaseUrl(displayHost, cfg.server.port);
-      if (isLoopbackHost(cfg.server.host)) {
-        console.log(`控制台登录链接（仅本机监听；远程开发机请先转发端口 ${cfg.server.port}）：\n${base}/login?token=${token}`);
-        console.log(`\n端口转发示例：ssh -L ${cfg.server.port}:127.0.0.1:${cfg.server.port} <开发机>   （VS Code Remote 会自动转发）`);
-      } else if (isLoopbackHost(displayHost)) {
-        console.log(`控制台登录链接（未检测到局域网 IP，已回退到本机地址）：\n${base}/login?token=${token}`);
-      } else {
-        console.log(`控制台登录链接（同局域网浏览器可直接打开）：\n${base}/login?token=${token}`);
+      for (const line of formatConsoleLinkLines(app, { rotate: rest.includes("--rotate") })) {
+        console.log(line);
       }
-      if (!cfg.server.enabled) console.log("⚠️  config.yaml 里 server.enabled 为 false，常驻进程不会启动控制台");
       return;
     }
     case "command": {
@@ -498,6 +563,10 @@ async function doctor(app: ReturnType<typeof createApp>): Promise<void> {
 }
 
 main().catch((e) => {
+  if (e instanceof SetupCancelledError) {
+    console.log(`\n${e.message}`);
+    process.exit(130);
+  }
   console.error(`错误：${errMsg(e)}`);
   process.exit(1);
 });

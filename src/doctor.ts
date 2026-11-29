@@ -52,9 +52,9 @@ const EVENTS: { flag: "bot_messages" | "task_updates" | "doc_comments" | "minute
 ];
 
 /** 卡片原地更新与回调需要的最低 lark-cli 版本 */
-const MIN_LARK_FOR_CARDS = [1, 0, 100];
+export const MIN_LARK_FOR_CARDS = [1, 0, 100];
 
-function cmpVersion(a: number[], b: number[]): number {
+export function cmpVersion(a: number[], b: number[]): number {
   for (let i = 0; i < Math.max(a.length, b.length); i++) {
     const d = (a[i] ?? 0) - (b[i] ?? 0);
     if (d) return d;
@@ -71,6 +71,142 @@ function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
 }
 
 const code = (s: string) => "`" + s + "`";
+
+export interface ParsedLarkAuthStatus {
+  status: "ok" | "warn" | "fail";
+  detail: string;
+  userName?: string;
+  openId?: string;
+  userAvailable: boolean;
+  botAvailable: boolean;
+  expired: boolean;
+  expiringSoon: boolean;
+  refreshExpiresAt?: string;
+  needsConfigInit: boolean;
+}
+
+/** 解析 `lark-cli auth status --json` 输出（兼容裸 JSON 与 { ok, data } 信封格式），供 doctor 与 setup 引导共用。 */
+export function parseLarkAuthStatus(
+  stdout: string,
+  stderr: string,
+  code: number,
+  nowMs = Date.now(),
+): ParsedLarkAuthStatus {
+  const combined = (stderr || stdout).trim();
+  const looksUnconfigured = /config\s+init|app_?id|not\s+configured|未配置|尚未初始化|未找到配置/i.test(combined);
+  const isPlainObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+  let parsedJson: unknown;
+  try {
+    parsedJson = JSON.parse(stdout.trim() || stderr.trim());
+  } catch {
+    parsedJson = undefined;
+  }
+  if (!isPlainObj(parsedJson)) {
+    if (code === 0) {
+      return {
+        status: "ok",
+        detail: truncate(stdout.trim(), 200),
+        userAvailable: true,
+        botAvailable: true,
+        expired: false,
+        expiringSoon: false,
+        needsConfigInit: false,
+      };
+    }
+    return {
+      status: "fail",
+      detail: `未登录或登录已失效：${truncate(combined, 300)}`,
+      userAvailable: false,
+      botAvailable: false,
+      expired: false,
+      expiringSoon: false,
+      needsConfigInit: looksUnconfigured,
+    };
+  }
+  let s: Record<string, unknown> = parsedJson;
+  if (s.ok === false || code !== 0) {
+    const msg = String((deepFind(s, "message") as string | undefined) ?? combined);
+    return {
+      status: "fail",
+      detail: `未登录或登录已失效：${truncate(msg, 300)}`,
+      userAvailable: false,
+      botAvailable: false,
+      expired: false,
+      expiringSoon: false,
+      needsConfigInit: looksUnconfigured || /config\s+init|app_?id|not\s+configured|未配置|尚未初始化|未找到配置/i.test(msg),
+    };
+  }
+  if (s.ok === true && isPlainObj(s.data)) s = s.data;
+  const ids = (s.identities ?? {}) as Record<
+    string,
+    { available?: boolean; status?: string; userName?: string; openId?: string; refreshExpiresAt?: string } | undefined
+  >;
+  const rawName = ids.user?.userName ?? deepFind(s, "name") ?? deepFind(s, "user_name");
+  const rawId = ids.user?.openId ?? deepFind(s, "open_id") ?? deepFind(s, "user_open_id");
+  const userName = rawName ? String(rawName) : undefined;
+  const openId = rawId ? String(rawId) : undefined;
+  const who = `${userName ?? "已登录"}${openId ? `（${openId}）` : ""}`;
+  const userAvailable = ids.user ? ids.user.available !== false : true;
+  const botAvailable = ids.bot ? ids.bot.available !== false : true;
+  const problems: string[] = [];
+  if (!userAvailable) problems.push(`用户身份不可用（${ids.user?.status ?? "未知"}）`);
+  if (!botAvailable) problems.push(`机器人身份不可用（${ids.bot?.status ?? "未知"}），无法给你发私信和卡片`);
+  if (problems.length) {
+    return {
+      status: "fail",
+      detail: `${who}：${problems.join("；")}`,
+      userName,
+      openId,
+      userAvailable,
+      botAvailable,
+      expired: false,
+      expiringSoon: false,
+      refreshExpiresAt: ids.user?.refreshExpiresAt,
+      needsConfigInit: false,
+    };
+  }
+  const refresh = Date.parse(ids.user?.refreshExpiresAt ?? "");
+  if (Number.isFinite(refresh) && refresh < nowMs) {
+    return {
+      status: "fail",
+      detail: `${who}：登录已过期`,
+      userName,
+      openId,
+      userAvailable: false,
+      botAvailable,
+      expired: true,
+      expiringSoon: false,
+      refreshExpiresAt: ids.user?.refreshExpiresAt,
+      needsConfigInit: false,
+    };
+  }
+  if (Number.isFinite(refresh) && refresh - nowMs < 24 * 3600_000) {
+    return {
+      status: "warn",
+      detail: `${who}：登录将在 24 小时内过期（${ids.user?.refreshExpiresAt}）`,
+      userName,
+      openId,
+      userAvailable: true,
+      botAvailable,
+      expired: false,
+      expiringSoon: true,
+      refreshExpiresAt: ids.user?.refreshExpiresAt,
+      needsConfigInit: false,
+    };
+  }
+  return {
+    status: "ok",
+    detail: `${who}${ids.bot ? "，机器人身份可用" : ""}`,
+    userName,
+    openId,
+    userAvailable: true,
+    botAvailable,
+    expired: false,
+    expiringSoon: false,
+    refreshExpiresAt: ids.user?.refreshExpiresAt,
+    needsConfigInit: false,
+  };
+}
 
 export async function runDoctor(app: App, o: DoctorOptions = {}): Promise<DoctorReport> {
   const { cfg, store } = app;
@@ -146,30 +282,10 @@ export async function runDoctor(app: App, o: DoctorOptions = {}): Promise<Doctor
     // 直接解析 auth status：新版 lark-cli 输出的是裸 JSON（没有 ok/data 信封），也兼容信封格式
     const r = await runProcess(resolveBin(cfg.bins.lark), ["auth", "status", "--json"], { timeoutMs: cmdTimeout, cwd: cfg.dataDir });
     if (r.timedOut) return fail("lark-cli auth status 超时", fix);
-    let s: Record<string, unknown>;
-    try {
-      s = JSON.parse(r.stdout.trim() || r.stderr.trim());
-    } catch {
-      return r.code === 0 ? ok(truncate(r.stdout.trim(), 200)) : fail(`未登录或登录已失效：${truncate((r.stderr || r.stdout).trim(), 300)}`, fix);
-    }
-    if (s.ok === false || r.code !== 0) {
-      const msg = (deepFind(s, "message") as string | undefined) ?? (r.stderr || r.stdout).trim();
-      return fail(`未登录或登录已失效：${truncate(String(msg), 300)}`, fix);
-    }
-    if (s.ok === true && s.data !== undefined) s = s.data as Record<string, unknown>;
-    const ids = (s.identities ?? {}) as Record<string, { available?: boolean; status?: string; userName?: string; openId?: string; refreshExpiresAt?: string } | undefined>;
-    const name = ids.user?.userName ?? deepFind(s, "name") ?? deepFind(s, "user_name");
-    const id = ids.user?.openId ?? deepFind(s, "open_id") ?? deepFind(s, "user_open_id");
-    const who = `${name ? String(name) : "已登录"}${id ? `（${String(id)}）` : ""}`;
-    const problems: string[] = [];
-    if (ids.user && ids.user.available === false) problems.push(`用户身份不可用（${ids.user.status ?? "未知"}）`);
-    if (ids.bot && ids.bot.available === false) problems.push(`机器人身份不可用（${ids.bot.status ?? "未知"}），无法给你发私信和卡片`);
-    if (problems.length) return fail(`${who}：${problems.join("；")}`, fix);
-    const refresh = Date.parse(ids.user?.refreshExpiresAt ?? "");
-    if (Number.isFinite(refresh) && refresh < now()) return fail(`${who}：登录已过期`, fix);
-    if (Number.isFinite(refresh) && refresh - now() < 24 * 3600_000)
-      return warn(`${who}：登录将在 24 小时内过期（${ids.user?.refreshExpiresAt}）`, `重新登录：${code("lark-cli auth login --recommend")}`);
-    return ok(`${who}${ids.bot ? "，机器人身份可用" : ""}`);
+    const parsed = parseLarkAuthStatus(r.stdout, r.stderr, r.code, now());
+    if (parsed.status === "fail") return fail(parsed.detail, fix);
+    if (parsed.status === "warn") return warn(parsed.detail, `重新登录：${code("lark-cli auth login --recommend")}`);
+    return ok(parsed.detail);
   });
 
   add("owner", "主人身份", async () =>

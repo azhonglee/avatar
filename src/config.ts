@@ -397,9 +397,13 @@ export function validatePersonalWebConfig(
   return issues;
 }
 
-export function loadConfig(file = process.env.PA_CONFIG ?? path.join(ROOT, "config.yaml")): Config {
+export function defaultConfigPath(env: NodeJS.ProcessEnv = process.env): string {
+  return env.PA_CONFIG?.trim() || path.join(ROOT, "config.yaml");
+}
+
+export function loadConfig(file = defaultConfigPath()): Config {
   if (!fs.existsSync(file)) {
-    throw new Error(`找不到配置文件 ${file}。先执行：cp config.example.yaml config.yaml 并按需修改`);
+    throw new Error(`找不到配置文件 ${file}。可运行 \`bin/pa setup\` 交互式引导配置，或先执行：cp config.example.yaml config.yaml 并按需修改`);
   }
   const parsed = Schema.safeParse(YAML.parse(fs.readFileSync(file, "utf8")) ?? {});
   if (!parsed.success) throw new Error(`配置文件 ${file} 有误：\n${z.prettifyError(parsed.error)}`);
