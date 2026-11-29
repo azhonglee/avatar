@@ -23,7 +23,7 @@ import type { DoctorReport } from "./api/types.ts";
 import { GatewayConfigSchema, expandHomePath } from "./gateway/config.ts";
 import { isLoopbackHostname, validateLoopbackGatewayUrl } from "./gateway/protocol.ts";
 import { resolveBin } from "./harness.ts";
-import { consoleBaseUrl, isLoopbackHost, resolveConsoleHost, serverToken } from "./server/index.ts";
+import { consoleBaseUrl, isLoopbackHost, resolveConsoleHost, serverToken, signLoginTicket } from "./server/index.ts";
 import { applyConfigYamlPatch, validateConfig, writeConfigAtomic } from "./settings.ts";
 import { errMsg, expandHome, runProcess, scrubPersonalWebEnv, type ProcResult, type RunOpts } from "./util.ts";
 
@@ -281,6 +281,11 @@ export function createAutoPromptIO(printFn: (line: string) => void = (line) => c
   };
 }
 
+/**
+ * 仅允许向本机托管的 feishu-gateway 子进程透传网关自身配置/密钥/运行控制变量；
+ * 严禁透传 Avatar 客户端侧的 FEISHU_GW_READ_TOKEN / FEISHU_GW_REPLY_TOKEN / CREDENTIALS_DIRECTORY，
+ * 避免网关以客户端旧环境变量令牌覆盖 tokens.json 并触发外部令牌来源锁定。
+ */
 const GATEWAY_ALLOWED_ENV_KEYS = [
   "FEISHU_GW_CONFIG",
   "FEISHU_GW_KEY",
@@ -290,9 +295,6 @@ const GATEWAY_ALLOWED_ENV_KEYS = [
   "FEISHU_GW_LOCK",
   "FEISHU_GW_LOG_MAX_BYTES",
   "FEISHU_GW_RESTART_DELAY_MS",
-  "FEISHU_GW_READ_TOKEN",
-  "FEISHU_GW_REPLY_TOKEN",
-  "CREDENTIALS_DIRECTORY",
 ] as const;
 
 export function resolveGatewayConfigPath(
@@ -345,6 +347,9 @@ export interface GatewayCliStatusJson {
   last_message_at: number | null;
   last_error: string;
   verified: boolean;
+  daemon_running?: boolean;
+  daemon_mode?: PaDaemonMode | "";
+  daemon_pid?: number | null;
 }
 
 export interface LocalGatewayMatch {
@@ -599,25 +604,73 @@ export function createDefaultSetupDeps(overrides: Partial<SetupDeps> = {}): Setu
   };
 }
 
-/** 格式化并打印控制台登录链接（供 `pa console`、`pa setup` 与 `pa up` 共用）。 */
-export function formatConsoleLinkLines(app: App, opts: { rotate?: boolean } = {}): string[] {
+const SETUP_LOGIN_TICKET_TTL_MS = 15 * 60_000;
+
+/**
+ * 格式化控制台登录链接：
+ *   - authMode="token"（默认，供显式 `bin/pa console`）：输出带长期主令牌的链接；
+ *   - authMode="ticket"（供交互式 `bin/pa setup`）：输出短期无状态签名票据（默认 15 分钟有效，不暴露主令牌）。
+ */
+export function formatConsoleLinkLines(
+  app: App,
+  opts: { rotate?: boolean; authMode?: "token" | "ticket"; ticketTtlMs?: number; now?: number } = {},
+): string[] {
   const { cfg } = app;
-  const token = serverToken(app, Boolean(opts.rotate));
+  const authMode = opts.authMode ?? "token";
+  const token = serverToken(app, authMode === "token" && Boolean(opts.rotate));
   const displayHost = resolveConsoleHost(cfg.server.host);
   const base = consoleBaseUrl(displayHost, cfg.server.port);
+  const ttlMin = Math.max(1, Math.round((opts.ticketTtlMs ?? SETUP_LOGIN_TICKET_TTL_MS) / 60_000));
+  const loginUrl =
+    authMode === "ticket"
+      ? `${base}/login?ticket=${signLoginTicket(token, opts.ticketTtlMs ?? SETUP_LOGIN_TICKET_TTL_MS, opts.now)}`
+      : `${base}/login?token=${token}`;
+  const titlePrefix = authMode === "ticket" ? `控制台短期登录链接（${ttlMin} 分钟有效，不暴露主令牌` : "控制台登录链接（";
+  const sep = authMode === "ticket" ? "；" : "";
   const lines: string[] = [];
   if (isLoopbackHost(cfg.server.host)) {
-    lines.push(`控制台登录链接（仅本机监听；远程开发机请先转发端口 ${cfg.server.port}）：\n${base}/login?token=${token}`);
+    lines.push(`${titlePrefix}${sep}仅本机监听；远程开发机请先转发端口 ${cfg.server.port}）：\n${loginUrl}`);
     lines.push(`\n端口转发示例：ssh -L ${cfg.server.port}:127.0.0.1:${cfg.server.port} <开发机>   （VS Code Remote 会自动转发）`);
   } else if (isLoopbackHost(displayHost)) {
-    lines.push(`控制台登录链接（未检测到局域网 IP，已回退到本机地址）：\n${base}/login?token=${token}`);
+    lines.push(`${titlePrefix}${sep}未检测到局域网 IP，已回退到本机地址）：\n${loginUrl}`);
   } else {
-    lines.push(`控制台登录链接（同局域网浏览器可直接打开）：\n${base}/login?token=${token}`);
+    lines.push(`${titlePrefix}${sep}同局域网浏览器可直接打开）：\n${loginUrl}`);
+  }
+  if (authMode === "ticket") {
+    lines.push("提示：后续随时运行 `bin/pa console` 获取登录链接。");
   }
   if (!cfg.server.enabled) {
     lines.push("⚠️  config.yaml 里 server.enabled 为 false，常驻进程不会启动控制台");
   }
   return lines;
+}
+
+/** 格式化无凭据的控制台地址提示（供可重定向到日志的 `pa up` 与 `pa setup --yes` 使用，不泄露任何令牌）。 */
+export function formatConsoleHintLines(cfg: Config): string[] {
+  const displayHost = resolveConsoleHost(cfg.server.host);
+  const base = consoleBaseUrl(displayHost, cfg.server.port);
+  const lines: string[] = [];
+  if (isLoopbackHost(cfg.server.host)) {
+    lines.push(`Web 控制台地址：${base}（仅本机监听；运行 \`bin/pa console\` 获取登录链接）`);
+    lines.push(`端口转发示例：ssh -L ${cfg.server.port}:127.0.0.1:${cfg.server.port} <开发机>   （VS Code Remote 会自动转发）`);
+  } else {
+    lines.push(`Web 控制台地址：${base}（运行 \`bin/pa console\` 获取登录链接）`);
+  }
+  return lines;
+}
+
+function formatGatewayRunningModeHint(mode: PaDaemonMode | "" | undefined): string {
+  if (mode === "systemd") return "请使用 `sudo systemctl stop feishu-gateway`（或 `systemctl --user stop feishu-gateway`）停止";
+  if (mode === "container") return "当前为容器主进程，请通过容器命令停止";
+  if (mode === "foreground") return "当前在前台终端运行，请在对应终端按 Ctrl+C 停止";
+  return "停止命令：bin/feishu-gateway stop";
+}
+
+function formatPaRestartHint(mode: PaDaemonMode | undefined): string {
+  if (mode === "systemd") return "systemctl --user restart personal-agent";
+  if (mode === "container") return "请通过容器命令重启";
+  if (mode === "foreground") return "请在对应前台终端按 Ctrl+C 后重新启动";
+  return "bin/pa down && bin/pa up（或 bin/pa stop && bin/pa run）";
 }
 
 /** 统一格式化不同托管模式下的停止/重启指引（供 `cli.ts` 与 `setup.ts` 共用）。 */
@@ -1393,20 +1446,35 @@ export async function runPaSetup(opts: PaSetupOptions = {}): Promise<PaSetupResu
       });
 
       const serverPort = existingCfgParsed?.server.port ?? 7878;
-      const defaultServerMode = existingCfgParsed
+      const existingHost = existingCfgParsed?.server.host.trim() ?? "";
+      const hasCustomHost = Boolean(
+        existingCfgParsed?.server.enabled && existingHost && existingHost !== "0.0.0.0" && existingHost !== "127.0.0.1",
+      );
+      const serverOptions: ChoiceOption<"keep" | "lan" | "local" | "off">[] = [];
+      if (hasCustomHost) {
+        serverOptions.push({
+          value: "keep",
+          label: `保持当前（${existingHost}:${serverPort}）`,
+          hint: "保留你自定义的监听地址",
+        });
+      }
+      serverOptions.push(
+        { value: "lan", label: `局域网可访问（0.0.0.0:${serverPort}）`, hint: "带令牌鉴权，同局域网浏览器直连" },
+        { value: "local", label: `仅本机访问（127.0.0.1:${serverPort}）`, hint: "远程开发机需 SSH / VS Code 端口转发" },
+        { value: "off", label: "关闭 Web 控制台", hint: "仅使用飞书卡片与 CLI" },
+      );
+      const defaultServerMode: "keep" | "lan" | "local" | "off" = existingCfgParsed
         ? !existingCfgParsed.server.enabled
           ? "off"
-          : isLoopbackHost(existingCfgParsed.server.host)
-            ? "local"
-            : "lan"
+          : hasCustomHost
+            ? "keep"
+            : existingHost === "127.0.0.1"
+              ? "local"
+              : "lan"
         : "lan";
-      const serverMode = await io.choose<"lan" | "local" | "off">(
+      const serverMode = await io.choose<"keep" | "lan" | "local" | "off">(
         "4) Web 控制台监听范围：",
-        [
-          { value: "lan", label: `局域网可访问（0.0.0.0:${serverPort}）`, hint: "带令牌鉴权，同局域网浏览器直连" },
-          { value: "local", label: `仅本机访问（127.0.0.1:${serverPort}）`, hint: "远程开发机需 SSH / VS Code 端口转发" },
-          { value: "off", label: "关闭 Web 控制台", hint: "仅使用飞书卡片与 CLI" },
-        ],
+        serverOptions,
         defaultServerMode,
       );
 
@@ -1419,7 +1487,8 @@ export async function runPaSetup(opts: PaSetupOptions = {}): Promise<PaSetupResu
           reviewer: reviewerOpt,
           larkWeb: larkWeb.replace(/\/+$/, ""),
           serverEnabled: serverMode !== "off",
-          serverHost: serverMode === "off" ? undefined : serverMode === "local" ? "127.0.0.1" : "0.0.0.0",
+          serverHost:
+            serverMode === "off" || serverMode === "keep" ? undefined : serverMode === "local" ? "127.0.0.1" : "0.0.0.0",
           serverPort,
           pruneUnusedAcpxPlaceholders: !probe.acpxInstalled && !brainOpt.requiresAcpx && !reviewerOpt?.requiresAcpx,
         },
@@ -1595,9 +1664,8 @@ export async function runPaSetup(opts: PaSetupOptions = {}): Promise<PaSetupResu
                   gatewayConfig: localGwCfg,
                   interactiveIo: io,
                 });
-                if (loginRes.interrupted) {
-                  io.print("  ⚠️  已取消本次网关扫码登录，可稍后运行 `bin/feishu-gateway login` 补登");
-                } else if (loginRes.code !== 0) {
+                if (loginRes.interrupted) throw new SetupCancelledError();
+                if (loginRes.code !== 0) {
                   io.print("  ⚠️  网关扫码登录未完成，可稍后运行 `bin/feishu-gateway login` 补登");
                 }
               }
@@ -1691,7 +1759,11 @@ export async function runPaSetup(opts: PaSetupOptions = {}): Promise<PaSetupResu
         doctorReady = report.ready;
         io.print(formatReport(report));
         if (cfg.server.enabled) {
-          consoleLines = formatConsoleLinkLines(app);
+          // 交互终端输出短期签名票据（15 分钟有效，不暴露长期主令牌）；--yes 非交互模式不打印任何凭据 URL
+          consoleLines =
+            io.isTTY && !opts.yes
+              ? formatConsoleLinkLines(app, { authMode: "ticket", now: deps.now() })
+              : formatConsoleHintLines(cfg);
         }
       } finally {
         app.store.db.close();
@@ -1699,8 +1771,22 @@ export async function runPaSetup(opts: PaSetupOptions = {}): Promise<PaSetupResu
     }
 
     if (opts.noStart) {
-      io.print("\n已完成引导配置（因指定 `--no-start` 暂未启动后台进程）。");
-      io.print("后续一键启动：bin/pa up");
+      const daemonPaths = resolvePaDaemonPaths(cfg.dataDir, childEnv);
+      const alreadyHeld = deps.isPaLockHeld(daemonPaths.lockFile, childEnv);
+      const lockInfo = alreadyHeld ? deps.readPaLockInfo(daemonPaths.lockFile) : {};
+      io.print("\n已完成引导配置（因指定 `--no-start` 暂未启动或重启后台进程）。");
+      if (alreadyHeld) {
+        paRunning = true;
+        if (configChanged) {
+          io.print(
+            `⚠️  检测到 personal-agent 当前正在运行${lockInfo.pid ? `（PID ${lockInfo.pid}）` : ""}且配置已变更，需重启使新配置生效：${formatPaRestartHint(lockInfo.mode)}`,
+          );
+        } else {
+          io.print(`ℹ️  personal-agent 当前已在运行${lockInfo.pid ? `（PID ${lockInfo.pid}）` : ""}，配置无变化。`);
+        }
+      } else {
+        io.print("后续一键启动：bin/pa up");
+      }
       return {
         configFile: cfgFile,
         configCreated,
@@ -1903,13 +1989,9 @@ export async function runPaUp(opts: PaUpDownOptions = {}): Promise<PaUpResult> {
   }
 
   if (cfg.server.enabled) {
-    const app = deps.createApp(cfg);
-    try {
-      print("");
-      for (const line of formatConsoleLinkLines(app)) print(line);
-    } finally {
-      app.store.db.close();
-    }
+    // pa up 常用于自动化脚本/日志重定向，绝不打印长期主令牌，仅提示访问地址与 bin/pa console
+    print("");
+    for (const line of formatConsoleHintLines(cfg)) print(line);
   }
 
   return { gatewayAction, paResult };
@@ -1978,19 +2060,33 @@ export async function runPaDown(opts: PaUpDownOptions = {}): Promise<PaDownResul
 
   if (gwMatch.enabled) {
     if (gwMatch.isLocalManaged) {
-      const gwRes = await runGatewaySubcommand(deps, ["stop"], {
-        gatewayConfig: gwMatch.gatewayConfigExists || opts.gatewayConfig ? gwMatch.gatewayConfigPath : undefined,
-        timeoutMs: 35_000,
-      });
-      if (gwRes.code !== 0) {
-        gatewayAction = "failed";
-        gatewayError = (gwRes.stderr || gwRes.stdout).trim() || `退出码 ${gwRes.code}`;
-        print(`⚠️  停止本机 feishu-gateway 失败：${gatewayError}`);
+      const gwCfgArg = gwMatch.gatewayConfigExists || opts.gatewayConfig ? gwMatch.gatewayConfigPath : undefined;
+      const gwStatus = await queryGatewayStatusJson(deps, gwCfgArg);
+      const nonSupervisorManaged =
+        gwStatus?.daemon_running === true &&
+        Boolean(gwStatus.daemon_mode) &&
+        gwStatus.daemon_mode !== "supervisor";
+
+      if (nonSupervisorManaged) {
+        gatewayAction = "external_skipped";
+        print(
+          `ℹ️  本机 feishu-gateway 当前以 ${gwStatus.daemon_mode} 模式运行${gwStatus.daemon_pid ? `（PID ${gwStatus.daemon_pid}）` : ""}，已跳过自动停止（${formatGatewayRunningModeHint(gwStatus.daemon_mode)}）。`,
+        );
       } else {
-        const notRunning = /未在运行/.test(gwRes.stdout);
-        gatewayAction = notRunning ? "not_running" : "stopped";
-        for (const line of gwRes.stdout.trim().split("\n").filter(Boolean)) {
-          print(`[gateway] ${line}`);
+        const gwRes = await runGatewaySubcommand(deps, ["stop"], {
+          gatewayConfig: gwCfgArg,
+          timeoutMs: 35_000,
+        });
+        if (gwRes.code !== 0) {
+          gatewayAction = "failed";
+          gatewayError = (gwRes.stderr || gwRes.stdout).trim() || `退出码 ${gwRes.code}`;
+          print(`⚠️  停止本机 feishu-gateway 失败：${gatewayError}`);
+        } else {
+          const notRunning = /未在运行/.test(gwRes.stdout);
+          gatewayAction = notRunning ? "not_running" : "stopped";
+          for (const line of gwRes.stdout.trim().split("\n").filter(Boolean)) {
+            print(`[gateway] ${line}`);
+          }
         }
       }
     } else {

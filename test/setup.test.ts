@@ -10,6 +10,8 @@ import { promisify } from "node:util";
 import YAML from "yaml";
 import { loadConfig } from "../src/config.ts";
 import { parseLarkAuthStatus } from "../src/doctor.ts";
+import { createApp } from "../src/app.ts";
+import { serverToken, verifyLoginTicket } from "../src/server/index.ts";
 import { writeConfigAtomic } from "../src/settings.ts";
 import {
   SetupCancelledError,
@@ -261,7 +263,7 @@ describe("pa setup 辅助工具与安全边界", () => {
     assert.equal(parseLarkAuthStatus(JSON.stringify({ ok: true, data: null }), "", 0, now).status, "ok");
   });
 
-  it("buildGatewaySubprocessEnv 以 scrubPersonalWebEnv 为基底，剥离 NOTIFY_SOCKET/INVOCATION_ID 且规范化 FEISHU_GW_CONFIG", () => {
+  it("buildGatewaySubprocessEnv 以 scrubPersonalWebEnv 为基底，不透传客户端令牌/CREDENTIALS_DIRECTORY 且剥离 NOTIFY_SOCKET/INVOCATION_ID", () => {
     registerScrubbedEnvKeys(["CUSTOM_SECRET_TEST_TOKEN"]);
     const env: NodeJS.ProcessEnv = {
       PATH: "/usr/bin",
@@ -271,6 +273,9 @@ describe("pa setup 辅助工具与安全边界", () => {
       FEISHU_GW_CONFIG: "~/custom-gw.yaml",
       FEISHU_GW_KEY: "gw-secret-key",
       FEISHU_GW_LOCK: "/tmp/gw.lock",
+      FEISHU_GW_READ_TOKEN: "stale-client-read-token",
+      FEISHU_GW_REPLY_TOKEN: "stale-client-reply-token",
+      CREDENTIALS_DIRECTORY: "/run/credentials/personal-agent.service",
       NOTIFY_SOCKET: "/run/systemd/notify",
       INVOCATION_ID: "abc123",
       CUSTOM_SECRET_TEST_TOKEN: "should-be-scrubbed",
@@ -280,6 +285,10 @@ describe("pa setup 辅助工具与安全边界", () => {
     assert.equal(outFromEnv.FEISHU_GW_KEY, "gw-secret-key");
     assert.equal(outFromEnv.FEISHU_GW_LOCK, "/tmp/gw.lock");
     assert.equal(outFromEnv.FEISHU_GW_CONFIG, path.resolve(path.join(os.homedir(), "custom-gw.yaml")));
+    // 绝不透传客户端侧令牌变量与 CREDENTIALS_DIRECTORY 给本机托管网关
+    assert.equal(outFromEnv.FEISHU_GW_READ_TOKEN, undefined);
+    assert.equal(outFromEnv.FEISHU_GW_REPLY_TOKEN, undefined);
+    assert.equal(outFromEnv.CREDENTIALS_DIRECTORY, undefined);
     assert.equal(outFromEnv.NOTIFY_SOCKET, undefined);
     assert.equal(outFromEnv.INVOCATION_ID, undefined);
     assert.equal(outFromEnv.PA_LOCK, undefined);
@@ -415,7 +424,7 @@ describe("pa setup 辅助工具与安全边界", () => {
     assert.equal(myCliEntry?.detected, true);
   });
 
-  it("writeConfigAtomic 拒绝符号链接目标与 .bak 符号链接，新建 0600 并原子备份 .bak", async () => {
+  it("writeConfigAtomic 支持 dotfiles 有效软链（原子更新目标并保留软链），拒绝悬空软链与 .bak 符号链接", async () => {
     await withTmp("pa-atomic-cfg-", (dir) => {
       const target = path.join(dir, "config.yaml");
       writeConfigAtomic(target, "a: 1\n");
@@ -427,10 +436,22 @@ describe("pa setup 辅助工具与安全边界", () => {
       assert.equal(fs.readFileSync(`${target}.bak`, "utf8"), "a: 1\n");
       assert.equal(fs.statSync(`${target}.bak`).mode & 0o777, 0o600);
 
-      // 符号链接目标拒绝写入
+      // 有效符号链接（dotfiles 场景）：解析 realpath 原子写入真实目标并保留软链本身
+      const dotfilesDir = path.join(dir, "dotfiles");
+      fs.mkdirSync(dotfilesDir, { recursive: true });
+      const realDotfile = path.join(dotfilesDir, "config.yaml");
+      fs.writeFileSync(realDotfile, "a: 10\n", { mode: 0o600 });
       const linkTarget = path.join(dir, "link.yaml");
-      fs.symlinkSync(target, linkTarget);
-      assert.throws(() => writeConfigAtomic(linkTarget, "a: 3\n"), /符号链接/);
+      fs.symlinkSync(realDotfile, linkTarget);
+      writeConfigAtomic(linkTarget, "a: 20\n");
+      assert.equal(fs.lstatSync(linkTarget).isSymbolicLink(), true, "原有符号链接必须保留");
+      assert.equal(fs.readFileSync(realDotfile, "utf8"), "a: 20\n");
+      assert.equal(fs.readFileSync(`${realDotfile}.bak`, "utf8"), "a: 10\n");
+
+      // 悬空符号链接拒绝写入
+      const danglingLink = path.join(dir, "dangling.yaml");
+      fs.symlinkSync(path.join(dir, "nonexistent.yaml"), danglingLink);
+      assert.throws(() => writeConfigAtomic(danglingLink, "a: 3\n"), /悬空符号链接/);
 
       // .bak 符号链接拒绝写入
       const target2 = path.join(dir, "cfg2.yaml");
@@ -598,7 +619,18 @@ describe("pa setup 交互引导全流程（离线模拟）", () => {
       assert.equal(parsed.lark_web, "https://acme.feishu.cn");
       assert.equal(parsed.server.host, "127.0.0.1");
       assert.equal(parsed.context.personal_web.enabled, false);
-      assert.ok(io.lines.some((l) => l.includes("/login?token=")));
+      // 交互引导输出短期签名票据链接，绝不暴露永不过期的长期主令牌
+      assert.equal(io.lines.some((l) => l.includes("/login?token=")), false);
+      const ticketLine = io.lines.find((l) => l.includes("/login?ticket="));
+      assert.ok(ticketLine, "交互引导应输出短期 ticket 登录链接");
+      const m = ticketLine.match(/\/login\?ticket=([^\s]+)/);
+      assert.ok(m?.[1]);
+      const checkApp = createApp(parsed);
+      try {
+        assert.equal(verifyLoginTicket(serverToken(checkApp), m[1]), true);
+      } finally {
+        checkApp.store.db.close();
+      }
     });
   });
 
@@ -1176,13 +1208,111 @@ roles:
     });
   });
 
-  it("交互式子进程（feishu-gateway login）期间收到 SIGINT 不杀父进程且安全继续", async () => {
+  it("交互式子进程（feishu-gateway login）期间收到 SIGINT 与 lark-cli 一致抛出 SetupCancelledError，绝不继续启动网关或改配置", async () => {
     await withTmp("pa-setup-sigint-child-", async (dir) => {
       const rootDir = makeStubRoot(dir);
       const cfgFile = writeBasicConfig(dir);
       const io = createScriptedIO([true, "local"]);
       const sigintCountBefore = process.listenerCount("SIGINT");
+      let gwRunCalled = false;
+      let pwSetupCalled = false;
 
+      await assert.rejects(
+        () =>
+          runPaSetup({
+            configPath: cfgFile,
+            noStart: true,
+            io,
+            deps: {
+              rootDir,
+              home: dir,
+              nodeVersion: "22.15.0",
+              isBinExecutable: (bin) => ["lark-cli", "git", "acpx", "claude"].includes(bin),
+              resolveBin: (bin) => bin,
+              runProc: async (cmd, args) => {
+                if (args[0] === "--version") return { code: 0, stdout: "1.0.120\n", stderr: "", timedOut: false };
+                if (cmd === "lark-cli") {
+                  return {
+                    code: 0,
+                    stdout: JSON.stringify({ identities: { user: { available: true, openId: "ou_owner_test" }, bot: { available: true } } }),
+                    stderr: "",
+                    timedOut: false,
+                  };
+                }
+                const gwIdx = args.findIndex((a) => a.endsWith(path.join("src", "gateway", "cli.ts")));
+                if (gwIdx >= 0) {
+                  const sub = args[gwIdx + 1];
+                  if (sub === "status") return { code: 0, stdout: JSON.stringify({ logged_in: false }), stderr: "", timedOut: false };
+                  if (sub === "run") gwRunCalled = true;
+                  if (sub === "login") {
+                    // 模拟用户在扫码子进程期间按 Ctrl+C，父进程应已挂载临时 SIGINT 守卫而不崩溃
+                    assert.equal(process.listenerCount("SIGINT"), sigintCountBefore + 1);
+                    process.emit("SIGINT");
+                    return { code: 130, stdout: "", stderr: "", timedOut: false };
+                  }
+                }
+                return { code: 0, stdout: "ok\n", stderr: "", timedOut: false };
+              },
+              initApp: async (app) => {
+                app.store.set("owner.open_id", "ou_owner_test");
+                app.store.set("board.tasklist", "tl_1");
+                app.store.set("kb.space", "sp_1");
+              },
+              runPersonalWebSetup: async () => {
+                pwSetupCalled = true;
+                throw new Error("should not be called");
+              },
+              runDoctor: async () => makeReadyDoctorReport(),
+            },
+          }),
+        (err: unknown) => err instanceof SetupCancelledError,
+      );
+      assert.equal(process.listenerCount("SIGINT"), sigintCountBefore, "SIGINT 临时监听器必须在子进程结束后移除");
+      assert.equal(gwRunCalled, false, "扫码被 Ctrl+C 中断后不得继续后台启动 feishu-gateway");
+      assert.equal(pwSetupCalled, false, "扫码被 Ctrl+C 中断后不得修改 config.yaml / gateway.env");
+    });
+  });
+
+  it("重配核心项时默认保留自定义 server.host（如 Tailscale IP），且 --no-start 在 daemon 已运行+配置变更时明确提示重启", async () => {
+    await withTmp("pa-setup-custom-host-nostart-", async (dir) => {
+      const rootDir = makeStubRoot(dir);
+      const dataDir = path.join(dir, "pa-data");
+      const cfgFile = path.join(dir, "config.yaml");
+      fs.writeFileSync(
+        cfgFile,
+        `owner:
+  open_id: ou_ts
+data_dir: ${dataDir}
+lark_web: https://feishu.cn
+harnesses:
+  claude:
+    agent: claude
+  codex:
+    agent: codex
+roles:
+  brain: claude
+  reviewer: ""
+server:
+  enabled: true
+  host: 100.64.0.5
+  port: 7878
+context:
+  enabled: true
+  understand: true
+`,
+        "utf8",
+      );
+
+      // 重配：换 brain 为 codex，其余一路直接回车采用默认（含 server.host 应默认选中 keep 保留 100.64.0.5）
+      const io = createScriptedIO([
+        false, // 不沿用，进入重配
+        "", // 模式沿用默认 full
+        "codex", // 切换主模型
+        "", // reviewer 沿用默认
+        "", // 飞书域名沿用默认
+        "", // Web 控制台监听范围直接回车 -> 应默认选中 keep 保留 100.64.0.5
+        "off", // 个人 Web 保持关闭
+      ]);
       const res = await runPaSetup({
         configPath: cfgFile,
         noStart: true,
@@ -1191,60 +1321,37 @@ roles:
           rootDir,
           home: dir,
           nodeVersion: "22.15.0",
-          isBinExecutable: (bin) => ["lark-cli", "git", "acpx", "claude"].includes(bin),
+          isBinExecutable: (bin) => ["lark-cli", "git", "acpx", "claude", "codex"].includes(bin),
           resolveBin: (bin) => bin,
           runProc: async (cmd, args) => {
             if (args[0] === "--version") return { code: 0, stdout: "1.0.120\n", stderr: "", timedOut: false };
-            if (cmd === "lark-cli") {
-              return {
-                code: 0,
-                stdout: JSON.stringify({ identities: { user: { available: true, openId: "ou_owner_test" }, bot: { available: true } } }),
-                stderr: "",
-                timedOut: false,
-              };
-            }
-            const gwIdx = args.findIndex((a) => a.endsWith(path.join("src", "gateway", "cli.ts")));
-            if (gwIdx >= 0) {
-              const sub = args[gwIdx + 1];
-              if (sub === "status") return { code: 0, stdout: JSON.stringify({ logged_in: false }), stderr: "", timedOut: false };
-              if (sub === "login") {
-                // 模拟用户在扫码子进程期间按 Ctrl+C，父进程应已挂载临时 SIGINT 守卫而不崩溃
-                assert.equal(process.listenerCount("SIGINT"), sigintCountBefore + 1);
-                process.emit("SIGINT");
-                return { code: 130, stdout: "", stderr: "", timedOut: false };
-              }
-            }
-            return { code: 0, stdout: "ok\n", stderr: "", timedOut: false };
+            return {
+              code: 0,
+              stdout: JSON.stringify({ identities: { user: { available: true, openId: "ou_ts" }, bot: { available: true } } }),
+              stderr: "",
+              timedOut: false,
+            };
           },
           initApp: async (app) => {
-            app.store.set("owner.open_id", "ou_owner_test");
-            app.store.set("board.tasklist", "tl_1");
-            app.store.set("kb.space", "sp_1");
+            app.store.set("owner.open_id", "ou_ts");
+            app.store.set("board.tasklist", "tl_ts");
+            app.store.set("kb.space", "sp_ts");
           },
-          runPersonalWebSetup: async () => ({
-            configFile: cfgFile,
-            configChanged: true,
-            envFile: path.join(dir, "pa-data", "gateway.env"),
-            endpointLabel: "unix:///tmp/local.sock",
-            gatewaySocket: "/tmp/local.sock",
-            gatewayUrl: "",
-            sendReplies: false,
-            readTokenEnv: "FEISHU_GW_READ_TOKEN",
-            replyTokenEnv: "FEISHU_GW_REPLY_TOKEN",
-            readTokenOrigin: "gateway_tokens",
-            replyTokenStored: false,
-            removedReplyTokenFromEnvFile: false,
-            reachable: true,
-            verifiedOnline: false,
-            daemonRunning: false,
-            warnings: [],
-          }),
           runDoctor: async () => makeReadyDoctorReport(),
+          isPaLockHeld: () => true,
+          readPaLockInfo: () => ({ pid: 9090, mode: "systemd" }),
         },
       });
-      assert.equal(process.listenerCount("SIGINT"), sigintCountBefore, "SIGINT 临时监听器必须在子进程结束后移除");
-      assert.equal(res.gatewayStarted, true);
-      assert.ok(io.lines.some((l) => l.includes("已取消本次网关扫码登录")));
+      assert.equal(io.remaining(), 0);
+      assert.equal(res.configChanged, true);
+      assert.equal(res.paRunning, true);
+      const after = loadConfig(cfgFile);
+      assert.equal(after.roles.brain, "codex");
+      assert.equal(after.server.host, "100.64.0.5", "自定义 Tailscale IP 不得被覆写为 0.0.0.0");
+      assert.ok(
+        io.lines.some((l) => l.includes("systemctl --user restart personal-agent")),
+        "--no-start 且已运行+配置变更时应打印对应模式重启命令",
+      );
     });
   });
 
@@ -1370,7 +1477,7 @@ roles:
 });
 
 describe("pa up / pa down 一键联动启停", () => {
-  it("启用本机匹配网关时，up 先启网关再启 Avatar 并打印控制台链接；down 先停 Avatar 再停本机网关", async () => {
+  it("启用本机匹配网关时，up 先启网关再启 Avatar 且不泄露控制台主令牌；down 先停 Avatar 再查状态停本机网关", async () => {
     await withTmp("pa-updown-local-", async (dir) => {
       const sockPath = path.join(dir, "gw-run", "gateway.sock");
       const gwCfgFile = path.join(dir, "gateway.yaml");
@@ -1391,6 +1498,14 @@ describe("pa up / pa down 一键联动启停", () => {
           const idx = args.findIndex((a) => a.endsWith(path.join("src", "gateway", "cli.ts")));
           const sub = idx >= 0 ? args[idx + 1] : "unknown";
           order.push(`gw:${sub}`);
+          if (sub === "status") {
+            return {
+              code: 0,
+              stdout: JSON.stringify({ daemon_running: true, daemon_mode: "supervisor", daemon_pid: 3001 }),
+              stderr: "",
+              timedOut: false,
+            };
+          }
           return {
             code: 0,
             stdout: sub === "run" ? "✅ 飞书个人 Web 网关已在后台常驻启动（PID 3001）\n" : "✅ feishu-gateway 后台进程已停止（PID 3001）\n",
@@ -1412,13 +1527,70 @@ describe("pa up / pa down 一键联动启停", () => {
       assert.equal(upRes.gatewayAction, "started");
       assert.equal(upRes.paResult.status, "started");
       assert.deepEqual(order, ["gw:run", "pa:start"]);
-      assert.ok(lines.some((l) => l.includes("/login?token=")));
+      // pa up 绝不向 stdout/日志打印任何长期 token 或 ticket 凭据，仅提示 bin/pa console
+      assert.equal(lines.some((l) => l.includes("/login?token=") || l.includes("/login?ticket=")), false);
+      assert.ok(lines.some((l) => l.includes("bin/pa console")));
 
       order.length = 0;
       const downRes = await runPaDown({ configPath: cfgFile, gatewayConfig: gwCfgFile, deps, print: () => undefined });
       assert.equal(downRes.paStopped, true);
       assert.equal(downRes.gatewayAction, "stopped");
-      assert.deepEqual(order, ["pa:stop", "gw:stop"]);
+      assert.deepEqual(order, ["pa:stop", "gw:status", "gw:stop"]);
+    });
+  });
+
+  it("同用户的本机网关由 systemd 或前台托管运行时，pa down 优雅跳过停止并正常返回 0", async () => {
+    await withTmp("pa-down-gw-systemd-", async (dir) => {
+      const sockPath = path.join(dir, "gw-run", "gateway.sock");
+      const gwCfgFile = path.join(dir, "gateway.yaml");
+      fs.writeFileSync(
+        gwCfgFile,
+        YAML.stringify({ data_dir: path.join(dir, "gw-data"), listen: { socket: sockPath, socket_mode: "0660" } }),
+        "utf8",
+      );
+      const cfgFile = writeBasicConfig(dir, {
+        personalWeb: { enabled: true, gateway_socket: sockPath },
+      });
+
+      for (const mode of ["systemd", "foreground"] as const) {
+        let stopCalled = false;
+        const lines: string[] = [];
+        const downRes = await runPaDown({
+          configPath: cfgFile,
+          gatewayConfig: gwCfgFile,
+          print: (l) => lines.push(l),
+          deps: {
+            rootDir: dir,
+            stopPaDaemon: async ({ dataDir }) => ({
+              status: "stopped",
+              pid: 4200,
+              forced: false,
+              lockFile: path.join(dataDir, "daemon.lock"),
+            }),
+            runProc: async (_cmd, args) => {
+              const idx = args.findIndex((a) => a.endsWith(path.join("src", "gateway", "cli.ts")));
+              const sub = idx >= 0 ? args[idx + 1] : "unknown";
+              if (sub === "status") {
+                return {
+                  code: 0,
+                  stdout: JSON.stringify({ daemon_running: true, daemon_mode: mode, daemon_pid: 3333 }),
+                  stderr: "",
+                  timedOut: false,
+                };
+              }
+              if (sub === "stop") stopCalled = true;
+              return { code: 1, stdout: "", stderr: "should not stop", timedOut: false };
+            },
+          },
+        });
+        assert.equal(stopCalled, false, `${mode} 托管模式不得调用 feishu-gateway stop`);
+        assert.equal(downRes.paStopped, true);
+        assert.equal(downRes.gatewayAction, "external_skipped");
+        assert.ok(
+          lines.some((l) => (mode === "systemd" ? l.includes("systemctl") : l.includes("Ctrl+C"))),
+          `${mode} 模式应打印对应停止指引`,
+        );
+      }
     });
   });
 
@@ -1573,6 +1745,9 @@ describe("CLI 子进程集成检查（feishu-gateway status --json 与 pa setup/
       assert.equal(parsed.credential_status, "missing");
       assert.equal(parsed.key_has_key, true);
       assert.equal(parsed.allow_reply, false);
+      assert.equal(parsed.daemon_running, false);
+      assert.equal(parsed.daemon_mode, "");
+      assert.equal(parsed.daemon_pid, null);
       assert.equal(stdout.includes("super-secret-do-not-print"), false);
       assert.equal("read_token" in parsed, false);
       assert.equal("reply_token" in parsed, false);

@@ -32,7 +32,7 @@ import { buildBrief } from "./workflows/brief.ts";
 const USAGE = `用法：pa <命令>
 
   setup [选项]                交互式引导配置、飞书登录、可选网关接入并一键后台启动（可重复执行）
-  up [--gateway-config <f>]   一键后台启动（若启用本机个人 Web 网关会一并拉起，并打印控制台链接）
+  up [--gateway-config <f>]   一键后台启动（若启用本机个人 Web 网关会一并拉起，并提示控制台地址）
   down [--gateway-config <f>] 一键优雅停止（先停 Avatar，若启用本机个人 Web 网关则顺带停止）
   doctor                      检查依赖、登录状态和初始化情况
   init                        建看板清单/分组、知识空间/节点，记录你的 open_id（可重复执行）
@@ -107,7 +107,7 @@ async function main(): Promise<void> {
     if (values.help) {
       console.log(`用法：pa up [--config <config.yaml>] [--gateway-config <gateway.yaml>]
 
-一键后台启动 Avatar；若配置启用了本机托管的个人 Web 网关，会先启动 feishu-gateway，再启动 personal-agent 并打印控制台链接。`);
+一键后台启动 Avatar；若配置启用了本机托管的个人 Web 网关，会先启动 feishu-gateway，再启动 personal-agent 并提示控制台地址。`);
       return;
     }
     await runPaUp({

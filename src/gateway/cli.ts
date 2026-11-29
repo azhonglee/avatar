@@ -5,7 +5,10 @@ import { defaultGatewayConfigPath, loadGatewayConfig } from "./config.ts";
 import {
   acquireGatewayLock,
   detectManagedForegroundMode,
+  isLockHeld,
   notifyGatewayDaemonReady,
+  readLockInfo,
+  resolveGatewayDaemonPaths,
   runGatewaySupervisor,
   startGatewayDaemon,
   stopGatewayDaemon,
@@ -307,6 +310,9 @@ async function main(): Promise<void> {
           if (values.verify) {
             st = await service.verifyStatus();
           }
+          const daemonPaths = resolveGatewayDaemonPaths(cfg.dataDir);
+          const daemonRunning = isLockHeld(daemonPaths.lockFile);
+          const daemonLock = daemonRunning ? readLockInfo(daemonPaths.lockFile) : {};
           // 仅输出公开非敏感状态字段（不含密钥、Cookie 或令牌）
           console.log(
             JSON.stringify({
@@ -329,6 +335,9 @@ async function main(): Promise<void> {
               last_message_at: st.last_message_at,
               last_error: st.last_error,
               verified: !!values.verify,
+              daemon_running: daemonRunning,
+              daemon_mode: daemonLock.mode ?? "",
+              daemon_pid: daemonLock.pid ?? null,
             }),
           );
           return;

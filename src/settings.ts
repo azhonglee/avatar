@@ -213,17 +213,54 @@ export function applyConfigYamlPatch(doc: Document, patch: Obj, current: unknown
   }
 }
 
-function inspectWritableRegularOrAbsent(file: string): fs.Stats | undefined {
+/** 校验伴生文件（如 .bak）：若存在则必须是普通文件，严禁符号链接。 */
+function inspectBackupRegularOrAbsent(file: string): void {
   try {
     const st = fs.lstatSync(file);
     if (st.isSymbolicLink() || !st.isFile()) {
       throw new Error(`拒绝写入非普通文件或符号链接：${file}`);
     }
-    return st;
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return;
     throw e;
   }
+}
+
+/**
+ * 解析配置文件的真实写入目标：
+ *   - 若不存在：直接新建普通文件；
+ *   - 若为普通文件：原地原子替换；
+ *   - 若为符号链接（如 dotfiles 软链管理 config.yaml）：解析 realpath 到真实普通文件并在其所在目录原子替换，
+ *     既保留符号链接本身，又拒绝悬空软链或指向目录/设备文件的目标。
+ */
+function resolveConfigWriteTarget(file: string): { targetFile: string; existing?: fs.Stats } {
+  let lst: fs.Stats;
+  try {
+    lst = fs.lstatSync(file);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return { targetFile: file };
+    throw e;
+  }
+  if (lst.isSymbolicLink()) {
+    let realFile: string;
+    try {
+      realFile = fs.realpathSync(file);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") {
+        throw new Error(`拒绝写入悬空符号链接（目标文件不存在）：${file}`);
+      }
+      throw e;
+    }
+    const realSt = fs.lstatSync(realFile);
+    if (realSt.isSymbolicLink() || !realSt.isFile()) {
+      throw new Error(`拒绝写入非普通文件：${file} -> ${realFile}`);
+    }
+    return { targetFile: realFile, existing: realSt };
+  }
+  if (!lst.isFile()) {
+    throw new Error(`拒绝写入非普通文件：${file}`);
+  }
+  return { targetFile: file, existing: lst };
 }
 
 /** 经随机独占临时文件（O_CREAT | O_EXCL | O_NOFOLLOW）+ fchmod + fsync + rename 原子写入。 */
@@ -255,19 +292,21 @@ function writeFileAtomicSecure(file: string, text: string, mode: number): void {
 }
 
 /**
- * 原子写入配置文件：校验非符号链接/非目录，若目标已存在则保留原文件权限并原子备份 .bak，
- * 若目标尚不存在则以 createMode（默认 0600）创建。
+ * 原子写入配置文件：
+ *   - 普通文件原地原子替换；有效符号链接（dotfiles 场景）解析到真实目标目录原子写入并保留软链；
+ *   - 悬空软链、非普通文件以及符号链接 .bak 一律拒绝；
+ *   - 若目标已存在则保留原文件权限并原子备份 .bak，尚不存在则以 createMode（默认 0600）创建。
  */
 export function writeConfigAtomic(file: string, text: string, opts: { createMode?: number } = {}): void {
-  const existing = inspectWritableRegularOrAbsent(file);
-  if (existing) inspectWritableRegularOrAbsent(`${file}.bak`);
-  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const { targetFile, existing } = resolveConfigWriteTarget(file);
+  if (existing) inspectBackupRegularOrAbsent(`${targetFile}.bak`);
+  fs.mkdirSync(path.dirname(targetFile), { recursive: true });
   const mode = existing ? existing.mode & 0o777 : (opts.createMode ?? 0o600);
   if (existing) {
-    const prevText = fs.readFileSync(file, "utf8");
-    writeFileAtomicSecure(`${file}.bak`, prevText, mode);
+    const prevText = fs.readFileSync(targetFile, "utf8");
+    writeFileAtomicSecure(`${targetFile}.bak`, prevText, mode);
   }
-  writeFileAtomicSecure(file, text, mode);
+  writeFileAtomicSecure(targetFile, text, mode);
 }
 
 /** 去掉补丁里 harness.env 的打码占位符（保持原值） */
