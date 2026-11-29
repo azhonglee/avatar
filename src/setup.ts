@@ -21,11 +21,11 @@ import {
 import { MIN_LARK_FOR_CARDS, cmpVersion, formatReport, parseLarkAuthStatus, runDoctor, type DoctorOptions, type ParsedLarkAuthStatus } from "./doctor.ts";
 import type { DoctorReport } from "./api/types.ts";
 import { GatewayConfigSchema, expandHomePath } from "./gateway/config.ts";
-import { isLoopbackHostname, validateLoopbackGatewayUrl } from "./gateway/protocol.ts";
+import { ENV_NAME_RE, isLoopbackHostname, validateLoopbackGatewayUrl } from "./gateway/protocol.ts";
 import { resolveBin } from "./harness.ts";
 import { consoleBaseUrl, isLoopbackHost, resolveConsoleHost, serverToken, signLoginTicket } from "./server/index.ts";
 import { applyConfigYamlPatch, validateConfig, writeConfigAtomic } from "./settings.ts";
-import { errMsg, expandHome, runProcess, scrubPersonalWebEnv, type ProcResult, type RunOpts } from "./util.ts";
+import { errMsg, expandHome, registerScrubbedEnvKeys, runProcess, scrubPersonalWebEnv, type ProcResult, type RunOpts } from "./util.ts";
 
 /**
  * 交互式引导启动（`pa setup`）与一键联动启停（`pa up` / `pa down`）。
@@ -972,6 +972,138 @@ interface CoreConfigSelection {
 }
 
 const TEMPLATE_ACPX_PLACEHOLDERS = new Set(["claude", "codex", "gemini", "dsh"]);
+const DEFAULT_CONTEXT_SCHEDULE = ConfigSchema.shape.context.unwrap().shape.schedule.parse(undefined);
+
+interface ConfigHint {
+  bins: { lark: string; acpx: string };
+  lark_web?: string;
+  harnesses?: Record<string, Harness>;
+  roles?: { brain?: string; reviewer?: string };
+  server?: { enabled: boolean; host: string; port: number };
+  context?: { enabled?: boolean; understand?: boolean };
+}
+
+function asPlainObject(v: unknown): Record<string, unknown> | undefined {
+  return typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined;
+}
+
+/** 从可能部分受损的配置对象中按字段容错提取向导默认提示，避免修复某个字段时丢失原有域名/端口/自定义执行者。 */
+function extractConfigHint(rawObj: Record<string, unknown>): ConfigHint {
+  const binsParsed = ConfigSchema.shape.bins.safeParse(rawObj.bins);
+  const bins = binsParsed.success ? { lark: binsParsed.data.lark, acpx: binsParsed.data.acpx } : { lark: "lark-cli", acpx: "acpx" };
+  const larkWeb =
+    typeof rawObj.lark_web === "string" && validateHttpUrl(rawObj.lark_web.trim()) === undefined ? rawObj.lark_web.trim() : undefined;
+
+  const rawHarnesses = asPlainObject(rawObj.harnesses);
+  let harnesses: Record<string, Harness> | undefined;
+  if (rawHarnesses) {
+    const valid: Record<string, Harness> = {};
+    for (const [name, entry] of Object.entries(rawHarnesses)) {
+      const p = HarnessItemSchema.safeParse(entry);
+      if (p.success && (p.data.type !== "acpx" || Boolean(p.data.agent) !== Boolean(p.data.agentCommand))) {
+        valid[name] = p.data;
+      }
+    }
+    if (Object.keys(valid).length) harnesses = valid;
+  }
+
+  const rawRoles = asPlainObject(rawObj.roles);
+  const roles = rawRoles
+    ? {
+        brain: typeof rawRoles.brain === "string" ? rawRoles.brain : undefined,
+        reviewer: typeof rawRoles.reviewer === "string" ? rawRoles.reviewer : undefined,
+      }
+    : undefined;
+
+  const serverParsed = ConfigSchema.shape.server.safeParse(rawObj.server);
+  const server = serverParsed.success ? serverParsed.data : undefined;
+
+  const rawCtx = asPlainObject(rawObj.context);
+  const context = rawCtx
+    ? {
+        enabled: typeof rawCtx.enabled === "boolean" ? rawCtx.enabled : undefined,
+        understand: typeof rawCtx.understand === "boolean" ? rawCtx.understand : undefined,
+      }
+    : undefined;
+
+  // 若受损配置中声明了自定义个人 Web 令牌环境变量名，提前注册剥离清单，与正常路径 loadConfig 保持一致
+  const rawPw = asPlainObject(rawCtx?.personal_web);
+  const customEnvKeys = [rawPw?.read_token_env, rawPw?.reply_token_env].filter(
+    (k): k is string => typeof k === "string" && ENV_NAME_RE.test(k.trim()),
+  );
+  if (customEnvKeys.length) registerScrubbedEnvKeys(customEnvKeys);
+
+  return { bins, lark_web: larkWeb, harnesses, roles, server, context };
+}
+
+/**
+ * 探测校验失败的已有 config.yaml：
+ *   - 空文件与纯注释文件视为可引导初始化/修复，不误报顶层非对象；
+ *   - YAML 语法错误或顶层非映射对象标记 unrepairable，供步骤 2 在提问前 fail-fast；
+ *   - 检测到旧版字符串 context.schedule 时，移除该键后继续校验以暴露其余 schema / crossCheck 错误；
+ *   - 独立于 legacySchedule 按字段容错提取 hintConfig，保证各类受损组合均不丢失合法用户配置。
+ */
+function inspectBrokenConfig(
+  cfgFile: string,
+  rawText: string,
+): {
+  reason?: string;
+  unrepairable?: boolean;
+  legacySchedule?: string;
+  hintConfig?: ConfigHint;
+} {
+  if (rawText.trim() === "") {
+    return { reason: "配置文件为空，将按默认模板初始化" };
+  }
+  try {
+    const doc = YAML.parseDocument(rawText);
+    if (doc.errors.length) {
+      return {
+        unrepairable: true,
+        reason: `配置文件 ${cfgFile} 语法错误：${doc.errors.map((e) => e.message).join("；")}`,
+      };
+    }
+    if (doc.contents && !isMap(doc.contents)) {
+      return {
+        unrepairable: true,
+        reason: `配置文件 ${cfgFile} 顶层必须是 YAML 键值映射（对象），请先修正或移走该文件后重试`,
+      };
+    }
+    const rawJs = doc.contents ? doc.toJS() : {};
+    const rawObj = asPlainObject(rawJs) ?? {};
+    const hintConfig = extractConfigHint(rawObj);
+
+    const issues: Array<{ path: string; message: string }> = [];
+    const seen = new Set<string>();
+    const pushIssues = (list: Array<{ path: string; message: string }>) => {
+      for (const it of list) {
+        const key = `${it.path}\0${it.message}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          issues.push(it);
+        }
+      }
+    };
+
+    const v1 = validateConfig(rawObj);
+    if (!v1.ok) pushIssues(v1.errors);
+
+    const rawCtx = asPlainObject(rawObj.context);
+    const legacySchedule = typeof rawCtx?.schedule === "string" ? rawCtx.schedule : undefined;
+    if (legacySchedule !== undefined) {
+      const withoutLegacy = structuredClone(rawObj);
+      const clonedCtx = asPlainObject(withoutLegacy.context);
+      if (clonedCtx) delete clonedCtx.schedule;
+      const v2 = validateConfig(withoutLegacy);
+      if (!v2.ok) pushIssues(v2.errors);
+    }
+
+    const reason = issues.length ? issues.map((e) => `${e.path || "配置"}：${e.message}`).join("；") : undefined;
+    return { reason, legacySchedule, hintConfig };
+  } catch (e) {
+    return { reason: errMsg(e) };
+  }
+}
 
 /**
  * 新建或保注释更新 config.yaml（严格经 validateConfig 校验后原子落盘）。
@@ -1027,10 +1159,15 @@ function saveCoreConfig(
     willHaveHarness.add(selection.reviewer.name);
   }
 
-  // 计算是否保留已有自定义的 dispatch.default_harness 与 context.harness
-  const oldBrain = curData?.roles.brain;
-  const oldDispatchDefault = curData?.dispatch.default_harness ?? "";
-  const oldContextHarness = curData?.context.harness ?? "";
+  // 计算是否保留已有自定义的 dispatch.default_harness 与 context.harness（受损文件修复时也从原始对象回读）
+  const rawRoles = asPlainObject(rawObj.roles) ?? {};
+  const rawDispatch = asPlainObject(rawObj.dispatch) ?? {};
+  const rawContext = asPlainObject(rawObj.context) ?? {};
+  const oldBrain = curData?.roles.brain ?? (typeof rawRoles.brain === "string" ? rawRoles.brain : undefined);
+  const oldDispatchDefault =
+    curData?.dispatch.default_harness ?? (typeof rawDispatch.default_harness === "string" ? rawDispatch.default_harness : "");
+  const oldContextHarness =
+    curData?.context.harness ?? (typeof rawContext.harness === "string" ? rawContext.harness : "");
 
   let nextDispatchDefault: string;
   if (created || !oldDispatchDefault || !willHaveHarness.has(oldDispatchDefault)) {
@@ -1069,6 +1206,16 @@ function saveCoreConfig(
     serverPatch.host = selection.serverHost;
   }
 
+  const contextPatch: Record<string, unknown> = {
+    enabled: selection.mode !== "dispatch_only",
+    understand: selection.mode === "full",
+    harness: nextContextHarness,
+  };
+  if (typeof rawContext.schedule === "string") {
+    // 旧版 cron 字符串写法已移除：引导修复时重置为新版分时段默认调度，后续可在控制台热调整
+    contextPatch.schedule = { ...DEFAULT_CONTEXT_SCHEDULE };
+  }
+
   const patch: Record<string, unknown> = {
     lark_web: selection.larkWeb,
     roles: {
@@ -1079,11 +1226,7 @@ function saveCoreConfig(
       default_harness: nextDispatchDefault,
     },
     server: serverPatch,
-    context: {
-      enabled: selection.mode !== "dispatch_only",
-      understand: selection.mode === "full",
-      harness: nextContextHarness,
-    },
+    context: contextPatch,
   };
   if (Object.keys(harnessesPatch).length) {
     patch.harnesses = harnessesPatch;
@@ -1306,18 +1449,23 @@ export async function runPaSetup(opts: PaSetupOptions = {}): Promise<PaSetupResu
     io.print("【1/6】检查本地运行环境与可用工具…");
     let existingCfgRaw: string | undefined;
     let existingCfgParsed: Config | undefined;
+    let existingCfgErr: string | undefined;
+    let brokenCfg: ReturnType<typeof inspectBrokenConfig> = {};
     if (fs.existsSync(cfgFile)) {
       existingCfgRaw = fs.readFileSync(cfgFile, "utf8");
       try {
         existingCfgParsed = loadConfig(cfgFile);
-      } catch {
-        // 已有配置文件损坏或不完整时，在步骤 2 中引导修复
+      } catch (e) {
+        // 已有配置文件损坏或不完整时，在步骤 2 中展示原因并引导修复
+        existingCfgErr = errMsg(e);
+        brokenCfg = inspectBrokenConfig(cfgFile, existingCfgRaw);
       }
     }
+    const cfgHint: ConfigHint | undefined = existingCfgParsed ?? brokenCfg.hintConfig;
 
     const probe = await probeEnvironment(deps, {
-      lark: existingCfgParsed?.bins.lark ?? "lark-cli",
-      acpx: existingCfgParsed?.bins.acpx ?? "acpx",
+      lark: cfgHint?.bins.lark ?? "lark-cli",
+      acpx: cfgHint?.bins.acpx ?? "acpx",
     });
     assertNotCancelled(io);
 
@@ -1372,18 +1520,27 @@ export async function runPaSetup(opts: PaSetupOptions = {}): Promise<PaSetupResu
       for (const line of summarizeExistingConfig(existingCfgParsed)) io.print(line);
       shouldConfigureCore = !(await io.confirm("沿用当前基础配置直接进入下一步吗？", true));
     } else if (existingCfgRaw !== undefined) {
+      if (brokenCfg.unrepairable) {
+        throw new Error(brokenCfg.reason ?? existingCfgErr ?? `配置文件 ${cfgFile} 无法自动修复，请先修正或移走该文件后重试`);
+      }
       io.print(`⚠️  检测到已有 ${cfgFile} 但当前校验未通过，将引导修复核心字段。`);
+      const reason = brokenCfg.reason ?? existingCfgErr;
+      if (reason) io.print(`  原因：${reason.replace(/\s*\n\s*/g, " ")}`);
+      if (brokenCfg.legacySchedule !== undefined) {
+        io.print(
+          `  ℹ️  检测到旧版 cron 字符串 context.schedule（${JSON.stringify(brokenCfg.legacySchedule)}），保存时将自动更新为新版分时段默认调度（活跃 ${DEFAULT_CONTEXT_SCHEDULE.active_start}–${DEFAULT_CONTEXT_SCHEDULE.active_end} 每 ${DEFAULT_CONTEXT_SCHEDULE.active_interval_min} 分钟、非活跃每 ${DEFAULT_CONTEXT_SCHEDULE.idle_interval_min} 分钟）。`,
+        );
+      }
       shouldConfigureCore = true;
     }
 
     if (shouldConfigureCore) {
-      const defaultMode: CoreConfigSelection["mode"] = !existingCfgParsed
-        ? "full"
-        : !existingCfgParsed.context.enabled
+      const defaultMode: CoreConfigSelection["mode"] =
+        cfgHint?.context?.enabled === false
           ? "dispatch_only"
-          : existingCfgParsed.context.understand
-            ? "full"
-            : "deterministic";
+          : cfgHint?.context?.understand === false
+            ? "deterministic"
+            : "full";
       const mode = await io.choose<CoreConfigSelection["mode"]>(
         "1) 选择工作模式：",
         [
@@ -1394,19 +1551,20 @@ export async function runPaSetup(opts: PaSetupOptions = {}): Promise<PaSetupResu
         defaultMode,
       );
 
-      const harnessCandidates = buildHarnessCandidates(probe, existingCfgParsed?.harnesses, {
+      const harnessCandidates = buildHarnessCandidates(probe, cfgHint?.harnesses, {
         mode,
         isBinExecutable: deps.isBinExecutable,
       });
+      const existingBrain = cfgHint?.roles?.brain;
       const existingBrainOk =
-        existingCfgParsed?.roles.brain &&
+        Boolean(existingBrain) &&
         harnessCandidates.some(
           (c) =>
-            c.name === existingCfgParsed.roles.brain &&
+            c.name === existingBrain &&
             (mode !== "dispatch_only" || c.supportsDispatch) &&
             (c.detected || !harnessCandidates.some((x) => x.detected && (mode !== "dispatch_only" || x.supportsDispatch))),
         );
-      const preferredBrain = existingCfgParsed && existingBrainOk ? existingCfgParsed.roles.brain : harnessCandidates[0].name;
+      const preferredBrain = existingBrain && existingBrainOk ? existingBrain : harnessCandidates[0].name;
 
       const brainName = await io.choose(
         "2) 选择主模型执行者（roles.brain）：",
@@ -1419,14 +1577,13 @@ export async function runPaSetup(opts: PaSetupOptions = {}): Promise<PaSetupResu
       }
 
       let reviewerOpt: DetectedHarnessOption | undefined;
+      const existingReviewer = cfgHint?.roles?.reviewer;
       const reviewerCandidates = harnessCandidates.filter(
-        (c) => c.name !== brainOpt.name && (c.detected || !c.requiresAcpx || probe.acpxInstalled || c.name === existingCfgParsed?.roles.reviewer),
+        (c) => c.name !== brainOpt.name && (c.detected || !c.requiresAcpx || probe.acpxInstalled || c.name === existingReviewer),
       );
       if (reviewerCandidates.length > 0) {
         const defaultReviewer =
-          existingCfgParsed?.roles.reviewer && reviewerCandidates.some((c) => c.name === existingCfgParsed.roles.reviewer)
-            ? existingCfgParsed.roles.reviewer
-            : "";
+          existingReviewer && reviewerCandidates.some((c) => c.name === existingReviewer) ? existingReviewer : "";
         const reviewerChoice = await io.choose(
           "   选择派单交叉审查者（roles.reviewer，可选）：",
           [
@@ -1441,14 +1598,14 @@ export async function runPaSetup(opts: PaSetupOptions = {}): Promise<PaSetupResu
       }
 
       const larkWeb = await io.ask("3) 飞书网页域名（企业租户填 https://<租户>.feishu.cn）", {
-        defaultValue: existingCfgParsed?.lark_web ?? "https://feishu.cn",
+        defaultValue: cfgHint?.lark_web ?? "https://feishu.cn",
         validate: validateHttpUrl,
       });
 
-      const serverPort = existingCfgParsed?.server.port ?? 7878;
-      const existingHost = existingCfgParsed?.server.host.trim() ?? "";
+      const serverPort = cfgHint?.server?.port ?? 7878;
+      const existingHost = cfgHint?.server?.host.trim() ?? "";
       const hasCustomHost = Boolean(
-        existingCfgParsed?.server.enabled && existingHost && existingHost !== "0.0.0.0" && existingHost !== "127.0.0.1",
+        cfgHint?.server?.enabled && existingHost && existingHost !== "0.0.0.0" && existingHost !== "127.0.0.1",
       );
       const serverOptions: ChoiceOption<"keep" | "lan" | "local" | "off">[] = [];
       if (hasCustomHost) {
@@ -1463,8 +1620,8 @@ export async function runPaSetup(opts: PaSetupOptions = {}): Promise<PaSetupResu
         { value: "local", label: `仅本机访问（127.0.0.1:${serverPort}）`, hint: "远程开发机需 SSH / VS Code 端口转发" },
         { value: "off", label: "关闭 Web 控制台", hint: "仅使用飞书卡片与 CLI" },
       );
-      const defaultServerMode: "keep" | "lan" | "local" | "off" = existingCfgParsed
-        ? !existingCfgParsed.server.enabled
+      const defaultServerMode: "keep" | "lan" | "local" | "off" = cfgHint?.server
+        ? !cfgHint.server.enabled
           ? "off"
           : hasCustomHost
             ? "keep"

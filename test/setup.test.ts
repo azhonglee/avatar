@@ -976,6 +976,270 @@ roles:
     });
   });
 
+  it("含旧版字符串 context.schedule 及各类受损 config.yaml 的修复、错误展示、默认保留与 fail-fast", async () => {
+    await withTmp("pa-setup-legacy-sched-", async (dir) => {
+      const rootDir = makeStubRoot(dir);
+      const cfgFile = path.join(dir, "config.yaml");
+      const dataDir = path.join(dir, "pa-data");
+      // 替换模板中的 data_dir 指向临时目录，确保空文件初始化等场景绝不触碰 ~/.personal-agent
+      const tplPath = path.join(rootDir, "config.example.yaml");
+      fs.writeFileSync(
+        tplPath,
+        fs.readFileSync(tplPath, "utf8").replace("data_dir: ~/.personal-agent", `data_dir: ${dataDir}`),
+        "utf8",
+      );
+      const customSock = path.join(dir, "custom-gw.sock");
+      const origYaml = `# 用户自定义注释
+data_dir: ${dataDir}
+bins:
+  lark: /custom/bin/lark-cli
+  acpx: /custom/bin/acpx
+lark_web: https://tenant.feishu.cn
+harnesses:
+  claude:
+    agent: claude
+  codex-ro:
+    type: codex-exec
+    cmd: codex
+  my-worker:
+    type: doubao-cli
+    cmd: doubao
+roles:
+  brain: claude
+  reviewer: codex-ro
+dispatch:
+  default_harness: my-worker
+server:
+  enabled: true
+  host: 100.64.0.1
+  port: 8899
+context:
+  enabled: true
+  understand: true
+  harness: codex-ro
+  schedule: "*/10 * * * *"
+  lookback_days: 14
+  personal_web:
+    enabled: false
+    gateway_socket: ${customSock}
+    read_token_env: CUSTOM_GW_READ_TOKEN
+`;
+      fs.writeFileSync(cfgFile, origYaml, "utf8");
+
+      // 场景 1：仅旧版字符串 schedule 导致校验失败——提前输出原因与升级提示，保留自定义 bins/域名/host/端口/harness/personal_web 与注释
+      const probedBins: string[] = [];
+      const io = createScriptedIO([
+        "", // 沿用默认工作模式 full
+        "doubao", // brain 改选 doubao
+        "trae", // reviewer 改选 trae
+        "", // 飞书域名沿用原有 https://tenant.feishu.cn
+        "", // Web 控制台默认选 keep（保留 100.64.0.1:8899）
+        false, // 跳过 lark-cli config init
+        false, // 跳过 lark-cli auth login
+        "off", // 个人 Web 保持关闭
+      ]);
+      const res = await runPaSetup({
+        configPath: cfgFile,
+        noStart: true,
+        io,
+        deps: {
+          rootDir,
+          home: dir,
+          nodeVersion: "22.15.0",
+          isBinExecutable: (bin) => {
+            probedBins.push(bin);
+            return ["/custom/bin/lark-cli", "/custom/bin/acpx", "git", "codex", "doubao"].includes(bin);
+          },
+          resolveBin: (bin) => bin,
+          runProc: async (cmd, args) => {
+            if (args[0] === "--version") return { code: 0, stdout: "1.0.120\n", stderr: "", timedOut: false };
+            if (cmd === "/custom/bin/lark-cli") return { code: 1, stdout: "", stderr: "not logged in", timedOut: false };
+            return { code: 0, stdout: "", stderr: "", timedOut: false };
+          },
+          runDoctor: async () => makeReadyDoctorReport(),
+        },
+      });
+      assert.equal(res.configChanged, true);
+      assert.equal(io.remaining(), 0, "所有脚本答案应被精确消费");
+      assert.ok(probedBins.includes("/custom/bin/lark-cli"), "修复模式探测阶段应沿用自定义 bins.lark");
+      assert.ok(probedBins.includes("/custom/bin/acpx"), "修复模式探测阶段应沿用自定义 bins.acpx");
+      assert.ok(io.lines.some((l) => l.includes("原因：") && l.includes("context.schedule")), "应提前展示校验失败原因");
+      assert.ok(io.lines.some((l) => l.includes("自动更新为新版分时段默认调度")), "应提示旧版 schedule 将自动升级");
+      assert.equal(fs.readFileSync(`${cfgFile}.bak`, "utf8"), origYaml, "应保留 .bak 原文件备份");
+      const rawAfter = fs.readFileSync(cfgFile, "utf8");
+      assert.ok(rawAfter.includes("# 用户自定义注释"), "应保留原有 YAML 注释");
+      const repaired = loadConfig(cfgFile);
+      assert.deepEqual(repaired.context.schedule, {
+        active_start: "10:00",
+        active_end: "23:30",
+        active_interval_min: 10,
+        idle_interval_min: 60,
+      });
+      assert.equal(repaired.context.lookback_days, 14);
+      assert.equal(repaired.context.harness, "codex-ro");
+      assert.equal(repaired.context.personal_web.gateway_socket, customSock);
+      assert.equal(repaired.context.personal_web.read_token_env, "CUSTOM_GW_READ_TOKEN");
+      assert.equal(repaired.dispatch.default_harness, "my-worker");
+      assert.equal(repaired.roles.brain, "doubao");
+      assert.equal(repaired.roles.reviewer, "trae");
+      assert.equal(repaired.lark_web, "https://tenant.feishu.cn");
+      assert.equal(repaired.server.host, "100.64.0.1");
+      assert.equal(repaired.server.port, 8899);
+
+      const baseDeps = {
+        rootDir,
+        home: dir,
+        nodeVersion: "22.15.0",
+        isBinExecutable: (bin: string) => ["lark-cli", "git", "acpx", "claude"].includes(bin),
+        resolveBin: (bin: string) => bin,
+        runProc: async (cmd: string, args: string[]) => {
+          if (args[0] === "--version") return { code: 0, stdout: "1.0.120\n", stderr: "", timedOut: false };
+          if (cmd === "lark-cli") return { code: 1, stdout: "", stderr: "not logged in", timedOut: false };
+          return { code: 0, stdout: "", stderr: "", timedOut: false };
+        },
+        runDoctor: async () => makeReadyDoctorReport(),
+      };
+
+      // 场景 2：旧版字符串 schedule + 失效 roles.brain 并存——不遮蔽交叉校验错误，且保留自定义域名/host/端口
+      const dualBroken = path.join(dir, "dual-broken.yaml");
+      fs.writeFileSync(
+        dualBroken,
+        `data_dir: ${dataDir}
+lark_web: https://dual.feishu.cn
+harnesses:
+  claude:
+    agent: claude
+roles:
+  brain: missing_harness
+server:
+  enabled: true
+  host: 100.64.0.2
+  port: 8877
+context:
+  schedule: "*/5 * * * *"
+`,
+        "utf8",
+      );
+      const ioDual = createScriptedIO(["", "claude", "", "", "", false, false, "off"]);
+      await runPaSetup({ configPath: dualBroken, noStart: true, io: ioDual, deps: baseDeps });
+      assert.equal(ioDual.remaining(), 0);
+      const dualReasonLine = ioDual.lines.find((l) => l.includes("原因：")) ?? "";
+      assert.match(dualReasonLine, /context\.schedule/, "应包含旧版 schedule 错误");
+      assert.match(dualReasonLine, /roles\.brain/, "旧版 schedule 不得遮蔽 roles.brain 交叉校验错误");
+      const repairedDual = loadConfig(dualBroken);
+      assert.equal(repairedDual.roles.brain, "claude");
+      assert.equal(repairedDual.lark_web, "https://dual.feishu.cn");
+      assert.equal(repairedDual.server.host, "100.64.0.2");
+      assert.equal(repairedDual.server.port, 8877);
+      assert.deepEqual(repairedDual.context.schedule, {
+        active_start: "10:00",
+        active_end: "23:30",
+        active_interval_min: 10,
+        idle_interval_min: 60,
+      });
+
+      // 场景 3：无旧版 schedule 的其他受损配置（仅 roles.brain 失效）——同样保留原有域名与自定义 host/端口
+      const nonLegacyBroken = path.join(dir, "non-legacy-broken.yaml");
+      fs.writeFileSync(
+        nonLegacyBroken,
+        `data_dir: ${dataDir}
+lark_web: https://corp.feishu.cn
+harnesses:
+  claude:
+    agent: claude
+roles:
+  brain: missing_harness
+server:
+  enabled: true
+  host: 100.64.0.3
+  port: 8866
+`,
+        "utf8",
+      );
+      const ioNonLegacy = createScriptedIO(["", "claude", "", "", "", false, false, "off"]);
+      await runPaSetup({ configPath: nonLegacyBroken, noStart: true, io: ioNonLegacy, deps: baseDeps });
+      assert.equal(ioNonLegacy.remaining(), 0);
+      const repairedNonLegacy = loadConfig(nonLegacyBroken);
+      assert.equal(repairedNonLegacy.lark_web, "https://corp.feishu.cn");
+      assert.equal(repairedNonLegacy.server.host, "100.64.0.3");
+      assert.equal(repairedNonLegacy.server.port, 8866);
+
+      // 场景 4：context: null 受损配置可正常引导修复
+      const nullCtxCfg = path.join(dir, "null-ctx.yaml");
+      fs.writeFileSync(
+        nullCtxCfg,
+        `data_dir: ${dataDir}
+harnesses:
+  claude:
+    agent: claude
+roles:
+  brain: claude
+context: null
+`,
+        "utf8",
+      );
+      const ioNullCtx = createScriptedIO(["full", "claude", "", "", "local", false, false, "off"]);
+      await runPaSetup({ configPath: nullCtxCfg, noStart: true, io: ioNullCtx, deps: baseDeps });
+      assert.equal(loadConfig(nullCtxCfg).context.enabled, true);
+
+      // 场景 5：空文件不误报顶层非对象；YAML 语法错误与顶层数组在提问前 fail-fast
+      const emptyCfg = path.join(dir, "empty.yaml");
+      fs.writeFileSync(emptyCfg, "   \n", "utf8");
+      const ioEmpty = createScriptedIO(["full", "claude", "", "", "local", false, false, "off"]);
+      await runPaSetup({ configPath: emptyCfg, noStart: true, io: ioEmpty, deps: baseDeps });
+      assert.equal(ioEmpty.remaining(), 0);
+      assert.ok(ioEmpty.lines.some((l) => l.includes("配置文件为空")), "空文件应给出清晰空文件提示");
+      assert.ok(!ioEmpty.lines.some((l) => l.includes("顶层必须是 YAML 键值映射")), "空文件不得误报顶层非对象");
+      const repairedEmpty = loadConfig(emptyCfg);
+      assert.equal(repairedEmpty.dataDir, dataDir, "空文件初始化不得触碰 ~/.personal-agent");
+      assert.equal(repairedEmpty.roles.brain, "claude");
+
+      const syntaxErrCfg = path.join(dir, "syntax-err.yaml");
+      fs.writeFileSync(syntaxErrCfg, "roles: [unclosed\n", "utf8");
+      const ioSyntax = createScriptedIO(["full"]);
+      await assert.rejects(() => runPaSetup({ configPath: syntaxErrCfg, noStart: true, io: ioSyntax, deps: baseDeps }), /语法错误/);
+      assert.equal(ioSyntax.remaining(), 1, "YAML 语法错误应在交互提问前 fail-fast");
+
+      const arrayTopCfg = path.join(dir, "array-top.yaml");
+      fs.writeFileSync(arrayTopCfg, "- item1\n- item2\n", "utf8");
+      const ioArray = createScriptedIO(["full"]);
+      await assert.rejects(() => runPaSetup({ configPath: arrayTopCfg, noStart: true, io: ioArray, deps: baseDeps }), /顶层必须是 YAML 键值映射/);
+      assert.equal(ioArray.remaining(), 1, "顶层非映射对象应在交互提问前 fail-fast");
+
+      // 场景 6：pa setup --yes --no-start 非交互升级旧版字符串 schedule 并保留自定义字段
+      const yesCfg = path.join(dir, "yes-legacy.yaml");
+      fs.writeFileSync(
+        yesCfg,
+        `data_dir: ${dataDir}
+lark_web: https://auto.feishu.cn
+harnesses:
+  claude:
+    agent: claude
+roles:
+  brain: claude
+server:
+  enabled: true
+  host: 100.64.0.9
+  port: 8999
+context:
+  schedule: "*/10 * * * *"
+`,
+        "utf8",
+      );
+      await runPaSetup({ configPath: yesCfg, yes: true, noStart: true, deps: baseDeps });
+      const repairedYes = loadConfig(yesCfg);
+      assert.equal(repairedYes.lark_web, "https://auto.feishu.cn");
+      assert.equal(repairedYes.server.host, "100.64.0.9");
+      assert.equal(repairedYes.server.port, 8999);
+      assert.deepEqual(repairedYes.context.schedule, {
+        active_start: "10:00",
+        active_end: "23:30",
+        active_interval_min: 10,
+        idle_interval_min: 60,
+      });
+    });
+  });
+
   it("缺失 harnesses 段的受损 config.yaml 选 claude 成功修复；重跑保护已有自定义 harnesses/dispatch/context/server.host", async () => {
     await withTmp("pa-setup-preserve-", async (dir) => {
       const rootDir = makeStubRoot(dir);
