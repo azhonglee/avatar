@@ -1,20 +1,24 @@
 import fs from "node:fs";
 import path from "node:path";
-import { ROOT, type Config } from "./config.ts";
+import { ROOT, type Config, type Harness } from "./config.ts";
 import type { Profile } from "./guard.ts";
-import { runProcess, scrubPersonalWebEnv } from "./util.ts";
+import { log, runProcess, scrubPersonalWebEnv } from "./util.ts";
 
 export interface HarnessRun {
   harness: string;
   prompt: string;
   cwd: string;
   /**
-   * 工具权限（交给 acpx）：
-   *   none  —— 拒绝所有工具调用，只要文本输出（分诊）
-   *   read  —— 只自动批准读/搜索
-   *   write —— 全部批准（worker 在自己的 worktree 里改代码、跑命令）
+   * 工具权限：
+   *   none  —— 拒绝工具调用，只要文本输出
+   *   read  —— 只自动批准只读/搜索类工具
+   *   write —— 全部批准（可执行命令、读写文件、调用 bytedcli / lark-cli 等全部工具）
    */
   tools: "none" | "read" | "write";
+  /**
+   * 任务必须具备工作区写能力（如派单执行者）：若所选 codex-exec 处于只读沙箱，直接报错而不是静默空跑。
+   */
+  requireWrite?: boolean;
   /** agent 调 lark-cli 时的守卫策略，见 guard.ts */
   lark: Profile;
   timeoutSec: number;
@@ -47,6 +51,184 @@ export interface HarnessResult {
 
 export { scrubPersonalWebEnv } from "./util.ts";
 
+const GUARD_DIR = path.join(ROOT, "bin", "guard");
+const TOOLS_DIR = path.join(ROOT, "bin", "tools");
+
+function canonicalDir(dir: string): string {
+  const resolved = path.resolve(dir);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+function isExecutableFile(p: string): boolean {
+  try {
+    return fs.statSync(p).isFile() && (fs.accessSync(p, fs.constants.X_OK), true);
+  } catch {
+    return false;
+  }
+}
+
+/** 目标文件或其软链终点是否落在 bin/guard 或 bin/tools 中（防止自递归调用）。 */
+function isWrapperBin(p: string): boolean {
+  const skipDirs = new Set([canonicalDir(GUARD_DIR), canonicalDir(TOOLS_DIR)]);
+  if (skipDirs.has(canonicalDir(path.dirname(p)))) return true;
+  try {
+    return skipDirs.has(canonicalDir(path.dirname(fs.realpathSync(p))));
+  } catch {
+    return false;
+  }
+}
+
+export type CodexSandboxMode = "read-only" | "workspace-write" | "danger-full-access" | "external";
+
+export interface CodexSandboxInfo {
+  /** 最终生效的沙箱模式；"external" 表示依赖 --profile 等外部配置或未知值，无法静态确定 */
+  mode: CodexSandboxMode;
+  /** extraArgs 中是否已包含会决定沙箱/审批的参数（为 true 时不再主动追加 --sandbox） */
+  explicitInArgs: boolean;
+  /** 是否为未显式配置 sandbox 与 extraArgs 沙箱参数时的默认 read-only */
+  isDefaultReadOnly: boolean;
+  /** workspace-write / --full-auto / --approve-for-me 且未显式开启 network_access=true 时为 true */
+  networkRestricted: boolean;
+}
+
+const KNOWN_CODEX_SANDBOX = new Set<string>(["read-only", "workspace-write", "danger-full-access"]);
+
+function normalizeCodexSandbox(val: string | undefined): CodexSandboxMode {
+  return val && KNOWN_CODEX_SANDBOX.has(val) ? (val as Exclude<CodexSandboxMode, "external">) : "external";
+}
+
+/**
+ * 解析 codex-exec 的最终生效沙箱模式（单一事实来源，供 runCodexExec / setup / doctor 共用）。
+ * 优先级对齐 Codex CLI：
+ *   1. --dangerously-bypass-approvals-and-sandbox
+ *   2. 显式 CLI 参数 -s / --sandbox / --full-auto / --approve-for-me（按顺序后写覆盖先写）
+ *   3. -c / --config sandbox_mode=...
+ *   4. -p / --profile（未设 harness.sandbox 时视为 external，不主动追加 --sandbox 覆盖 profile）
+ *   5. harness.sandbox（显式配置项）
+ *   6. 缺省默认 read-only（避免已有 codex-exec 配置升级后被静默提权）
+ */
+export function inspectCodexSandbox(h: Pick<Harness, "sandbox" | "extraArgs">): CodexSandboxInfo {
+  let bypass = false;
+  let cliMode: string | undefined;
+  let configSandbox: string | undefined;
+  let hasProfile = false;
+  let networkAccessEnabled = false;
+
+  const parseConfigPair = (raw: string | undefined) => {
+    if (!raw) return;
+    const sbMatch = raw.match(/^\s*sandbox_mode\s*=\s*["']?([^"'\s]+)["']?\s*$/);
+    if (sbMatch) configSandbox = sbMatch[1];
+    const netMatch = raw.match(/^\s*sandbox_workspace_write\.network_access\s*=\s*(true|false)\s*$/);
+    if (netMatch) networkAccessEnabled = netMatch[1] === "true";
+  };
+
+  for (let i = 0; i < h.extraArgs.length; i++) {
+    const a = h.extraArgs[i];
+    if (a === "--") break;
+    if (a === "--dangerously-bypass-approvals-and-sandbox" || a === "--yolo") {
+      bypass = true;
+    } else if (a === "--full-auto" || a === "--approve-for-me") {
+      cliMode = "workspace-write";
+    } else if (a === "--sandbox" || a === "-s") {
+      // 悬空 -s / --sandbox 仍视为显式覆盖（归一化为 external），避免穿透回 harness.sandbox
+      cliMode = h.extraArgs[++i] ?? "";
+    } else if (a.startsWith("--sandbox=")) {
+      cliMode = a.slice("--sandbox=".length);
+    } else if (a.startsWith("-s=")) {
+      cliMode = a.slice("-s=".length);
+    } else if (a.startsWith("-s") && a.length > 2) {
+      cliMode = a.slice(2);
+    } else if (a === "-c" || a === "--config") {
+      parseConfigPair(h.extraArgs[++i]);
+    } else if (a.startsWith("--config=")) {
+      parseConfigPair(a.slice("--config=".length));
+    } else if (a.startsWith("-c=")) {
+      parseConfigPair(a.slice("-c=".length));
+    } else if (a.startsWith("-c") && a.length > 2) {
+      parseConfigPair(a.slice(2));
+    } else if (a === "-p" || a === "--profile") {
+      hasProfile = true;
+      i++;
+    } else if (a.startsWith("--profile=") || a.startsWith("-p=") || (a.startsWith("-p") && a.length > 2)) {
+      hasProfile = true;
+    }
+  }
+
+  if (bypass) {
+    return { mode: "danger-full-access", explicitInArgs: true, isDefaultReadOnly: false, networkRestricted: false };
+  }
+  if (cliMode !== undefined) {
+    const mode = normalizeCodexSandbox(cliMode);
+    return { mode, explicitInArgs: true, isDefaultReadOnly: false, networkRestricted: mode === "workspace-write" && !networkAccessEnabled };
+  }
+  if (configSandbox !== undefined) {
+    const mode = normalizeCodexSandbox(configSandbox);
+    return { mode, explicitInArgs: true, isDefaultReadOnly: false, networkRestricted: mode === "workspace-write" && !networkAccessEnabled };
+  }
+  if (hasProfile && !h.sandbox) {
+    return { mode: "external", explicitInArgs: true, isDefaultReadOnly: false, networkRestricted: false };
+  }
+  if (h.sandbox) {
+    return {
+      mode: h.sandbox,
+      explicitInArgs: false,
+      isDefaultReadOnly: false,
+      networkRestricted: h.sandbox === "workspace-write" && !networkAccessEnabled,
+    };
+  }
+  return { mode: "read-only", explicitInArgs: false, isDefaultReadOnly: true, networkRestricted: false };
+}
+
+/** 构造所有 harness 共用的子进程环境：剥离个人 Web 凭据、前置飞书守卫与 bytedcli 透传入口。 */
+function buildHarnessEnv(cfg: Config, run: HarnessRun, h: Config["harnesses"][string]): NodeJS.ProcessEnv {
+  // 先剥离个人 Web / 网关敏感环境变量，再解析 ${VAR} 占位符，防止通过 harness.env 插值绕过剥离清单
+  const scrubbedHostEnv = scrubPersonalWebEnv(process.env);
+  const harnessEnv = Object.fromEntries(
+    Object.entries(h.env).map(([k, v]) => [k, v.replace(/\$\{(\w+)\}/g, (_, n: string) => scrubbedHostEnv[n] ?? "")]),
+  );
+  const baseEnv = { ...scrubbedHostEnv, ...harnessEnv };
+  const harnessPath = harnessEnv.PATH;
+  const hostPath = process.env.PATH ?? "";
+  const basePath = baseEnv.PATH ?? "";
+
+  // 优先按 harness.env.PATH 解析，未命中时回退到守护进程的 process.env.PATH，避免自定义 env.PATH 导致找不到宿主 lark-cli / bytedcli
+  const resolveWithFallback = (bin: string): string | undefined =>
+    (harnessPath !== undefined ? resolveOptionalBin(bin, harnessPath) : undefined) ?? resolveOptionalBin(bin, hostPath);
+
+  const realLark = resolveWithFallback(cfg.bins.lark);
+  const realBytedcli = resolveWithFallback(cfg.bins.bytedcli);
+  if (!realLark && run.lark !== "none") {
+    log("warn", "未找到真实 lark-cli，agent 调用飞书将被守卫拒绝", { harness: run.harness, bin: cfg.bins.lark });
+  }
+
+  const pathParts: string[] = [GUARD_DIR];
+  if (realBytedcli) pathParts.push(TOOLS_DIR);
+  if (basePath) pathParts.push(basePath);
+  // 正常经 PA_BYTEDCLI_REAL 直接 exec；仅在子进程剥离 PA_* 时由末尾的 bytedDir 兜底，避免遮蔽 basePath 原有工具链
+  if (realBytedcli) {
+    const bytedDir = path.dirname(realBytedcli);
+    const existingDirs = new Set(basePath.split(path.delimiter).filter(Boolean).map(canonicalDir));
+    if (!existingDirs.has(canonicalDir(bytedDir))) pathParts.push(bytedDir);
+  }
+
+  const env: NodeJS.ProcessEnv = {
+    ...baseEnv,
+    PATH: pathParts.join(path.delimiter),
+    PA_GUARD_PROFILE: run.lark,
+    PA_OWNER_OPEN_ID: cfg.owner.open_id,
+    PA_GUARD_LOG: path.join(cfg.dataDir, "logs", "guard.log"),
+  };
+  if (realLark) env.PA_LARK_REAL = realLark;
+  else delete env.PA_LARK_REAL;
+  if (realBytedcli) env.PA_BYTEDCLI_REAL = realBytedcli;
+  else delete env.PA_BYTEDCLI_REAL;
+  return env;
+}
+
 /** 通过 acpx（ACP）以无头方式调用任一 harness 跑一次性任务，返回最终回复文本。 */
 export async function runHarness(cfg: Config, run: HarnessRun): Promise<HarnessResult> {
   const h = cfg.harnesses[run.harness];
@@ -63,19 +245,7 @@ export async function runHarness(cfg: Config, run: HarnessRun): Promise<HarnessR
   else args.push(h.agent!, "exec", "--file", "-");
 
   fs.mkdirSync(run.cwd, { recursive: true });
-  // harness.env 的值支持 ${VAR} 引用守护进程的环境变量，密钥不必写进配置文件
-  const harnessEnv = Object.fromEntries(
-    Object.entries(h.env).map(([k, v]) => [k, v.replace(/\$\{(\w+)\}/g, (_, n: string) => process.env[n] ?? "")]),
-  );
-  const env: NodeJS.ProcessEnv = {
-    ...scrubPersonalWebEnv(process.env),
-    ...harnessEnv,
-    PATH: `${path.join(ROOT, "bin", "guard")}${path.delimiter}${process.env.PATH ?? ""}`,
-    PA_GUARD_PROFILE: run.lark,
-    PA_OWNER_OPEN_ID: cfg.owner.open_id,
-    PA_LARK_REAL: resolveBin(cfg.bins.lark),
-    PA_GUARD_LOG: path.join(cfg.dataDir, "logs", "guard.log"),
-  };
+  const env = buildHarnessEnv(cfg, run, h);
   const started = new Date().toISOString();
   const r = await runProcess(cfg.bins.acpx, args, {
     cwd: run.cwd,
@@ -110,21 +280,31 @@ export async function runHarness(cfg: Config, run: HarnessRun): Promise<HarnessR
   return { ok: r.code === 0 && !r.timedOut && !aborted, exitCode: r.code, text: r.stdout.trim(), timedOut: r.timedOut, aborted };
 }
 
-/** 守卫需要真实 lark-cli 的绝对路径，否则会递归调用自己。 */
-export function resolveBin(bin: string): string {
+/** 守卫与透传入口需要真实可执行文件的绝对路径，否则会递归调用自己。 */
+export function resolveBin(bin: string, searchPath = process.env.PATH ?? ""): string {
   if (path.isAbsolute(bin)) return bin;
-  const guardDir = path.join(ROOT, "bin", "guard");
-  for (const dir of (process.env.PATH ?? "").split(path.delimiter)) {
-    if (!dir || path.resolve(dir) === guardDir) continue;
+  if (bin.includes(path.sep)) return path.resolve(bin);
+  const skipDirs = new Set([canonicalDir(GUARD_DIR), canonicalDir(TOOLS_DIR)]);
+  for (const dir of searchPath.split(path.delimiter)) {
+    if (!dir || skipDirs.has(canonicalDir(dir))) continue;
     const p = path.join(dir, bin);
-    try {
-      fs.accessSync(p, fs.constants.X_OK);
-      return p;
-    } catch {
-      // 继续找
-    }
+    if (isExecutableFile(p) && !isWrapperBin(p)) return p;
   }
   throw new Error(`在 PATH 中找不到 ${bin}`);
+}
+
+/** 可选解析可执行文件：仅当目标存在、可执行且非本仓库守卫/透传包装器时返回绝对路径，否则返回 undefined。 */
+export function resolveOptionalBin(bin: string, searchPath = process.env.PATH ?? ""): string | undefined {
+  if (!bin.trim()) return undefined;
+  if (path.isAbsolute(bin) || bin.includes(path.sep)) {
+    const full = path.resolve(bin);
+    return isExecutableFile(full) && !isWrapperBin(full) ? full : undefined;
+  }
+  try {
+    return resolveBin(bin, searchPath);
+  } catch {
+    return undefined;
+  }
 }
 
 export function loadPrompt(name: string): string {
@@ -133,41 +313,65 @@ export function loadPrompt(name: string): string {
 }
 
 /**
- * codex-exec：直接调用本机已登录的 codex CLI（只读沙箱、不保存会话），提示词从标准输入传入，
- * 最终回复写到临时文件读回。只用于不需要写权限的任务（理解、起草、审查）；派单执行需要 acpx。
+ * codex-exec：直接调用本机已登录的 codex CLI（不保存会话），提示词从标准输入传入，
+ * 最终回复写到临时文件读回；沙箱档位由 inspectCodexSandbox(h) 决定（未显式配置时默认 read-only），
+ * 并接通飞书守卫 / bytedcli PATH。
  */
 async function runCodexExec(cfg: Config, run: HarnessRun, h: Config["harnesses"][string]): Promise<HarnessResult> {
-  if (run.tools === "write") throw new Error(`harness ${run.harness} 是 codex-exec（只读），不能执行需要写权限的任务；请改用 acpx 类型的 harness`);
+  const sb = inspectCodexSandbox(h);
+  if (run.requireWrite && sb.mode === "read-only") {
+    const howFix = sb.explicitInArgs
+      ? "请先移除 extraArgs 中的只读沙箱参数（-s / --sandbox / -c sandbox_mode=read-only）并设置 sandbox: danger-full-access，或改用 acpx / doubao-cli"
+      : "请在配置中设置 sandbox: danger-full-access 或改用 acpx / doubao-cli";
+    throw new Error(`harness ${run.harness} 是只读 codex-exec（sandbox=read-only），不能执行需要写权限的任务；${howFix}`);
+  }
   const cmd = h.cmd || "codex";
   fs.mkdirSync(run.cwd, { recursive: true });
-  const outFile = path.join(run.cwd, `.codex-last-${process.pid}-${Date.now()}.txt`);
+  const outFile = path.join(run.cwd, `.codex-last-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.txt`);
   // -o 用相对 cwd 的文件名：codex 0.169 在部分路径（如经符号链接的家目录）下打开绝对路径会报 "Not a directory"
-  const args = ["exec", "--skip-git-repo-check", "--sandbox", "read-only", "--ephemeral", "--color", "never", "-o", path.basename(outFile)];
+  const args = ["exec", "--skip-git-repo-check"];
+  if (!sb.explicitInArgs) {
+    const effective = run.tools === "write" ? (sb.mode === "external" ? "read-only" : sb.mode) : "read-only";
+    args.push("--sandbox", effective);
+  }
+  args.push("--ephemeral", "--color", "never", "-o", path.basename(outFile));
   if (h.model) args.push("-m", h.model);
   args.push(...h.extraArgs, "-");
-  const harnessEnv = Object.fromEntries(
-    Object.entries(h.env).map(([k, v]) => [k, v.replace(/\$\{(\w+)\}/g, (_, n: string) => process.env[n] ?? "")]),
-  );
+  const env = buildHarnessEnv(cfg, run, h);
   const started = new Date().toISOString();
-  const r = await runProcess(cmd, args, {
-    cwd: run.cwd,
-    env: { ...scrubPersonalWebEnv(process.env), ...harnessEnv },
-    input: run.prompt,
-    timeoutMs: (run.timeoutSec + 60) * 1000,
-    group: true,
-    signal: run.signal,
-    onSpawn: run.onSpawn,
-  });
+  let r: Awaited<ReturnType<typeof runProcess>>;
   let text = "";
   try {
-    text = fs.readFileSync(outFile, "utf8").trim();
+    r = await runProcess(cmd, args, {
+      cwd: run.cwd,
+      env,
+      input: run.prompt,
+      timeoutMs: (run.timeoutSec + 60) * 1000,
+      group: true,
+      signal: run.signal,
+      onSpawn: run.onSpawn,
+    });
+    try {
+      text = fs.readFileSync(outFile, "utf8").trim();
+    } catch {
+      text = r.stdout.trim();
+    }
+  } finally {
     fs.rmSync(outFile, { force: true });
-  } catch {
-    text = r.stdout.trim();
   }
   fs.writeFileSync(
     run.logFile,
-    [`# ${started} harness=${run.harness} type=codex-exec cwd=${run.cwd}`, `# ${cmd} ${args.join(" ")}`, `# exit=${r.code} timedOut=${r.timedOut}`, "## prompt", run.prompt, "## reply", text, "## stderr", r.stderr.slice(-4000)].join("\n"),
+    [
+      `# ${started} harness=${run.harness} type=codex-exec tools=${run.tools} lark=${run.lark} cwd=${run.cwd}`,
+      `# ${cmd} ${args.join(" ")}`,
+      `# exit=${r.code} timedOut=${r.timedOut} aborted=${!!run.signal?.aborted}`,
+      "## prompt",
+      run.prompt,
+      "## reply",
+      text,
+      "## stderr",
+      r.stderr.slice(-4000),
+    ].join("\n"),
   );
   try {
     usageRecorder?.(run, { stdout: r.stdout, stderr: r.stderr, code: r.code });
@@ -180,7 +384,7 @@ async function runCodexExec(cfg: Config, run: HarnessRun, h: Config["harnesses"]
 
 /**
  * doubao-cli：直接调用本机已登录的豆包 CLI（`doubao -p -`，提示词走标准输入），
- * 接通飞书守卫 PATH 与权限档位（write → always_allow，read → ask_risky，none → ask_always）。
+ * 接通飞书守卫 / bytedcli PATH 与权限档位（write → always_allow，read → ask_risky，none → ask_always）。
  */
 async function runDoubaoCli(cfg: Config, run: HarnessRun, h: Config["harnesses"][string]): Promise<HarnessResult> {
   const cmd = h.cmd || "doubao";
@@ -192,24 +396,9 @@ async function runDoubaoCli(cfg: Config, run: HarnessRun, h: Config["harnesses"]
   if (h.model) args.push("--model", h.model);
   args.push(...h.extraArgs, "-p", "-");
 
-  const harnessEnv = Object.fromEntries(
-    Object.entries(h.env).map(([k, v]) => [k, v.replace(/\$\{(\w+)\}/g, (_, n: string) => process.env[n] ?? "")]),
-  );
-  let realLark = cfg.bins.lark;
-  try {
-    realLark = resolveBin(cfg.bins.lark);
-  } catch {
-    // run.lark === "none" 时不会执行真实 lark-cli
-  }
   const env: NodeJS.ProcessEnv = {
-    ...scrubPersonalWebEnv(process.env),
-    ...harnessEnv,
+    ...buildHarnessEnv(cfg, run, h),
     DOUBAO_CLI_NO_UPDATE_CHECK: "1",
-    PATH: `${path.join(ROOT, "bin", "guard")}${path.delimiter}${process.env.PATH ?? ""}`,
-    PA_GUARD_PROFILE: run.lark,
-    PA_OWNER_OPEN_ID: cfg.owner.open_id,
-    PA_LARK_REAL: realLark,
-    PA_GUARD_LOG: path.join(cfg.dataDir, "logs", "guard.log"),
   };
   const started = new Date().toISOString();
   // Node.js spawn 的 stdio:"pipe" 在 Linux 上是 Unix socketpair（S_IFSOCK），doubao 会报

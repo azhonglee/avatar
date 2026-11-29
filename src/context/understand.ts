@@ -8,7 +8,7 @@ import type { ContextStore, ItemRow, KnowledgeRow, Obs, ProjectRow } from "./sto
 
 /**
  * 理解层：把待处理的会话观测交给模型，得到结构化的图谱更新（项目 / 事项 / 知识 / 动态 / 人 / 冲突），
- * 校验证据后写入。模型没有任何工具和写权限，只输出 JSON。
+ * 校验证据后写入。开放工具调用（含 bytedcli）与飞书 agent 级守卫，最终输出结构化 JSON。
  */
 
 const DAY = 86_400_000;
@@ -234,8 +234,8 @@ export class Understander {
         harness,
         prompt: batch.prompt,
         cwd: path.join(this.cfg.dataDir, "workspace", "context"),
-        tools: "none",
-        lark: "none",
+        tools: "write",
+        lark: "agent",
         timeoutSec: 900,
         logFile,
         signal,
@@ -444,7 +444,7 @@ export async function splitProject(u: Understander, workId: string, projectId: s
   const logFile = path.join(cfg.dataDir, "runs", `context-split-${Date.now()}.log`);
   const step = app.ledger.startStep({ work_id: workId, name: "split", harness, log: logFile });
   try {
-    const r = await runHarness(cfg, { harness, prompt, cwd: path.join(cfg.dataDir, "workspace", "context"), tools: "none", lark: "none", timeoutSec: 900, logFile, signal, stepId: step });
+    const r = await runHarness(cfg, { harness, prompt, cwd: path.join(cfg.dataDir, "workspace", "context"), tools: "write", lark: "agent", timeoutSec: 900, logFile, signal, stepId: step });
     if (!r.text) throw new Error(`拆分 harness 无输出（exit ${r.exitCode}${r.timedOut ? "，超时" : ""}）`);
     const out = extractJson(r.text, (v) => SplitOut.parse(v)) as z.infer<typeof SplitOut>;
     const res: SplitResult = { project: p.name, subprojects: [], left: 0 };

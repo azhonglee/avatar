@@ -22,7 +22,7 @@ import { MIN_LARK_FOR_CARDS, cmpVersion, formatReport, parseLarkAuthStatus, runD
 import type { DoctorReport } from "./api/types.ts";
 import { GatewayConfigSchema, expandHomePath } from "./gateway/config.ts";
 import { ENV_NAME_RE, isLoopbackHostname, validateLoopbackGatewayUrl } from "./gateway/protocol.ts";
-import { resolveBin } from "./harness.ts";
+import { inspectCodexSandbox, resolveBin } from "./harness.ts";
 import { consoleBaseUrl, isLoopbackHost, resolveConsoleHost, serverToken, signLoginTicket } from "./server/index.ts";
 import { applyConfigYamlPatch, validateConfig, writeConfigAtomic } from "./settings.ts";
 import { errMsg, expandHome, registerScrubbedEnvKeys, runProcess, scrubPersonalWebEnv, type ProcResult, type RunOpts } from "./util.ts";
@@ -765,7 +765,8 @@ export function buildHarnessCandidates(
 
   const evaluateExistingHarness = (name: string, h: Harness): DetectedHarnessOption => {
     const requiresAcpx = h.type === "acpx";
-    const supportsDispatch = h.type !== "codex-exec";
+    const codexSandbox = h.type === "codex-exec" ? inspectCodexSandbox(h) : undefined;
+    const supportsDispatch = !codexSandbox || codexSandbox.mode !== "read-only";
     let detected = false;
     let hint = "";
     if (requiresAcpx) {
@@ -783,14 +784,15 @@ export function buildHarnessCandidates(
     } else {
       const bin = h.cmd || (h.type === "doubao-cli" ? "doubao" : "codex");
       detected = checkBin(bin);
-      hint =
-        h.type === "codex-exec"
-          ? detected
-            ? "已有配置，只读沙箱（适合工作上下文，不能执行写派单）"
-            : `已有配置，未检测到 ${bin}（只读，不能执行写派单）`
-          : detected
-            ? "已有配置，免 acpx 直连"
-            : `已有配置，未检测到 ${bin}`;
+      hint = !supportsDispatch
+        ? detected
+          ? codexSandbox?.explicitInArgs
+            ? "已有配置，只读沙箱（由 extraArgs 指定，不能执行写派单；如需派单请移除只读参数并设 sandbox: danger-full-access）"
+            : "已有配置，只读沙箱（适合工作上下文，不能执行写派单；如需派单请设 sandbox: danger-full-access）"
+          : `已有配置，未检测到 ${bin}（只读，不能执行写派单）`
+        : detected
+          ? "已有配置，免 acpx 直连"
+          : `已有配置，未检测到 ${bin}`;
     }
     const tag = detected ? " [已检测到]" : "";
     const roSuffix = opts.mode === "dispatch_only" && !supportsDispatch ? "（只读，不能执行写派单）" : "";
@@ -838,18 +840,19 @@ export function buildHarnessCandidates(
       supportsDispatch: true,
     },
     {
-      name: "codex-ro",
-      label: `codex-ro — Codex CLI 直连（只读）${checkBin("codex") ? " [已检测到]" : ""}${opts.mode === "dispatch_only" ? "（只读，不能执行写派单）" : ""}`,
-      hint: "免 acpx，适合工作上下文理解与起草（派单写代码需 acpx/豆包）",
+      name: "codex-cli",
+      label: `codex-cli — Codex CLI 直连${checkBin("codex") ? " [已检测到]" : ""}`,
+      hint: "免 acpx，显式启用 danger-full-access，支持工作上下文、bytedcli 与派单",
       detected: checkBin("codex"),
       harness: {
         type: "codex-exec",
         cmd: "codex",
+        sandbox: "danger-full-access",
         env: {},
         extraArgs: ["-c", "model_reasoning_effort=medium"],
       },
       requiresAcpx: false,
-      supportsDispatch: false,
+      supportsDispatch: true,
     },
   ];
 
@@ -942,6 +945,7 @@ function serializeHarnessForYaml(h: Harness): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   if (h.type !== "acpx") out.type = h.type;
   if (h.cmd) out.cmd = h.cmd;
+  if (h.sandbox) out.sandbox = h.sandbox;
   if (h.agent) out.agent = h.agent;
   if (h.agentCommand) out.agentCommand = h.agentCommand;
   if (h.model) out.model = h.model;
@@ -1573,7 +1577,11 @@ export async function runPaSetup(opts: PaSetupOptions = {}): Promise<PaSetupResu
       );
       const brainOpt = harnessCandidates.find((c) => c.name === brainName) ?? harnessCandidates[0];
       if (!brainOpt.supportsDispatch && mode !== "deterministic") {
-        io.print("  ℹ️  提示：所选执行者为只读模式（codex-exec），可用于工作上下文理解，但不能执行需要写代码的派单。");
+        const sbHint =
+          brainOpt.harness.type === "codex-exec" && inspectCodexSandbox(brainOpt.harness).explicitInArgs
+            ? "如需派单与完整工具请移除 extraArgs 中的只读沙箱参数并设置 sandbox: danger-full-access。"
+            : "如需派单与完整工具请在 config.yaml 设置 sandbox: danger-full-access。";
+        io.print(`  ℹ️  提示：所选执行者为只读沙箱（codex-exec read-only），可用于工作上下文理解，但不能执行需要写代码的派单；${sbHint}`);
       }
 
       let reviewerOpt: DetectedHarnessOption | undefined;

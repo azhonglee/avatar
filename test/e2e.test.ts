@@ -91,7 +91,8 @@ test("capture：@我 的请求建成任务，寒暄和自己的消息被忽略�
   assert.equal(tasks[0].assignee, "ou_owner");
   assert.match(tasks[0].description, /\[pa:signal=msg:om_1\]/);
   const triage = calls(env.STUB_ACPX_LOG).find((c) => c.head.includes("私人助理"));
-  assert.equal(triage.perm, "--deny-all", "分诊不给工具权限");
+  assert.equal(triage.perm, "--approve-all", "分诊开放完整工具权限");
+  assert.equal(triage.guard, "agent", "分诊开放飞书 agent 级守卫");
   pa("capture");
   assert.equal(Object.keys(state().tasks).length, 1);
 });
@@ -113,8 +114,11 @@ test("dispatch：codex 在 worktree 执行，claude 交叉审查，结果写回�
   assert.ok(fs.existsSync(path.join(wt, "hello.txt")), "改动发生在 worktree 里");
   assert.ok(!fs.existsSync(path.join(tmp, "demo-repo", "hello.txt")), "主工作区不受影响");
   const acpx = calls(env.STUB_ACPX_LOG);
-  assert.ok(acpx.some((c) => c.agent === "codex" && c.perm === "--approve-all" && c.cwd === wt));
-  assert.ok(acpx.some((c) => c.agent === "claude" && c.perm === "--approve-reads"), "reviewer 是 claude 只读（执行者是 codex 时不自审）");
+  assert.ok(acpx.some((c) => c.agent === "codex" && c.perm === "--approve-all" && c.guard === "agent" && c.cwd === wt));
+  assert.ok(
+    acpx.some((c) => c.agent === "claude" && c.perm === "--approve-all" && c.guard === "agent" && c.head.includes("审查者")),
+    "reviewer 是 claude（执行者是 codex 时不自审）且同样开放工具与 agent 守卫",
+  );
 });
 
 test("验收关卡：审查一直打回 → 返工一轮后进“需人工介入”；审查器故障 → 不算打回，也进“需人工介入”", () => {
@@ -132,9 +136,13 @@ test("验收关卡：审查一直打回 → 返工一轮后进“需人工介入
   assert.equal(garbled.section, "sec_需人工介入");
   assert.match(garbled.comments.join("\n"), /审查（第 1 轮）：故障/);
   assert.match(garbled.comments.at(-1), /校验器故障/);
-  const reviews = calls(env.STUB_ACPX_LOG).filter((c) => c.cwd?.endsWith("task_gar") && c.perm === "--approve-reads");
+  const garCalls = calls(env.STUB_ACPX_LOG).filter((c) => c.cwd?.endsWith("task_gar"));
+  const reviews = garCalls.filter((c) => c.head.includes("你是代码与交付审查者"));
+  const workers = garCalls.filter((c) => c.head.includes("你是一名执行者"));
   assert.equal(reviews.length, 2, "审查器故障重试一次，不消耗返工轮次（worker 只跑了一轮）");
-  assert.equal(calls(env.STUB_ACPX_LOG).filter((c) => c.cwd?.endsWith("task_gar") && c.perm === "--approve-all").length, 1);
+  assert.equal(workers.length, 1);
+  assert.ok(reviews.every((c) => c.perm === "--approve-all" && c.guard === "agent"));
+  assert.ok(workers.every((c) => c.perm === "--approve-all" && c.guard === "agent"));
 
   const d = db();
   const rows = d.prepare("SELECT ref, state, reason FROM work WHERE kind = 'dispatch' ORDER BY seq").all() as { ref: string; state: string; reason: string }[];
@@ -147,6 +155,28 @@ test("验收关卡：审查一直打回 → 返工一轮后进“需人工介入
       ["task_garble_1", "needs_human", "verifier_error"],
     ],
   );
+});
+
+test("审查不可变性：审查者擅自改文件并提交时自动回滚 worktree 且按审查器故障进需人工介入", () => {
+  addCard("task_mut_1", "[codex] 审查擅自改代码 的任务", "repo: demo");
+  pa("dispatch");
+
+  const mutated = state().tasks.task_mut_1;
+  assert.equal(mutated.section, "sec_需人工介入", "审查者篡改代码绝不能放行进待验收");
+  assert.match(mutated.comments.join("\n"), /审查者修改了分支或提交历史.*已自动回滚/);
+  assert.ok(!mutated.comments.some((c: string) => c.includes("✅")), "不能出现通过验收字样");
+
+  const wt = path.join(tmp, "data", "worktrees", "task_mut");
+  assert.ok(fs.existsSync(path.join(wt, "hello.txt")), "执行者的已提交成果应保留");
+  assert.ok(!fs.existsSync(path.join(wt, "reviewer-sneak.txt")), "审查者的提交必须已回滚");
+  assert.ok(!fs.existsSync(path.join(wt, "reviewer-dirty.txt")), "审查者的未跟踪文件必须已清理");
+  assert.equal(execFileSync("git", ["-C", wt, "status", "--porcelain"], { encoding: "utf8" }).trim(), "");
+  assert.doesNotMatch(execFileSync("git", ["-C", wt, "log", "--oneline"], { encoding: "utf8" }), /sneak commit/);
+
+  const d = db();
+  const row = d.prepare("SELECT state, reason FROM work WHERE kind = 'dispatch' AND ref = 'task_mut_1'").get() as { state: string; reason: string };
+  d.close();
+  assert.deepEqual([row.state, row.reason], ["needs_human", "verifier_error"]);
 });
 
 test("崩溃恢复：执行中 kill -9 常驻进程，再次运行时结束遗留进程、回到检查点重跑并完成", async () => {

@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# byted-cli 兼容别名：转发到同目录的 bytedcli 透传入口。
+SELF_REAL="$(readlink -f "$0")"
+SELF_DIR="$(CDPATH= cd -P -- "$(dirname "$SELF_REAL")" && pwd -P)"
+exec "$SELF_DIR/bytedcli" "$@"

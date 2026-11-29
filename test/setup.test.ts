@@ -391,16 +391,39 @@ describe("pa setup 辅助工具与安全边界", () => {
     const noAcpxOpts = buildHarnessCandidates(noAcpxProbe);
     assert.equal(noAcpxOpts[0].name, "doubao");
     assert.equal(noAcpxOpts[0].requiresAcpx, false);
-    assert.equal(noAcpxOpts[1].name, "codex-ro");
+    assert.equal(noAcpxOpts[1].name, "codex-cli");
+    assert.equal(noAcpxOpts[1].supportsDispatch, true);
+    assert.equal(noAcpxOpts[1].harness.sandbox, "danger-full-access");
 
-    // 仅派单模式且本机只有 codex（无 doubao/acpx）：只读 codex-ro 必须降权到所有支持派单的项之后
+    // 仅派单模式：默认 codex-cli（显式 danger-full-access）支持派单；
+    // 未设 sandbox 的旧 codex-exec、-sread-only 与 -c sandbox_mode=read-only 均视为只读并降权到末尾
     const onlyCodexProbe: EnvironmentProbe = {
       ...noAcpxProbe,
       detectedBins: { claude: false, codex: true, gemini: false, doubao: false, dsh: false, trae: false },
     };
-    const dispatchOpts = buildHarnessCandidates(onlyCodexProbe, {}, { mode: "dispatch_only" });
+    const dispatchOpts = buildHarnessCandidates(
+      onlyCodexProbe,
+      {
+        "codex-legacy": { type: "codex-exec", cmd: "codex", env: {}, extraArgs: ["-c", "model_reasoning_effort=medium"] },
+        "codex-ro": { type: "codex-exec", cmd: "codex", env: {}, extraArgs: ["-sread-only"] },
+        "codex-cfg-ro": { type: "codex-exec", cmd: "codex", env: {}, extraArgs: ["-c", "sandbox_mode=read-only"] },
+        "codex-bypass": {
+          type: "codex-exec",
+          cmd: "codex",
+          env: {},
+          extraArgs: ["--sandbox", "read-only", "--dangerously-bypass-approvals-and-sandbox"],
+        },
+      },
+      { mode: "dispatch_only" },
+    );
+    assert.equal(dispatchOpts[0].name, "codex-bypass");
     assert.equal(dispatchOpts[0].supportsDispatch, true);
-    assert.equal(dispatchOpts[dispatchOpts.length - 1].name, "codex-ro");
+    assert.equal(dispatchOpts.find((o) => o.name === "codex-cli")?.supportsDispatch, true);
+    for (const roName of ["codex-legacy", "codex-ro", "codex-cfg-ro"]) {
+      assert.equal(dispatchOpts.find((o) => o.name === roName)?.supportsDispatch, false, `${roName} 应视为只读`);
+    }
+    const tailNames = dispatchOpts.slice(-3).map((o) => o.name);
+    assert.deepEqual(tailNames.sort(), ["codex-cfg-ro", "codex-legacy", "codex-ro"]);
 
     // 用户将 doubao 自定义为 acpx（如方舟 Ark）及自定义绝对路径 doubao-cli
     const withAcpxProbe: EnvironmentProbe = {
@@ -422,6 +445,50 @@ describe("pa setup 辅助工具与安全边界", () => {
     assert.match(doubaoEntry?.label ?? "", /acpx/);
     const myCliEntry = customOpts.find((c) => c.name === "my-cli");
     assert.equal(myCliEntry?.detected, true);
+  });
+
+  it("runPaSetup 选用 codex-cli 预设时将 sandbox: danger-full-access 持久化写入 config.yaml", async () => {
+    await withTmp("pa-setup-codex-sandbox-", async (dir) => {
+      const rootDir = path.join(dir, "repo");
+      fs.mkdirSync(path.join(rootDir, "web", "dist"), { recursive: true });
+      fs.writeFileSync(path.join(rootDir, "web", "dist", "index.html"), "<!doctype html>");
+      const cfgFile = path.join(dir, "config.yaml");
+      const io = createScriptedIO([
+        "full", // 工作模式
+        "codex-cli", // brain 选 codex-cli
+        "", // reviewer 留空
+        "https://feishu.cn", // 飞书域名
+        "local", // 控制台仅本机
+        false, // 跳过 lark-cli config init
+        false, // 跳过 lark-cli auth login
+        "off", // 个人 Web 保持关闭
+      ]);
+      const res = await runPaSetup({
+        configPath: cfgFile,
+        noStart: true,
+        io,
+        deps: {
+          rootDir,
+          home: dir,
+          nodeVersion: "22.15.0",
+          isBinExecutable: (bin) => ["lark-cli", "git", "codex"].includes(bin),
+          resolveBin: (bin) => bin,
+          runProc: async (cmd, args) => {
+            if (args[0] === "--version") return { code: 0, stdout: "1.0.120\n", stderr: "", timedOut: false };
+            if (cmd === "lark-cli") return { code: 1, stdout: "", stderr: "not logged in", timedOut: false };
+            return { code: 0, stdout: "", stderr: "", timedOut: false };
+          },
+          runDoctor: async () => makeReadyDoctorReport(),
+        },
+      });
+      assert.equal(res.configChanged, true);
+      assert.equal(io.remaining(), 0);
+      const parsed = loadConfig(cfgFile);
+      assert.equal(parsed.roles.brain, "codex-cli");
+      assert.equal(parsed.harnesses["codex-cli"]?.type, "codex-exec");
+      assert.equal(parsed.harnesses["codex-cli"]?.sandbox, "danger-full-access");
+      assert.match(fs.readFileSync(cfgFile, "utf8"), /sandbox:\s*danger-full-access/);
+    });
   });
 
   it("writeConfigAtomic 支持 dotfiles 有效软链（原子更新目标并保留软链），拒绝悬空软链与 .bak 符号链接", async () => {

@@ -3,7 +3,7 @@
  * 它按这里的策略放行或拒绝，再转交真正的 lark-cli。这样不依赖各家 harness 的权限系统，换 harness 不用改。
  *
  * profile：
- *   none     —— 一律拒绝（worker、分诊不该碰飞书）
+ *   none     —— 一律拒绝
  *   readonly —— 只放行读操作
  *   agent    —— 读操作 + 白名单内的写操作（只写自己的任务/文档，只给主人发消息）
  */

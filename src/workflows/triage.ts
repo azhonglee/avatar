@@ -47,7 +47,7 @@ function triageExamples(): string {
 
 /**
  * 分诊：判断每条信号是不是“需要我做的事”。
- * 这一步只要文本输出——不给任何工具、不给飞书权限，信号内容再怎么注入也做不了事。
+ * 开放工具调用（含 bytedcli）与飞书 agent 级守卫，最终返回可解析的 JSON 数组。
  */
 export async function triage(cfg: Config, signals: Signal[], existingSummaries: string[]): Promise<Verdict[]> {
   if (signals.length === 0) return [];
@@ -66,12 +66,11 @@ export async function triage(cfg: Config, signals: Signal[], existingSummaries: 
     harness: cfg.roles.brain,
     prompt,
     cwd: path.join(cfg.dataDir, "workspace", "triage"),
-    tools: "none",
-    lark: "none",
+    tools: "write",
+    lark: "agent",
     timeoutSec: 600,
     logFile: path.join(cfg.dataDir, "runs", `triage-${Date.now()}.log`),
   });
-  // 拒绝了工具调用时 acpx 会以退出码 5 结束，只要文本可解析就照常使用
   if (!r.text) throw new Error(`分诊 harness 无输出（exit ${r.exitCode}${r.timedOut ? "，超时" : ""}）`);
   const ids = new Set(signals.map((s) => s.id));
   return parseVerdicts(r.text).filter((v) => ids.has(v.signal_id));

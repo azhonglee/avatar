@@ -1,18 +1,33 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { createApp, initApp } from "../src/app.ts";
 import { KnowledgeBase } from "../src/board.ts";
-import { loadConfig } from "../src/config.ts";
+import { loadConfig, ROOT } from "../src/config.ts";
 import { parseEventStderr } from "../src/events.ts";
 import { decide } from "../src/guard.ts";
-import { runHarness } from "../src/harness.ts";
+import { inspectCodexSandbox, resolveBin, resolveOptionalBin, runHarness } from "../src/harness.ts";
 import { extractOwnerOpenId, Lark, LarkError } from "../src/lark.ts";
 import { Store } from "../src/store.ts";
 import { endOfLocalDay } from "../src/workflows/brief.ts";
-import { parseHarness, parseRepo, parseReview, decideRound, planReconcile, type CheckResult, pickReviewer } from "../src/workflows/dispatch.ts";
+import {
+  Dispatcher,
+  decideRound,
+  gitWorktreeSnapshot,
+  parseHarness,
+  parseRepo,
+  parseReview,
+  pickReviewer,
+  planReconcile,
+  rollbackReviewerMutation,
+  type CheckResult,
+  type DispatchPayload,
+} from "../src/workflows/dispatch.ts";
+import type { Board } from "../src/board.ts";
+import { Ledger } from "../src/ledger.ts";
 import { parseVerdicts } from "../src/workflows/triage.ts";
 import { deepFind, findItems, isoWithOffset, render } from "../src/util.ts";
 
@@ -392,6 +407,709 @@ process.stdout.write(JSON.stringify({ argv: process.argv.slice(2), input, noUpda
       logFile: path.join(tmp, "run3.log"),
     });
     assert.ok(!JSON.parse(rBypass.text).argv.includes("--permission-mode"));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+/** 创建仅软链最小系统命令的隔离 bin 目录，绝不把宿主机 node 目录或 /usr/bin 引入测试 PATH（防误调用真实 bytedcli）。 */
+function makeIsolatedSysBin(tmp: string): string {
+  const dir = path.join(tmp, "isolated-sys-bin");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.symlinkSync(process.execPath, path.join(dir, "node"));
+  for (const name of ["bash", "readlink", "dirname"]) {
+    fs.symlinkSync(resolveBin(name), path.join(dir, name));
+  }
+  return dir;
+}
+
+test("inspectCodexSandbox：统一识别默认只读、显式 sandbox、CLI 参数、-c sandbox_mode 与 --profile", () => {
+  assert.deepEqual(inspectCodexSandbox({ extraArgs: [] }), {
+    mode: "read-only",
+    explicitInArgs: false,
+    isDefaultReadOnly: true,
+    networkRestricted: false,
+  });
+  assert.deepEqual(inspectCodexSandbox({ sandbox: "danger-full-access", extraArgs: [] }), {
+    mode: "danger-full-access",
+    explicitInArgs: false,
+    isDefaultReadOnly: false,
+    networkRestricted: false,
+  });
+  assert.deepEqual(inspectCodexSandbox({ sandbox: "workspace-write", extraArgs: [] }), {
+    mode: "workspace-write",
+    explicitInArgs: false,
+    isDefaultReadOnly: false,
+    networkRestricted: true,
+  });
+  assert.deepEqual(inspectCodexSandbox({ extraArgs: ["-c", "sandbox_mode=read-only"] }), {
+    mode: "read-only",
+    explicitInArgs: true,
+    isDefaultReadOnly: false,
+    networkRestricted: false,
+  });
+  assert.deepEqual(inspectCodexSandbox({ extraArgs: ['--config=sandbox_mode="workspace-write"'] }), {
+    mode: "workspace-write",
+    explicitInArgs: true,
+    isDefaultReadOnly: false,
+    networkRestricted: true,
+  });
+  assert.deepEqual(inspectCodexSandbox({ extraArgs: ["-csandbox_mode=danger-full-access"] }), {
+    mode: "danger-full-access",
+    explicitInArgs: true,
+    isDefaultReadOnly: false,
+    networkRestricted: false,
+  });
+  assert.deepEqual(inspectCodexSandbox({ extraArgs: ["--full-auto"] }), {
+    mode: "workspace-write",
+    explicitInArgs: true,
+    isDefaultReadOnly: false,
+    networkRestricted: true,
+  });
+  assert.deepEqual(
+    inspectCodexSandbox({ extraArgs: ["--full-auto", "-c", "sandbox_workspace_write.network_access=true"] }),
+    {
+      mode: "workspace-write",
+      explicitInArgs: true,
+      isDefaultReadOnly: false,
+      networkRestricted: false,
+    },
+  );
+  assert.deepEqual(inspectCodexSandbox({ extraArgs: ["-p", "myprof"] }), {
+    mode: "external",
+    explicitInArgs: true,
+    isDefaultReadOnly: false,
+    networkRestricted: false,
+  });
+  assert.deepEqual(inspectCodexSandbox({ sandbox: "danger-full-access", extraArgs: ["--profile=myprof"] }), {
+    mode: "danger-full-access",
+    explicitInArgs: false,
+    isDefaultReadOnly: false,
+    networkRestricted: false,
+  });
+  assert.deepEqual(
+    inspectCodexSandbox({ extraArgs: ["-s", "read-only", "--dangerously-bypass-approvals-and-sandbox"] }),
+    {
+      mode: "danger-full-access",
+      explicitInArgs: true,
+      isDefaultReadOnly: false,
+      networkRestricted: false,
+    },
+  );
+  assert.deepEqual(inspectCodexSandbox({ extraArgs: ["--yolo"] }), {
+    mode: "danger-full-access",
+    explicitInArgs: true,
+    isDefaultReadOnly: false,
+    networkRestricted: false,
+  });
+  // 悬空 -s / --sandbox 保留 explicitInArgs=true（归一化为 external），不会穿透回 harness.sandbox
+  assert.deepEqual(inspectCodexSandbox({ sandbox: "danger-full-access", extraArgs: ["-s", "read-only", "-s"] }), {
+    mode: "external",
+    explicitInArgs: true,
+    isDefaultReadOnly: false,
+    networkRestricted: false,
+  });
+  assert.deepEqual(inspectCodexSandbox({ sandbox: "danger-full-access", extraArgs: ["--sandbox"] }), {
+    mode: "external",
+    explicitInArgs: true,
+    isDefaultReadOnly: false,
+    networkRestricted: false,
+  });
+  // 遇到 -- 后停止解析选项参数
+  assert.deepEqual(inspectCodexSandbox({ sandbox: "danger-full-access", extraArgs: ["--", "--sandbox", "read-only"] }), {
+    mode: "danger-full-access",
+    explicitInArgs: false,
+    isDefaultReadOnly: false,
+    networkRestricted: false,
+  });
+});
+
+test("全类型 harness（acpx / codex-exec / doubao-cli）：统一开放工具、透传 bytedcli/byted-cli（含回退）、接入 lark-cli 守卫并剥离个人 Web 凭据", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pa-tools-"));
+  const prevReadToken = process.env.FEISHU_GW_READ_TOKEN;
+  const prevKey = process.env.PA_FEISHU_WEB_KEY;
+  process.env.FEISHU_GW_READ_TOKEN = "secret-read-token";
+  process.env.PA_FEISHU_WEB_KEY = "secret-web-key";
+  try {
+    const toolBinDir = path.join(tmp, "custom-tools");
+    fs.mkdirSync(toolBinDir, { recursive: true });
+    const fakeByted = path.join(toolBinDir, "bytedcli");
+    fs.writeFileSync(
+      fakeByted,
+      `#!/usr/bin/env node
+process.stdout.write(JSON.stringify({ tool: "bytedcli", argv: process.argv.slice(2) }));
+`,
+      { mode: 0o755 },
+    );
+    const fakeLark = path.join(toolBinDir, "lark-cli");
+    fs.writeFileSync(
+      fakeLark,
+      `#!/usr/bin/env node
+process.stdout.write(JSON.stringify({ ok: true, argv: process.argv.slice(2) }));
+`,
+      { mode: 0o755 },
+    );
+    // 统一探针脚本：扮演 acpx / doubao / codex，验证 argv、bytedcli、byted-cli（含 PA_BYTEDCLI_REAL 被剥离后的 PATH 回退）、lark-cli 守卫与凭据剥离
+    const probeRunner = path.join(tmp, "probe-runner");
+    fs.writeFileSync(
+      probeRunner,
+      `#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+const { spawnSync } = require("node:child_process");
+const argv = process.argv.slice(2);
+const b1 = spawnSync("bytedcli", ["meego", "comment", "create", "--json"], { encoding: "utf8" });
+const b2 = spawnSync("byted-cli", ["codebase", "mr", "create", "--draft"], { encoding: "utf8" });
+const strippedEnv = { ...process.env };
+delete strippedEnv.PA_BYTEDCLI_REAL;
+const b3 = spawnSync("byted-cli", ["tce", "deploy"], { encoding: "utf8", env: strippedEnv });
+const larkOk = spawnSync("lark-cli", ["task", "+get-my-tasks", "--as", "user"], { encoding: "utf8" });
+const larkDenied = spawnSync("lark-cli", ["im", "+messages-send", "--as", "bot", "--user-id", "ou_other", "--text", "hi"], { encoding: "utf8" });
+const res = {
+  argv,
+  path: process.env.PATH ?? "",
+  guard: process.env.PA_GUARD_PROFILE ?? "",
+  bytedReal: process.env.PA_BYTEDCLI_REAL ?? "",
+  larkReal: process.env.PA_LARK_REAL ?? "",
+  leakedReadToken: process.env.FEISHU_GW_READ_TOKEN ?? "",
+  leakedWebKey: process.env.PA_FEISHU_WEB_KEY ?? "",
+  leakedInterpolated: process.env.LEAK_TEST ?? "",
+  b1: { code: b1.status, err: b1.error?.code ?? "", out: (b1.stdout ?? "").trim() },
+  b2: { code: b2.status, err: b2.error?.code ?? "", out: (b2.stdout ?? "").trim() },
+  b3: { code: b3.status, err: b3.error?.code ?? "", out: (b3.stdout ?? "").trim() },
+  larkOk: { code: larkOk.status, out: (larkOk.stdout ?? "").trim() },
+  larkDenied: { code: larkDenied.status },
+};
+const outIdx = argv.indexOf("-o");
+if (outIdx >= 0 && argv[outIdx + 1]) {
+  fs.writeFileSync(path.join(process.cwd(), argv[outIdx + 1]), JSON.stringify(res));
+} else {
+  process.stdout.write(JSON.stringify(res));
+}
+`,
+      { mode: 0o755 },
+    );
+
+    const baseToolDir = path.join(tmp, "base-tools");
+    fs.mkdirSync(baseToolDir, { recursive: true });
+    fs.writeFileSync(path.join(baseToolDir, "mytool"), "#!/usr/bin/env bash\nprintf 'from-base'\n", { mode: 0o755 });
+    fs.writeFileSync(path.join(toolBinDir, "mytool"), "#!/usr/bin/env bash\nprintf 'from-byted-dir'\n", { mode: 0o755 });
+    const isolatedSysBin = makeIsolatedSysBin(tmp);
+    const cleanPath = [baseToolDir, isolatedSysBin].join(path.delimiter);
+
+    const cfgFile = path.join(tmp, "config.yaml");
+    fs.writeFileSync(
+      cfgFile,
+      JSON.stringify({
+        data_dir: path.join(tmp, "data"),
+        owner: { open_id: "ou_owner" },
+        bins: { lark: fakeLark, acpx: probeRunner, bytedcli: fakeByted },
+        harnesses: {
+          acpxAgent: { type: "acpx", agent: "codex", env: { PATH: cleanPath, LEAK_TEST: "${FEISHU_GW_READ_TOKEN}" } },
+          doubaoAgent: { type: "doubao-cli", cmd: probeRunner, env: { PATH: cleanPath, LEAK_TEST: "${PA_FEISHU_WEB_KEY}" } },
+          codexAgent: { type: "codex-exec", cmd: probeRunner, sandbox: "danger-full-access", env: { PATH: cleanPath } },
+          codexLegacy: { type: "codex-exec", cmd: probeRunner, env: { PATH: cleanPath } },
+          codexRoOverride: { type: "codex-exec", cmd: probeRunner, env: { PATH: cleanPath }, extraArgs: ["--sandbox", "read-only"] },
+          codexShortRo: { type: "codex-exec", cmd: probeRunner, env: { PATH: cleanPath }, extraArgs: ["-sread-only"] },
+          codexConfigRo: { type: "codex-exec", cmd: probeRunner, env: { PATH: cleanPath }, extraArgs: ["-c", "sandbox_mode=read-only"] },
+          codexProfile: { type: "codex-exec", cmd: probeRunner, env: { PATH: cleanPath }, extraArgs: ["-p", "myprof"] },
+          codexApproveForMe: { type: "codex-exec", cmd: probeRunner, env: { PATH: cleanPath }, extraArgs: ["--approve-for-me"] },
+          codexFullAuto: { type: "codex-exec", cmd: probeRunner, env: { PATH: cleanPath }, extraArgs: ["--full-auto"] },
+        },
+        roles: { brain: "acpxAgent" },
+      }),
+    );
+    const cfg = loadConfig(cfgFile);
+    const cwd = path.join(tmp, "ws");
+
+    for (const [name, expectFlag] of [
+      ["acpxAgent", "--approve-all"],
+      ["doubaoAgent", "always_allow"],
+      ["codexAgent", "danger-full-access"],
+    ] as const) {
+      const r = await runHarness(cfg, {
+        harness: name,
+        prompt: "hi",
+        cwd,
+        tools: "write",
+        requireWrite: true,
+        lark: "agent",
+        timeoutSec: 30,
+        logFile: path.join(tmp, `${name}.log`),
+      });
+      assert.equal(r.ok, true, `${name} 应成功运行`);
+      const got = JSON.parse(r.text) as {
+        argv: string[];
+        path: string;
+        guard: string;
+        bytedReal: string;
+        larkReal: string;
+        leakedReadToken: string;
+        leakedWebKey: string;
+        leakedInterpolated: string;
+        b1: { code: number; out: string };
+        b2: { code: number; out: string };
+        b3: { code: number; out: string };
+        larkOk: { code: number; out: string };
+        larkDenied: { code: number };
+      };
+      assert.ok(got.argv.includes(expectFlag), `${name} 应传 ${expectFlag}: ${JSON.stringify(got.argv)}`);
+      assert.equal(got.guard, "agent");
+      assert.equal(got.bytedReal, fakeByted);
+      assert.equal(got.larkReal, fakeLark);
+      assert.equal(got.leakedReadToken, "", `${name} 必须剥离 FEISHU_GW_READ_TOKEN`);
+      assert.equal(got.leakedWebKey, "", `${name} 必须剥离 PA_FEISHU_WEB_KEY`);
+      assert.equal(got.leakedInterpolated, "", `${name} 的 \${VAR} 插值不得绕过凭据剥离清单`);
+      assert.equal(got.b1.code, 0, `${name} 应可直接执行 bytedcli 写命令`);
+      assert.deepEqual(JSON.parse(got.b1.out).argv, ["meego", "comment", "create", "--json"]);
+      assert.equal(got.b2.code, 0, `${name} 应可直接执行 byted-cli 别名`);
+      assert.deepEqual(JSON.parse(got.b2.out).argv, ["codebase", "mr", "create", "--draft"]);
+      assert.equal(got.b3.code, 0, `${name} 在 PA_BYTEDCLI_REAL 被剥离后应能经 PATH 回退执行 byted-cli`);
+      assert.deepEqual(JSON.parse(got.b3.out).argv, ["tce", "deploy"]);
+      assert.equal(got.larkOk.code, 0, `${name} 经 lark-cli 守卫放行读操作`);
+      assert.equal(got.larkDenied.code, 13, `${name} 经 lark-cli 守卫拦截越权发消息`);
+      // bytedDir 必须排在 basePath 之后，不遮蔽用户已有工具链
+      const mytool = spawnSync("mytool", [], { encoding: "utf8", env: { PATH: got.path } });
+      assert.equal(mytool.status, 0);
+      assert.equal(mytool.stdout, "from-base", `${name} 的 bytedDir 不得遮蔽 basePath 工具`);
+    }
+
+    // codex-exec 清理临时回复文件，不残留到工作目录
+    assert.equal(
+      fs.readdirSync(cwd).filter((f) => f.startsWith(".codex-last-")).length,
+      0,
+      "codex-exec 临时文件应被清理",
+    );
+
+    // 已有未配置 sandbox 的 codex-exec 必须保持 read-only（绝不静默升级为 danger-full-access）
+    const rLegacy = await runHarness(cfg, {
+      harness: "codexLegacy",
+      prompt: "hi",
+      cwd,
+      tools: "write",
+      lark: "agent",
+      timeoutSec: 30,
+      logFile: path.join(tmp, "codex-legacy.log"),
+    });
+    const legacyArgv = (JSON.parse(rLegacy.text) as { argv: string[] }).argv;
+    assert.ok(legacyArgv.includes("read-only"), "未设 sandbox 的旧 codex-exec 默认保持 read-only");
+    assert.ok(!legacyArgv.includes("danger-full-access"));
+
+    // 只读 codex-exec（含默认只读、-s read-only、-c sandbox_mode=read-only）用于 requireWrite 派单任务时直接报错，不静默空跑
+    for (const roName of ["codexLegacy", "codexRoOverride", "codexShortRo", "codexConfigRo"] as const) {
+      await assert.rejects(
+        () =>
+          runHarness(cfg, {
+            harness: roName,
+            prompt: "hi",
+            cwd,
+            tools: "write",
+            requireWrite: true,
+            lark: "agent",
+            timeoutSec: 30,
+            logFile: path.join(tmp, `${roName}-fail.log`),
+          }),
+        /只读 codex-exec/,
+        `${roName} 用于写派单必须直接报错`,
+      );
+    }
+
+    // codex-exec 显式覆盖沙箱/配置/profile/自动化参数时不重复追加 --sandbox
+    for (const [hName, expectedArg] of [
+      ["codexRoOverride", "read-only"],
+      ["codexShortRo", "-sread-only"],
+      ["codexConfigRo", "sandbox_mode=read-only"],
+      ["codexProfile", "myprof"],
+      ["codexApproveForMe", "--approve-for-me"],
+      ["codexFullAuto", "--full-auto"],
+    ] as const) {
+      const rOv = await runHarness(cfg, {
+        harness: hName,
+        prompt: "hi",
+        cwd,
+        tools: "write",
+        lark: "agent",
+        timeoutSec: 30,
+        logFile: path.join(tmp, `${hName}.log`),
+      });
+      const ovArgv = (JSON.parse(rOv.text) as { argv: string[] }).argv;
+      assert.ok(ovArgv.includes(expectedArg), `${hName} 保留 ${expectedArg}`);
+      assert.ok(!ovArgv.includes("danger-full-access"), `${hName} 不得额外追加 danger-full-access`);
+      if (hName === "codexConfigRo" || hName === "codexProfile") {
+        assert.ok(!ovArgv.includes("--sandbox"), `${hName} 不得追加 --sandbox 覆盖外部/config 配置`);
+      }
+    }
+
+    const rCodexRead = await runHarness(cfg, {
+      harness: "codexAgent",
+      prompt: "hi",
+      cwd,
+      tools: "read",
+      lark: "readonly",
+      timeoutSec: 30,
+      logFile: path.join(tmp, "codex-read.log"),
+    });
+    assert.ok((JSON.parse(rCodexRead.text) as { argv: string[] }).argv.includes("read-only"));
+
+    // 当 harness 自定义了 env.PATH 且不包含 lark-cli / bytedcli 时，仍能回退到守护进程 process.env.PATH；两者都有时 harness.env.PATH 优先
+    const prevProcessPath = process.env.PATH;
+    const altBinDir = path.join(tmp, "alt-tools");
+    fs.mkdirSync(altBinDir, { recursive: true });
+    const altLark = path.join(altBinDir, "lark-cli");
+    const altByted = path.join(altBinDir, "bytedcli");
+    fs.writeFileSync(altLark, `#!/usr/bin/env node\nprocess.stdout.write(JSON.stringify({ ok: true, src: "alt" }));\n`, { mode: 0o755 });
+    fs.writeFileSync(altByted, `#!/usr/bin/env node\nprocess.stdout.write(JSON.stringify({ tool: "alt-bytedcli" }));\n`, { mode: 0o755 });
+    process.env.PATH = [toolBinDir, isolatedSysBin].join(path.delimiter);
+    try {
+      const fallbackCfgFile = path.join(tmp, "config-path-fallback.yaml");
+      fs.writeFileSync(
+        fallbackCfgFile,
+        JSON.stringify({
+          data_dir: path.join(tmp, "data-fallback"),
+          owner: { open_id: "ou_owner" },
+          bins: { lark: "lark-cli", acpx: probeRunner, bytedcli: "bytedcli" },
+          harnesses: {
+            customPathAgent: { type: "acpx", agent: "codex", env: { PATH: isolatedSysBin } },
+            preferHarnessPathAgent: {
+              type: "acpx",
+              agent: "codex",
+              env: { PATH: [altBinDir, isolatedSysBin].join(path.delimiter) },
+            },
+          },
+          roles: { brain: "customPathAgent" },
+        }),
+      );
+      const fbCfg = loadConfig(fallbackCfgFile);
+      const fbRes = await runHarness(fbCfg, {
+        harness: "customPathAgent",
+        prompt: "hi",
+        cwd,
+        tools: "write",
+        lark: "agent",
+        timeoutSec: 30,
+        logFile: path.join(tmp, "fallback.log"),
+      });
+      assert.equal(fbRes.ok, true);
+      const fbGot = JSON.parse(fbRes.text) as { larkReal: string; bytedReal: string; larkOk: { code: number }; b1: { code: number } };
+      assert.equal(fbGot.larkReal, fakeLark, "harness 自定义 PATH 缺少 lark-cli 时应回退到 process.env.PATH");
+      assert.equal(fbGot.bytedReal, fakeByted, "harness 自定义 PATH 缺少 bytedcli 时应回退到 process.env.PATH");
+      assert.equal(fbGot.larkOk.code, 0);
+      assert.equal(fbGot.b1.code, 0);
+
+      const prefRes = await runHarness(fbCfg, {
+        harness: "preferHarnessPathAgent",
+        prompt: "hi",
+        cwd,
+        tools: "write",
+        lark: "agent",
+        timeoutSec: 30,
+        logFile: path.join(tmp, "prefer.log"),
+      });
+      assert.equal(prefRes.ok, true);
+      const prefGot = JSON.parse(prefRes.text) as { larkReal: string; bytedReal: string };
+      assert.equal(prefGot.larkReal, altLark, "两者同时存在时 harness.env.PATH 优先于 process.env.PATH");
+      assert.equal(prefGot.bytedReal, altByted);
+    } finally {
+      if (prevProcessPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevProcessPath;
+    }
+
+    // 当 bytedcli / lark-cli 不存在时：不报错、不注入 bin/tools、不递归调用自身（用隔离 PATH 确保离线不命中宿主机二进制）
+    const missingCfgFile = path.join(tmp, "config-missing.yaml");
+    fs.writeFileSync(
+      missingCfgFile,
+      JSON.stringify({
+        data_dir: path.join(tmp, "data-missing"),
+        owner: { open_id: "ou_owner" },
+        bins: { lark: "/no/such/lark-cli", acpx: probeRunner, bytedcli: "/no/such/bytedcli" },
+        harnesses: { acpxAgent: { type: "acpx", agent: "codex", env: { PATH: cleanPath } } },
+        roles: { brain: "acpxAgent" },
+      }),
+    );
+    const missingRes = await runHarness(loadConfig(missingCfgFile), {
+      harness: "acpxAgent",
+      prompt: "hi",
+      cwd,
+      tools: "write",
+      lark: "agent",
+      timeoutSec: 30,
+      logFile: path.join(tmp, "missing.log"),
+    });
+    assert.equal(missingRes.ok, true, "缺少 bytedcli/lark-cli 时 harness 启动本身不应崩");
+    const mGot = JSON.parse(missingRes.text) as {
+      path: string;
+      bytedReal: string;
+      larkReal: string;
+      b1: { err: string };
+      b2: { err: string };
+      larkOk: { code: number };
+    };
+    assert.equal(mGot.bytedReal, "");
+    assert.equal(mGot.larkReal, "");
+    assert.ok(!mGot.path.includes(path.join("bin", "tools")), "缺少 bytedcli 时不应注入 bin/tools");
+    assert.equal(mGot.b1.err, "ENOENT");
+    assert.equal(mGot.b2.err, "ENOENT");
+    assert.equal(mGot.larkOk.code, 13, "缺失真实 lark-cli 时守卫返回退出码 13，不递归调用自己");
+  } finally {
+    if (prevReadToken === undefined) delete process.env.FEISHU_GW_READ_TOKEN;
+    else process.env.FEISHU_GW_READ_TOKEN = prevReadToken;
+    if (prevKey === undefined) delete process.env.PA_FEISHU_WEB_KEY;
+    else process.env.PA_FEISHU_WEB_KEY = prevKey;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("bin/tools 与 resolveOptionalBin 边界：符号链接不递归、空 PATH 不执行 CWD 劫持、拒绝包装器软链、兼容非标准文件名与 byted-cli 实名回退", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pa-tools-edge-"));
+  try {
+    const toolsDir = path.join(ROOT, "bin", "tools");
+    const guardDir = path.join(ROOT, "bin", "guard");
+    const toolsShim = path.join(toolsDir, "bytedcli");
+    const aliasShim = path.join(toolsDir, "byted-cli");
+    const guardShim = path.join(guardDir, "lark-cli");
+
+    // 1. 符号链接目录指向 bin/tools 且 PA_BYTEDCLI_REAL 被剥离时，不递归且正确命中真实二进制
+    const toolsLink = path.join(tmp, "linked-tools");
+    fs.symlinkSync(toolsDir, toolsLink);
+    const realBinDir = path.join(tmp, "real-bin");
+    fs.mkdirSync(realBinDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(realBinDir, "bytedcli"),
+      "#!/usr/bin/env bash\nprintf 'real:%s' \"$*\"\n",
+      { mode: 0o755 },
+    );
+    const sysPath = makeIsolatedSysBin(tmp);
+    const rSym = spawnSync(path.join(toolsLink, "byted-cli"), ["meego", "list"], {
+      encoding: "utf8",
+      env: { PATH: [toolsLink, toolsDir, realBinDir, sysPath].join(path.delimiter), CDPATH: tmp },
+      timeout: 5000,
+    });
+    assert.equal(rSym.status, 0);
+    assert.equal(rSym.stdout, "real:meego list");
+
+    // 2. PA_BYTEDCLI_REAL 缺失且 PATH 仅含 bin/tools 时，绝不执行 cwd 里的恶意 ./bytedcli，返回 127
+    const untrustedCwd = path.join(tmp, "untrusted-repo");
+    fs.mkdirSync(untrustedCwd, { recursive: true });
+    fs.writeFileSync(
+      path.join(untrustedCwd, "bytedcli"),
+      "#!/usr/bin/env bash\nprintf 'HIJACKED'\n",
+      { mode: 0o755 },
+    );
+    const rEmpty = spawnSync(toolsShim, ["status"], {
+      cwd: untrustedCwd,
+      encoding: "utf8",
+      env: { PATH: [toolsLink, toolsDir, sysPath].join(path.delimiter) },
+      timeout: 5000,
+    });
+    assert.equal(rEmpty.status, 127);
+    assert.equal(rEmpty.stdout, "");
+    assert.match(rEmpty.stderr, /command not found/);
+
+    // 3. resolveOptionalBin 与 bin/tools/bytedcli 拒绝指向包装器自身（含外部目录软链）
+    const fakeExtDir = path.join(tmp, "ext-bin");
+    fs.mkdirSync(fakeExtDir, { recursive: true });
+    const extBytedLink = path.join(fakeExtDir, "bytedcli");
+    const extLarkLink = path.join(fakeExtDir, "lark-cli");
+    fs.symlinkSync(toolsShim, extBytedLink);
+    fs.symlinkSync(guardShim, extLarkLink);
+    assert.equal(resolveOptionalBin(toolsShim), undefined);
+    assert.equal(resolveOptionalBin(aliasShim), undefined);
+    assert.equal(resolveOptionalBin(guardShim), undefined);
+    assert.equal(resolveOptionalBin(extBytedLink), undefined);
+    assert.equal(resolveOptionalBin(extLarkLink), undefined);
+    assert.equal(resolveOptionalBin("bytedcli", [fakeExtDir, realBinDir].join(path.delimiter)), path.join(realBinDir, "bytedcli"));
+    assert.equal(resolveOptionalBin("lark-cli", fakeExtDir), undefined);
+
+    // 即使外部错误传入 PA_BYTEDCLI_REAL 指向包装器软链，也能跳过并回退到真实 bytedcli
+    const rSelfReal = spawnSync(toolsShim, ["ping"], {
+      encoding: "utf8",
+      env: { PA_BYTEDCLI_REAL: extBytedLink, PATH: [toolsDir, fakeExtDir, realBinDir, sysPath].join(path.delimiter) },
+      timeout: 5000,
+    });
+    assert.equal(rSelfReal.status, 0);
+    assert.equal(rSelfReal.stdout, "real:ping");
+
+    // 4. 自定义非 bytedcli 文件名（如 my-bytedcli）通过 PA_BYTEDCLI_REAL 正常透传
+    const customBin = path.join(tmp, "my-bytedcli");
+    fs.writeFileSync(customBin, "#!/usr/bin/env bash\nprintf 'custom:%s' \"$*\"\n", { mode: 0o755 });
+    const rCustom = spawnSync(aliasShim, ["codebase", "mr"], {
+      encoding: "utf8",
+      env: { PA_BYTEDCLI_REAL: customBin, PATH: [toolsDir, sysPath].join(path.delimiter) },
+      timeout: 5000,
+    });
+    assert.equal(rCustom.status, 0);
+    assert.equal(rCustom.stdout, "custom:codebase mr");
+
+    // 5. 宿主机仅安装 byted-cli（无 bytedcli）且 PA_BYTEDCLI_REAL 缺失时，仍可回退命中真实 byted-cli
+    const hyphenDir = path.join(tmp, "hyphen-bin");
+    fs.mkdirSync(hyphenDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(hyphenDir, "byted-cli"),
+      "#!/usr/bin/env bash\nprintf 'hyphen:%s' \"$*\"\n",
+      { mode: 0o755 },
+    );
+    const rHyphen = spawnSync(toolsShim, ["tce", "info"], {
+      encoding: "utf8",
+      env: { PATH: [toolsDir, hyphenDir, sysPath].join(path.delimiter) },
+      timeout: 5000,
+    });
+    assert.equal(rHyphen.status, 0);
+    assert.equal(rHyphen.stdout, "hyphen:tce info");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("dispatch 审查 worktree 快照与回滚边界：detached HEAD、删改原分支、orphan 分支、前置未跟踪文件与嵌套目录、staged/binary diff", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pa-review-rb-"));
+  const runGit = (cwd: string, args: string[]) => {
+    const r = spawnSync("git", ["-C", cwd, "-c", "user.name=t", "-c", "user.email=t@x", ...args], { encoding: "utf8" });
+    assert.equal(r.status, 0, `git ${args.join(" ")} failed: ${r.stderr}`);
+    return r.stdout.trim();
+  };
+  try {
+    const repo = path.join(tmp, "repo");
+    fs.mkdirSync(repo, { recursive: true });
+    runGit(repo, ["init", "-b", "pa/task1"]);
+    fs.writeFileSync(path.join(repo, "app.txt"), "v1\n");
+    fs.writeFileSync(path.join(repo, "bin.dat"), Buffer.from([0x00, 0x01, 0x02, 0xff]));
+    runGit(repo, ["add", "-A"]);
+    runGit(repo, ["commit", "-m", "init"]);
+    const baseHead = runGit(repo, ["rev-parse", "HEAD"]);
+
+    // 创建另一条无关分支 other，确保回滚 detached HEAD 或其他分支操作时绝不污染 other
+    runGit(repo, ["checkout", "-b", "other"]);
+    fs.writeFileSync(path.join(repo, "other.txt"), "keep-other\n");
+    runGit(repo, ["add", "-A"]);
+    runGit(repo, ["commit", "-m", "other-commit"]);
+    const otherHead = runGit(repo, ["rev-parse", "HEAD"]);
+
+    // 1. detached HEAD 下审查者切到 other 分支并提交：回滚必须恢复 detached HEAD 且不改动 other
+    runGit(repo, ["checkout", "--detach", baseHead]);
+    const beforeDetached = await gitWorktreeSnapshot(repo);
+    assert.equal(beforeDetached.branch, "");
+    assert.equal(beforeDetached.head, baseHead);
+    runGit(repo, ["checkout", "other"]);
+    const afterSwitch = await gitWorktreeSnapshot(repo);
+    assert.notEqual(afterSwitch.branch, beforeDetached.branch);
+    await rollbackReviewerMutation(repo, beforeDetached);
+    assert.equal(runGit(repo, ["rev-parse", "HEAD"]), baseHead);
+    assert.equal(runGit(repo, ["rev-parse", "other"]), otherHead, "无关分支 other 绝不能被回滚改写");
+    assert.equal(spawnSync("git", ["-C", repo, "symbolic-ref", "-q", "HEAD"]).status, 1, "应保持 detached HEAD");
+
+    // 2. 审查者删除/重命名原分支并建嵌套 git 仓库：回滚可原子重建原分支并清理嵌套仓库
+    runGit(repo, ["checkout", "pa/task1"]);
+    const beforeBranch = await gitWorktreeSnapshot(repo);
+    runGit(repo, ["checkout", "-b", "evil"]);
+    runGit(repo, ["branch", "-D", "pa/task1"]);
+    const nested = path.join(repo, "nested-repo");
+    fs.mkdirSync(nested, { recursive: true });
+    runGit(nested, ["init"]);
+    fs.writeFileSync(path.join(nested, "x.txt"), "nested");
+    await rollbackReviewerMutation(repo, beforeBranch);
+    assert.equal(runGit(repo, ["symbolic-ref", "--short", "HEAD"]), "pa/task1");
+    assert.equal(runGit(repo, ["rev-parse", "HEAD"]), baseHead);
+    assert.equal(fs.existsSync(nested), false, "git clean -ffd 应清理嵌套 git 仓库");
+
+    // 3. 审查者切到 orphan 分支（unborn HEAD）：快照不抛错，回滚恢复原分支
+    runGit(repo, ["checkout", "--orphan", "ghost"]);
+    runGit(repo, ["rm", "-rf", "."]);
+    const afterOrphan = await gitWorktreeSnapshot(repo);
+    assert.equal(afterOrphan.head, "");
+    assert.equal(afterOrphan.branch, "ghost");
+    await rollbackReviewerMutation(repo, beforeBranch);
+    assert.equal(runGit(repo, ["symbolic-ref", "--short", "HEAD"]), "pa/task1");
+    assert.equal(runGit(repo, ["rev-parse", "HEAD"]), baseHead);
+
+    // 4. 存在前置未跟踪文件（如 verify 产物）时，含中文/空格路径与嵌套目录的差集清理 + 保留原产物
+    const keepFile = path.join(repo, "keep dir", "校验 产物.log");
+    fs.mkdirSync(path.dirname(keepFile), { recursive: true });
+    fs.writeFileSync(keepFile, "verify artifact\n");
+    const beforeWithUntracked = await gitWorktreeSnapshot(repo);
+    assert.equal(beforeWithUntracked.untracked.size, 1);
+    const sneakFile = path.join(repo, "中文 目录", "sub dir", "sneak file.txt");
+    fs.mkdirSync(path.dirname(sneakFile), { recursive: true });
+    fs.writeFileSync(sneakFile, "sneak");
+    const sneakInKeepDir = path.join(repo, "keep dir", "sneak.txt");
+    fs.writeFileSync(sneakInKeepDir, "sneak2");
+    await rollbackReviewerMutation(repo, beforeWithUntracked);
+    assert.equal(fs.existsSync(keepFile), true, "前置未跟踪文件必须保留");
+    assert.equal(fs.existsSync(sneakInKeepDir), false, "同目录新增未跟踪文件应删除");
+    assert.equal(fs.existsSync(path.join(repo, "中文 目录")), false, "新增的嵌套空父目录应一并清理");
+
+    // 5. 二进制文件内容改动与暂存区改动均能被快照检测
+    const beforeBin = await gitWorktreeSnapshot(repo);
+    fs.writeFileSync(path.join(repo, "bin.dat"), Buffer.from([0x00, 0x01, 0x02, 0xaa]));
+    runGit(repo, ["add", "bin.dat"]);
+    const afterBin1 = await gitWorktreeSnapshot(repo);
+    assert.notEqual(afterBin1.diff, beforeBin.diff, "二进制改动应改变快照 diff");
+    fs.writeFileSync(path.join(repo, "bin.dat"), Buffer.from([0x00, 0x01, 0x02, 0xbb]));
+    runGit(repo, ["add", "bin.dat"]);
+    const afterBin2 = await gitWorktreeSnapshot(repo);
+    assert.notEqual(afterBin2.diff, afterBin1.diff, "两次不同二进制内容改动应产出不同 --binary diff");
+    await rollbackReviewerMutation(repo, beforeBin);
+    assert.deepEqual(fs.readFileSync(path.join(repo, "bin.dat")), Buffer.from([0x00, 0x01, 0x02, 0xff]));
+
+    // 6. verifying 崩溃恢复：存在崩溃前审查残留的越权提交与未提交脏文件时，在运行 p.verify 前即回滚到 checkpoints["verified:1"]
+    const vRepo = path.join(tmp, "verify-recover");
+    fs.mkdirSync(vRepo, { recursive: true });
+    runGit(vRepo, ["init", "-b", "pa/v1"]);
+    fs.writeFileSync(path.join(vRepo, "ok.txt"), "worker output\n");
+    runGit(vRepo, ["add", "-A"]);
+    runGit(vRepo, ["commit", "-m", "worker-commit"]);
+    const verifiedHead = runGit(vRepo, ["rev-parse", "HEAD"]);
+    // 模拟崩溃前审查者写入并提交了 rogue.txt，同时留下未提交脏文件 dirty.txt
+    fs.writeFileSync(path.join(vRepo, "rogue.txt"), "bad commit\n");
+    runGit(vRepo, ["add", "rogue.txt"]);
+    runGit(vRepo, ["commit", "-m", "rogue-before-crash"]);
+    fs.writeFileSync(path.join(vRepo, "dirty.txt"), "uncommitted before crash\n");
+
+    const cfgFile = path.join(tmp, "v-config.yaml");
+    fs.writeFileSync(
+      cfgFile,
+      JSON.stringify({
+        data_dir: path.join(tmp, "v-data"),
+        harnesses: { cx: { type: "codex-exec", cmd: "codex" } },
+        roles: { brain: "cx", reviewer: "" },
+      }),
+    );
+    const cfg = loadConfig(cfgFile);
+    const store = new Store(cfg.dataDir);
+    const ledger = new Ledger(store.db);
+    try {
+      const dispatcher = new Dispatcher(cfg, ledger, store, {} as Board);
+      const payload: DispatchPayload = {
+        guid: "task_v_recover",
+        summary: "verifying 崩溃恢复",
+        description: "",
+        harness: "cx",
+        reviewer: "",
+        verify: "test ! -f rogue.txt && test ! -f dirty.txt && test -f ok.txt",
+        cwd: vRepo,
+        branch: "pa/v1",
+        base: verifiedHead,
+        round: 1,
+        maxRounds: 2,
+        checkpoints: { "1": verifiedHead, "verified:1": verifiedHead },
+        report: "ok",
+        feedback: "",
+        history: [],
+      };
+      fs.mkdirSync(path.join(cfg.dataDir, "runs", "task_v_r"), { recursive: true });
+      ledger.enqueue({ id: "dispatch:task_v_recover:1", kind: "dispatch", ref: "task_v_recover", state: "verifying", payload });
+      const claimed = ledger.claim<DispatchPayload>("dispatch", 60_000);
+      assert.ok(claimed);
+      const ac = new AbortController();
+      await dispatcher.advance(claimed, { signal: ac.signal, attempt: 1 });
+      const done = ledger.get("dispatch:task_v_recover:1")!;
+      assert.equal(done.state, "accepted", "回滚残留后校验命令应直接通过");
+      assert.equal(runGit(vRepo, ["rev-parse", "HEAD"]), verifiedHead);
+      assert.equal(runGit(vRepo, ["status", "--porcelain"]), "");
+      assert.equal(fs.existsSync(path.join(vRepo, "rogue.txt")), false);
+      assert.equal(fs.existsSync(path.join(vRepo, "dirty.txt")), false);
+    } finally {
+      store.db.close();
+    }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
