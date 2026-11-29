@@ -590,6 +590,11 @@ export async function runPersonalWebSetup(app: App, opts: PersonalWebSetupOption
       `config.yaml 中 send_replies 为 true，但未找到回复令牌（${replyEnvName}）；请运行 \`bin/pa context web-setup --with-reply\` 同步，或运行 \`bin/pa context web-setup --no-reply\` 关闭回复`,
     );
   }
+  if (!targetSendReplies && parsedNext.data.context.personal_web.agent_trigger) {
+    warnings.push(
+      "config.yaml 中 agent_trigger 为 true，但 send_replies 已关闭，个人会话触发 Agent 后无法经网关发回原会话；如需恢复请运行 `bin/pa context web-setup --with-reply`",
+    );
+  }
   const envReadOverride = env[readEnvName]?.trim();
   if (envReadOverride && envReadOverride !== readToken) {
     warnings.push(

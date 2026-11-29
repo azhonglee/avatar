@@ -688,6 +688,7 @@ export function SettingsForm({ view, onSaved }: { view: SettingsView; onSaved: (
               <Toggle path="context.personal_web.fast_lane" label="@我 与私聊秒级快通道" hint="不等定时采集周期，立刻做单会话理解并推送提醒卡片" />
               <Toggle path="context.personal_web.pre_draft" label="高优先级请求自动预起草" hint="只生成待确认草稿，永远不会自动在群里发言" />
               <Toggle path="context.personal_web.send_replies" label="确认草稿后允许经网关发送回复" hint="仅对尚未拿到开放平台 ID 的实时消息生效，同时需网关侧开启 allow_reply 并提供独立 reply_token" />
+              <Toggle path="context.personal_web.agent_trigger" label="个人会话 @自己 / 他人 @我 + /pa 触发 Agent" hint="私聊或群聊中本人 @自己，或他人 @我 且带 /pa 时直接触发 Agent 并以本人身份回复原会话（需开启上方网关回复权限；他人亦可触发完整 Agent，请注意安全风险）" />
             </div>
             <div className="form-grid">
               <Num path="context.personal_web.debounce_ms" label="连续消息合并等待" min={0} step={500} suffix="毫秒" hint="同一会话短时间连发多条消息时合并成一次理解" />

@@ -103,6 +103,18 @@ export class ContextService {
             anchor: t.anchor,
           });
         },
+        onAgentTrigger: (t) => {
+          if (
+            this.app.ledger.enqueue({
+              id: `event:personal_web.agent_trigger:${t.message_id}`,
+              kind: "event",
+              ref: "personal_web.agent_trigger",
+              payload: t as unknown as Record<string, unknown>,
+            })
+          ) {
+            this.app.engine.kick();
+          }
+        },
         onReconnect: () => {
           this.enqueue(`cycle:pw-reconnect-${Math.floor(Date.now() / 60_000)}`, { task: "cycle" });
         },
@@ -286,6 +298,36 @@ export class ContextService {
       }
     }
     return { fresh: r.fresh, created: r.created.length, nudged, pre_drafted: preDrafted };
+  }
+
+  /** 为个人 Web 触发的 Agent 补读并格式化最近会话消息背景（只读、最佳努力）。 */
+  async personalWebRecentContext(
+    opts: { conv: string; conv_name: string; exclude_obs_id?: string; anchor?: FastAnchor },
+    signal?: AbortSignal,
+  ): Promise<string> {
+    const nativeChatId = opts.anchor?.conversationId || (opts.conv.startsWith("pw_chat:") ? opts.conv.slice("pw_chat:".length) : "");
+    if (nativeChatId && this.personalWeb.isChatDeniedWithKnownName(nativeChatId, opts.conv_name)) return "";
+    if (opts.anchor) {
+      await this.personalWeb.hydrateContext(opts.anchor, opts.conv, opts.conv_name, signal);
+      // hydrateContext 可能刚学到真实群名/对端名，需再次核验排除/静音规则（fail-closed）
+      if (nativeChatId && this.personalWeb.isChatDeniedWithKnownName(nativeChatId, opts.conv_name)) return "";
+    }
+    const list = this.store
+      .convObs(opts.conv, Date.now() - DAY, 15)
+      .filter((o) => o.id !== opts.exclude_obs_id && o.text.trim().length > 0)
+      .slice(-12);
+    if (!list.length) return "";
+    const fmt = new Intl.DateTimeFormat("zh-CN", {
+      timeZone: this.cfg.owner.timezone,
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    });
+    return list
+      .map((o) => `[${fmt.format(new Date(o.time))}] ${o.is_me ? "【我】" : o.actor_name || o.actor_id}: ${truncate(o.text, 300)}`)
+      .join("\n");
   }
 
   private async ensureOwnerName(): Promise<void> {
@@ -919,6 +961,8 @@ export function registerContext(app: App): ContextService | undefined {
     runOnce: () => svc.runOnce(),
     split: (key) => svc.splitNow(key),
     sendDigest: (mode) => svc.sendDigest(mode),
+    isPersonalWebChatDenied: (chatId, convName = "") => svc.personalWeb.isChatDeniedWithKnownName(chatId, convName),
+    personalWebRecentContext: (opts, signal) => svc.personalWebRecentContext(opts, signal),
   };
   return svc;
 }

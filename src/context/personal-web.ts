@@ -15,6 +15,7 @@ import {
   type GatewayAnchor,
   type GatewayEvent,
   type GatewayListenerState,
+  type GatewayMention,
   type GatewayMessagePayload,
   type GatewayReplyResult,
   type GatewayStatus,
@@ -42,6 +43,8 @@ const STATE_KV_KEY = "ctx.personal_web.state";
 const SPOKEN_GROUPS_KV_KEY = "ctx.personal_web.spoken_groups";
 const REPLY_STARTED_PREFIX = "ctx.pw_reply_started.";
 const WATCH_INTERVAL_MS = 3_000;
+/** 超过该时效的历史重放消息不再自动触发个人 Web Agent 回复，避免停机或重置游标时误回旧消息 */
+export const MAX_AGENT_TRIGGER_AGE_MS = 10 * 60_000;
 
 export type FastAnchor = GatewayAnchor;
 
@@ -50,6 +53,154 @@ export interface FastTrigger {
   conv_name: string;
   trigger_obs_id: string;
   anchor: FastAnchor;
+}
+
+export type PersonalWebAgentTriggerKind = "self_mention" | "other_pa";
+
+export interface PersonalWebAgentMatch {
+  trigger_kind: PersonalWebAgentTriggerKind;
+  prompt: string;
+}
+
+export interface PersonalWebAgentTrigger {
+  trigger_kind: PersonalWebAgentTriggerKind;
+  /** 去掉 @本人（以及触发用 /pa 标记）后的指令或提问正文 */
+  prompt: string;
+  raw_text: string;
+  conv: string;
+  conv_name: string;
+  conversation_kind: "dm" | "group";
+  chat_id: string;
+  message_id: string;
+  root_id: string;
+  actor_id: string;
+  actor_name: string;
+  is_me: boolean;
+  anchor: FastAnchor;
+}
+
+interface TextSpan {
+  start: number;
+  end: number;
+}
+
+const PA_PREFIX_RE = /^\/pa(?=$|\s)/i;
+const PA_AFTER_MENTION_RE = /^(\s*\/pa)(?=$|\s)/i;
+
+function mergeSpans(spans: readonly TextSpan[]): TextSpan[] {
+  if (!spans.length) return [];
+  const sorted = [...spans].sort((a, b) => a.start - b.start || a.end - b.end);
+  const merged: TextSpan[] = [{ ...sorted[0] }];
+  for (let i = 1; i < sorted.length; i++) {
+    const prev = merged[merged.length - 1];
+    const cur = sorted[i];
+    if (cur.start <= prev.end) prev.end = Math.max(prev.end, cur.end);
+    else merged.push({ ...cur });
+  }
+  return merged;
+}
+
+function stripSpans(src: string, spans: readonly TextSpan[]): string {
+  const merged = mergeSpans(spans);
+  if (!merged.length) return src.trim();
+  let out = "";
+  let pos = 0;
+  for (const s of merged) {
+    out += src.slice(pos, s.start);
+    let nextPos = s.end;
+    const prevCh = out.length > 0 ? out[out.length - 1] : "";
+    const nextCh = nextPos < src.length ? src[nextPos] : "";
+    if (prevCh && nextCh && !/\s/.test(prevCh) && !/\s/.test(nextCh)) {
+      out += " ";
+    } else if (!prevCh || /[ \t\r\n]/.test(prevCh)) {
+      while (nextPos < src.length && (src[nextPos] === " " || src[nextPos] === "\t")) nextPos++;
+    }
+    pos = nextPos;
+  }
+  out += src.slice(pos);
+  return out.trim();
+}
+
+function mentionMatchesSlice(slice: string, name: string): boolean {
+  if (name) return slice === (name.startsWith("@") ? name : `@${name}`) || slice === name;
+  return slice.startsWith("@");
+}
+
+function findNextFallbackSpan(text: string, token: string, claimed: readonly TextSpan[]): TextSpan | undefined {
+  if (!token) return undefined;
+  let from = 0;
+  while (from <= text.length - token.length) {
+    const idx = text.indexOf(token, from);
+    if (idx < 0) return undefined;
+    const end = idx + token.length;
+    const overlaps = claimed.some((s) => idx < s.end && end > s.start);
+    if (!overlaps) return { start: idx, end };
+    from = idx + 1;
+  }
+  return undefined;
+}
+
+/**
+ * 解析个人 Web 会话消息是否命中 Agent 触发条件：
+ *   - 本人发送（isMe=true）：消息中包含指向本人的真实 @mention 即触发（self_mention），并顺手剥离可选的 /pa 前缀；
+ *   - 他人发送（isMe=false）：消息必须包含指向本人的真实 @mention，且在剥离 @本人 后的开头或紧跟 @本人 之后带独立 /pa 标记（other_pa）。
+ */
+export function matchPersonalWebAgentTrigger(
+  text: string,
+  mentions: readonly GatewayMention[],
+  ownerId: string,
+  isMe: boolean,
+): PersonalWebAgentMatch | undefined {
+  if (!ownerId) return undefined;
+  const ownerMentions = mentions.filter((m) => m.id === ownerId);
+  if (!ownerMentions.length) return undefined;
+
+  const ownerSpans: TextSpan[] = [];
+  const fallbackMentions: GatewayMention[] = [];
+  for (const m of ownerMentions) {
+    if (
+      Number.isInteger(m.start) &&
+      Number.isInteger(m.end) &&
+      m.start >= 0 &&
+      m.end > m.start &&
+      m.end <= text.length &&
+      mentionMatchesSlice(text.slice(m.start, m.end), m.name)
+    ) {
+      ownerSpans.push({ start: m.start, end: m.end });
+    } else {
+      fallbackMentions.push(m);
+    }
+  }
+  for (const m of fallbackMentions) {
+    if (!m.name) continue;
+    const token = m.name.startsWith("@") ? m.name : `@${m.name}`;
+    const span = findNextFallbackSpan(text, token, ownerSpans);
+    if (span) ownerSpans.push(span);
+  }
+  const mergedOwnerSpans = mergeSpans(ownerSpans);
+  const withoutOwner = stripSpans(text, mergedOwnerSpans);
+
+  let hasPa = false;
+  let promptWithoutPa = withoutOwner;
+  if (PA_PREFIX_RE.test(withoutOwner)) {
+    hasPa = true;
+    promptWithoutPa = withoutOwner.replace(PA_PREFIX_RE, "").trim();
+  } else {
+    for (const span of mergedOwnerSpans) {
+      const m = text.slice(span.end).match(PA_AFTER_MENTION_RE);
+      if (m) {
+        hasPa = true;
+        promptWithoutPa = stripSpans(text, [...mergedOwnerSpans, { start: span.end, end: span.end + m[1].length }]);
+        break;
+      }
+    }
+  }
+
+  if (isMe) {
+    return { trigger_kind: "self_mention", prompt: hasPa ? promptWithoutPa : withoutOwner };
+  }
+  if (!hasPa) return undefined;
+  return { trigger_kind: "other_pa", prompt: promptWithoutPa };
 }
 
 interface PersistedState {
@@ -64,12 +215,15 @@ interface PersistedState {
 
 export interface PersonalWebBridgeHooks {
   onFastTrigger: (t: FastTrigger) => void;
+  onAgentTrigger?: (t: PersonalWebAgentTrigger) => void;
   onReconnect: () => void;
   onNeedsLogin: (reason: string) => void;
   /** 仅测试注入：替换默认按 config 构造的网关客户端 */
   gatewayClient?: FeishuGatewayClient;
   watchIntervalMs?: number;
   streamIdleTimeoutMs?: number;
+  /** 仅测试注入：时钟源 */
+  now?: () => number;
 }
 
 export const GATEWAY_ENV_FILENAME = "gateway.env";
@@ -659,6 +813,17 @@ export async function inspectPersonalWebGateway(
         resolved,
       };
     }
+    if (pwCfg.agent_trigger && !pwCfg.send_replies) {
+      return {
+        personalWeb: {
+          status: "warn",
+          detail: `网关已连接（${st.owner_name || st.owner_id}，${st.state}），已开启个人会话触发 Agent（agent_trigger），但未开启 send_replies，触发后的回复无法发回原会话`,
+          fix: `运行 ${backtick("bin/pa context web-setup --with-reply")} 开启 ${backtick("send_replies")} 并同步回复令牌，同时在网关 ${backtick("gateway.yaml")} 中显式设置 ${backtick("allow_reply: true")} 并重启网关`,
+        },
+        boundary,
+        resolved,
+      };
+    }
     if (pwCfg.send_replies && !st.allow_reply) {
       return {
         personalWeb: {
@@ -1078,6 +1243,13 @@ export class PersonalWebBridge {
     );
   }
 
+  /** 综合传入会话名与当前已知真实会话名（含最新别名缓存）核验排除/静音规则（防占位名 TOCTOU 漏检）。 */
+  isChatDeniedWithKnownName(chatId: string, convName = ""): boolean {
+    if (this.isDeniedChat(chatId, convName)) return true;
+    const known = this.knownChatName(chatId);
+    return !!known && known !== convName && this.isDeniedChat(chatId, known);
+  }
+
   /** 是否存在要靠会话名才能判定的排除或静音规则（pw_chat:<id> / 纯数字原生 ID 只按 ID 匹配，不算） */
   private hasNameBasedExclusions(): boolean {
     const idOnly = (r: string) => r.startsWith("pw_chat:") || /^\d+$/.test(r);
@@ -1273,6 +1445,7 @@ export class PersonalWebBridge {
       },
     };
 
+    const seenNativeBefore = Boolean(this.store.obs(obsId) || this.store.pwAlias("msg", msg.id));
     const inserted = this.store.addObs([obs]);
     this.persistState({ last_message_at: Date.now() });
 
@@ -1291,23 +1464,54 @@ export class PersonalWebBridge {
         msg.conversationKind !== "dm" ||
         !["cold", "digest", "muted"].includes(this.focus.personalWebConvTier(msg.conversationId, chatName) ?? ""));
 
-    if (!shouldFastLane) return;
-
-    const trigger: FastTrigger = {
-      conv,
-      conv_name: convName,
-      trigger_obs_id: obs.id,
-      anchor: {
-        id: msg.id,
-        conversationId: msg.conversationId,
-        rootId: msg.rootId,
-        parentId: msg.parentId,
-        threadId: msg.threadId,
-        position: msg.position,
-        createdAtMs: msg.createdAtMs,
-      },
+    const anchor: FastAnchor = {
+      id: msg.id,
+      conversationId: msg.conversationId,
+      rootId: msg.rootId,
+      parentId: msg.parentId,
+      threadId: msg.threadId,
+      position: msg.position,
+      createdAtMs: msg.createdAtMs,
     };
-    this.scheduleFastLane(trigger);
+
+    if (shouldFastLane) {
+      this.scheduleFastLane({
+        conv,
+        conv_name: convName,
+        trigger_obs_id: obs.id,
+        anchor,
+      });
+    }
+
+    if (
+      (inserted > 0 || !seenNativeBefore) &&
+      pwCfg.agent_trigger &&
+      isHuman &&
+      (msg.conversationKind === "dm" || msg.conversationKind === "group")
+    ) {
+      const nowMs = (this.hooks.now ?? Date.now)();
+      const freshEnough = Number.isFinite(msg.createdAtMs) && msg.createdAtMs > 0 && nowMs - msg.createdAtMs <= MAX_AGENT_TRIGGER_AGE_MS;
+      if (freshEnough) {
+        const matched = matchPersonalWebAgentTrigger(msg.text, msg.mentions, ownerId, isMe);
+        if (matched) {
+          this.hooks.onAgentTrigger?.({
+            trigger_kind: matched.trigger_kind,
+            prompt: matched.prompt,
+            raw_text: text.slice(0, 4000),
+            conv,
+            conv_name: convName,
+            conversation_kind: msg.conversationKind,
+            chat_id: msg.conversationId,
+            message_id: msg.id,
+            root_id: msg.rootId || msg.id,
+            actor_id: msg.actorId,
+            actor_name: actorName,
+            is_me: isMe,
+            anchor,
+          });
+        }
+      }
+    }
   }
 
   /** 对方姓名：跨通道匹配记下的姓名；私聊里对方发的消息用会话名（即对方姓名）；都没有才退回原生 ID */

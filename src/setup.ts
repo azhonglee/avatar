@@ -864,6 +864,7 @@ context:
     read_token_env: FEISHU_GW_READ_TOKEN
     reply_token_env: FEISHU_GW_REPLY_TOKEN
     send_replies: false
+    agent_trigger: false
 `;
 
 function readConfigTemplate(rootDir: string): string {

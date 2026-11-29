@@ -29,6 +29,7 @@ import {
   type GatewayEvent,
   type GatewayEventsResponse,
   type GatewayHealth,
+  type GatewayMention,
   type GatewayMessagePayload,
   type GatewayReplyRequest,
   type GatewayStatus,
@@ -50,6 +51,27 @@ const CRED_WATCH_INTERVAL_MS = 3_000;
 const PRUNE_INTERVAL_MS = 3_600_000;
 const LAST_MSG_PERSIST_INTERVAL_MS = 15_000;
 const MAX_INT32 = 0x7fffffff;
+
+function trimMessageWithMentions(
+  rawText: string,
+  mentions: readonly GatewayMention[],
+): { text: string; mentions: GatewayMention[] } {
+  const trimmedStart = rawText.trimStart();
+  const lead = rawText.length - trimmedStart.length;
+  const text = trimmedStart.trimEnd();
+  if (!mentions.length || (lead === 0 && text.length === rawText.length)) {
+    return { text, mentions: [...mentions] };
+  }
+  const shifted = mentions.map((m) => {
+    const start = m.start - lead;
+    const end = m.end - lead;
+    if (Number.isInteger(start) && Number.isInteger(end) && start >= 0 && end > start && end <= text.length) {
+      return { ...m, start, end };
+    }
+    return { ...m };
+  });
+  return { text, mentions: shifted };
+}
 
 export interface GatewayServiceOptions {
   clientOptions?: FeishuWebClientOptions;
@@ -636,6 +658,7 @@ export class FeishuGatewayService {
 
     const ownerId = client?.owner().id || this.state.owner_id || msg.ownerId;
     const ownerName = client?.owner().name || this.state.owner_name;
+    const normalized = trimMessageWithMentions(msg.text, msg.mentions);
     const payload: GatewayMessagePayload = {
       id: msg.id,
       conversationId: msg.conversationId,
@@ -644,13 +667,13 @@ export class FeishuGatewayService {
       chatNameResolved,
       actorId: msg.actorId,
       senderType: msg.senderType,
-      text: msg.text.trim(),
+      text: normalized.text,
       rootId: msg.rootId,
       parentId: msg.parentId,
       threadId: msg.threadId,
       position: msg.position,
       createdAtMs: msg.createdAtMs || Date.now(),
-      mentions: msg.mentions,
+      mentions: normalized.mentions,
       resources: msg.resources,
       ownerId,
       ownerName,
@@ -723,6 +746,7 @@ export class FeishuGatewayService {
     for (const m of history) {
       if (!(isUsableWebMessage(m) || (m.id && m.text.trim()))) continue;
       if (this.isDeniedChat(m.conversationId, chatName)) continue;
+      const normalized = trimMessageWithMentions(m.text, m.mentions);
       messages.push({
         id: m.id,
         conversationId: m.conversationId,
@@ -730,13 +754,13 @@ export class FeishuGatewayService {
         chatName,
         actorId: m.actorId,
         senderType: m.senderType,
-        text: m.text.trim(),
+        text: normalized.text,
         rootId: m.rootId,
         parentId: m.parentId,
         threadId: m.threadId,
         position: m.position,
         createdAtMs: m.createdAtMs || Date.now(),
-        mentions: m.mentions,
+        mentions: normalized.mentions,
         resources: m.resources,
         ownerId: owner.id,
         ownerName: owner.name,

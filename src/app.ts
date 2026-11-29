@@ -86,8 +86,17 @@ function eventHandler(app: Pick<App, "cfg" | "ledger" | "capture" | "bot" | "eng
       const ev = item.payload;
       switch (item.ref) {
         case "im.message.receive_v1":
-          await bot.onMessage(ev, ctx);
+          await bot.onMessage(ev, ctx, item.id);
           break;
+        case "personal_web.agent_trigger": {
+          const effects = await bot.onPersonalWebTrigger(ev, ctx, {
+            workId: item.id,
+            isChatDenied: app.ext.context?.isPersonalWebChatDenied,
+            loadRecentContext: app.ext.context?.personalWebRecentContext,
+          });
+          ledger.transition(item, { state: "done", terminal: true }, effects);
+          return;
+        }
         case "task.task.update_user_access_v2":
           hooks.onTaskUpdate();
           break;

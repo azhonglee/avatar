@@ -20,6 +20,7 @@ import type {
   UsageSummary,
 } from "./api/types.ts";
 import type { Ctx } from "./engine.ts";
+import type { GatewayAnchor } from "./gateway/protocol.ts";
 
 /**
  * 可选模块的扩展点。每个模块在 src/modules.ts 里注册自己，填充对应字段；
@@ -86,5 +87,12 @@ export interface Extensions {
     split(key: string): Promise<{ project: string; subprojects: { id: string; name: string; moved: number }[]; left: number }>;
     /** 发晨间 / 收尾卡（命令行、定时任务用） */
     sendDigest(mode: "morning" | "evening"): void;
+    /** 检查个人 Web 会话当前是否被排除或静音（防 TOCTOU） */
+    isPersonalWebChatDenied?(chatId: string, convName?: string): boolean;
+    /** 为个人 Web 触发的 Agent 补读并格式化最近会话背景 */
+    personalWebRecentContext?(
+      opts: { conv: string; conv_name: string; exclude_obs_id?: string; anchor?: GatewayAnchor },
+      signal?: AbortSignal,
+    ): Promise<string>;
   };
 }

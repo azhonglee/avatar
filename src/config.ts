@@ -310,6 +310,8 @@ const Schema = z.object({
           pre_draft: z.boolean().default(false),
           /** 当草稿目标来自个人 Web 原生数字 ID 且尚无开放平台 om_ ID 时，允许你确认后经独立网关发送回复（需网关同时开启 allow_reply 且配置独立 reply_token） */
           send_replies: z.boolean().default(false),
+          /** 私聊或群聊中本人 @自己，或他人 @我 且带 /pa 时直接触发 Agent，并以本人身份回复原会话（需同时开启 send_replies 及网关 allow_reply） */
+          agent_trigger: z.boolean().default(false),
         })
         .prefault({}),
     })

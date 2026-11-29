@@ -494,7 +494,7 @@ async function context(app: ReturnType<typeof createApp>, rest: string[]): Promi
     const resolved = resolveGatewayClientConfig(pwCfg, process.env, { dataDir: app.cfg.dataDir });
     const fmtTok = (has: boolean, src: typeof resolved.readTokenSource) => (has ? `已配置（${formatTokenSourceLabel(src)}）` : "未配置");
     console.log(
-      `启用状态：${pwCfg.enabled ? "已启用" : "未启用"}（fast_lane=${pwCfg.fast_lane}，debounce_ms=${pwCfg.debounce_ms}，pre_draft=${pwCfg.pre_draft}，send_replies=${pwCfg.send_replies}）`,
+      `启用状态：${pwCfg.enabled ? "已启用" : "未启用"}（fast_lane=${pwCfg.fast_lane}，debounce_ms=${pwCfg.debounce_ms}，pre_draft=${pwCfg.pre_draft}，send_replies=${pwCfg.send_replies}，agent_trigger=${pwCfg.agent_trigger}）`,
     );
     console.log(`网关地址：${resolved.endpointLabel}（只读令牌：${fmtTok(!!resolved.readToken, resolved.readTokenSource)}，回复令牌：${fmtTok(!!resolved.replyToken, resolved.replyTokenSource)}）`);
     if (resolved.envFileError) console.log(`⚠️  凭据文件异常：${resolved.envFileError}`);

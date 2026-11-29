@@ -170,7 +170,7 @@ describe("SettingsPage", () => {
       evening: "30 18 * * 1-5",
       weekly: "0 17 * * 5",
       autonomy: { auto_close: true, mute_legacy: true, create_own_todo: false },
-      personal_web: { enabled: false, fast_lane: true, pre_draft: false, send_replies: false, debounce_ms: 2500 },
+      personal_web: { enabled: false, fast_lane: true, pre_draft: false, send_replies: false, agent_trigger: false, debounce_ms: 2500 },
     };
     const view = makeSettingsView({
       hot_reload: { ...makeSettingsView().hot_reload, context: true },
@@ -230,7 +230,7 @@ describe("SettingsPage", () => {
       evening: "30 18 * * 1-5",
       weekly: "0 17 * * 5",
       autonomy: { auto_close: true, mute_legacy: true, create_own_todo: false },
-      personal_web: { enabled: false, fast_lane: true, pre_draft: false, send_replies: false, debounce_ms: 2500 },
+      personal_web: { enabled: false, fast_lane: true, pre_draft: false, send_replies: false, agent_trigger: false, debounce_ms: 2500 },
     };
     const view = makeSettingsView({
       hot_reload: { ...makeSettingsView().hot_reload, context: true },
@@ -258,5 +258,57 @@ describe("SettingsPage", () => {
     });
     const field = idleInput.closest('[data-path="context.schedule.idle_interval_min"]');
     expect(field?.textContent).toContain("无效输入：期望数字");
+  });
+
+  it("hot-saves context.personal_web.agent_trigger without restart banner", async () => {
+    const user = userEvent.setup();
+    const baseContext = {
+      understand: true,
+      nudge: true,
+      sources: { meego: true, im: true, minutes: true, calendar: true, tasks: true, docs: true },
+      harness: "",
+      groups: "spoken",
+      max_groups: 40,
+      min_confidence: 0.5,
+      legacy_days: 180,
+      schedule: { active_start: "10:00", active_end: "23:30", active_interval_min: 10, idle_interval_min: 60 },
+      morning: "30 8 * * 1-5",
+      evening: "30 18 * * 1-5",
+      weekly: "0 17 * * 5",
+      autonomy: { auto_close: true, mute_legacy: true, create_own_todo: false },
+      personal_web: { enabled: true, fast_lane: true, pre_draft: false, send_replies: true, agent_trigger: false, debounce_ms: 2500 },
+    };
+    const view = makeSettingsView({
+      hot_reload: { ...makeSettingsView().hot_reload, context: true },
+      config: { ...makeSettingsView().config, context: baseContext },
+    });
+    const updatedView = makeSettingsView({
+      hot_reload: view.hot_reload,
+      config: {
+        ...view.config,
+        context: {
+          ...baseContext,
+          personal_web: { ...baseContext.personal_web, agent_trigger: true },
+        },
+      },
+    });
+    const okRes: SettingsUpdateResult = { ok: true, errors: [], restart_required: false };
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify(view), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(okRes), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(updatedView), { status: 200 }));
+
+    renderSettings();
+    const toggle = await screen.findByLabelText(/个人会话 @自己 \/ 他人 @我 \+ \/pa 触发 Agent/);
+    await user.click(toggle);
+    await user.click(screen.getByRole("button", { name: "保存" }));
+
+    await waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(3));
+    const putInit = fetchSpy.mock.calls[1][1] as RequestInit;
+    expect(JSON.parse(String(putInit.body))).toEqual({
+      context: { personal_web: { agent_trigger: true } },
+    });
+    expect(screen.queryByText(/需要重启常驻进程/)).toBeNull();
   });
 });

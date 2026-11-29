@@ -227,6 +227,8 @@ function effectSummary(e: Effect): string {
       return `以你的身份回复：${e.args.text.split("\n")[0].slice(0, 60)}`;
     case "im.send":
       return `以你的身份发送：${e.args.text.split("\n")[0].slice(0, 60)}`;
+    case "pw.reply":
+      return `经个人 Web 回复：${e.args.text.split("\n")[0].slice(0, 60)}`;
     case "meego.comment":
       return `Meego 评论 #${e.args.work_item_id}：${e.args.content.split("\n")[0].slice(0, 60)}`;
     case "doc.create":

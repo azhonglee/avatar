@@ -78,6 +78,7 @@ const CMD_TEXT: Partial<Record<CommandName, string>> = {
 
 const EVENT_TEXT: Record<string, string> = {
   "im.message.receive_v1": "私聊机器人的消息",
+  "personal_web.agent_trigger": "个人会话触发 Agent",
   "drive.notice.comment_add_v1": "文档评论",
   "minutes.minute.generated_v1": "会议妙记",
   "task.task.update_user_access_v2": "任务变更通知",
@@ -315,8 +316,15 @@ export class CardService {
       case "effect": {
         const e = w.payload as unknown as Effect;
         title = "飞书写入失败";
-        detail = e.op === "task.comment" ? `任务评论：${truncate(e.args.content.split("\n")[0], 60)}` : e.op === "task.move" ? `移动任务卡片到「${e.args.section}」` : e.op;
-        impact = "飞书上的看板 / 评论暂时没有跟上本地状态";
+        detail =
+          e.op === "task.comment"
+            ? `任务评论：${truncate(e.args.content.split("\n")[0], 60)}`
+            : e.op === "task.move"
+              ? `移动任务卡片到「${e.args.section}」`
+              : e.op === "pw.reply"
+                ? `经个人 Web 回复：${truncate(e.args.text.split("\n")[0], 60)}`
+                : e.op;
+        impact = e.op === "pw.reply" ? "个人 Web 会话回复尚未发出，请检查 send_replies 与网关 allow_reply 配置" : "飞书上的看板 / 评论暂时没有跟上本地状态";
         break;
       }
     }
