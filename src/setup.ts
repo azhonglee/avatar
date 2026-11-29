@@ -763,9 +763,24 @@ export function buildHarnessCandidates(
   ];
   const acpxPresetByName = new Map(acpxPresets.map((p) => [p.name, p]));
 
+  const isCodexReadOnly = (h: Harness): boolean => {
+    if (h.type !== "codex-exec") return false;
+    let mode: string | undefined;
+    for (let i = 0; i < h.extraArgs.length; i++) {
+      const a = h.extraArgs[i];
+      if (a === "--dangerously-bypass-approvals-and-sandbox") return false;
+      if (a === "--approve-for-me" || a === "--full-auto") mode = "workspace-write";
+      else if (a === "--sandbox" || a === "-s") mode = h.extraArgs[++i];
+      else if (a.startsWith("--sandbox=")) mode = a.slice("--sandbox=".length);
+      else if (a.startsWith("-s=")) mode = a.slice("-s=".length);
+      else if (a.startsWith("-s") && a.length > 2) mode = a.slice(2);
+    }
+    return mode === "read-only";
+  };
+
   const evaluateExistingHarness = (name: string, h: Harness): DetectedHarnessOption => {
     const requiresAcpx = h.type === "acpx";
-    const supportsDispatch = h.type !== "codex-exec";
+    const supportsDispatch = !isCodexReadOnly(h);
     let detected = false;
     let hint = "";
     if (requiresAcpx) {
@@ -783,14 +798,13 @@ export function buildHarnessCandidates(
     } else {
       const bin = h.cmd || (h.type === "doubao-cli" ? "doubao" : "codex");
       detected = checkBin(bin);
-      hint =
-        h.type === "codex-exec"
-          ? detected
-            ? "已有配置，只读沙箱（适合工作上下文，不能执行写派单）"
-            : `已有配置，未检测到 ${bin}（只读，不能执行写派单）`
-          : detected
-            ? "已有配置，免 acpx 直连"
-            : `已有配置，未检测到 ${bin}`;
+      hint = !supportsDispatch
+        ? detected
+          ? "已有配置，只读沙箱（适合工作上下文，不能执行写派单）"
+          : `已有配置，未检测到 ${bin}（只读，不能执行写派单）`
+        : detected
+          ? "已有配置，免 acpx 直连"
+          : `已有配置，未检测到 ${bin}`;
     }
     const tag = detected ? " [已检测到]" : "";
     const roSuffix = opts.mode === "dispatch_only" && !supportsDispatch ? "（只读，不能执行写派单）" : "";
@@ -838,9 +852,9 @@ export function buildHarnessCandidates(
       supportsDispatch: true,
     },
     {
-      name: "codex-ro",
-      label: `codex-ro — Codex CLI 直连（只读）${checkBin("codex") ? " [已检测到]" : ""}${opts.mode === "dispatch_only" ? "（只读，不能执行写派单）" : ""}`,
-      hint: "免 acpx，适合工作上下文理解与起草（派单写代码需 acpx/豆包）",
+      name: "codex-cli",
+      label: `codex-cli — Codex CLI 直连${checkBin("codex") ? " [已检测到]" : ""}`,
+      hint: "免 acpx，支持工作上下文与派单",
       detected: checkBin("codex"),
       harness: {
         type: "codex-exec",
@@ -849,7 +863,7 @@ export function buildHarnessCandidates(
         extraArgs: ["-c", "model_reasoning_effort=medium"],
       },
       requiresAcpx: false,
-      supportsDispatch: false,
+      supportsDispatch: true,
     },
   ];
 
@@ -1573,7 +1587,7 @@ export async function runPaSetup(opts: PaSetupOptions = {}): Promise<PaSetupResu
       );
       const brainOpt = harnessCandidates.find((c) => c.name === brainName) ?? harnessCandidates[0];
       if (!brainOpt.supportsDispatch && mode !== "deterministic") {
-        io.print("  ℹ️  提示：所选执行者为只读模式（codex-exec），可用于工作上下文理解，但不能执行需要写代码的派单。");
+        io.print("  ℹ️  提示：所选执行者配置了只读沙箱（--sandbox read-only），可用于工作上下文理解，但不能执行需要写代码的派单。");
       }
 
       let reviewerOpt: DetectedHarnessOption | undefined;

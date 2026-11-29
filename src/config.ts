@@ -13,8 +13,8 @@ export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "
 const Harness = z.object({
   /**
    * 运行方式：acpx（默认，经 ACP 调任一 harness，支持工具）；
-   * codex-exec（直接调用本机已登录的 codex CLI，只读沙箱，适合「理解」这类纯文本任务，不能用于需要写权限的派单）；
-   * doubao-cli（直接调用本机已登录的豆包 CLI `doubao -p -`，支持全部工具档位与飞书守卫）
+   * codex-exec（直接调用本机已登录的 codex CLI，支持全部工具档位、bytedcli 与飞书守卫）；
+   * doubao-cli（直接调用本机已登录的豆包 CLI `doubao -p -`，支持全部工具档位、bytedcli 与飞书守卫）
    */
   type: z.enum(["acpx", "codex-exec", "doubao-cli"]).default("acpx"),
   /** codex-exec / doubao-cli 使用的命令（留空时按 type 默认取 codex / doubao） */
@@ -42,7 +42,7 @@ const Schema = z.object({
     .object({
       lark: z.string().default("lark-cli"),
       acpx: z.string().default("acpx"),
-      /** 交付到公司 Codebase 时用的 bytedcli */
+      /** Meego 采集 / Codebase 交付及各 agent 工具调用所用的 bytedcli（同时透传 byted-cli 别名） */
       bytedcli: z.string().default("bytedcli"),
     })
     .prefault({}),

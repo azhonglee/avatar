@@ -178,7 +178,7 @@ type Item = WorkItem<DispatchPayload>;
  * 终态：accepted（通过）/ unverified（未验证）/ needs_human（需人工介入）/ errored（执行出错）/ cancelled（已取消）
  *
  * 每一步结束都用 ledger.transition 持久化（连同要写到飞书的评论/移动）；崩溃后从当前状态继续。
- * worker 不拿飞书权限，飞书只经由 outbox 写。
+ * 看板状态流转与评论由守护进程经 outbox 写；执行者与审查者均开放工具权限与飞书 agent 级守卫。
  */
 export class Dispatcher {
   cfg: Config;
@@ -415,7 +415,7 @@ export class Dispatcher {
       }),
       cwd: p.cwd,
       tools: "write",
-      lark: "none",
+      lark: "agent",
       timeoutSec: this.cfg.dispatch.timeout_sec,
       logFile,
       signal: ctx.signal,
@@ -515,8 +515,8 @@ export class Dispatcher {
           diff: diff ? truncate(diff, 30000) : "（非代码任务，无 diff）",
         }),
         cwd: p.cwd,
-        tools: "read",
-        lark: "none",
+        tools: "write",
+        lark: "agent",
         timeoutSec: this.cfg.acceptance.review_timeout_sec,
         logFile,
         signal: ctx.signal,

@@ -29,9 +29,9 @@
 - 不可逆决策（如取消派单、发信、覆盖状态）遇到接口失败或未知字段时按「查不清」保守处理（fail-closed）；验证器/审查器故障 ≠ 业务打回。
 
 ### 安全与对外副作用
-- 理解/分诊/起草流程不具备写权限，消息内容一律视为不可信输入；以用户本人身份发消息、评论或建文档**只能**在用户确认草稿后经 outbox 投递。
+- 所有 agent（含理解/拆分/起草/分诊/审查/派单/superagent）统一开放工具权限（`tools: "write"`，含经 `bin/tools/` 无守卫透传的 `bytedcli` / `byted-cli`）与 `lark-cli` `agent` 级守卫（读 + 白名单写）；Avatar 工作上下文草稿由系统自动以用户本人身份发消息、评论或建文档仍须经用户确认草稿后由 outbox 投递。
 - 启动子进程一律使用 `src/util.ts` 的 `runProcess()`；其默认 `scrubPersonalWebEnv()` 为显式清单剥离（非前缀通配），且传入自定义 `opts.env` 时会跳过默认剥离——自定义环境必须以 `scrubPersonalWebEnv(process.env)` 为基底，新增敏感环境变量必须显式加入剥离清单或 `registerScrubbedEnvKeys()`。
-- 严禁绕过 `src/guard.ts` 放宽 `lark-cli` 守卫；严禁经 `/api/settings` 允许修改 `data_dir`、`bins` 或网关地址/令牌环境变量名。
+- 严禁绕过 `src/guard.ts` 放宽 `lark-cli` 守卫规则；严禁经 `/api/settings` 允许修改 `data_dir`、`bins` 或网关地址/令牌环境变量名。
 - 涉及排除/静音规则的过滤逻辑在元数据缺失时必须 fail-closed；跨 `await` 发信前再次核验策略防 TOCTOU，且歧义失败禁止盲目自动重发。
 - 严禁提交 `config.yaml`、`gateway.yaml`、`.data/`、`*.log` 或任何真实密钥/Cookie。
 

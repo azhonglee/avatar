@@ -134,8 +134,8 @@ test/               后端单元/引擎/集成/端到端测试（桩程序，不
 
 - **能重启就能续跑**：所有工作和飞书写操作都记在本地 SQLite 账本里，租约过期或持有者进程已死即被接管，从 git 检查点继续。详见 [docs/可靠性设计.md](docs/可靠性设计.md)。
 - **完成 = 达标**：派单是否进「待验收」由验收关卡决定（确定性校验 + 结构化审查），未通过/无校验/审查器故障进「需人工介入」。
-- **对外动作只在你确认后发生**：工作上下文的理解与起草都没有工具、没有写权限，消息内容按不可信数据处理；回复 / 评论 / 建文档只在你确认草稿后经 outbox 以你本人身份执行。开启理解会把消息内容发给所选模型服务（`context.understand: false` 可关闭）。
-- **飞书权限守卫**：分诊和 worker 不能调用 `lark-cli`；superagent 作业只放行读和白名单写操作，审计记入 `<data_dir>/logs/guard.log`。机器人和卡片按钮只响应主人本人。
+- **草稿确认与工具权限**：工作上下文的草稿在系统编排侧只在你确认后经 outbox 以你本人身份执行；所有 agent（含理解/拆分/起草/分诊/审查/派单/superagent）均已开放完整工具调用（含 `bytedcli` / `byted-cli` 透传），开启理解会把消息内容发给所选模型服务（`context.understand: false` 可关闭），需自行评估不可信消息的提示注入风险。
+- **飞书权限守卫**：所有 agent 调用 `lark-cli` 均经过 `bin/guard/lark-cli` 的 `agent` 级守卫（只放行读和白名单写操作，禁删禁外发给他人），审计记入 `<data_dir>/logs/guard.log`。机器人和卡片按钮只响应主人本人。
 - **控制台鉴权与边界**：默认监听 `0.0.0.0`（可设为 `127.0.0.1` 仅限本机），访问需令牌（HttpOnly + SameSite=Lax Cookie），写请求校验同源与 JSON，禁止经 API 修改 `data_dir` / `bins`，日志读取限定在 `data_dir` 内。
 - 守卫不是操作系统级沙箱：`--approve-all` 的 worker 仍可在开发机上执行命令，请只在你信任的仓库上派单。
 - **个人 Web 独立常驻网关边界（可选功能，默认关闭）**：个人 Web 协议、AES-256-GCM 静态加密会话 Cookie（密钥按 `FEISHU_GW_KEY` / `PA_FEISHU_WEB_KEY` > systemd `LoadCredential` > 严格 `0600` 本地 `<data_dir>/gw.key` 顺序解析；单机运行 `bin/feishu-gateway init` 自动生成，无需写入 `~/.zshrc`）与长连接已完整拆出到独立进程 `bin/feishu-gateway`（见 [gateway.example.yaml](gateway.example.yaml)、[deploy/feishu-gateway.service](deploy/feishu-gateway.service)、[deploy/Dockerfile.gateway](deploy/Dockerfile.gateway)）。推荐以独立 OS 用户或独立容器部署，通过 `0660` Unix Domain Socket + 读写分离双令牌（`read_token` 只读流与游标补拉，`reply_token` 且网关侧默认 `allow_reply: false` 才允许受控回复）与 Avatar 主进程隔离开，Avatar 及其 `--approve-all` worker 不再接触飞书 Cookie 与加密密钥。边界与运维注意：

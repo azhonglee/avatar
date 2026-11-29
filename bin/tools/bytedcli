@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# personal-agent 的 bytedcli 透传入口（不设守卫拦截）：优先使用 harness 注入的 PA_BYTEDCLI_REAL，
+# 若子进程剥离了 PA_* 变量则按真实物理路径跳过本目录，从 PATH 依次查找真实 bytedcli / byted-cli。
+SELF_REAL="$(readlink -f "$0")"
+SELF_DIR="$(CDPATH= cd -P -- "$(dirname "$SELF_REAL")" && pwd -P)"
+
+is_wrapper_target() {
+  local target="$1"
+  local resolved
+  resolved="$(readlink -f "$target" 2>/dev/null)" || return 1
+  local target_dir
+  target_dir="$(CDPATH= cd -P -- "$(dirname "$resolved")" 2>/dev/null && pwd -P)" || return 1
+  [ "$target_dir" = "$SELF_DIR" ]
+}
+
+if [ -n "${PA_BYTEDCLI_REAL:-}" ] && [ -f "$PA_BYTEDCLI_REAL" ] && [ -x "$PA_BYTEDCLI_REAL" ]; then
+  if ! is_wrapper_target "$PA_BYTEDCLI_REAL"; then
+    exec "$PA_BYTEDCLI_REAL" "$@"
+  fi
+fi
+
+IFS=: read -r -a DIRS <<< "${PATH:-}"
+for name in bytedcli byted-cli; do
+  for d in "${DIRS[@]}"; do
+    [ -z "$d" ] && continue
+    real_d="$(CDPATH= cd -P -- "$d" 2>/dev/null && pwd -P || printf '%s' "$d")"
+    [ "$real_d" = "$SELF_DIR" ] && continue
+    cand="${d%/}/$name"
+    if [ -f "$cand" ] && [ -x "$cand" ] && ! is_wrapper_target "$cand"; then
+      exec "$cand" "$@"
+    fi
+  done
+done
+
+printf 'bytedcli: command not found\n' >&2
+exit 127

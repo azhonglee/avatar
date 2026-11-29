@@ -114,8 +114,8 @@ export class Drafter {
       harness,
       prompt,
       cwd: path.join(this.cfg.dataDir, "workspace", "context"),
-      tools: "none",
-      lark: "none",
+      tools: "write",
+      lark: "agent",
       timeoutSec: 300,
       logFile,
     });

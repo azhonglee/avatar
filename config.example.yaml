@@ -37,8 +37,8 @@ harnesses:
   #     ANTHROPIC_BASE_URL: <方舟的 Anthropic 兼容地址>
   #     ANTHROPIC_AUTH_TOKEN: ${ARK_API_KEY}
 
-  # Codex CLI 直连（codex exec，只读沙箱、无工具）：适合「工作上下文」的理解与起草，不需要 acpx
-  # codex-ro:
+  # Codex CLI 直连（codex exec）：免 acpx，支持全部工具档位、bytedcli 与飞书守卫
+  # codex-cli:
   #   type: codex-exec
   #   cmd: codex               # 可写绝对路径
   #   model: ""               # 留空用 codex 默认模型
@@ -124,7 +124,7 @@ notify:
 # ⚠️ 隐私：开启 understand 后，采集到的消息内容会发给 context.harness（缺省 roles.brain）对应的模型服务。
 context:
   enabled: true
-  harness: ""                 # 理解与起草用哪个 harness；留空用 roles.brain。例如上面的 codex-ro
+  harness: ""                 # 理解与起草用哪个 harness；留空用 roles.brain。例如上面的 codex-cli
   understand: true            # false：只采集 Meego 与飞书任务，不把消息内容发给模型
   lookback_days: 7            # 第一次运行回看几天
   schedule:                   # 采集 + 理解调度（按 owner.timezone，保存即热生效）

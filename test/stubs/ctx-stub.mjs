@@ -107,7 +107,7 @@ if (role === "codex") {
   const prompt = stdin();
   const out = flag("-o");
   const kind = prompt.includes("维护个人工作上下文") ? "understand" : prompt.includes("整理工作上下文里的项目结构") ? "split" : "draft";
-  logCall({ kind, prompt });
+  logCall({ kind, prompt, guard: process.env.PA_GUARD_PROFILE ?? "", bytedcli: process.env.PA_BYTEDCLI_REAL ?? "" });
   let text;
   if (kind === "understand") {
     const raw = path.join(dir, "understand.txt");

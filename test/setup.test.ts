@@ -391,16 +391,32 @@ describe("pa setup 辅助工具与安全边界", () => {
     const noAcpxOpts = buildHarnessCandidates(noAcpxProbe);
     assert.equal(noAcpxOpts[0].name, "doubao");
     assert.equal(noAcpxOpts[0].requiresAcpx, false);
-    assert.equal(noAcpxOpts[1].name, "codex-ro");
+    assert.equal(noAcpxOpts[1].name, "codex-cli");
+    assert.equal(noAcpxOpts[1].supportsDispatch, true);
 
-    // 仅派单模式且本机只有 codex（无 doubao/acpx）：只读 codex-ro 必须降权到所有支持派单的项之后
+    // 仅派单模式：默认 codex-cli 支持派单；显式配置 --sandbox read-only 的已有 codex-exec 才降权到末尾
     const onlyCodexProbe: EnvironmentProbe = {
       ...noAcpxProbe,
       detectedBins: { claude: false, codex: true, gemini: false, doubao: false, dsh: false, trae: false },
     };
-    const dispatchOpts = buildHarnessCandidates(onlyCodexProbe, {}, { mode: "dispatch_only" });
+    const dispatchOpts = buildHarnessCandidates(
+      onlyCodexProbe,
+      {
+        "codex-ro": { type: "codex-exec", cmd: "codex", env: {}, extraArgs: ["-sread-only"] },
+        "codex-bypass": {
+          type: "codex-exec",
+          cmd: "codex",
+          env: {},
+          extraArgs: ["--sandbox", "read-only", "--dangerously-bypass-approvals-and-sandbox"],
+        },
+      },
+      { mode: "dispatch_only" },
+    );
+    assert.equal(dispatchOpts[0].name, "codex-bypass");
     assert.equal(dispatchOpts[0].supportsDispatch, true);
+    assert.equal(dispatchOpts.find((o) => o.name === "codex-cli")?.supportsDispatch, true);
     assert.equal(dispatchOpts[dispatchOpts.length - 1].name, "codex-ro");
+    assert.equal(dispatchOpts[dispatchOpts.length - 1].supportsDispatch, false);
 
     // 用户将 doubao 自定义为 acpx（如方舟 Ark）及自定义绝对路径 doubao-cli
     const withAcpxProbe: EnvironmentProbe = {

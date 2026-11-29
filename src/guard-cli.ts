@@ -27,7 +27,7 @@ if (!d.allow) {
 
 const real = process.env.PA_LARK_REAL;
 if (!real) {
-  process.stderr.write('{"ok":false,"error":{"type":"guard","message":"PA_LARK_REAL 未设置"}}\n');
+  process.stderr.write('{"ok":false,"error":{"type":"guard","message":"PA_LARK_REAL 未设置（未在 PATH 中找到 lark-cli）"}}\n');
   process.exit(13);
 }
 const child = spawn(real, argv, { stdio: "inherit" });

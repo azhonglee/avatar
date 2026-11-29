@@ -16,7 +16,19 @@ const prompt = fs.readFileSync(0, "utf8");
 const cwd = flag("--cwd");
 const agent = argv[argv.indexOf("exec") - 1];
 const perm = argv.find((a) => ["--approve-all", "--approve-reads", "--deny-all"].includes(a));
-if (process.env.STUB_ACPX_LOG) fs.appendFileSync(process.env.STUB_ACPX_LOG, JSON.stringify({ agent, perm, cwd, head: prompt.slice(0, 60) }) + "\n");
+if (process.env.STUB_ACPX_LOG) {
+  fs.appendFileSync(
+    process.env.STUB_ACPX_LOG,
+    JSON.stringify({
+      agent,
+      perm,
+      cwd,
+      guard: process.env.PA_GUARD_PROFILE ?? "",
+      bytedcli: process.env.PA_BYTEDCLI_REAL ?? "",
+      head: prompt.slice(0, 60),
+    }) + "\n",
+  );
+}
 
 if (prompt.includes("<signal id=")) {
   // 分诊：含“评审/补充/整理”的算任务

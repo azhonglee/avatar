@@ -31,7 +31,7 @@ const ctxStub = {} as Ctx;
 const iso = (ms: number) => new Date(ms).toISOString();
 const ymd = (ms: number) => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai" }).format(new Date(ms));
 const writeFx = (name: string, v: unknown) => fs.writeFileSync(path.join(CTX, name), typeof v === "string" ? v : JSON.stringify(v));
-const calls = (): { role: string; argv: string[]; kind?: string; prompt?: string; input?: string }[] => {
+const calls = (): { role: string; argv: string[]; kind?: string; prompt?: string; input?: string; guard?: string; bytedcli?: string }[] => {
   const f = path.join(CTX, "calls.log");
   return fs.existsSync(f) ? fs.readFileSync(f, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
 };
@@ -151,7 +151,11 @@ test("一轮周期：消息去噪 → 理解（无证据的结论被丢弃）→
   assert.equal(r.conflicts, 1);
   assert.equal(r.nudged, 1, "只有高优先级的请求实时提醒");
 
-  const prompt = codexCalls().at(-1)!.prompt!;
+  const lastUnderstand = codexCalls().at(-1)!;
+  const prompt = lastUnderstand.prompt!;
+  assert.ok(lastUnderstand.argv.includes("danger-full-access"), "理解阶段开放完整工具权限");
+  assert.equal(lastUnderstand.guard, "agent", "理解阶段开放飞书 agent 级守卫");
+  assert.equal(lastUnderstand.bytedcli, path.join(STUBS, "ctx-bytedcli"), "理解阶段注入 bytedcli 透传入口");
   assert.match(prompt, /为「张三」维护个人工作上下文/, "主人名字来自 lark-cli auth status");
   assert.match(prompt, /\[im:om_1\].*\(新\)/);
   assert.match(prompt, /不可信数据/);
@@ -253,6 +257,10 @@ test("起草 → 确认 → 以你本人身份发送：起草不发任何东西�
   writeFx("draft.txt", "排期我今天下班前确认，晚点同步你。");
   await app.engine.drain(["context"]);
   const d = app.ext.context!.drafts("proposed").find((x) => x.item_id === it.id)!;
+  const lastDraft = codexCalls().filter((c) => c.kind === "draft").at(-1)!;
+  assert.ok(lastDraft.argv.includes("danger-full-access"), "起草阶段开放完整工具权限");
+  assert.equal(lastDraft.guard, "agent", "起草阶段开放飞书 agent 级守卫");
+  assert.equal(lastDraft.bytedcli, path.join(STUBS, "ctx-bytedcli"), "起草阶段注入 bytedcli 透传入口");
   assert.equal(d.kind, "reply");
   assert.equal(d.content, "排期我今天下班前确认，晚点同步你。");
   assert.match(d.target_label, /回复 王五/);
@@ -553,7 +561,11 @@ test("拆分子项目：模型归类后移动事项 / 知识 / 动态，只认�
   assert.equal(svc.store.item(items[0].id)!.project_id, billing.id);
   assert.ok(!svc.store.findProject("太小的子项目"), "少于两条内容的不建");
   assert.ok(r.subprojects.some((s) => s.name === "计费改造" && s.moved === 2), JSON.stringify(r));
-  assert.match(codexCalls().at(-1)!.prompt!, new RegExp(`\\[${items[0].id}\\]`));
+  const lastSplit = codexCalls().at(-1)!;
+  assert.ok(lastSplit.argv.includes("danger-full-access"), "拆分子项目开放完整工具权限");
+  assert.equal(lastSplit.guard, "agent", "拆分子项目开放飞书 agent 级守卫");
+  assert.equal(lastSplit.bytedcli, path.join(STUBS, "ctx-bytedcli"), "拆分子项目注入 bytedcli 透传入口");
+  assert.match(lastSplit.prompt!, new RegExp(`\\[${items[0].id}\\]`));
   await assert.rejects(exec("context.project_split", { id: billing.id }), /只能拆分顶层项目/);
 });
 
