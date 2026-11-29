@@ -1,6 +1,8 @@
 import type {
   CandidateList,
   CtxConflictView,
+  CtxConvFocusView,
+  CtxConvTier,
   CtxCycleReport,
   CtxDraftView,
   CtxItemDetail,
@@ -70,6 +72,7 @@ export interface Extensions {
     knowledge(f: { q?: string; project?: string }): CtxKnowledgeView[];
     updates(f: { days?: number; project?: string }): CtxUpdateView[];
     people(): CtxPersonView[];
+    convs(f?: { tier?: CtxConvTier | "all" }): CtxConvFocusView[];
     conflicts(status?: "open" | "resolved"): CtxConflictView[];
     drafts(status?: string): CtxDraftView[];
     status(): CtxStatus;

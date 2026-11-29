@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { ROOT, type Config, type Harness } from "./config.ts";
 import type { Profile } from "./guard.ts";
-import { log, runProcess, scrubPersonalWebEnv } from "./util.ts";
+import { errMsg, log, runProcess, scrubPersonalWebEnv } from "./util.ts";
 
 export interface HarnessRun {
   harness: string;
@@ -382,9 +382,34 @@ async function runCodexExec(cfg: Config, run: HarnessRun, h: Config["harnesses"]
   return { ok: r.code === 0 && !r.timedOut && !aborted, exitCode: r.code, text, timedOut: r.timedOut, aborted };
 }
 
+const DOUBAO_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+
+/** 从 doubao CLI 的 stderr 中提取启动建会话时输出的首条会话 ID（正序扫描，防止后续工具输出伪造 JSON 行删错他人会话）。 */
+export function extractDoubaoSessionId(stderr: string): string | undefined {
+  const lines = stderr.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line.startsWith("{")) continue;
+    try {
+      const obj = JSON.parse(line) as { type?: unknown; session_id?: unknown };
+      if (obj.type === "session" && typeof obj.session_id === "string" && DOUBAO_SESSION_ID_RE.test(obj.session_id)) {
+        return obj.session_id;
+      }
+    } catch {
+      // 忽略非 JSON 行
+    }
+  }
+  return undefined;
+}
+
+function isDoubaoResumed(extraArgs: string[]): boolean {
+  return extraArgs.some((a) => a === "--resume" || a.startsWith("--resume=") || a === "-c" || a === "--continue");
+}
+
 /**
  * doubao-cli：直接调用本机已登录的豆包 CLI（`doubao -p -`，提示词走标准输入），
  * 接通飞书守卫 / bytedcli PATH 与权限档位（write → always_allow，read → ask_risky，none → ask_always）。
+ * 当 ephemeral !== false 且未续接已有会话时，调用结束后自动执行 `doubao delete <session_id> --yes` 清理云端临时会话。
  */
 async function runDoubaoCli(cfg: Config, run: HarnessRun, h: Config["harnesses"][string]): Promise<HarnessResult> {
   const cmd = h.cmd || "doubao";
@@ -427,11 +452,36 @@ async function runDoubaoCli(cfg: Config, run: HarnessRun, h: Config["harnesses"]
     }
     fs.rmSync(promptFile, { force: true });
   }
+  const sessionId = extractDoubaoSessionId(r.stderr);
+  let cleanupNote = "";
+  if (h.ephemeral !== false && !isDoubaoResumed(h.extraArgs) && sessionId) {
+    try {
+      // 必须使用 stdinFd: "ignore"（/dev/null）而非默认 pipe（Linux 上为 socketpair，doubao 会直接拒绝启动）；
+      // 主调用已中止（如守护进程停机）时不透传已中止 signal 以尽力清理孤儿会话，同时将清理超时缩至 5s 避免拖慢停机。
+      const del = await runProcess(cmd, ["delete", sessionId, "--yes"], {
+        cwd: run.cwd,
+        env,
+        stdinFd: "ignore",
+        timeoutMs: run.signal?.aborted ? 5_000 : 15_000,
+        group: true,
+      });
+      if (del.code === 0 && !del.timedOut) {
+        cleanupNote = `deleted:${sessionId}`;
+      } else {
+        const detail = (del.stderr || del.stdout || `exit ${del.code}`).trim().slice(0, 200);
+        cleanupNote = `failed:${sessionId}(${detail})`;
+        log("warn", "清理豆包临时会话失败", { harness: run.harness, session_id: sessionId, err: detail });
+      }
+    } catch (e) {
+      cleanupNote = `failed:${sessionId}(${errMsg(e).slice(0, 200)})`;
+      log("warn", "清理豆包临时会话异常", { harness: run.harness, session_id: sessionId, err: errMsg(e) });
+    }
+  }
   const text = r.stdout.trim();
   fs.writeFileSync(
     run.logFile,
     [
-      `# ${started} harness=${run.harness} type=doubao-cli tools=${run.tools} lark=${run.lark} cwd=${run.cwd}`,
+      `# ${started} harness=${run.harness} type=doubao-cli tools=${run.tools} lark=${run.lark} cwd=${run.cwd}${cleanupNote ? ` cleanup=${cleanupNote}` : ""}`,
       `# ${cmd} ${args.join(" ")}`,
       `# exit=${r.code} timedOut=${r.timedOut} aborted=${!!run.signal?.aborted}`,
       "## prompt",

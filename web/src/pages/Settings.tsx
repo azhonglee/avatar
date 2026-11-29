@@ -546,7 +546,15 @@ export function SettingsForm({ view, onSaved }: { view: SettingsView; onSaved: (
                         <strong>{name}</strong>
                       </td>
                       <td>
-                        <code className="wrap">{h?.agent ?? h?.agentCommand ?? "—"}</code>
+                        <code className="wrap">
+                          {h?.agent ??
+                            h?.agentCommand ??
+                            (h?.type === "doubao-cli"
+                              ? `${h.cmd || "doubao"}（doubao-cli${h.ephemeral === false ? " · 保留会话" : " · 无痕清理"}）`
+                              : h?.type === "codex-exec"
+                                ? `${h.cmd || "codex"}（codex-exec）`
+                                : "—")}
+                        </code>
                       </td>
                       <td>{h?.model ?? <span className="muted">默认</span>}</td>
                     </tr>
@@ -645,11 +653,15 @@ export function SettingsForm({ view, onSaved }: { view: SettingsView; onSaved: (
               <Select
                 path="context.groups"
                 label="群消息范围"
+                hint="智能关注会自动跟踪挂有未关事项的群、对大群低频汇总、对冷群仅在 @我 时触发"
                 options={[
+                  { value: "smart", label: "智能关注（按项目与事项动态分级）" },
                   { value: "spoken", label: "我发言过的群" },
                   { value: "allowlist", label: "只看白名单里的群" },
                 ]}
               />
+              <Num path="context.focus.spoken_watch_hours" label="发言后观察时长" min={1} max={168} suffix="小时" hint="新群发言或被 @ 后的自动观察窗口；无未关事项后自动降级" />
+              <Num path="context.focus.digest_interval_min" label="大群低频汇总间隔" min={0} max={1440} suffix="分钟" hint="大群 / 低密度项目群攒批理解间隔；0 表示仅在 @我 或我发言时触发" />
               <Num path="context.max_groups" label="最多读几个群" min={1} />
               <Num path="context.min_confidence" label="待确认阈值" min={0} step={0.05} hint="识别把握低于它的事项标为「待确认」" />
               <Num path="context.legacy_days" label="历史遗留天数" min={30} suffix="天" hint="Meego / 飞书任务超过这么久没动静视为历史遗留" />

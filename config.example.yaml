@@ -25,6 +25,7 @@ harnesses:
   #   type: doubao-cli
   #   cmd: doubao              # 可省略，默认 doubao
   #   model: ""                # 可选，留空用豆包 CLI 默认模型；可用 doubao model list 查看
+  #   ephemeral: true          # 默认 true：无头调用结束后自动删掉云端临时会话，避免刷屏豆包侧边栏；设 false 保留历史
   #   extraArgs: ["--effort", "medium"]
   # 2) TRAE CLI（acpx 原生内置）：
   # trae:
@@ -139,7 +140,10 @@ context:
   evening: "30 18 * * 1-5"    # 收尾卡（代替晚报）
   weekly: "0 17 * * 5"        # 周报草稿
   sources: { meego: true, im: true, minutes: true, calendar: true, tasks: true, docs: true }
-  groups: spoken              # spoken：@我、私聊和我发言过的群；allowlist：只看 groups_allow 里的群
+  groups: smart               # smart：按图谱未关事项/项目/参与度自动分级（重点关注 / 大群低频汇总 / 仅 @我）；spoken：@我、私聊和我发言过的群；allowlist：只看 groups_allow 里的群
+  focus:
+    spoken_watch_hours: 24    # 群里我发言或被 @ 后的自动观察时长（小时）；未产出未关事项则自动退回冷群
+    digest_interval_min: 180  # 大群 / 低密度项目群 / 机器人通知攒批汇总间隔（分钟；0 表示不做定时低频汇总）
   groups_allow: []
   groups_deny: []             # 永远不读的会话（chat_id 或群名关键字）；个人 Web 通道还可写 pw_chat:<原生会话ID>，oc_ ID 按 lark-cli 记下的群名对应
   max_groups: 40

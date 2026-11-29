@@ -114,7 +114,10 @@ function SourcesCard({ s }: { s: CtxStatus }) {
         )}
       </ul>
       <div className="muted small">
-        {s.understand_enabled ? `待理解的消息 ${s.pending_obs} 条` : "未开启消息理解（只采集 Meego 与飞书任务）"} · 项目 {s.totals.projects} · 知识 {s.totals.knowledge} · 人 {s.totals.people}
+        {s.understand_enabled
+          ? `待理解的消息 ${s.pending_obs} 条${s.deferred_convs ? `（含 ${s.deferred_convs} 个低频群等待攒批汇总）` : ""}`
+          : "未开启消息理解（只采集 Meego 与飞书任务）"}{" "}
+        · 项目 {s.totals.projects} · 知识 {s.totals.knowledge} · 人 {s.totals.people}
       </div>
       {s.last_error && <div className="inline-warn small">{s.last_error.split("\n")[0]}</div>}
     </Card>

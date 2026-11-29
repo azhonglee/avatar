@@ -28,6 +28,7 @@ export const ACTION_LABEL: Record<CommandName, string> = {
   "context.feedback": "反馈",
   "context.project_mute": "静音项目",
   "context.conv_mute": "静音会话",
+  "context.conv_focus": "调整会话关注",
   "context.conflict_resolve": "确认结论",
   "context.draft_create": "起草",
   "context.draft_approve": "确认发送",

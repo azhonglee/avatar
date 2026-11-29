@@ -1,5 +1,6 @@
 import type { App } from "../app.ts";
 import { runProcess } from "../util.ts";
+import { FocusManager } from "./focus.ts";
 import { hashId, norm, type ContextStore, type Obs } from "./store.ts";
 
 /**
@@ -90,9 +91,11 @@ function arr(o: any, key: string): any[] {
 export class Connectors {
   app: App;
   store: ContextStore;
-  constructor(app: App, store: ContextStore) {
+  focus: FocusManager;
+  constructor(app: App, store: ContextStore, focus?: FocusManager) {
     this.app = app;
     this.store = store;
+    this.focus = focus ?? new FocusManager(app, store);
   }
 
   private get cfg() {
@@ -352,7 +355,14 @@ export class Connectors {
       time: parseTime(m.create_time ?? m.time, this.cfg.owner.timezone),
       text: text.slice(0, 2000),
       url: m.chat_id ? `https://applink.feishu.cn/client/chat/open?openChatId=${m.chat_id}` : "",
-      meta: { chat_type: chatType, message_id: m.message_id ?? m.id, thread_id: m.thread_id ?? "", parent_id: m.parent_id ?? m.root_id ?? "", sender_type: senderType },
+      meta: {
+        chat_type: chatType,
+        message_id: m.message_id ?? m.id,
+        thread_id: m.thread_id ?? "",
+        parent_id: m.parent_id ?? m.root_id ?? "",
+        sender_type: senderType,
+        ...(kind === "at_me" ? { at_me: true } : {}),
+      },
     };
   }
 
@@ -366,13 +376,22 @@ export class Connectors {
     const search = (extra: string[]) =>
       this.paginateLark(["im", "+messages-search", "--start", start, "--end", end, "--page-size", "50", "--no-reactions", ...extra], "messages", 300_000);
     const raws: { m: Raw; kind: string }[] = [];
-    for (const m of await search(["--is-at-me"])) raws.push({ m, kind: "at_me" });
+    const atMe = await search(["--is-at-me"]);
+    for (const m of atMe) raws.push({ m, kind: "at_me" });
     for (const m of await search(["--chat-type", "p2p"])) raws.push({ m, kind: "p2p" });
     const mine = await search(["--sender", me]);
     for (const m of mine) raws.push({ m, kind: "mine" });
 
-    // 我发言过的群：记录最后发言时间，回看窗口内的群都继续读
+    // 我发言过的群：记录最后发言时间；smart 模式下结合图谱未关事项/活跃项目动态决定拉取哪些群
     const spoken: Record<string, { name: string; at: number }> = JSON.parse(this.kv("spoken_groups") ?? "{}");
+    const extraDirectAt = new Map<string, { name: string; at: number }>();
+    for (const m of atMe) {
+      if ((m.chat_type === "group" || m.chat_type === "topic_group") && m.chat_id) {
+        const at = parseTime(m.create_time, this.cfg.owner.timezone) || now;
+        const cur = extraDirectAt.get(m.chat_id);
+        if (!cur || at > cur.at) extraDirectAt.set(m.chat_id, { name: String(m.chat_name ?? cur?.name ?? ""), at });
+      }
+    }
     for (const m of mine) {
       if (m.chat_type === "group" || m.chat_type === "topic_group") {
         const at = parseTime(m.create_time, this.cfg.owner.timezone);
@@ -381,19 +400,25 @@ export class Connectors {
       }
     }
     for (const [id, v] of Object.entries(spoken)) if (v.at < now - lookback) delete spoken[id];
-    const groups =
-      this.cfg.context.groups === "allowlist"
-        ? Object.fromEntries(this.cfg.context.groups_allow.map((id) => [id, { name: spoken[id]?.name ?? "", at: now }]))
-        : spoken;
-    const ranked = Object.entries(groups)
-      .filter(([id, v]) => !this.denied(id, v.name))
-      .sort((a, b) => b[1].at - a[1].at)
-      .slice(0, this.cfg.context.max_groups);
+    let ranked: [string, { name: string; at: number }][];
+    if (this.cfg.context.groups === "smart") {
+      ranked = this.focus.pullableOpenGroups(spoken, extraDirectAt, { now, pullSince: since }).filter(([id, v]) => !this.denied(id, v.name));
+    } else {
+      const groups =
+        this.cfg.context.groups === "allowlist"
+          ? Object.fromEntries(this.cfg.context.groups_allow.map((id) => [id, { name: spoken[id]?.name ?? "", at: now }]))
+          : spoken;
+      ranked = Object.entries(groups)
+        .filter(([id, v]) => !this.denied(id, v.name))
+        .sort((a, b) => b[1].at - a[1].at)
+        .slice(0, this.cfg.context.max_groups);
+    }
     const succeededChats: string[] = [];
     const failedInitialChats: string[] = [];
     for (const [chatId, v] of ranked) {
       const existingCur = Number(this.kv(`cursor.chat.${chatId}`) ?? 0);
-      const cur = existingCur || since;
+      // 下限钳制到 lookback 窗口，避免曾降为 cold 沉睡数月的群重新激活时一次回拉海量陈年历史
+      const cur = Math.max(existingCur || since, now - lookback);
       try {
         const msgs = await this.paginateLark(
           ["im", "+chat-messages-list", "--chat-id", chatId, "--start", isoLocal(cur - 60_000), "--end", end, "--order", "asc", "--page-size", "50", "--no-reactions"],

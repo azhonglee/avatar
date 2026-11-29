@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import type { CtxDraftKind, CtxItemKind, CtxItemStatus, CtxPriority, CtxSource } from "../api/types.ts";
+import type { CtxConvOverride, CtxDraftKind, CtxItemKind, CtxItemStatus, CtxPriority, CtxSource } from "../api/types.ts";
 
 /**
  * 工作图谱存储：观测（原始信号）→ 项目 / 事项 / 知识 / 动态 / 人 / 冲突 / 草稿，每条事实挂证据。
@@ -259,6 +259,7 @@ export class ContextStore {
         id INTEGER PRIMARY KEY AUTOINCREMENT, entity TEXT NOT NULL, entity_id TEXT NOT NULL, obs_id TEXT NOT NULL,
         quote TEXT NOT NULL DEFAULT '', time INTEGER NOT NULL DEFAULT 0, UNIQUE (entity, entity_id, obs_id));
       CREATE INDEX IF NOT EXISTS ctx_evidence_entity ON ctx_evidence (entity, entity_id);
+      CREATE INDEX IF NOT EXISTS ctx_evidence_obs ON ctx_evidence (obs_id);
       CREATE TABLE IF NOT EXISTS ctx_knowledge (
         id TEXT PRIMARY KEY, project_id TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL, title TEXT NOT NULL, content TEXT NOT NULL,
         confidence REAL NOT NULL DEFAULT 0.7, created INTEGER NOT NULL, updated INTEGER NOT NULL);
@@ -278,6 +279,7 @@ export class ContextStore {
         target TEXT NOT NULL DEFAULT '{}', target_label TEXT NOT NULL DEFAULT '', content TEXT NOT NULL,
         status TEXT NOT NULL DEFAULT 'proposed', error TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL, updated INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS ctx_mute_conv (conv TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS ctx_conv_pref (conv TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', mode TEXT NOT NULL, updated INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS ctx_pw_alias (kind TEXT NOT NULL, native_id TEXT NOT NULL, value TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (kind, native_id));
     `);
     // 迁移：子项目
@@ -317,7 +319,7 @@ export class ContextStore {
    */
   addObs(list: Obs[]): number {
     const now = Date.now();
-    const get = this.db.prepare("SELECT text FROM ctx_obs WHERE id = ?");
+    const get = this.db.prepare("SELECT text, kind, meta FROM ctx_obs WHERE id = ?");
     const nearIm = this.db.prepare(
       `SELECT id, conv, conv_name, actor_id, actor_name, text, url, meta FROM ctx_obs
        WHERE source = 'im' AND is_me = ? AND time BETWEEN ? AND ? AND id LIKE ? LIMIT 30`,
@@ -332,7 +334,8 @@ export class ContextStore {
     this.tx(() => {
       for (const o of list) {
         if (!o.id || !o.time) continue;
-        const cur = get.get(o.id) as { text: string } | undefined;
+        const cur = get.get(o.id) as { text: string; kind: string; meta: string } | undefined;
+        const incomingAtMe = o.kind === "at_me" || o.meta?.at_me === true;
         if (!cur) {
           if (o.source === "im" && (o.id.startsWith("im:") || o.id.startsWith("pw:"))) {
             const nt = norm(o.text);
@@ -385,12 +388,14 @@ export class ContextStore {
                       open_message_id: String(o.meta.message_id ?? o.id.slice(3)),
                       open_chat_id: o.conv,
                       open_actor_id: o.actor_id,
+                      ...(incomingAtMe ? { at_me: true } : {}),
                     }
                   : {
                       ...hitMeta,
                       native_message_id: nativeMsg,
                       native_chat_id: String(o.meta.native_chat_id ?? ""),
                       native_root_id: String(o.meta.native_root_id ?? ""),
+                      ...(incomingAtMe ? { at_me: true } : {}),
                     };
                 const curConvName = String(hit.conv_name ?? "");
                 const betterConv = isIncomingLark && isRealConvName(o.conv_name) && !isRealConvName(curConvName) ? o.conv_name : curConvName;
@@ -405,9 +410,18 @@ export class ContextStore {
           }
           ins.run(o.id, o.source, o.kind, o.conv, o.conv_name, o.actor_id, o.actor_name, o.is_me ? 1 : 0, o.time, o.text, o.url, JSON.stringify(o.meta ?? {}), now);
           n++;
-        } else if (cur.text !== o.text) {
-          upd.run(o.text, JSON.stringify(o.meta ?? {}), o.id);
-          n++;
+        } else {
+          const curMeta = j<Record<string, unknown>>(cur.meta, {});
+          const curAtMe = cur.kind === "at_me" || curMeta.at_me === true;
+          if (cur.text !== o.text) {
+            const nextMeta = curAtMe || incomingAtMe ? { ...o.meta, at_me: true } : (o.meta ?? {});
+            upd.run(o.text, JSON.stringify(nextMeta), o.id);
+            n++;
+          } else if (incomingAtMe && !curAtMe) {
+            // 同 ID 消息之前以普通群/机器人消息入库（可能已被跳为背景），后经 --is-at-me 补齐 @我 标记时重新进入待处理
+            upd.run(cur.text, JSON.stringify({ ...curMeta, at_me: true }), o.id);
+            n++;
+          }
         }
       }
     });
@@ -540,13 +554,102 @@ export class ContextStore {
   }
 
   muteConv(conv: string, name: string, muted: boolean): void {
-    if (muted) this.db.prepare("INSERT OR REPLACE INTO ctx_mute_conv (conv, name, at) VALUES (?, ?, ?)").run(conv, name, Date.now());
-    else this.db.prepare("DELETE FROM ctx_mute_conv WHERE conv = ?").run(conv);
-    if (muted) this.db.prepare("UPDATE ctx_obs SET processed = 1 WHERE conv = ?").run(conv);
+    this.tx(() => {
+      if (muted) {
+        this.db.prepare("DELETE FROM ctx_conv_pref WHERE conv = ?").run(conv);
+        this.db.prepare("INSERT OR REPLACE INTO ctx_mute_conv (conv, name, at) VALUES (?, ?, ?)").run(conv, name, Date.now());
+        this.db.prepare("UPDATE ctx_obs SET processed = 1 WHERE conv = ?").run(conv);
+      } else {
+        this.db.prepare("DELETE FROM ctx_mute_conv WHERE conv = ?").run(conv);
+      }
+    });
   }
 
   mutedConvs(): { conv: string; name: string }[] {
     return this.db.prepare("SELECT conv, name FROM ctx_mute_conv").all() as { conv: string; name: string }[];
+  }
+
+  /** 设置会话关注覆盖模式：muted 统一写 ctx_mute_conv，auto 清空覆盖，focus / digest / cold 写 ctx_conv_pref。 */
+  setConvPref(conv: string, name: string, mode: CtxConvOverride): void {
+    this.tx(() => {
+      if (mode === "muted") {
+        this.muteConv(conv, name, true);
+        return;
+      }
+      this.db.prepare("DELETE FROM ctx_mute_conv WHERE conv = ?").run(conv);
+      if (mode === "auto") {
+        this.db.prepare("DELETE FROM ctx_conv_pref WHERE conv = ?").run(conv);
+        return;
+      }
+      this.db
+        .prepare("INSERT OR REPLACE INTO ctx_conv_pref (conv, name, mode, updated) VALUES (?, ?, ?, ?)")
+        .run(conv, name, mode, Date.now());
+      if (mode === "cold") this.markConvNonDirectProcessed(conv);
+    });
+  }
+
+  convPref(conv: string): { conv: string; name: string; mode: "focus" | "digest" | "cold"; updated: number } | undefined {
+    const r = this.db.prepare("SELECT conv, name, mode, updated FROM ctx_conv_pref WHERE conv = ?").get(conv) as
+      | { conv: string; name: string; mode: "focus" | "digest" | "cold"; updated: number }
+      | undefined;
+    return r;
+  }
+
+  convPrefs(): { conv: string; name: string; mode: "focus" | "digest" | "cold"; updated: number }[] {
+    return this.db.prepare("SELECT conv, name, mode, updated FROM ctx_conv_pref").all() as {
+      conv: string;
+      name: string;
+      mode: "focus" | "digest" | "cold";
+      updated: number;
+    }[];
+  }
+
+  /** 将某个会话中非直接信号（非 @我、非我发言）的待处理观测标为已处理背景，避免冷群堆积阻塞窗口。 */
+  markConvNonDirectProcessed(conv: string): number {
+    const r = this.db
+      .prepare(
+        `UPDATE ctx_obs
+         SET processed = 1
+         WHERE conv = ? AND processed = 0 AND source = 'im'
+           AND is_me = 0 AND kind != 'at_me'
+           AND COALESCE(json_extract(meta, '$.at_me'), 0) = 0`,
+      )
+      .run(conv);
+    return Number(r.changes ?? 0);
+  }
+
+  allPwChatAliases(): { native_id: string; open_id: string }[] {
+    return this.db.prepare("SELECT native_id, value AS open_id FROM ctx_pw_alias WHERE kind = 'chat'").all() as {
+      native_id: string;
+      open_id: string;
+    }[];
+  }
+
+  allPwChatNames(): { native_id: string; name: string }[] {
+    return this.db.prepare("SELECT native_id, value AS name FROM ctx_pw_alias WHERE kind = 'chat_name'").all() as {
+      native_id: string;
+      name: string;
+    }[];
+  }
+
+  /** 返回该会话最近一次出现的非占位真实名称（依次回查 ctx_obs 与 ctx_mute_conv） */
+  latestRealConvName(conv: string): string {
+    const rows = this.db
+      .prepare("SELECT conv_name, MAX(time) AS t FROM ctx_obs WHERE conv = ? AND conv_name != '' GROUP BY conv_name ORDER BY t DESC LIMIT 10")
+      .all(conv) as { conv_name: string }[];
+    for (const r of rows) {
+      if (realConvName(r.conv_name)) return r.conv_name;
+    }
+    const muted = this.db.prepare("SELECT name FROM ctx_mute_conv WHERE conv = ?").get(conv) as { name?: string } | undefined;
+    if (muted?.name && realConvName(muted.name)) return muted.name;
+    return "";
+  }
+
+  /** 同连接写计数 + 跨进程数据版本戳，用于缓存失效判定（零陈旧、无需手动埋点）。 */
+  dbChangeStamp(): string {
+    const tc = (this.db.prepare("SELECT total_changes() AS tc").get() as { tc: number }).tc;
+    const dv = (this.db.prepare("PRAGMA data_version").get() as { data_version: number }).data_version;
+    return `${tc}:${dv}`;
   }
 
   /**

@@ -16,6 +16,7 @@ import type {
   CtxUpdateView,
 } from "../api/types.ts";
 import { defaultDraftKind } from "./drafts.ts";
+import { FocusManager } from "./focus.ts";
 import type { ContextStore, DraftRow, ItemRow, ProjectRow } from "./store.ts";
 
 /**
@@ -86,9 +87,11 @@ export function scoreItem(it: ItemRow, project: ProjectRow | undefined, tz: stri
 export class ContextViews {
   app: App;
   store: ContextStore;
-  constructor(app: App, store: ContextStore) {
+  focus: FocusManager;
+  constructor(app: App, store: ContextStore, focus?: FocusManager) {
     this.app = app;
     this.store = store;
+    this.focus = focus ?? new FocusManager(app, store);
   }
   private get tz() {
     return this.app.cfg.owner.timezone;
@@ -280,6 +283,7 @@ export class ContextViews {
       running,
       sources,
       pending_obs: this.store.pendingCount(),
+      deferred_convs: this.focus.planPending(Date.now(), false).deferred.length,
       totals: this.store.totals(),
       understand_enabled: this.app.cfg.context.understand,
       ...(personalWeb ? { personal_web: personalWeb } : {}),

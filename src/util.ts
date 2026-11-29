@@ -101,8 +101,8 @@ export interface RunOpts {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   input?: string;
-  /** 用已打开的文件描述符作为 stdin（普通文件 FD，避免部分程序拒绝 Node spawn 的 Unix socketpair） */
-  stdinFd?: number;
+  /** 用已打开的文件描述符（或 "ignore"）作为 stdin（普通文件 FD 或 /dev/null，避免部分程序拒绝 Node spawn 的 Unix socketpair） */
+  stdinFd?: number | "ignore";
   /** 直接继承当前终端 stdio（仅用于交互式 CLI 登录/扫码/构建，仍默认剥离个人 Web 凭据环境变量） */
   inheritStdio?: boolean;
   timeoutMs?: number;

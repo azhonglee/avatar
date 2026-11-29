@@ -29,6 +29,11 @@ const Harness = z.object({
   /** 原始 ACP 启动命令（走 acpx --agent），与 agent 二选一 */
   agentCommand: z.string().optional(),
   model: z.string().optional(),
+  /**
+   * doubao-cli 一次性无头调用结束后是否自动删除本次创建的云端临时会话（未设置时默认 true，防止后台理解/分诊刷屏豆包侧边栏）；
+   * 若 extraArgs 含 --resume / -c / --continue 续接已有会话，即使启用也绝不删除。
+   */
+  ephemeral: z.boolean().optional(),
   env: z.record(z.string(), z.string()).default({}),
   extraArgs: z.array(z.string()).default([]),
 });
@@ -238,8 +243,17 @@ const Schema = z.object({
           docs: z.boolean().default(true),
         })
         .prefault({}),
-      /** 群消息范围：spoken = @我、私聊和我发言过的群；allowlist = 只看 groups_allow 里的群（加上 @我、私聊） */
-      groups: z.enum(["spoken", "allowlist"]).default("spoken"),
+      /** 群消息范围：smart = 按项目/未关事项/参与度动态分级（重点关注 / 大群低频汇总 / 仅 @我）；spoken = @我、私聊和我发言过的群；allowlist = 只看 groups_allow 里的群（加上 @我、私聊） */
+      groups: z.enum(["smart", "spoken", "allowlist"]).default("smart"),
+      /** 智能关注（groups = smart）与手动低频会话的节奏参数 */
+      focus: z
+        .object({
+          /** 群里我发言或被 @ 后的短期观察窗口（小时）；窗口内未产出未关事项则自动退回冷群 */
+          spoken_watch_hours: z.number().int().min(1).max(168).default(24),
+          /** 大群 / 低密度项目群 / 机器人通知的攒批汇总间隔（分钟；0 表示不做定时低频汇总，仅在出现 @我 或我发言时触发） */
+          digest_interval_min: z.number().int().min(0).max(1440).default(180),
+        })
+        .prefault({}),
       groups_allow: z.array(z.string()).default([]),
       /** 永远不读的会话（chat_id 或群名关键字；个人 Web 通道还可写 pw_chat:<原生会话ID>） */
       groups_deny: z.array(z.string()).default([]),

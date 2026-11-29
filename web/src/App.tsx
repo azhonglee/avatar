@@ -7,7 +7,7 @@ import { LiveProvider, useServerEvents, type LiveState } from "./lib/events.ts";
 import { MetaProvider } from "./lib/meta.ts";
 import { useQuery } from "./lib/query.ts";
 import { CandidatesPage } from "./pages/Candidates.tsx";
-import { DraftsPage, KnowledgePage, PeoplePage, UpdatesPage } from "./pages/ContextMisc.tsx";
+import { ConvsPage, DraftsPage, KnowledgePage, PeoplePage, UpdatesPage } from "./pages/ContextMisc.tsx";
 import { ItemDetailPage, ItemsPage } from "./pages/Items.tsx";
 import { ProjectDetailPage, ProjectsPage } from "./pages/Projects.tsx";
 import { TodayPage } from "./pages/Today.tsx";
@@ -41,6 +41,7 @@ const NAV: NavItem[] = [
   { to: "/knowledge", label: "知识", icon: "❖", show: ctx },
   { to: "/updates", label: "动态", icon: "~", show: ctx },
   { to: "/people", label: "人", icon: "☺", show: ctx },
+  { to: "/convs", label: "会话", icon: "▤", show: ctx },
   { to: "/drafts", label: "草稿", icon: "✎", show: ctx },
   { to: "/", label: "概览", icon: "◎", show: (m) => !ctx(m), end: true },
   { to: "/overview", label: "派单概览", icon: "◎", show: ctx, more: true },
@@ -135,6 +136,7 @@ function Shell({ meta, live }: { meta: Meta; live: LiveState }) {
           <Route path="/knowledge" element={<KnowledgePage />} />
           <Route path="/updates" element={<UpdatesPage />} />
           <Route path="/people" element={<PeoplePage />} />
+          <Route path="/convs" element={<ConvsPage />} />
           <Route path="/drafts" element={<DraftsPage />} />
           <Route path="/dispatches" element={<DispatchesPage />} />
           <Route path="/dispatches/:id" element={<DispatchDetailPage />} />

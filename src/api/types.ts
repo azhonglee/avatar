@@ -296,6 +296,7 @@ export type CommandName =
   | "context.feedback"
   | "context.project_mute"
   | "context.conv_mute"
+  | "context.conv_focus"
   | "context.conflict_resolve"
   | "context.draft_create"
   | "context.draft_approve"
@@ -329,6 +330,7 @@ export interface CommandArgs {
   "context.feedback": { entity: "item" | "project" | "knowledge" | "update" | "person"; id: string; verdict: "right" | "wrong" | "unimportant"; note?: string };
   "context.project_mute": { id: string; muted: boolean };
   "context.conv_mute": { conv: string; muted: boolean; name?: string };
+  "context.conv_focus": { conv: string; mode: CtxConvOverride; name?: string };
   "context.conflict_resolve": { id: string; choice?: number; resolution?: string };
   "context.draft_create": { item_id: string; kind?: CtxDraftKind };
   "context.draft_approve": { id: string; content?: string };
@@ -535,12 +537,42 @@ export interface CtxPersonalWebStatus {
   last_error: string;
 }
 
+export type CtxConvTier = "focus" | "digest" | "cold" | "muted";
+export type CtxConvOverride = "auto" | CtxConvTier;
+
+export interface CtxConvFocusView {
+  conv: string;
+  name: string;
+  chat_type: "group" | "p2p" | "bot" | "other";
+  /** 当前生效关注等级 */
+  tier: CtxConvTier;
+  /** 手动覆盖（auto = 自动计算） */
+  override: CtxConvOverride;
+  /** 图谱自动算出的等级 */
+  auto_tier: CtxConvTier;
+  /** 可解释的判定依据 */
+  why: string[];
+  open_items: number;
+  open_conflicts: number;
+  active_projects: string[];
+  /** 近 14 天观测统计 */
+  obs_14d: number;
+  my_msgs_14d: number;
+  at_me_14d: number;
+  pending_obs: number;
+  last_msg: number;
+  last_me: number;
+  /** digest 且存在等待攒批的消息时，预计下次汇总时间戳（ms） */
+  next_digest_at: number | null;
+}
+
 export interface CtxStatus {
   last_cycle: number | null;
   last_error: string;
   running: boolean;
   sources: { source: string; last_pull: number | null; last_count: number; error: string }[];
   pending_obs: number;
+  deferred_convs?: number;
   totals: { projects: number; open_items: number; knowledge: number; people: number };
   understand_enabled: boolean;
   personal_web?: CtxPersonalWebStatus;

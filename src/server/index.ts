@@ -4,7 +4,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import type { App } from "../app.ts";
-import type { ApiError, ServerEvent } from "../api/types.ts";
+import type { ApiError, CtxConvTier, ServerEvent } from "../api/types.ts";
 import * as Q from "../api/queries.ts";
 import { CommandError } from "../commands.ts";
 import { ROOT } from "../config.ts";
@@ -422,6 +422,14 @@ export async function startServer(app: App, o: { version: string; port?: number;
               return send(res, 200, c.updates({ days: Number(q("days") ?? 7) || 7, project: q("project") }));
             case "people":
               return send(res, 200, c.people());
+            case "convs": {
+              const rawTier = q("tier");
+              const tier =
+                rawTier === "focus" || rawTier === "digest" || rawTier === "cold" || rawTier === "muted" || rawTier === "all"
+                  ? (rawTier as CtxConvTier | "all")
+                  : undefined;
+              return send(res, 200, c.convs({ tier }));
+            }
             case "conflicts":
               return send(res, 200, c.conflicts((q("status") as "open" | "resolved" | undefined) ?? undefined));
             case "drafts":

@@ -9,7 +9,7 @@ import path from "node:path";
 import { after, before, beforeEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createApp, type App } from "../src/app.ts";
-import type { CtxCycleReport, CtxItemDetail, CtxItemView, CtxToday } from "../src/api/types.ts";
+import type { CtxConvFocusView, CtxCycleReport, CtxItemDetail, CtxItemView, CtxToday } from "../src/api/types.ts";
 import { loadConfig } from "../src/config.ts";
 import { ContextService, shouldRunContextCycle } from "../src/context/index.ts";
 import type { Ctx } from "../src/engine.ts";
@@ -489,13 +489,18 @@ test("积压的大群：从最早的待处理消息开始分批理解，超过�
     time: old + i * 60_000, text: `第 ${i} 条讨论`, url: "", meta: {},
   }));
   s3.store.addObs(obs);
+  s3.store.setConvPref("oc_big", "大群", "focus");
   writeFx("understand.json", {});
   const calls0 = codexCalls().length;
-  for (let i = 0; i < 4 && s3.store.pendingConvs(50).some((c) => c.conv === "oc_big"); i++) await s3.cycle(`context:test-big-${i}`);
-  assert.ok(!s3.store.pendingConvs(50).some((c) => c.conv === "oc_big"), "全部处理完");
-  const prompts = codexCalls().slice(calls0).map((c) => c.prompt!).filter((p) => p.includes("oc_big"));
-  assert.ok(prompts.length >= 3, `分批：${prompts.length}`);
-  assert.match(prompts[0], /\[im:big_0\].*\(新\)/, "从最早的一条开始");
+  try {
+    for (let i = 0; i < 4 && s3.store.pendingConvs(50).some((c) => c.conv === "oc_big"); i++) await s3.cycle(`context:test-big-${i}`);
+    assert.ok(!s3.store.pendingConvs(50).some((c) => c.conv === "oc_big"), "全部处理完");
+    const prompts = codexCalls().slice(calls0).map((c) => c.prompt!).filter((p) => p.includes("oc_big"));
+    assert.ok(prompts.length >= 3, `分批：${prompts.length}`);
+    assert.match(prompts[0], /\[im:big_0\].*\(新\)/, "从最早的一条开始");
+  } finally {
+    s3.store.setConvPref("oc_big", "大群", "auto");
+  }
 });
 
 test("子项目：理解时归到最具体的子项目；上级项目汇总子项目的内容；静音上级时子项目一起隐藏", async () => {
@@ -982,4 +987,354 @@ context:
     fs.writeFileSync(f, baseYaml(block));
     assert.throws(() => loadConfig(f), re);
   });
+});
+
+test("智能群关注（smart）：按未关事项/项目/大群参与度动态分级、大群攒批低频汇总、@我即时插队、高频零产机器人降级与手动覆盖", async () => {
+  const isoDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-smart-focus-"));
+  const prevCtxDir = process.env.CTX_DIR;
+  let localApp: App | undefined;
+  let srv: Awaited<ReturnType<typeof startServer>> | undefined;
+  try {
+    const fxDir = path.join(isoDir, "fx");
+    fs.mkdirSync(fxDir, { recursive: true });
+    process.env.CTX_DIR = fxDir;
+    const cfgFile = path.join(isoDir, "config.yaml");
+    fs.writeFileSync(
+      cfgFile,
+      JSON.stringify({
+        data_dir: path.join(isoDir, "data"),
+        bins: { lark: path.join(STUBS, "ctx-lark"), acpx: path.join(STUBS, "acpx"), bytedcli: path.join(STUBS, "ctx-bytedcli") },
+        harnesses: { cx: { type: "codex-exec", cmd: path.join(STUBS, "ctx-codex"), sandbox: "danger-full-access" } },
+        roles: { brain: "cx" },
+        owner: { open_id: "ou_owner" },
+        server: { enabled: true, host: "127.0.0.1", port: 0 },
+        engine: { retry_base_ms: 20, retry_max_ms: 50, tick_ms: 50 },
+        context: {
+          harness: "cx",
+          groups: "smart",
+          focus: { spoken_watch_hours: 24, digest_interval_min: 180 },
+          sources: { meego: false, tasks: false, minutes: false, calendar: false, docs: false, im: true },
+        },
+      }),
+    );
+    localApp = createApp(loadConfig(cfgFile));
+    const s = new ContextService(localApp);
+    const now = Date.now();
+    const writeLocalFx = (name: string, v: unknown) => fs.writeFileSync(path.join(fxDir, name), JSON.stringify(v));
+    const localCodexCalls = () => {
+      const f = path.join(fxDir, "calls.log");
+      if (!fs.existsSync(f)) return [];
+      return fs
+        .readFileSync(f, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((l) => JSON.parse(l) as { role: string; prompt?: string })
+        .filter((c) => c.role === "codex");
+    };
+
+    const pActive = s.store.upsertProject({ name: "核心沙箱项目", status: "active" });
+    const pMuted = s.store.upsertProject({ name: "已静音项目", status: "active", muted: true });
+
+    // 1) 专项群 oc_focus：8 天前发过言（超 7 天 lookback）但挂着 1 个未关事项 → focus
+    s.store.addObs([
+      {
+        id: "im:f1", source: "im", kind: "group", conv: "oc_focus", conv_name: "核心专项群",
+        actor_id: "ou_a", actor_name: "小王", is_me: false, time: now - 8 * DAY,
+        text: "独立沙箱回归卡住了", url: "", meta: { chat_type: "group", sender_type: "user" },
+      },
+    ]);
+    s.store.markProcessed(["im:f1"]);
+    const { item: openIt } = s.store.upsertItem({ title: "排查独立沙箱回归", kind: "risk", project_id: pActive.id, status: "open" });
+    s.store.addEvidence("item", openIt.id, "im:f1", "回归卡住了", now - 8 * DAY);
+
+    // 2) 大群 oc_big_proj：近 14 天 60 条消息、仅 1 条我发言（1.7% < 8%），但挂有未关事项 → digest
+    const bigObs = Array.from({ length: 60 }, (_, i) => ({
+      id: `im:bp_${i}`, source: "im" as const, kind: i === 0 ? "mine" : "group", conv: "oc_big_proj", conv_name: "大部门项目群",
+      actor_id: i === 0 ? "ou_owner" : "ou_b", actor_name: i === 0 ? "我" : "小李", is_me: i === 0,
+      time: now - 3 * DAY + i * 60_000, text: `大群讨论 ${i}`, url: "", meta: { chat_type: "group", sender_type: "user" },
+    }));
+    s.store.addObs(bigObs);
+    s.store.markProcessed(bigObs.map((o) => o.id));
+    const { item: bigIt } = s.store.upsertItem({ title: "确认大群同步项", kind: "ask_me", project_id: pActive.id, status: "open" });
+    s.store.addEvidence("item", bigIt.id, "im:bp_0", "大群讨论 0", now - 3 * DAY);
+
+    // 3) 噪音冷群 oc_cold：近 14 天 55 条、0 未关事项、无近期参与 → cold；另有一个仅挂在已静音项目的群 oc_muted_proj → cold
+    const coldObs = Array.from({ length: 55 }, (_, i) => ({
+      id: `im:cd_${i}`, source: "im" as const, kind: "group", conv: "oc_cold", conv_name: "大杂烩闲聊群",
+      actor_id: "ou_c", actor_name: "路人", is_me: false, time: now - 3 * DAY + i * 60_000,
+      text: `闲聊 ${i}`, url: "", meta: { chat_type: "group", sender_type: "user" },
+    }));
+    s.store.addObs(coldObs);
+    s.store.markProcessed(coldObs.map((o) => o.id));
+
+    s.store.addObs([
+      {
+        id: "im:mp_1", source: "im", kind: "group", conv: "oc_muted_proj", conv_name: "静音项目群",
+        actor_id: "ou_c", actor_name: "路人", is_me: false, time: now - 3 * DAY,
+        text: "静音项目消息", url: "", meta: { chat_type: "group", sender_type: "user" },
+      },
+    ]);
+    s.store.markProcessed(["im:mp_1"]);
+    const { item: mutedIt } = s.store.upsertItem({ title: "静音项目事项", kind: "todo", project_id: pMuted.id, status: "open" });
+    s.store.addEvidence("item", mutedIt.id, "im:mp_1", "静音项目消息", now - 3 * DAY);
+
+    // 4) 高频零产机器人 oc_bot_noise（12 条 0 事项 → cold）vs 有效机器人 oc_bot_ok（2 条 → digest）
+    const botNoiseObs = Array.from({ length: 12 }, (_, i) => ({
+      id: `im:bn_${i}`, source: "im" as const, kind: "bot", conv: "oc_bot_noise", conv_name: "私聊：MLOps 变更中心",
+      actor_id: "cli_mlops", actor_name: "MLOps 变更中心", is_me: false, time: now - 2 * DAY + i * 60_000,
+      text: `泳道部署 #${i}`, url: "", meta: { chat_type: "p2p", sender_type: "app" },
+    }));
+    s.store.addObs(botNoiseObs);
+    s.store.markProcessed(botNoiseObs.map((o) => o.id));
+    s.store.addObs([
+      {
+        id: "im:bo_1", source: "im", kind: "bot", conv: "oc_bot_ok", conv_name: "私聊：Bits",
+        actor_id: "cli_bits", actor_name: "Bits", is_me: false, time: now - 2 * DAY,
+        text: "待审批发布单", url: "", meta: { chat_type: "p2p", sender_type: "app" },
+      },
+    ]);
+    s.store.markProcessed(["im:bo_1"]);
+
+    // 5) 近期发言观察期群 oc_watch（2 小时前我发过言，尚无未关事项 → focus）
+    s.store.addObs([
+      {
+        id: "im:w1", source: "im", kind: "mine", conv: "oc_watch", conv_name: "新拉排查群",
+        actor_id: "ou_owner", actor_name: "我", is_me: true, time: now - 2 * HOUR,
+        text: "我来看下这个报错", url: "", meta: { chat_type: "group", sender_type: "user" },
+      },
+    ]);
+    s.store.markProcessed(["im:w1"]);
+
+    // 6) 挂未解冲突的群 oc_conflict → focus
+    s.store.addObs([
+      {
+        id: "im:cf1", source: "im", kind: "group", conv: "oc_conflict", conv_name: "方案对齐群",
+        actor_id: "ou_d", actor_name: "老赵", is_me: false, time: now - 3 * DAY,
+        text: "周五上", url: "", meta: { chat_type: "group", sender_type: "user" },
+      },
+    ]);
+    s.store.markProcessed(["im:cf1"]);
+    const cf = s.store.addConflict({ project_id: pActive.id, topic: "上线日", claims: [{ claim: "周五", obs_id: "im:cf1", quote: "周五上", time: now - 3 * DAY }] });
+
+    // 验证初始分级结果
+    const byId = new Map(s.focus.listConvs(undefined, now).map((c) => [c.conv, c]));
+    assert.equal(byId.get("oc_focus")?.tier, "focus");
+    assert.equal(byId.get("oc_watch")?.tier, "focus");
+    assert.equal(byId.get("oc_conflict")?.tier, "focus");
+    assert.equal(byId.get("oc_big_proj")?.tier, "digest");
+    assert.equal(byId.get("oc_bot_ok")?.tier, "digest");
+    assert.equal(byId.get("oc_cold")?.tier, "cold");
+    assert.equal(byId.get("oc_muted_proj")?.tier, "cold");
+    assert.equal(byId.get("oc_bot_noise")?.tier, "cold");
+
+    // 7) 调度验证：同时到达 4 条 5 分钟前的非直接新消息（focus / digest / cold / 零产机器人）
+    s.store.addObs([
+      { id: "im:new_focus", source: "im", kind: "group", conv: "oc_focus", conv_name: "核心专项群", actor_id: "ou_a", actor_name: "小王", is_me: false, time: now - 5 * 60_000, text: "已定位根因", url: "", meta: { chat_type: "group", sender_type: "user" } },
+      { id: "im:new_big", source: "im", kind: "group", conv: "oc_big_proj", conv_name: "大部门项目群", actor_id: "ou_b", actor_name: "小李", is_me: false, time: now - 5 * 60_000, text: "大群里随口一聊", url: "", meta: { chat_type: "group", sender_type: "user" } },
+      { id: "im:new_cold", source: "im", kind: "group", conv: "oc_cold", conv_name: "大杂烩闲聊群", actor_id: "ou_c", actor_name: "路人", is_me: false, time: now - 5 * 60_000, text: "中午吃啥", url: "", meta: { chat_type: "group", sender_type: "user" } },
+      { id: "im:new_bn", source: "im", kind: "bot", conv: "oc_bot_noise", conv_name: "私聊：MLOps 变更中心", actor_id: "cli_mlops", actor_name: "MLOps 变更中心", is_me: false, time: now - 5 * 60_000, text: "泳道部署 #99", url: "", meta: { chat_type: "p2p", sender_type: "app" } },
+    ]);
+    writeLocalFx("lark.json", { user_name: "张三", at_me: [], p2p: [], mine: [], chats: {} });
+    writeLocalFx("understand.json", {});
+
+    const callsBefore = localCodexCalls().length;
+    await s.cycle("context:smart-1");
+    const round1Prompts = localCodexCalls().slice(callsBefore).map((c) => c.prompt ?? "");
+    assert.equal(round1Prompts.length, 1, "只有 focus 群立即调模型");
+    assert.match(round1Prompts[0], /oc_focus/);
+    assert.ok(!round1Prompts[0].includes("oc_big_proj"), "大群 digest 未满 180 分钟应暂缓");
+    assert.ok(!round1Prompts[0].includes("oc_cold"), "冷群不调模型");
+    assert.ok(!round1Prompts[0].includes("oc_bot_noise"), "零产机器人不调模型");
+    // 冷群和零产机器人的非直接消息已被标为背景，不会卡在 pending_obs
+    assert.equal(s.store.pendingConvs(50).some((c) => c.conv === "oc_cold"), false);
+    assert.equal(s.store.pendingConvs(50).some((c) => c.conv === "oc_bot_noise"), false);
+    // 大群仍留着待汇总，并在 status.deferred_convs 里可见
+    assert.equal(s.store.pendingConvs(50).some((c) => c.conv === "oc_big_proj"), true);
+    assert.equal(s.views.status(false).deferred_convs, 1);
+
+    // 8) 大群在攒批等待期内收到 @我 → 不等 180 分钟，立刻插队理解并带上之前攒的上下文！
+    s.store.addObs([
+      { id: "im:new_big_at", source: "im", kind: "at_me", conv: "oc_big_proj", conv_name: "大部门项目群", actor_id: "ou_b", actor_name: "小李", is_me: false, time: now - 60_000, text: "@我 帮忙确认这个方案", url: "", meta: { chat_type: "group", sender_type: "user", at_me: true } },
+    ]);
+    const calls2 = localCodexCalls().length;
+    await s.cycle("context:smart-2");
+    const round2Prompts = localCodexCalls().slice(calls2).map((c) => c.prompt ?? "");
+    assert.equal(round2Prompts.length, 1);
+    assert.match(round2Prompts[0], /im:new_big/);
+    assert.match(round2Prompts[0], /im:new_big_at/);
+
+    // 9) 大群无 @我 但最早未处理消息超过 180 分钟 → 到点合并批处理
+    s.store.addObs([
+      { id: "im:old_big_1", source: "im", kind: "group", conv: "oc_big_proj", conv_name: "大部门项目群", actor_id: "ou_b", actor_name: "小李", is_me: false, time: now - 190 * 60_000, text: "3 小时前的进展", url: "", meta: { chat_type: "group", sender_type: "user" } },
+      { id: "im:old_big_2", source: "im", kind: "group", conv: "oc_big_proj", conv_name: "大部门项目群", actor_id: "ou_b", actor_name: "小李", is_me: false, time: now - 10 * 60_000, text: "刚刚的补充", url: "", meta: { chat_type: "group", sender_type: "user" } },
+    ]);
+    const calls3 = localCodexCalls().length;
+    await s.cycle("context:smart-3");
+    const round3Prompts = localCodexCalls().slice(calls3).map((c) => c.prompt ?? "");
+    assert.equal(round3Prompts.length, 1, "到 180 分钟后一次合并汇总");
+    assert.match(round3Prompts[0], /im:old_big_1/);
+    assert.match(round3Prompts[0], /im:old_big_2/);
+
+    // 10) 生命周期自动降级：关闭 oc_focus 最后一个事项 + 解决 oc_conflict 冲突 → 自动脱离 focus
+    s.store.setItemStatus(openIt.id, "done", { reason: "已修完" });
+    s.store.resolveConflict(cf.id, "定在周五");
+    const afterClose = new Map(s.focus.listConvs(undefined, now).map((c) => [c.conv, c]));
+    assert.equal(afterClose.get("oc_focus")?.tier, "cold", "无未关事项且超观察期后自动降为 cold");
+    assert.equal(afterClose.get("oc_conflict")?.tier, "cold", "冲突解决后自动降为 cold");
+
+    // 11) 命令 context.conv_focus 覆盖 + 跨通道别名同步 + 控制台 GET /api/context/convs
+    s.store.setPwAlias("chat", "998877", "oc_cold");
+    const rFocus = await localApp.commands.exec("context.conv_focus", { conv: "oc_cold", mode: "focus", name: "大杂烩闲聊群" }, { source: "web", actor: "owner" });
+    assert.equal(rFocus.ok, true);
+    assert.equal(s.store.convPref("oc_cold")?.mode, "focus");
+    assert.equal(s.store.convPref("pw_chat:998877")?.mode, "focus", "别名同步覆盖");
+
+    srv = await startServer(localApp, { version: "0.1.0", port: 0, host: "127.0.0.1" });
+    const tok = serverToken(localApp);
+    const convsRes = await fetch(`${srv.url}/api/context/convs?tier=focus`, { headers: { Authorization: `Bearer ${tok}` } });
+    assert.equal(convsRes.status, 200);
+    const focusList = (await convsRes.json()) as CtxConvFocusView[];
+    const pinnedCold = focusList.find((c) => c.conv === "oc_cold");
+    assert.ok(pinnedCold, "手动固定为重点关注的群出现在 focus 列表");
+    assert.equal(pinnedCold.override, "focus");
+    assert.equal(pinnedCold.auto_tier, "cold");
+
+    // 命中 groups_deny 时始终 fail-closed 为 muted（覆盖手动 focus），且 context.conv_focus 明确报错不假成功
+    localApp.cfg.context.groups_deny = ["oc_cold"];
+    const deniedList = localApp.ext.context!.convs({ tier: "muted" });
+    assert.ok(deniedList.some((c) => c.conv === "oc_cold"), "groups_deny 始终优先于手动 focus");
+    await assert.rejects(
+      localApp.commands.exec("context.conv_focus", { conv: "oc_cold", mode: "focus" }, { source: "web", actor: "owner" }),
+      /groups_deny/,
+    );
+
+    // 恢复 auto + 手动静音保留真实 auto_tier（不被污染成 muted）+ conv_mute 别名同步
+    localApp.cfg.context.groups_deny = [];
+    await localApp.commands.exec("context.conv_focus", { conv: "oc_cold", mode: "auto" }, { source: "web", actor: "owner" });
+    assert.equal(s.store.convPref("oc_cold"), undefined);
+    assert.equal(s.store.convPref("pw_chat:998877"), undefined);
+
+    s.store.setPwAlias("chat", "watch_native_1", "oc_watch");
+    await localApp.commands.exec("context.conv_mute", { conv: "oc_watch", muted: true, name: "新拉排查群" }, { source: "web", actor: "owner" });
+    const mutedWatch = s.focus.listConvs(undefined, now).find((c) => c.conv === "oc_watch");
+    assert.equal(mutedWatch?.tier, "muted");
+    assert.equal(mutedWatch?.override, "muted");
+    assert.equal(mutedWatch?.auto_tier, "focus", "手动静音不得污染 auto_tier");
+    assert.ok(s.store.mutedConvs().some((m) => m.conv === "pw_chat:watch_native_1"), "conv_mute 应同步静音跨通道别名");
+    await localApp.commands.exec("context.conv_mute", { conv: "oc_watch", muted: false }, { source: "web", actor: "owner" });
+    assert.ok(!s.store.mutedConvs().some((m) => m.conv === "pw_chat:watch_native_1"), "取消静音应同步解除跨通道别名");
+
+    // 12) 回归：占位名 "群聊" 字典序大于真实群名 "Alpha 敏感群"，不得压过真实名或破坏 groups_deny，也不得因静音占位名连坐其他群
+    s.store.addObs([
+      { id: "im:ph_real", source: "im", kind: "group", conv: "oc_alpha", conv_name: "Alpha 敏感群", actor_id: "ou_a", actor_name: "小王", is_me: false, time: now - 3 * HOUR, text: "真实名", url: "", meta: { chat_type: "group", sender_type: "user" } },
+      { id: "im:ph_stub", source: "im", kind: "group", conv: "oc_alpha", conv_name: "群聊", actor_id: "ou_a", actor_name: "小王", is_me: false, time: now - 2 * HOUR, text: "占位名", url: "", meta: { chat_type: "group", sender_type: "user" } },
+      { id: "im:ph_other", source: "im", kind: "group", conv: "oc_other_stub", conv_name: "群聊", actor_id: "ou_b", actor_name: "小李", is_me: false, time: now - HOUR, text: "别的占位名群", url: "", meta: { chat_type: "group", sender_type: "user" } },
+    ]);
+    s.store.markProcessed(["im:ph_real", "im:ph_stub", "im:ph_other"]);
+    s.store.muteConv("oc_some_muted_stub", "群聊", true);
+    localApp.cfg.context.groups_deny = ["Alpha 敏感群"];
+    const phMap = new Map(s.focus.listConvs(undefined, now).map((c) => [c.conv, c]));
+    assert.equal(phMap.get("oc_alpha")?.name, "Alpha 敏感群", "优先取真实群名，不被字典序更大的占位名覆盖");
+    assert.equal(phMap.get("oc_alpha")?.tier, "muted", "groups_deny 按真实群名准确命中");
+    assert.notEqual(phMap.get("oc_other_stub")?.tier, "muted", "静音表中存占位名不得连坐其他占位名会话");
+    localApp.cfg.context.groups_deny = [];
+
+    // 13) 回归：回复过的机器人私聊仍判为 bot 并可降级；纯机器人群聊不判为 bot，手动 focus 后可被 pullableOpenGroups 拉取
+    s.store.addObs([
+      { id: "im:bn_me", source: "im", kind: "mine", conv: "oc_bot_noise", conv_name: "私聊：MLOps 变更中心", actor_id: "ou_owner", actor_name: "我", is_me: true, time: now - 2 * DAY, text: "help", url: "", meta: { chat_type: "p2p", sender_type: "user" } },
+      { id: "im:bg_1", source: "im", kind: "bot", conv: "oc_bot_group", conv_name: "机器人告警群", actor_id: "cli_alert", actor_name: "告警 Bot", is_me: false, time: now - 2 * DAY, text: "P1 告警", url: "", meta: { chat_type: "group", sender_type: "app" } },
+    ]);
+    s.store.markProcessed(["im:bn_me", "im:bg_1"]);
+    s.store.setConvPref("oc_bot_group", "机器人告警群", "focus");
+    const botCheck = new Map(s.focus.listConvs(undefined, now).map((c) => [c.conv, c]));
+    assert.equal(botCheck.get("oc_bot_noise")?.chat_type, "bot", "用户回过一句话的机器人私聊仍应识别为 bot");
+    assert.equal(botCheck.get("oc_bot_noise")?.tier, "cold");
+    assert.equal(botCheck.get("oc_bot_group")?.chat_type, "group", "纯机器人发言的群仍应识别为 group");
+    assert.ok(s.focus.pullableOpenGroups({}, new Map(), { now }).some(([id]) => id === "oc_bot_group"), "手动 focus 的纯机器人群必须进入 pullableOpenGroups");
+
+    // 14) 回归：pullIm 拉取机器人 @我 写入 meta.at_me=true，冷机器人也不会误标背景丢弃；延迟索引补齐 @我 时重新入队；groups_allow 新群与冷启动/游标下限
+    localApp.cfg.context.groups_allow = ["oc_brand_new_allow"];
+    localApp.store.set("ctx.cursor.chat.oc_brand_new_allow", String(now - 60 * DAY));
+    // 先把一条消息以普通群消息入库并标为已处理（模拟搜索索引延迟）
+    s.store.addObs([
+      { id: "im:om_late_at", source: "im", kind: "group", conv: "oc_cold", conv_name: "大杂烩闲聊群", actor_id: "ou_c", actor_name: "路人", is_me: false, time: now - 10 * 60_000, text: "帮看下这个 PR", url: "", meta: { chat_type: "group", sender_type: "user" } },
+    ]);
+    s.store.markProcessed(["im:om_late_at"]);
+    writeLocalFx("lark.json", {
+      user_name: "张三",
+      at_me: [
+        { message_id: "om_bot_at", chat_id: "oc_bot_noise", chat_name: "MLOps 变更中心", chat_type: "p2p", msg_type: "text", create_time: iso(now - 3 * 60_000), content: "@张三 你的构建失败了", sender: { id: "cli_mlops", name: "MLOps 变更中心", sender_type: "app" } },
+        { message_id: "om_late_at", chat_id: "oc_cold", chat_name: "大杂烩闲聊群", chat_type: "group", msg_type: "text", create_time: iso(now - 10 * 60_000), content: "帮看下这个 PR", sender: { id: "ou_c", name: "路人", sender_type: "user" } },
+      ],
+      p2p: [],
+      mine: [
+        { message_id: "om_weekend_me", chat_id: "oc_weekend_catchup", chat_name: "周末临时群", chat_type: "group", msg_type: "text", create_time: iso(now - 36 * HOUR), content: "我周一来看", sender: { id: "ou_owner", name: "张三", sender_type: "user" } },
+      ],
+      chats: {
+        oc_brand_new_allow: [
+          { message_id: "om_allow_1", chat_id: "oc_brand_new_allow", chat_name: "全新白名单群", chat_type: "group", msg_type: "text", create_time: iso(now - 2 * 60_000), content: "白名单新消息", sender: { id: "ou_a", name: "小王", sender_type: "user" } },
+        ],
+        oc_weekend_catchup: [
+          { message_id: "om_weekend_reply", chat_id: "oc_weekend_catchup", chat_name: "周末临时群", chat_type: "group", msg_type: "text", create_time: iso(now - 35 * HOUR), content: "好的，文档放这里了", sender: { id: "ou_a", name: "小王", sender_type: "user" } },
+        ],
+        oc_cold: [
+          { message_id: "om_cold_should_not_pull", chat_id: "oc_cold", chat_name: "大杂烩闲聊群", chat_type: "group", msg_type: "text", create_time: iso(now - 60_000), content: "不该拉的冷群全量", sender: { id: "ou_c", name: "路人", sender_type: "user" } },
+        ],
+      },
+    });
+    // 模拟停机 48 小时后重启（since = now - 48h）
+    localApp.store.set("ctx.cursor.im", String(now - 48 * HOUR));
+    const larkCallsBefore = fs.existsSync(path.join(fxDir, "calls.log"))
+      ? fs.readFileSync(path.join(fxDir, "calls.log"), "utf8").trim().split("\n").length
+      : 0;
+    await s.connectors.pullIm();
+    assert.equal(s.store.obs("im:om_bot_at")?.meta.at_me, true, "机器人 @我 必须落 meta.at_me=true");
+    assert.ok(s.store.obs("im:om_allow_1"), "smart 模式下尚未见过的新 groups_allow oc_ 群必须被拉取");
+    assert.ok(s.store.obs("im:om_weekend_reply"), "停机超过 24h 后窗口内发过言的新群应补齐同事回复");
+    assert.equal(s.store.obs("im:om_cold_should_not_pull"), undefined, "冷群不得拉取全量群消息");
+    // 验证陈旧群游标（60 天前）已被钳制到 lookback（7 天）内
+    const newLarkLines = fs
+      .readFileSync(path.join(fxDir, "calls.log"), "utf8")
+      .trim()
+      .split("\n")
+      .slice(larkCallsBefore)
+      .map((l) => JSON.parse(l) as { role: string; argv: string[] })
+      .filter((c) => c.role === "lark" && c.argv.includes("oc_brand_new_allow"));
+    assert.equal(newLarkLines.length, 1);
+    const startIdx = newLarkLines[0].argv.indexOf("--start");
+    const pulledStartMs = Date.parse(newLarkLines[0].argv[startIdx + 1]);
+    assert.ok(pulledStartMs >= now - 8 * DAY, `陈旧群游标应钳制到 lookback 内，实际 start=${newLarkLines[0].argv[startIdx + 1]}`);
+
+    // planPending：冷机器人上的 @我 与补齐 at_me 的旧消息都必须进入 ready，不得误标背景丢弃
+    const planAfterAt = s.focus.planPending(now, true);
+    assert.ok(planAfterAt.ready.some((c) => c.conv === "oc_bot_noise"), "冷机器人 @我 必须进入 ready");
+    assert.ok(planAfterAt.ready.some((c) => c.conv === "oc_cold"), "延迟补齐 at_me 的消息必须进入 ready");
+    s.store.markProcessed(["im:om_bot_at", "im:om_late_at", "im:om_allow_1", "im:om_weekend_me", "im:om_weekend_reply"]);
+
+    // 15) 回归：planPending 按 canonical 别名聚合 + activeConvs 保护 + digest_interval_min = 0
+    s.store.setPwAlias("chat", "big_native_1", "oc_big_proj");
+    s.store.addObs([
+      { id: "im:alias_big_1", source: "im", kind: "group", conv: "oc_big_proj", conv_name: "大部门项目群", actor_id: "ou_b", actor_name: "小李", is_me: false, time: now - 5 * 60_000, text: "oc 侧消息", url: "", meta: { chat_type: "group", sender_type: "user" } },
+      { id: "pw:alias_big_2", source: "im", kind: "group", conv: "pw_chat:big_native_1", conv_name: "大部门项目群", actor_id: "2002", actor_name: "小李", is_me: false, time: now - 4 * 60_000, text: "pw 侧消息", url: "", meta: { chat_type: "group", sender_type: "user" } },
+    ]);
+    const aliasPlan = s.focus.planPending(now, false);
+    assert.equal(aliasPlan.deferred.length, 1, "同一大群的 oc_ 与 pw_chat: 在 deferred 中按 canonical 去重只计 1 个");
+    assert.equal(aliasPlan.deferred[0].pending, 2);
+
+    // digest_interval_min = 0：digest 群不进 pullableOpenGroups；正在 activeConvs 中的不写背景，非活跃的标为背景
+    localApp.cfg.context.focus.digest_interval_min = 0;
+    assert.ok(!s.focus.pullableOpenGroups({}, new Map(), { now }).some(([id]) => id === "oc_big_proj"), "digest_interval_min=0 时不拉 digest 群");
+    const busySet = new Set(["pw_chat:big_native_1"]);
+    const zeroBusyPlan = s.focus.planPending(now, true, busySet);
+    assert.equal(zeroBusyPlan.skippedBackground, 0, "activeConvs 中的会话不得被背景写操作并发修改");
+    const zeroFreePlan = s.focus.planPending(now, true);
+    assert.equal(zeroFreePlan.skippedBackground, 2, "digest_interval_min=0 且空闲时非直接消息标为背景");
+  } finally {
+    if (srv) await srv.close();
+    localApp?.store.db.close();
+    if (prevCtxDir === undefined) delete process.env.CTX_DIR;
+    else process.env.CTX_DIR = prevCtxDir;
+    fs.rmSync(isoDir, { recursive: true, force: true });
+  }
 });

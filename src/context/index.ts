@@ -13,6 +13,7 @@ import { deepFind, errMsg, log, truncate } from "../util.ts";
 import { draftCard, eveningCard, itemCard, KIND_LABEL, morningCard, type CtxRenderCtx } from "./cards.ts";
 import { Connectors, relinkMeegoItems } from "./connectors.ts";
 import { defaultDraftKind, Drafter } from "./drafts.ts";
+import { FocusManager } from "./focus.ts";
 import { legacyPersonalWebArtifacts, PersonalWebBridge, type FastAnchor } from "./personal-web.ts";
 import { ContextStore, type ItemRow } from "./store.ts";
 import { splitProject, Understander, UnderstandParseError, type SplitResult } from "./understand.ts";
@@ -71,6 +72,7 @@ type CtxPayload =
 export class ContextService {
   app: App;
   store: ContextStore;
+  focus: FocusManager;
   connectors: Connectors;
   understander: Understander;
   views: ContextViews;
@@ -83,33 +85,39 @@ export class ContextService {
   constructor(app: App) {
     this.app = app;
     this.store = new ContextStore(app.store.db);
-    this.connectors = new Connectors(app, this.store);
+    this.focus = new FocusManager(app, this.store);
+    this.connectors = new Connectors(app, this.store, this.focus);
     this.understander = new Understander(app, this.store);
-    this.views = new ContextViews(app, this.store);
+    this.views = new ContextViews(app, this.store, this.focus);
     this.drafter = new Drafter(app, this.store);
-    this.personalWeb = new PersonalWebBridge(app, this.store, {
-      onFastTrigger: (t) => {
-        this.enqueue(`fast:${t.conv}:${t.trigger_obs_id}`, {
-          task: "fast",
-          conv: t.conv,
-          conv_name: t.conv_name,
-          trigger_obs_id: t.trigger_obs_id,
-          anchor: t.anchor,
-        });
+    this.personalWeb = new PersonalWebBridge(
+      app,
+      this.store,
+      {
+        onFastTrigger: (t) => {
+          this.enqueue(`fast:${t.conv}:${t.trigger_obs_id}`, {
+            task: "fast",
+            conv: t.conv,
+            conv_name: t.conv_name,
+            trigger_obs_id: t.trigger_obs_id,
+            anchor: t.anchor,
+          });
+        },
+        onReconnect: () => {
+          this.enqueue(`cycle:pw-reconnect-${Math.floor(Date.now() / 60_000)}`, { task: "cycle" });
+        },
+        onNeedsLogin: (reason) => {
+          const day = this.today();
+          this.app.ledger.emit(
+            "context:pw-needs-login",
+            [notify(`⚠️ 飞书个人 Web 独立网关不可用或登录已失效（${truncate(reason, 200)}）。请在网关侧运行 \`feishu-gateway login\` 或检查网关服务；期间定时飞书采集仍继续兜底。`, "failure")],
+            `pw-needs-login-${day}`,
+          );
+          this.app.engine.kick();
+        },
       },
-      onReconnect: () => {
-        this.enqueue(`cycle:pw-reconnect-${Math.floor(Date.now() / 60_000)}`, { task: "cycle" });
-      },
-      onNeedsLogin: (reason) => {
-        const day = this.today();
-        this.app.ledger.emit(
-          "context:pw-needs-login",
-          [notify(`⚠️ 飞书个人 Web 独立网关不可用或登录已失效（${truncate(reason, 200)}）。请在网关侧运行 \`feishu-gateway login\` 或检查网关服务；期间定时飞书采集仍继续兜底。`, "failure")],
-          `pw-needs-login-${day}`,
-        );
-        this.app.engine.kick();
-      },
-    });
+      this.focus,
+    );
   }
 
   private get cfg() {
@@ -169,11 +177,15 @@ export class ContextService {
       await this.ensureOwnerName();
       const created: ItemRow[] = [];
       if (this.cfg.context.understand) {
-        // 每轮最多理解 max_convs_per_cycle 个会话批次；并行跑 understand_parallel 批（会话互不重叠）
+        // 每轮最多理解 max_convs_per_cycle 个会话批次；按图谱关注分级（直接信号 / focus 优先，digest 到点再批处理，cold 跳过）
         let budget = this.cfg.context.max_convs_per_cycle;
         const par = this.cfg.context.understand_parallel;
+        const failedInCycle = new Set<string>();
         while (budget > 0 && !signal?.aborted) {
-          const pending = this.store.pendingConvs(Math.min(budget, 8 * par)).filter((c) => !this.activeConvs.has(c.conv));
+          const plan = this.focus.planPending(Date.now(), true, this.activeConvs);
+          const pending = plan.ready
+            .filter((c) => !this.activeConvs.has(c.conv) && !failedInCycle.has(c.conv))
+            .slice(0, Math.min(budget, 8 * par));
           if (!pending.length) break;
           const groups: (typeof pending)[] = Array.from({ length: Math.min(par, pending.length) }, () => []);
           pending.forEach((c, i) => groups[i % groups.length].push(c));
@@ -203,6 +215,7 @@ export class ContextService {
               return;
             }
             budget -= groups[gi].length;
+            for (const c of groups[gi]) failedInCycle.add(c.conv);
             const reason = truncate(errMsg(res.reason), 300);
             rep.errors.push(`理解失败：${reason}`);
             log("warn", "理解批次失败", { err: reason, convs: groups[gi].map((c) => c.conv_name) });
@@ -762,11 +775,38 @@ export function registerContext(app: App): ContextService | undefined {
   commands.register({
     name: "context.conv_mute",
     title: "不再读取某个会话",
-    schema: z.object({ conv: id, muted: z.boolean(), name: z.string().optional() }),
+    schema: z.object({ conv: id, muted: z.boolean(), name: z.string().max(200).optional() }),
     target: (a) => a.conv,
     run: async (a) => {
-      svc.store.muteConv(a.conv, a.name ?? "", a.muted);
+      const ids = svc.focus.aliasesOf(a.conv);
+      svc.store.tx(() => {
+        for (const cid of ids) svc.store.muteConv(cid, a.name ?? "", a.muted);
+      });
       return ok(a.muted ? "这个会话之后不再读取" : "已恢复读取", a.conv);
+    },
+  });
+
+  const CONV_MODE_MSG: Record<"auto" | "focus" | "digest" | "cold" | "muted", string> = {
+    auto: "已恢复自动分级",
+    focus: "已固定为重点关注",
+    digest: "已设为低频汇总",
+    cold: "已设为仅 @我 / 我发言时关注",
+    muted: "已静音，之后不再读取",
+  };
+  commands.register({
+    name: "context.conv_focus",
+    title: "调整会话关注等级",
+    schema: z.object({ conv: id, mode: z.enum(["auto", "focus", "digest", "cold", "muted"]), name: z.string().max(200).optional() }),
+    target: (a) => a.conv,
+    run: async (a) => {
+      if (svc.focus.isConfigDenied(a.conv, a.name ?? "")) {
+        throw new CommandError("conflict", "该会话命中了配置排除规则（groups_deny），请先在设置或 config.yaml 中移除后再调整");
+      }
+      const ids = svc.focus.aliasesOf(a.conv);
+      svc.store.tx(() => {
+        for (const cid of ids) svc.store.setConvPref(cid, a.name ?? "", a.mode);
+      });
+      return ok(CONV_MODE_MSG[a.mode], a.conv);
     },
   });
 
@@ -870,6 +910,7 @@ export function registerContext(app: App): ContextService | undefined {
     knowledge: (f) => svc.store.knowledge({ q: f.q, project_id: f.project }).map((k) => svc.views.knowledgeView(k)),
     updates: (f) => svc.store.updates({ since: Date.now() - (f.days ?? 7) * DAY, project_id: f.project, limit: 300 }).map((u) => svc.views.updateView(u)),
     people: () => svc.views.people(),
+    convs: (f) => svc.focus.listConvs(f),
     conflicts: (status) => svc.store.conflicts(status).map((c) => svc.views.conflictView(c)),
     drafts: (status) => (svc.syncDrafts(), svc.store).drafts(status ? { status: status.split(",") as never } : {}).map((d) => svc.views.draftView(d)),
     status: () => svc.views.status(svc.running, svc.personalWeb.status()),

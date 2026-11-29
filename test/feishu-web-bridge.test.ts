@@ -1147,4 +1147,171 @@ describe("feishu-web gateway client bridge, store dedup, drafts, and env scrub",
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("enforces smart group focus in PersonalWebBridge (watch window, open-item alias, cold rejection, @me override)", () => {
+    const dir = makeTmp("pa-pw-smart-");
+    const app = makeApp(dir);
+    try {
+      app.cfg.context.groups = "smart";
+      app.cfg.context.focus = { spoken_watch_hours: 24, digest_interval_min: 180 };
+      const svc = new ContextService(app);
+      const bridge = svc.personalWeb;
+      const now = Date.now();
+
+      // 1) 未关注且未 @我 的陌生群消息被忽略
+      bridge.handleGatewayMessage(
+        makeGatewayMsg({ id: "s-unseen", conversationId: "smart-chat-1", chatName: "随机群", mentions: [], createdAtMs: now }),
+      );
+      assert.equal(svc.store.obs("pw:s-unseen"), undefined);
+
+      // 2) 我在群里发言后，进入 24h 观察期 → 后续同事不带 @ 的回复被接收
+      bridge.handleGatewayMessage(
+        makeGatewayMsg({
+          id: "s-me",
+          conversationId: "smart-chat-1",
+          chatName: "随机群",
+          actorId: "owner-1",
+          text: "我跟进下这个排查",
+          mentions: [],
+          createdAtMs: now,
+        }),
+      );
+      assert.ok(svc.store.obs("pw:s-me"));
+      bridge.handleGatewayMessage(
+        makeGatewayMsg({
+          id: "s-reply",
+          conversationId: "smart-chat-1",
+          chatName: "随机群",
+          actorId: "20002",
+          text: "好的谢谢，日志已贴",
+          mentions: [],
+          createdAtMs: now + 1000,
+        }),
+      );
+      assert.ok(svc.store.obs("pw:s-reply"), "发言观察期内同事回复应入库");
+
+      // 3) 跨通道别名映射到挂有未关事项的 oc_ 群 → 即使近期未发言也自动放行
+      const proj = svc.store.upsertProject({ name: "线上排查" });
+      svc.store.addObs([
+        {
+          id: "im:alias-seed",
+          source: "im",
+          kind: "group",
+          conv: "oc_linked_focus",
+          conv_name: "核心故障群",
+          actor_id: "ou_x",
+          actor_name: "同事",
+          is_me: false,
+          time: now - 5 * 86_400_000,
+          text: "线上报警",
+          url: "",
+          meta: { chat_type: "group", sender_type: "user" },
+        },
+      ]);
+      svc.store.markProcessed(["im:alias-seed"]);
+      const { item } = svc.store.upsertItem({ title: "修复线上报警", kind: "risk", project_id: proj.id, status: "open" });
+      svc.store.addEvidence("item", item.id, "im:alias-seed", "线上报警", now - 5 * 86_400_000);
+      svc.store.setPwAlias("chat", "smart-chat-linked", "oc_linked_focus");
+
+      bridge.handleGatewayMessage(
+        makeGatewayMsg({
+          id: "s-linked",
+          conversationId: "smart-chat-linked",
+          chatName: "核心故障群",
+          mentions: [],
+          text: "已回滚待验证",
+          createdAtMs: now,
+        }),
+      );
+      assert.ok(svc.store.obs("pw:s-linked"), "跨通道关联未关事项的群应自动关注");
+
+      // 4) 冷群非 @我 消息被拒，但 @我 消息始终放行
+      svc.store.setConvPref("pw_chat:smart-chat-cold", "冷群", "cold");
+      bridge.handleGatewayMessage(
+        makeGatewayMsg({ id: "s-cold-noise", conversationId: "smart-chat-cold", chatName: "冷群", mentions: [], createdAtMs: now }),
+      );
+      assert.equal(svc.store.obs("pw:s-cold-noise"), undefined);
+      bridge.handleGatewayMessage(
+        makeGatewayMsg({
+          id: "s-cold-at",
+          conversationId: "smart-chat-cold",
+          chatName: "冷群",
+          mentions: [{ id: "owner-1", name: "我", start: 0, end: 2 }],
+          text: "@我 看下这个",
+          createdAtMs: now + 1000,
+        }),
+      );
+      assert.ok(svc.store.obs("pw:s-cold-at"), "冷群 @我 仍必须放行");
+
+      // 5) groups_allow 里的群若被手动降级为 cold，不再被 inAllow 短路放行
+      app.cfg.context.groups_allow = ["白名单但手动降级群"];
+      svc.store.setConvPref("pw_chat:smart-allow-cold", "白名单但手动降级群", "cold");
+      bridge.handleGatewayMessage(
+        makeGatewayMsg({ id: "s-allow-cold", conversationId: "smart-allow-cold", chatName: "白名单但手动降级群", mentions: [], createdAtMs: now }),
+      );
+      assert.equal(svc.store.obs("pw:s-allow-cold"), undefined, "手动覆盖 cold 必须优先于 groups_allow");
+      app.cfg.context.groups_allow = [];
+
+      // 6) 真人私聊被手动降级为 cold / digest 时，普通私聊不触发 fast_lane，但真正 @我 仍触发
+      const dmTriggers: string[] = [];
+      const dmBridge = new ContextService(app);
+      const dmHooks = (dmBridge.personalWeb as unknown as { hooks: { onFastTrigger: (t: { trigger_obs_id: string }) => void } }).hooks;
+      dmHooks.onFastTrigger = (t) => dmTriggers.push(t.trigger_obs_id);
+      dmBridge.store.setConvPref("pw_chat:dm-low-1", "私聊：小赵", "digest");
+      dmBridge.personalWeb.handleGatewayMessage(
+        makeGatewayMsg({
+          id: "dm-low-plain",
+          conversationId: "dm-low-1",
+          conversationKind: "dm",
+          chatName: "小赵",
+          actorId: "actor-zhao",
+          text: "随便聊聊",
+          mentions: [],
+          createdAtMs: now,
+        }),
+      );
+      assert.ok(dmBridge.store.obs("pw:dm-low-plain"), "私聊观测仍入库");
+      assert.deepEqual(dmTriggers, [], "手动设为 digest 的私聊不触发 fast_lane");
+      dmBridge.personalWeb.handleGatewayMessage(
+        makeGatewayMsg({
+          id: "dm-low-at",
+          conversationId: "dm-low-1",
+          conversationKind: "dm",
+          chatName: "小赵",
+          actorId: "actor-zhao",
+          text: "@我 急事",
+          mentions: [{ id: "owner-1", name: "我", start: 0, end: 2 }],
+          createdAtMs: now + 1000,
+        }),
+      );
+      assert.deepEqual(dmTriggers, ["pw:dm-low-at"], "真正 @我 仍触发 fast_lane");
+
+      // 7) 超 7 天已离开 spoken_groups 的 oc_ 群（仅存 ctx_obs）被配进 groups_deny 时，个人 Web 按群名仍 fail-closed 拦截
+      svc.store.addObs([
+        {
+          id: "im:old_denied_1",
+          source: "im",
+          kind: "group",
+          conv: "oc_old_denied",
+          conv_name: "高管绝密群",
+          actor_id: "ou_x",
+          actor_name: "同事",
+          is_me: false,
+          time: now - 10 * 86_400_000,
+          text: "历史消息",
+          url: "",
+          meta: { chat_type: "group", sender_type: "user" },
+        },
+      ]);
+      svc.store.markProcessed(["im:old_denied_1"]);
+      app.cfg.context.groups_deny = ["oc_old_denied"];
+      bridge.handleGatewayMessage(
+        makeGatewayMsg({ id: "s-old-denied", conversationId: "native-old-denied", chatName: "高管绝密群", mentions: [{ id: "owner-1", name: "我", start: 0, end: 2 }], createdAtMs: now }),
+      );
+      assert.equal(svc.store.obs("pw:s-old-denied"), undefined, "超 7 天离开 spoken_groups 的 oc_ deny 规则仍必须拦截");
+    } finally {
+      app.store.db.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

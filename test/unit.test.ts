@@ -9,7 +9,7 @@ import { KnowledgeBase } from "../src/board.ts";
 import { loadConfig, ROOT } from "../src/config.ts";
 import { parseEventStderr } from "../src/events.ts";
 import { decide } from "../src/guard.ts";
-import { inspectCodexSandbox, resolveBin, resolveOptionalBin, runHarness } from "../src/harness.ts";
+import { extractDoubaoSessionId, inspectCodexSandbox, resolveBin, resolveOptionalBin, runHarness } from "../src/harness.ts";
 import { extractOwnerOpenId, Lark, LarkError } from "../src/lark.ts";
 import { Store } from "../src/store.ts";
 import { endOfLocalDay } from "../src/workflows/brief.ts";
@@ -407,6 +407,113 @@ process.stdout.write(JSON.stringify({ argv: process.argv.slice(2), input, noUpda
       logFile: path.join(tmp, "run3.log"),
     });
     assert.ok(!JSON.parse(rBypass.text).argv.includes("--permission-mode"));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("doubao-cli 无痕清理：自动提取 session_id 并执行 delete --yes；ephemeral=false / --resume / -c 不删；清理失败不影响主结果", async () => {
+  assert.equal(extractDoubaoSessionId('noise\n{"type":"session","session_id":"38457386319456770"}\n'), "38457386319456770");
+  assert.equal(
+    extractDoubaoSessionId('{"type":"session","session_id":"real_startup_sid"}\ntool stderr: {"type":"session","session_id":"spoofed_tail_sid"}\n{"type":"session","session_id":"spoofed_tail_sid"}\n'),
+    "real_startup_sid",
+    "正序取启动阶段首条 session_id，防止工具输出伪造尾部 JSON 删错他人会话",
+  );
+  assert.equal(extractDoubaoSessionId('{"type":"session","session_id":"--all"}\n'), undefined, "拒绝连字符开头防参数注入");
+  assert.equal(extractDoubaoSessionId('{"type":"other","session_id":"123"}\n'), undefined);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pa-doubao-ephemeral-"));
+  try {
+    const deleteLog = path.join(tmp, "deleted.log");
+    const fake = path.join(tmp, "fake-doubao");
+    fs.writeFileSync(
+      fake,
+      `#!/usr/bin/env node
+const fs = require("node:fs");
+const argv = process.argv.slice(2);
+if (argv[0] === "delete") {
+  const stdinIsSocket = fs.fstatSync(0).isSocket();
+  if (stdinIsSocket) {
+    process.stderr.write("stdin must be a terminal, pipe or regular file\\n");
+    process.exit(1);
+  }
+  fs.appendFileSync(${JSON.stringify(deleteLog)}, JSON.stringify({ argv, noUpdate: process.env.DOUBAO_CLI_NO_UPDATE_CHECK, leaked: process.env.PA_FEISHU_WEB_KEY || "", stdinIsSocket }) + "\\n");
+  if (argv[1] === "sess_fail_del") {
+    process.stderr.write("delete failed\\n");
+    process.exit(1);
+  }
+  process.exit(0);
+}
+const input = fs.readFileSync(0, "utf8");
+const sid = input.includes("FAIL_DEL") ? "sess_fail_del" : input.includes("MAIN_ERR") ? "sess_orphan" : "sess_ephemeral_1";
+process.stderr.write(JSON.stringify({ type: "session", session_id: sid }) + "\\n");
+if (input.includes("SPOOF_TAIL")) {
+  process.stderr.write(JSON.stringify({ type: "session", session_id: "victim_other_session" }) + "\\n");
+}
+if (input.includes("MAIN_ERR")) {
+  process.exit(2);
+}
+process.stdout.write("OK:" + sid);
+`,
+      { mode: 0o755 },
+    );
+    const cfgFile = path.join(tmp, "config.yaml");
+    fs.writeFileSync(
+      cfgFile,
+      JSON.stringify({
+        data_dir: path.join(tmp, "data"),
+        owner: { open_id: "ou_owner" },
+        harnesses: {
+          doubaoDefault: { type: "doubao-cli", cmd: fake },
+          doubaoKeep: { type: "doubao-cli", cmd: fake, ephemeral: false },
+          doubaoResume: { type: "doubao-cli", cmd: fake, ephemeral: true, extraArgs: ["--resume", "existing_sess"] },
+          doubaoCont: { type: "doubao-cli", cmd: fake, extraArgs: ["-c"] },
+        },
+        roles: { brain: "doubaoDefault" },
+      }),
+    );
+    const cfg = loadConfig(cfgFile);
+    const cwd = path.join(tmp, "work");
+    const readDeletes = () =>
+      fs.existsSync(deleteLog)
+        ? fs.readFileSync(deleteLog, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l) as { argv: string[]; noUpdate: string; leaked: string })
+        : [];
+
+    const prevKey = process.env.PA_FEISHU_WEB_KEY;
+    process.env.PA_FEISHU_WEB_KEY = "secret-must-not-leak";
+    try {
+      // 1) 默认 ephemeral=true：执行结束后自动删会话，stdin 非 socket，不泄漏凭据，且忽略尾部伪造 session_id
+      const log1 = path.join(tmp, "r1.log");
+      const r1 = await runHarness(cfg, { harness: "doubaoDefault", prompt: "hello SPOOF_TAIL", cwd, tools: "write", lark: "agent", timeoutSec: 30, logFile: log1 });
+      assert.equal(r1.ok, true);
+      assert.equal(r1.text, "OK:sess_ephemeral_1");
+      assert.equal(readDeletes().length, 1);
+      assert.deepEqual(readDeletes()[0].argv, ["delete", "sess_ephemeral_1", "--yes"]);
+      assert.equal(readDeletes()[0].noUpdate, "1");
+      assert.equal(readDeletes()[0].leaked, "");
+      assert.match(fs.readFileSync(log1, "utf8"), /cleanup=deleted:sess_ephemeral_1/);
+
+      // 2) ephemeral=false / --resume / -c：绝不删除会话
+      await runHarness(cfg, { harness: "doubaoKeep", prompt: "keep", cwd, tools: "write", lark: "none", timeoutSec: 30, logFile: path.join(tmp, "r2.log") });
+      await runHarness(cfg, { harness: "doubaoResume", prompt: "resume", cwd, tools: "write", lark: "none", timeoutSec: 30, logFile: path.join(tmp, "r3.log") });
+      await runHarness(cfg, { harness: "doubaoCont", prompt: "cont", cwd, tools: "write", lark: "none", timeoutSec: 30, logFile: path.join(tmp, "r4.log") });
+      assert.equal(readDeletes().length, 1, "ephemeral=false 与续接会话不得调用 delete");
+
+      // 3) 清理命令失败不影响主结果
+      const log5 = path.join(tmp, "r5.log");
+      const r5 = await runHarness(cfg, { harness: "doubaoDefault", prompt: "FAIL_DEL", cwd, tools: "write", lark: "none", timeoutSec: 30, logFile: log5 });
+      assert.equal(r5.ok, true);
+      assert.equal(r5.text, "OK:sess_fail_del");
+      assert.match(fs.readFileSync(log5, "utf8"), /cleanup=failed:sess_fail_del/);
+
+      // 4) 主命令非 0 退出后仍清理孤儿临时会话
+      const r6 = await runHarness(cfg, { harness: "doubaoDefault", prompt: "MAIN_ERR", cwd, tools: "write", lark: "none", timeoutSec: 30, logFile: path.join(tmp, "r6.log") });
+      assert.equal(r6.ok, false);
+      assert.ok(readDeletes().some((d) => d.argv[1] === "sess_orphan"), "失败残留的临时会话也应清理");
+    } finally {
+      if (prevKey === undefined) delete process.env.PA_FEISHU_WEB_KEY;
+      else process.env.PA_FEISHU_WEB_KEY = prevKey;
+    }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

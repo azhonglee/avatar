@@ -68,6 +68,7 @@ const CMD_TEXT: Partial<Record<CommandName, string>> = {
   "context.draft_discard": "丢弃草稿",
   "context.project_mute": "静音项目",
   "context.conv_mute": "静音会话",
+  "context.conv_focus": "调整会话关注",
   "context.weekly_report": "起草周报",
   "context.refresh": "刷新",
   "context.project_split": "拆分子项目",

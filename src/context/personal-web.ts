@@ -20,6 +20,7 @@ import {
   type GatewayStatus,
 } from "../gateway/protocol.ts";
 import { errMsg, expandHome, log } from "../util.ts";
+import { FocusManager } from "./focus.ts";
 import { isRealConvName, realConvName, type ContextStore, type Obs } from "./store.ts";
 
 /**
@@ -27,7 +28,7 @@ import { isRealConvName, realConvName, type ContextStore, type Obs } from "./sto
  *
  * 职责：
  *   1. 通过独立部署的 feishu-gateway（Unix Socket 或回环 HTTP）订阅 SSE 事件流，按持久化游标零丢失消费；
- *   2. 执行 Avatar 业务层过滤（groups_deny / mutedConvs / groups=spoken|allowlist / bot_allow）后写入 ctx_obs；
+ *   2. 执行 Avatar 业务层过滤（groups_deny / mutedConvs / groups=smart|spoken|allowlist / bot_allow）后写入 ctx_obs；
  *   3. 收到 delete 墓碑事件时同步删除本地观测；
  *   4. 对「真实 @本人」与「对方私聊」按会话防抖后触发单会话快通道，必要时经只读接口补读有界上下文；
  *   5. 仅在用户显式确认草稿后，使用独立 reply_token 向网关提交带固定 cid 幂等键的受控回复请求。
@@ -718,14 +719,16 @@ export class PersonalWebBridge {
   private readonly app: App;
   private readonly store: ContextStore;
   private readonly hooks: PersonalWebBridgeHooks;
+  private readonly focus: FocusManager;
   private stopCtrl: AbortController | undefined;
   private readonly debounceTimers = new Map<string, NodeJS.Timeout>();
   private state: PersistedState;
 
-  constructor(app: App, store: ContextStore, hooks: PersonalWebBridgeHooks) {
+  constructor(app: App, store: ContextStore, hooks: PersonalWebBridgeHooks, focus?: FocusManager) {
     this.app = app;
     this.store = store;
     this.hooks = hooks;
+    this.focus = focus ?? new FocusManager(app, store);
     const saved = this.loadSavedState();
     this.state = saved ?? {
       state: "idle",
@@ -1038,14 +1041,16 @@ export class PersonalWebBridge {
     return new Set([chatId, `pw_chat:${chatId}`, ...(open ? [open] : [])]);
   }
 
-  /** lark-cli 通道记下的 oc_ 群 ID → 群名，用来把按 oc_ ID 写的规则对上个人 Web 会话 */
+  /** lark-cli 通道记下的 oc_ 群 ID → 群名（依次查 spoken_groups、ctx_obs 最新真实名与静音表，超 7 天仍可匹配） */
   private openGroupName(openChatId: string): string {
     try {
       const spoken = JSON.parse(this.app.store.get("ctx.spoken_groups") ?? "{}") as Record<string, { name?: string }>;
-      return String(spoken[openChatId]?.name ?? "");
+      const fromSpoken = String(spoken[openChatId]?.name ?? "");
+      if (realConvName(fromSpoken)) return fromSpoken;
     } catch {
-      return "";
+      // 忽略损坏 JSON，继续回查 ctx_obs
     }
+    return this.store.latestRealConvName(openChatId);
   }
 
   /** 规则项 r 是否指向这个会话：ID 相等，或群名包含关键字，或规范化私聊名一致，或 r 是 oc_ ID 且其已知群名与会话名一致 */
@@ -1140,6 +1145,9 @@ export class PersonalWebBridge {
 
   private isGroupInScope(chatId: string, chatName: string, isAtMe: boolean): boolean {
     if (isAtMe) return true;
+    if (this.cfg.context.groups === "smart") {
+      return this.focus.isPersonalWebGroupInScope(chatId, chatName);
+    }
     const ids = this.chatIds(chatId);
     const inAllow = this.cfg.context.groups_allow.some((a) => this.ruleMatches(a, ids, chatName));
     if (this.cfg.context.groups === "allowlist") return inAllow;
@@ -1269,13 +1277,19 @@ export class PersonalWebBridge {
     this.persistState({ last_message_at: Date.now() });
 
     const pwCfg = this.cfg.context.personal_web;
-    const shouldFastLane =
+    const baseFastLane =
       inserted > 0 &&
       pwCfg.fast_lane &&
       this.cfg.context.understand &&
       !isMe &&
       isHuman &&
       (isAtMe || msg.conversationKind === "dm");
+    // 若用户将某真人私聊手动降级为 cold / digest（或命中 muted），普通私聊不触发快通道（真正 @我 仍触发）
+    const shouldFastLane =
+      baseFastLane &&
+      (isAtMe ||
+        msg.conversationKind !== "dm" ||
+        !["cold", "digest", "muted"].includes(this.focus.personalWebConvTier(msg.conversationId, chatName) ?? ""));
 
     if (!shouldFastLane) return;
 

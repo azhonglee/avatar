@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Link } from "react-router-dom";
-import type { CtxDraftView, CtxKnowledgeView, CtxPersonView, CtxUpdateView } from "../api/types.ts";
+import type { CtxConvFocusView, CtxConvOverride, CtxConvTier, CtxDraftView, CtxKnowledgeView, CtxPersonView, CtxUpdateView } from "../api/types.ts";
 import { DraftList, EvidenceList, projectHref } from "../components/context.tsx";
 import { Card, Collapsible, Empty, PageHeader, Pill, QueryView, RelTime, Tabs } from "../components/ui.tsx";
 import { useCommand } from "../lib/command.ts";
@@ -190,6 +190,175 @@ export function DraftsPage() {
       <QueryView q={list} what="草稿">
         {(ds) => <DraftList drafts={ds} empty={<Empty title={tab === "proposed,failed" ? "没有待确认的草稿" : "没有草稿"} icon="✎" />} />}
       </QueryView>
+    </div>
+  );
+}
+
+const TIER_LABEL: Record<CtxConvTier, string> = {
+  focus: "重点关注",
+  digest: "低频汇总",
+  cold: "仅 @我",
+  muted: "已静音",
+};
+
+const TIER_TONE: Record<CtxConvTier, "success" | "info" | "neutral" | "warn"> = {
+  focus: "success",
+  digest: "info",
+  cold: "neutral",
+  muted: "warn",
+};
+
+const CHAT_TYPE_LABEL: Record<CtxConvFocusView["chat_type"], string> = {
+  group: "群聊",
+  p2p: "私聊",
+  bot: "机器人",
+  other: "其他",
+};
+
+const OVERRIDE_OPTIONS: { value: CtxConvOverride; label: string }[] = [
+  { value: "auto", label: "自动分级" },
+  { value: "focus", label: "固定重点关注" },
+  { value: "digest", label: "设为低频汇总" },
+  { value: "cold", label: "设为仅 @我" },
+  { value: "muted", label: "静音" },
+];
+
+type ConvTab = "all" | CtxConvTier;
+
+function formatDigestEta(ts: number | null): string {
+  if (!ts) return "";
+  const min = Math.ceil((ts - Date.now()) / 60_000);
+  if (min <= 0) return "下轮汇总";
+  if (min < 60) return `约 ${min} 分钟后汇总`;
+  return `约 ${(min / 60).toFixed(1).replace(/\.0$/, "")} 小时后汇总`;
+}
+
+export function ConvsPage() {
+  const [tab, setTab] = useState<ConvTab>("all");
+  const list = useQuery<CtxConvFocusView[]>("/api/context/convs", { tags: ["context"] });
+  const cmd = useCommand();
+  const counts = (list.data ?? []).reduce<Record<ConvTab, number>>(
+    (acc, c) => {
+      acc.all++;
+      acc[c.tier]++;
+      return acc;
+    },
+    { all: 0, focus: 0, digest: 0, cold: 0, muted: 0 },
+  );
+
+  return (
+    <div className="page">
+      <PageHeader
+        title="会话关注"
+        subtitle="基于未关事项、活跃项目与近 14 天参与度自动分级：重点群实时跟进，大群攒批低频汇总，冷群仅在 @我 或我发言时触发。可随时手动覆盖。"
+      />
+      <Tabs
+        label="关注等级"
+        value={tab}
+        onChange={setTab}
+        items={[
+          { key: "all", label: `全部（${counts.all}）` },
+          { key: "focus", label: `重点关注（${counts.focus}）` },
+          { key: "digest", label: `低频汇总（${counts.digest}）` },
+          { key: "cold", label: `仅 @我（${counts.cold}）` },
+          { key: "muted", label: `已静音（${counts.muted}）` },
+        ]}
+      />
+      <Card>
+        <QueryView q={list} what="会话">
+          {(cs) => {
+            const rows = tab === "all" ? cs : cs.filter((c) => c.tier === tab);
+            if (!rows.length) return <Empty title="该分组下暂无会话" icon="▤" />;
+            return (
+              <div className="table-wrap">
+                <table className="table">
+                  <thead>
+                    <tr>
+                      <th>会话</th>
+                      <th>当前等级</th>
+                      <th>判定依据与关联项目</th>
+                      <th className="num">未关事项</th>
+                      <th className="num">近 14 天</th>
+                      <th>调整</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {rows.map((c) => {
+                      const key = `conv:${c.conv}`;
+                      const busy = cmd.isPending(key);
+                      const eta = formatDigestEta(c.next_digest_at);
+                      const configDenied = c.tier === "muted" && c.override === "auto";
+                      return (
+                        <tr key={c.conv}>
+                          <td>
+                            <div className="row-gap">
+                              <strong>{c.name}</strong>
+                              <Pill tone="neutral">{CHAT_TYPE_LABEL[c.chat_type]}</Pill>
+                            </div>
+                            {c.last_msg > 0 && (
+                              <div className="small muted">
+                                最近活跃 <RelTime ts={c.last_msg} />
+                                {c.pending_obs > 0 ? ` · 待处理 ${c.pending_obs} 条${eta ? `（${eta}）` : ""}` : ""}
+                              </div>
+                            )}
+                          </td>
+                          <td>
+                            <div className="row-gap">
+                              <Pill tone={TIER_TONE[c.tier]}>{TIER_LABEL[c.tier]}</Pill>
+                              {c.override !== "auto" && <span className="small muted">手动</span>}
+                              {configDenied && <span className="small muted">配置排除</span>}
+                            </div>
+                          </td>
+                          <td>
+                            <div className="small">{c.why.join("；") || "—"}</div>
+                            {c.active_projects.length > 0 && <div className="small muted">项目：{c.active_projects.slice(0, 4).join("、")}</div>}
+                          </td>
+                          <td className="num">
+                            {c.open_items}
+                            {c.open_conflicts > 0 ? <span className="small muted"> / 冲突 {c.open_conflicts}</span> : null}
+                          </td>
+                          <td className="num small">
+                            {c.obs_14d} 条
+                            {(c.my_msgs_14d > 0 || c.at_me_14d > 0) && (
+                              <div className="muted">
+                                我 {c.my_msgs_14d} / @我 {c.at_me_14d}
+                              </div>
+                            )}
+                          </td>
+                          <td>
+                            {configDenied ? (
+                              <span className="small muted" title="命中 config.yaml 的 groups_deny，请先移除配置规则">
+                                配置排除（不可改）
+                              </span>
+                            ) : (
+                              <select
+                                className="input input-sm"
+                                aria-label={`调整 ${c.name} 的关注等级`}
+                                value={c.override}
+                                disabled={busy}
+                                onChange={(e) => {
+                                  const next = e.target.value as CtxConvOverride;
+                                  void cmd.run("context.conv_focus", { conv: c.conv, mode: next, name: c.name }, { key });
+                                }}
+                              >
+                                {OVERRIDE_OPTIONS.map((o) => (
+                                  <option key={o.value} value={o.value}>
+                                    {o.value === "auto" ? `自动（${TIER_LABEL[c.auto_tier]}）` : o.label}
+                                  </option>
+                                ))}
+                              </select>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            );
+          }}
+        </QueryView>
+      </Card>
     </div>
   );
 }
