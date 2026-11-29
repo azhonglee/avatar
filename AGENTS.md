@@ -19,7 +19,7 @@
 
 ### 架构隔离边界（由 `test/architecture.test.ts` 强制校验）
 - `src/gateway/` **绝对禁止**导入 `src/gateway/` 目录之外的任何仓库源码（独立进程/容器部署边界）。
-- `src/` 下除 `src/gateway/` 外的任何文件若引用 `src/gateway/`，**仅允许**导入 `src/gateway/{client,protocol,config}.ts`；且这三个公开文件自身的本地依赖也必须封闭在该白名单内，禁止直接或间接引入网关服务端与 `feishu-web/` 协议层。
+- `src/` 下除 `src/gateway/` 外的任何文件若引用 `src/gateway/`，**仅允许**导入 `src/gateway/{client,protocol,config,daemon-core}.ts`；且这些公开白名单文件自身的本地依赖也必须封闭在该白名单内，禁止直接或间接引入网关服务端与 `feishu-web/` 协议层。
 - 前后端共享类型**只定义在 `src/api/types.ts`**，`web/src/api/types.ts` 仅做顶层 `export type *` 再导出；`web/src/` 禁止任何逃出 `web/src/` 目录的本地导入。
 
 ### 账本、命令层与可靠性

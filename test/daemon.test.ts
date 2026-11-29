@@ -12,6 +12,8 @@ import { loadConfig } from "../src/config.ts";
 import {
   acquirePaLock,
   collectOwnedRunningHarnessGroups,
+  detectPaManagedForegroundMode,
+  isExpectedPaProcess,
   isPaLockHeld,
   readPaLockInfo,
   readPaLockPid,
@@ -19,7 +21,13 @@ import {
   stopPaDaemon,
 } from "../src/daemon.ts";
 import {
+  isDirectSystemdParent,
+  isNonServiceScopeCgroup,
+} from "../src/gateway/daemon-core.ts";
+import {
   acquireGatewayLock,
+  detectManagedForegroundMode,
+  isExpectedGatewayProcess,
   isLockHeld,
   readLockInfo,
   readLockPid,
@@ -448,7 +456,103 @@ describe("daemon run / run -v / stop & flock single-instance", () => {
     }
   });
 
-  it("systemd compatibility: `INVOCATION_ID` makes plain `run` stay in foreground, holds mode=systemd lock, prevents duplicate `run`, and blocks `stop`", async () => {
+  it("systemd compatibility: managed systemd env stays foreground (mode=systemd) and blocks `stop`, while terminal-inherited `INVOCATION_ID` under nohup/sh/scope still daemonizes normally", async () => {
+    const serviceCgroupIo = { readSelfCgroup: () => "0::/system.slice/personal-agent.service\n" };
+    const scopeCgroupV2Io = { readSelfCgroup: () => "0::/user.slice/user-1000.slice/session-3.scope\n" };
+    const scopeCgroupV1Io = { readSelfCgroup: () => "1:name=systemd:/user.slice/user-1001.slice/session-2717.scope\n" };
+
+    // Unit-level verification of detectManagedForegroundMode matrix (independent of host test runner cgroup)
+    assert.equal(
+      detectPaManagedForegroundMode({ INVOCATION_ID: "u1" }, { isTty: false, parentIsSystemd: true, probeIo: serviceCgroupIo }),
+      "systemd",
+    );
+    assert.equal(
+      detectPaManagedForegroundMode({ INVOCATION_ID: "u1" }, { isTty: false, parentIsSystemd: false, probeIo: serviceCgroupIo }),
+      undefined,
+    );
+    assert.equal(
+      detectPaManagedForegroundMode({ INVOCATION_ID: "u1" }, { isTty: true, parentIsSystemd: true, probeIo: serviceCgroupIo }),
+      undefined,
+    );
+    // Non-service .scope cgroup blocks orphan reparent false positives even when parentIsSystemd is true
+    assert.equal(
+      detectPaManagedForegroundMode({ INVOCATION_ID: "u1" }, { isTty: false, parentIsSystemd: true, probeIo: scopeCgroupV2Io }),
+      undefined,
+    );
+    assert.equal(
+      detectManagedForegroundMode({ INVOCATION_ID: "u1" }, { isTty: false, parentIsSystemd: true, probeIo: scopeCgroupV1Io }),
+      undefined,
+    );
+    assert.equal(detectManagedForegroundMode({ NOTIFY_SOCKET: "/run/systemd/notify" }, { isTty: false }), "systemd");
+    assert.equal(detectManagedForegroundMode({ NOTIFY_SOCKET: "/run/systemd/notify" }, { isTty: true }), undefined);
+
+    // Unit-level verification of isNonServiceScopeCgroup (v2, v1, hybrid, service, empty)
+    assert.equal(isNonServiceScopeCgroup("0::/user.slice/user-1000.slice/session-3.scope\n"), true);
+    assert.equal(
+      isNonServiceScopeCgroup("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-org.gnome.Terminal.slice/vte-spawn-1.scope\n"),
+      true,
+    );
+    assert.equal(isNonServiceScopeCgroup("1:name=systemd:/user.slice/user-1001.slice/session-2717.scope\n"), true);
+    assert.equal(isNonServiceScopeCgroup("0::/user.slice/user-1000.slice/user@1000.service/app.slice/personal-agent.service\n"), false);
+    assert.equal(isNonServiceScopeCgroup("1:name=systemd:/system.slice/feishu-gateway.service\n0::/init.scope\n"), false);
+    assert.equal(isNonServiceScopeCgroup("1:name=systemd:/user.slice/user-1000.slice/session-1.scope\n0::/\n"), true);
+    assert.equal(isNonServiceScopeCgroup(undefined), false);
+
+    // Unit-level verification of isDirectSystemdParent (systemd PID 1, container tini PID 1, hidepid=2, user systemd, sh/bash wrappers)
+    assert.equal(
+      isDirectSystemdParent(1, { hasProcSelf: () => true, readComm: () => "systemd", hasSystemdBootMarker: () => false }),
+      true,
+    );
+    assert.equal(
+      isDirectSystemdParent(1, { hasProcSelf: () => true, readComm: () => "tini", hasSystemdBootMarker: () => true }),
+      false,
+    );
+    assert.equal(
+      isDirectSystemdParent(1, { hasProcSelf: () => true, readComm: () => undefined, hasSystemdBootMarker: () => true }),
+      true,
+    );
+    assert.equal(
+      isDirectSystemdParent(1, { hasProcSelf: () => true, readComm: () => undefined, hasSystemdBootMarker: () => false }),
+      false,
+    );
+    assert.equal(
+      isDirectSystemdParent(2000, { hasProcSelf: () => true, readComm: (p) => (p === 2000 ? "systemd" : undefined) }),
+      true,
+    );
+    assert.equal(
+      isDirectSystemdParent(2000, { hasProcSelf: () => true, readComm: () => undefined, hasSystemdBootMarker: () => true }),
+      false,
+    );
+    assert.equal(
+      isDirectSystemdParent(3000, {
+        hasProcSelf: () => true,
+        readComm: (p) => (p === 3000 ? "sh" : p === 2000 ? "systemd" : undefined),
+        readPpid: (p) => (p === 3000 ? 2000 : undefined),
+      }),
+      true,
+    );
+    assert.equal(
+      isDirectSystemdParent(3000, {
+        hasProcSelf: () => true,
+        readComm: (p) => (p === 3000 ? "bash" : p === 1 ? "tini" : undefined),
+        readPpid: (p) => (p === 3000 ? 1 : undefined),
+        hasSystemdBootMarker: () => false,
+      }),
+      false,
+    );
+    assert.equal(
+      isDirectSystemdParent(3000, {
+        hasProcSelf: () => true,
+        readComm: (p) => (p === 3000 ? "bash" : p === 2500 ? "gnome-terminal-server" : undefined),
+        readPpid: (p) => (p === 3000 ? 2500 : undefined),
+      }),
+      false,
+    );
+    assert.equal(
+      isDirectSystemdParent(1, { hasProcSelf: () => false, readComm: () => "systemd", hasSystemdBootMarker: () => true }),
+      false,
+    );
+
     const dir = makeTmp("pa-sysd-");
     const homeDir = path.join(dir, "h");
     const gwData = path.join(dir, "gw-d");
@@ -470,11 +574,11 @@ describe("daemon run / run -v / stop & flock single-instance", () => {
     try {
       assert.equal(runNodeCli(GW_CLI, ["init", "--config", gwCfg], gwEnv).status, 0);
 
-      // Gateway under systemd (`INVOCATION_ID` set, plain `run` without `-v`) stays foreground
+      // Gateway under systemd (`NOTIFY_SOCKET` set, non-TTY, plain `run` without `-v`) stays foreground
       gwSysd = spawn(
         process.execPath,
         ["--experimental-strip-types", "--disable-warning=ExperimentalWarning", GW_CLI, "run", "--config", gwCfg],
-        { env: { ...gwEnv, INVOCATION_ID: "unit-gw-123" }, stdio: ["ignore", "pipe", "pipe"] },
+        { env: { ...gwEnv, NOTIFY_SOCKET: "/run/systemd/notify" }, stdio: ["ignore", "pipe", "pipe"] },
       );
       let gwOut = "";
       gwSysd.stdout?.on("data", (d: Buffer) => (gwOut += d.toString("utf8")));
@@ -490,11 +594,11 @@ describe("daemon run / run -v / stop & flock single-instance", () => {
       assert.equal(gwDup.status, 0);
       assert.match(gwDup.stdout, /systemd/);
 
-      // Avatar `pa` under systemd (`INVOCATION_ID` set, plain `run` without `-v`) stays foreground
+      // Avatar `pa` under systemd (`NOTIFY_SOCKET` set, non-TTY, plain `run` without `-v`) stays foreground
       paSysd = spawn(
         process.execPath,
         ["--experimental-strip-types", "--disable-warning=ExperimentalWarning", PA_CLI, "run"],
-        { env: { ...paEnv, INVOCATION_ID: "unit-pa-456" }, stdio: ["ignore", "pipe", "pipe"] },
+        { env: { ...paEnv, NOTIFY_SOCKET: "/run/systemd/notify" }, stdio: ["ignore", "pipe", "pipe"] },
       );
       let paOut = "";
       paSysd.stdout?.on("data", (d: Buffer) => (paOut += d.toString("utf8")));
@@ -526,9 +630,33 @@ describe("daemon run / run -v / stop & flock single-instance", () => {
       paSysd = undefined;
       assert.equal(isLockHeld(path.join(gwData, "daemon.lock")), false);
       assert.equal(isPaLockHeld(path.join(paData, "daemon.lock")), false);
+
+      // Non-TTY `nohup bin/pa run &` inheriting terminal's `INVOCATION_ID` (non-systemd parent) must NOT be misclassified as systemd
+      const nohupEnv = { ...paEnv, INVOCATION_ID: "gnome-terminal-inherited-999" };
+      const nohupRun = runNodeCli(PA_CLI, ["run"], nohupEnv);
+      assert.equal(nohupRun.status, 0, nohupRun.stderr);
+      assert.match(nohupRun.stdout, /已在后台常驻启动/);
+      assert.equal(readPaLockInfo(path.join(paData, "daemon.lock")).mode, "supervisor");
+      const nohupStop = runNodeCli(PA_CLI, ["stop"], nohupEnv);
+      assert.equal(nohupStop.status, 0, nohupStop.stderr);
+      assert.match(nohupStop.stdout, /已停止/);
+
+      // Real shell parent (`sh -> node src/cli.ts run`, no `exec`) inheriting `INVOCATION_ID` exercises the sh/bash grandparent check
+      const shRun = spawnSync(
+        "/bin/sh",
+        ["-c", '"$1" --experimental-strip-types --disable-warning=ExperimentalWarning "$2" run', "_", process.execPath, PA_CLI],
+        { env: nohupEnv, encoding: "utf8", timeout: 25_000 },
+      );
+      assert.equal(shRun.status, 0, shRun.stderr);
+      assert.match(shRun.stdout, /已在后台常驻启动/);
+      assert.equal(readPaLockInfo(path.join(paData, "daemon.lock")).mode, "supervisor");
+      const shStop = runNodeCli(PA_CLI, ["stop"], nohupEnv);
+      assert.equal(shStop.status, 0, shStop.stderr);
+      assert.match(shStop.stdout, /已停止/);
     } finally {
       if (gwSysd && gwSysd.exitCode === null) gwSysd.kill("SIGKILL");
       if (paSysd && paSysd.exitCode === null) paSysd.kill("SIGKILL");
+      await stopPaDaemon({ dataDir: paData, cliFile: PA_CLI, env: paEnv }).catch(() => undefined);
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -1090,6 +1218,89 @@ if (args.includes("--_supervisor")) {
       assert.equal(attempts, 1, "never-ready worker must not be restarted");
     } finally {
       await stopPaDaemon({ dataDir, cliFile: fakeCli, env }).catch(() => undefined);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("regression strict-cliFile: resolves relative argv via /proc/<pid>/cwd, canonicalizes symlinks, and rejects unrelated repos & spoofed args", async () => {
+    const dir = makeTmp("pa-strictcli-");
+    const otherRepo = path.join(dir, "other-repo");
+    const otherPaCli = path.join(otherRepo, "src", "cli.ts");
+    const otherGwCli = path.join(otherRepo, "src", "gateway", "cli.ts");
+    const linkToOtherPa = path.join(dir, "pa-cli-link.ts");
+    const decoyScript = path.join(dir, "decoy.mjs");
+    const preloadScript = path.join(dir, "preload.mjs");
+    fs.mkdirSync(path.dirname(otherGwCli), { recursive: true });
+    const sleeperCode = "setInterval(() => undefined, 10_000);\n";
+    fs.writeFileSync(otherPaCli, sleeperCode, "utf8");
+    fs.writeFileSync(otherGwCli, sleeperCode, "utf8");
+    fs.symlinkSync(otherPaCli, linkToOtherPa);
+    fs.writeFileSync(decoyScript, sleeperCode, "utf8");
+    fs.writeFileSync(preloadScript, "// empty preload\n", "utf8");
+
+    const procs: ReturnType<typeof spawn>[] = [];
+    const launch = (cmd: string, args: string[], cwd?: string) => {
+      const p = spawn(cmd, args, { cwd, stdio: "ignore" });
+      procs.push(p);
+      return p;
+    };
+
+    const nodeFlags = ["--experimental-strip-types", "--disable-warning=ExperimentalWarning"];
+    // 1. Absolute path in unrelated repo
+    const paAbsOther = launch(process.execPath, [...nodeFlags, otherPaCli, "run"]);
+    const gwAbsOther = launch(process.execPath, [...nodeFlags, otherGwCli, "run"]);
+    // 2. Relative path in unrelated repo (while caller process.cwd() is Avatar ROOT containing its own src/cli.ts)
+    const paRelOther = launch(process.execPath, [...nodeFlags, "src/cli.ts", "run"], otherRepo);
+    const gwRelOther = launch(process.execPath, [...nodeFlags, "src/gateway/cli.ts", "run"], otherRepo);
+    // 3. Symlink pointing to otherPaCli
+    const paSymlink = launch(process.execPath, [...nodeFlags, linkToOtherPa, "run"]);
+    // 4. Trailing argument after "run" carrying real PA_CLI / GW_CLI
+    const decoyTrailingPa = launch(process.execPath, [decoyScript, "run", PA_CLI]);
+    const decoyTrailingGw = launch(process.execPath, [decoyScript, "run", GW_CLI]);
+    const shTrailingPa = launch("/bin/sh", ["-c", "sleep 30", "run", PA_CLI]);
+    // 5. Option value before script carrying cliFile (`node --import <file> decoy.mjs run`)
+    const decoyPreload = launch(process.execPath, ["--import", preloadScript, decoyScript, "run"]);
+
+    try {
+      assert.equal(
+        await waitUntil(() => procs.every((p) => p.pid !== undefined && isPidAlive(p.pid)), 5_000),
+        true,
+      );
+
+      // 1. Absolute path: without cliFile suffix fallback matches; WITH cliFile only exact canonical path matches
+      assert.equal(isExpectedPaProcess(paAbsOther.pid!), true);
+      assert.equal(isExpectedPaProcess(paAbsOther.pid!, PA_CLI), false);
+      assert.equal(isExpectedPaProcess(paAbsOther.pid!, otherPaCli), true);
+      assert.equal(isExpectedPaProcess(paAbsOther.pid!, linkToOtherPa), true);
+
+      assert.equal(isExpectedGatewayProcess(gwAbsOther.pid!), true);
+      assert.equal(isExpectedGatewayProcess(gwAbsOther.pid!, GW_CLI), false);
+      assert.equal(isExpectedGatewayProcess(gwAbsOther.pid!, otherGwCli), true);
+
+      // 2. Relative path resolved via target /proc/<pid>/cwd (never caller process.cwd())
+      assert.equal(isExpectedPaProcess(paRelOther.pid!, PA_CLI), false);
+      assert.equal(isExpectedPaProcess(paRelOther.pid!, otherPaCli), true);
+      assert.equal(isExpectedPaProcess(paRelOther.pid!, linkToOtherPa), true);
+
+      assert.equal(isExpectedGatewayProcess(gwRelOther.pid!, GW_CLI), false);
+      assert.equal(isExpectedGatewayProcess(gwRelOther.pid!, otherGwCli), true);
+
+      // 3. Symlink invocation canonicalized cleanly
+      assert.equal(isExpectedPaProcess(paSymlink.pid!, otherPaCli), true);
+      assert.equal(isExpectedPaProcess(paSymlink.pid!, linkToOtherPa), true);
+      assert.equal(isExpectedPaProcess(paSymlink.pid!, PA_CLI), false);
+
+      // 4 & 5. Spoofed trailing args after "run" or pre-script option values are rejected
+      assert.equal(isExpectedPaProcess(decoyTrailingPa.pid!, PA_CLI), false);
+      assert.equal(isExpectedPaProcess(decoyTrailingPa.pid!), false);
+      assert.equal(isExpectedGatewayProcess(decoyTrailingGw.pid!, GW_CLI), false);
+      assert.equal(isExpectedGatewayProcess(decoyTrailingGw.pid!), false);
+      assert.equal(isExpectedPaProcess(shTrailingPa.pid!, PA_CLI), false);
+      assert.equal(isExpectedPaProcess(decoyPreload.pid!, preloadScript), false);
+    } finally {
+      for (const p of procs) {
+        if (p.exitCode === null) p.kill("SIGKILL");
+      }
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
