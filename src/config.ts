@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import YAML from "yaml";
 import { z } from "zod";
 import { ENV_NAME_RE, validateLoopbackGatewayUrl } from "./gateway/protocol.ts";
+import { parseHHMM } from "./notify-prefs.ts";
 import { expandHome, registerScrubbedEnvKeys } from "./util.ts";
 
 /** 项目根目录（prompts/、bin/guard/ 都相对它）。 */
@@ -196,8 +197,27 @@ const Schema = z.object({
       understand: z.boolean().default(true),
       /** 首次采集回看天数 */
       lookback_days: z.number().int().min(1).max(30).default(7),
-      /** 采集 + 理解的周期 */
-      schedule: z.string().default("*/10 * * * *"),
+      /** 采集 + 理解调度（按 owner.timezone，支持活跃时段与非活跃时段分频；保存即热生效） */
+      schedule: z
+        .object(
+          {
+            /** 活跃时段开始（HH:MM；与 active_end 同时留空则全天按 active_interval_min 采集） */
+            active_start: z.string().default("10:00"),
+            /** 活跃时段结束（HH:MM；支持跨午夜，如 10:00–01:30） */
+            active_end: z.string().default("23:30"),
+            /** 活跃时段采集间隔（分钟） */
+            active_interval_min: z.number().int().min(1).max(1440).default(10),
+            /** 非活跃时段采集间隔（分钟；0 表示非活跃时段暂停定时采集） */
+            idle_interval_min: z.number().int().min(0).max(1440).default(60),
+          },
+          {
+            error: (iss) =>
+              typeof iss.input === "string"
+                ? "context.schedule 已改为分时段对象配置（active_start / active_end / active_interval_min / idle_interval_min），不再接受 cron 字符串，请参考 config.example.yaml 更新"
+                : undefined,
+          },
+        )
+        .prefault({}),
       morning: z.string().default("30 8 * * 1-5"),
       evening: z.string().default("30 18 * * 1-5"),
       /** 周报草稿（M3） */
@@ -263,7 +283,7 @@ const Schema = z.object({
           read_token_env: z.string().default("FEISHU_GW_READ_TOKEN"),
           /** 存放网关回复令牌（reply_token）的环境变量名；仅 send_replies: true 时使用 */
           reply_token_env: z.string().default("FEISHU_GW_REPLY_TOKEN"),
-          /** 收到真实 @我 或对方私聊时，不等 10 分钟定时周期，立刻走单会话快通道理解与提醒 */
+          /** 收到真实 @我 或对方私聊时，不等定时采集周期，立刻走单会话快通道理解与提醒 */
           fast_lane: z.boolean().default(true),
           /** 同一会话短时间连发多条消息时合并等待的毫秒数 */
           debounce_ms: z.number().int().min(0).max(30_000).default(2500),
@@ -331,6 +351,7 @@ const Schema = z.object({
 });
 
 export type Config = z.infer<typeof Schema> & { dataDir: string; file: string };
+export type ContextSchedule = Config["context"]["schedule"];
 
 /** 解析 `repo:` 引用：配置里的别名（字符串或 {path, verify}），否则当作路径。 */
 export interface RepoSpec {
@@ -349,6 +370,36 @@ export function repoSpec(cfg: Config, ref: string): RepoSpec {
 
 /** 配置的 zod schema（设置服务用它校验写入）。 */
 export const ConfigSchema = Schema;
+
+/** 校验工作上下文分时段采集调度配置，供 loadConfig 与 settings.crossCheck 共用。 */
+export function validateContextScheduleConfig(
+  schedule: z.infer<typeof ConfigSchema>["context"]["schedule"],
+): Array<{ path: string; message: string }> {
+  const issues: Array<{ path: string; message: string }> = [];
+  const startRaw = schedule.active_start.trim();
+  const endRaw = schedule.active_end.trim();
+  const s = startRaw ? parseHHMM(startRaw) : undefined;
+  const e = endRaw ? parseHHMM(endRaw) : undefined;
+  if (startRaw && (!/^\d{2}:\d{2}$/.test(schedule.active_start) || s === undefined)) {
+    issues.push({ path: "context.schedule.active_start", message: "时间格式应为 HH:MM，如 10:00" });
+  }
+  if (endRaw && (!/^\d{2}:\d{2}$/.test(schedule.active_end) || e === undefined)) {
+    issues.push({ path: "context.schedule.active_end", message: "时间格式应为 HH:MM，如 23:30" });
+  }
+  if (!startRaw !== !endRaw) {
+    issues.push({
+      path: startRaw ? "context.schedule.active_end" : "context.schedule.active_start",
+      message: "活跃时段的开始和结束时间需要同时填写（都留空表示全天按活跃间隔采集）",
+    });
+  }
+  if (s !== undefined && e !== undefined && s === e) {
+    issues.push({
+      path: "context.schedule.active_end",
+      message: "活跃时段的开始和结束时间不能相同（全天按同一间隔请将起止时间都留空）",
+    });
+  }
+  return issues;
+}
 
 /** 校验个人 Web 独立网关客户端配置，供 loadConfig 与 settings.crossCheck 共用。 */
 export function validatePersonalWebConfig(
@@ -414,9 +465,12 @@ export function loadConfig(file = defaultConfigPath()): Config {
   for (const h of Object.values(cfg.harnesses)) {
     if (h.type === "acpx" && !h.agent === !h.agentCommand) throw new Error("acpx 类型的 harness 必须且只能设置 agent 或 agentCommand 之一");
   }
-  const pwIssues = validatePersonalWebConfig(cfg.context.personal_web);
-  if (pwIssues.length) {
-    throw new Error(`配置文件 ${file} 有误：\n${pwIssues.map((i) => `- ${i.path}: ${i.message}`).join("\n")}`);
+  const extraIssues = [
+    ...validateContextScheduleConfig(cfg.context.schedule),
+    ...validatePersonalWebConfig(cfg.context.personal_web),
+  ];
+  if (extraIssues.length) {
+    throw new Error(`配置文件 ${file} 有误：\n${extraIssues.map((i) => `- ${i.path}: ${i.message}`).join("\n")}`);
   }
   registerScrubbedEnvKeys([cfg.context.personal_web.read_token_env, cfg.context.personal_web.reply_token_env]);
   const dataDir = path.resolve(expandHome(cfg.data_dir));

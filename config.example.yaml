@@ -127,7 +127,11 @@ context:
   harness: ""                 # 理解与起草用哪个 harness；留空用 roles.brain。例如上面的 codex-ro
   understand: true            # false：只采集 Meego 与飞书任务，不把消息内容发给模型
   lookback_days: 7            # 第一次运行回看几天
-  schedule: "*/10 * * * *"    # 采集 + 理解周期
+  schedule:                   # 采集 + 理解调度（按 owner.timezone，保存即热生效）
+    active_start: "10:00"     # 活跃时段开始（HH:MM；与 active_end 同留空则全天按 active_interval_min）
+    active_end: "23:30"       # 活跃时段结束（HH:MM；支持跨午夜）
+    active_interval_min: 10   # 活跃时段采集间隔（分钟）
+    idle_interval_min: 60     # 非活跃时段采集间隔（分钟；0 表示非活跃时段暂停定时采集）
   morning: "30 8 * * 1-5"     # 晨间卡（启用后代替原来的晨报）
   evening: "30 18 * * 1-5"    # 收尾卡（代替晚报）
   weekly: "0 17 * * 5"        # 周报草稿

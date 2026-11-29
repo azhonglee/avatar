@@ -73,6 +73,13 @@ test("读取：带默认值，harness.env 明文打码、${VAR} 原样显示，�
   assert.equal(c.harnesses.codex.env.REF, "${MY_KEY}");
   assert.equal(c.dispatch.fix_rounds, 1);
   assert.equal(c.notify.quiet_start, ""); // 默认值
+  assert.deepEqual(c.context.schedule, {
+    active_start: "10:00",
+    active_end: "23:30",
+    active_interval_min: 10,
+    idle_interval_min: 60,
+  });
+  assert.equal(v.hot_reload["context.schedule"], undefined);
   assert.equal(c.dataDir, undefined);
   assert.ok(!JSON.stringify(v).includes("literal-secret-value"));
   assert.equal(v.hot_reload.notify, true);
@@ -85,9 +92,11 @@ test("读取：带默认值，harness.env 明文打码、${VAR} 原样显示，�
 test("热加载：保留注释与顺序，原子写 + .bak，原地更新 app.cfg，写审计", async () => {
   const dispatchRef = app.cfg.dispatch;
   const notifyRef = app.cfg.notify;
+  const scheduleRef = app.cfg.context.schedule;
   const r = await settings().put({
     dispatch: { fix_rounds: 3, repos: { api: { path: "~/code/api", verify: "npm test" } } },
     notify: { quiet_start: "22:00", quiet_end: "08:00", types: { brief: false } },
+    context: { schedule: { active_start: "10:30", idle_interval_min: 30 } },
   });
   assert.deepEqual(r, { ok: true, errors: [], restart_required: false });
   const text = read();
@@ -99,6 +108,7 @@ test("热加载：保留注释与顺序，原子写 + .bak，原地更新 app.cf
   assert.deepEqual(parsed.dispatch.repos.api, { path: "~/code/api", verify: "npm test" });
   assert.equal(parsed.harnesses.codex.env.SECRET, "literal-secret-value");
   assert.equal(parsed.notify.types.brief, false);
+  assert.deepEqual(parsed.context.schedule, { active_start: "10:30", idle_interval_min: 30 }, "只应落盘实际改动的调度子字段");
   assert.equal(parsed.engine, undefined, "不应把未改动的默认值写进文件");
   // .bak 是旧内容；没有遗留临时文件
   assert.equal(fs.readFileSync(`${file}.bak`, "utf8"), ORIGINAL);
@@ -106,15 +116,26 @@ test("热加载：保留注释与顺序，原子写 + .bak，原地更新 app.cf
   // 内存：原地修改，引用不变
   assert.equal(app.cfg.dispatch, dispatchRef);
   assert.equal(app.cfg.notify, notifyRef);
+  assert.equal(app.cfg.context.schedule, scheduleRef);
   assert.equal(dispatchRef.fix_rounds, 3);
   assert.equal(notifyRef.quiet_start, "22:00");
   assert.equal(notifyRef.types.brief, false);
+  assert.deepEqual(scheduleRef, { active_start: "10:30", active_end: "23:30", active_interval_min: 10, idle_interval_min: 30 });
   assert.deepEqual(dispatchRef.repos.api, { path: "~/code/api", verify: "npm test" });
   const a = lastAudit();
   assert.equal(a.command, "settings.update");
   assert.equal(a.source, "web");
   assert.equal(a.ok, 1);
   assert.match(a.message, /dispatch\.fix_rounds/);
+  // 空串（全天统一间隔）与 0（非活跃暂停）均应正确落盘并原地热生效
+  const rZero = await settings().put({ context: { schedule: { active_start: "", active_end: "", idle_interval_min: 0 } } });
+  assert.deepEqual(rZero, { ok: true, errors: [], restart_required: false });
+  assert.deepEqual(YAML.parse(read()).context.schedule, { active_start: "", active_end: "", idle_interval_min: 0 });
+  assert.equal(app.cfg.context.schedule, scheduleRef);
+  assert.deepEqual(scheduleRef, { active_start: "", active_end: "", active_interval_min: 10, idle_interval_min: 0 });
+  // 还原 schedule 以免影响后续校验测试对默认值的假设
+  const rRestore = await settings().put({ context: { schedule: { active_start: "10:00", active_end: "23:30", idle_interval_min: 60 } } });
+  assert.deepEqual(rRestore, { ok: true, errors: [], restart_required: false });
   // null 删除一个键
   const del = await settings().put({ dispatch: { repos: { api: null } } });
   assert.equal(del.ok, true);
@@ -131,6 +152,13 @@ test("校验失败：返回点分路径和中文信息，文件和内存都不�
     [{ harnesses: { bad: { agent: "x", agentCommand: "y" } } }, "harnesses.bad", /agent 或 agentCommand/],
     [{ notify: { quiet_start: "25:00", quiet_end: "08:00" } }, "notify.quiet_start", /HH:MM/],
     [{ notify: { quiet_start: "22:00", quiet_end: "" } }, "notify.quiet_end", /同时填写/],
+    [{ context: { schedule: { active_start: "25:00", active_end: "23:30" } } }, "context.schedule.active_start", /HH:MM/],
+    [{ context: { schedule: { active_start: "9:00", active_end: "23:30" } } }, "context.schedule.active_start", /HH:MM/],
+    [{ context: { schedule: { active_start: "10:00", active_end: "" } } }, "context.schedule.active_end", /同时填写/],
+    [{ context: { schedule: { active_start: "10:00", active_end: "10:00" } } }, "context.schedule.active_end", /不能相同/],
+    [{ context: { schedule: { active_interval_min: 0 } } }, "context.schedule.active_interval_min", /[\u4e00-\u9fa5]/],
+    [{ context: { schedule: { idle_interval_min: -1 } } }, "context.schedule.idle_interval_min", /[\u4e00-\u9fa5]/],
+    [{ context: { schedule: "*/10 * * * *" } }, "context.schedule", /active_start.*config\.example\.yaml/],
     [{ owner: { timezone: "Mars/Base" } }, "owner.timezone", /无效的时区/],
     [{ schedules: { capture: "not a cron" } }, "schedules.capture", /cron/],
     [{ delivery: { default_provider: "gh" } }, "delivery.default_provider", /未定义的交付平台/],

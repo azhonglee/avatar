@@ -670,39 +670,43 @@ function tryAcquireLockOnce(
       holder.stdout?.destroy();
       holder.stderr?.destroy();
       holder.unref();
-      let released = false;
-      const release = async (): Promise<void> => {
-        if (released) return;
-        released = true;
-        if (holder.exitCode !== null || holder.signalCode !== null) return;
-        // 持锁期间 holder 保持 unref（不拖住已完成的宿主进程）；等待释放期间须临时 ref，
-        // 否则调用方无其他活跃句柄时事件循环会在 exit 事件送达前清空，await 永不 settle。
-        holder.ref();
-        try {
+      let releasePromise: Promise<void> | undefined;
+      const release = (): Promise<void> =>
+        (releasePromise ??= (async () => {
+          if (holder.exitCode !== null || holder.signalCode !== null) return;
+          // 等待锁守护进程退出期间临时 ref 句柄，避免无其他活跃句柄时顶层 await 被事件循环提前以退出码 13 中止
+          holder.ref();
           await new Promise<void>((done) => {
+            let finished = false;
+            const finish = () => {
+              if (finished) return;
+              finished = true;
+              clearTimeout(t);
+              holder.off("exit", finish);
+              holder.unref();
+              done();
+            };
             const t = setTimeout(() => {
               try {
                 holder.kill("SIGKILL");
               } catch {
                 // ignore
               }
-              done();
+              finish();
             }, 2_000);
-            holder.once("exit", () => {
-              clearTimeout(t);
-              done();
-            });
+            holder.once("exit", finish);
             try {
               holder.stdin?.end();
             } catch {
-              clearTimeout(t);
-              done();
+              try {
+                holder.kill("SIGKILL");
+              } catch {
+                // ignore
+              }
+              finish();
             }
           });
-        } finally {
-          holder.unref();
-        }
-      };
+        })());
       resolve({ status: "acquired", handle: { lockFile, pid: ownerPid, mode, release } });
     });
 

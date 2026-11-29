@@ -2,11 +2,13 @@ import { Cron } from "croner";
 import { z } from "zod";
 import type { App } from "../app.ts";
 import type { CtxCycleReport, CtxDraftKind, CtxItemStatus, CtxItemView, CommandResult } from "../api/types.ts";
+import type { ContextSchedule } from "../config.ts";
 import { consoleBaseUrl, serverToken, signLoginTicket } from "../server/index.ts";
 import { CommandError } from "../commands.ts";
 import { card as cardEffect, notify } from "../effects.ts";
 import type { Handler } from "../engine.ts";
 import type { Effect, NotifyKind } from "../ledger.ts";
+import { localMinutes, parseHHMM } from "../notify-prefs.ts";
 import { deepFind, errMsg, log, truncate } from "../util.ts";
 import { draftCard, eveningCard, itemCard, KIND_LABEL, morningCard, type CtxRenderCtx } from "./cards.ts";
 import { Connectors, relinkMeegoItems } from "./connectors.ts";
@@ -29,6 +31,35 @@ import { ContextViews, startOfDay } from "./views.ts";
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
+const MINUTES_PER_DAY = 1440;
+
+/**
+ * 判断某个时刻（按 timeZone 的本地分钟）是否命中工作上下文的定时采集槽位：
+ *   - 未配置活跃时段（起止均留空或无效/相同）：全天按 active_interval_min 运行（相对 00:00 对齐）；
+ *   - 处于活跃时段 [active_start, active_end)（支持跨午夜）：相对 active_start 每 active_interval_min 分钟运行；
+ *   - 处于非活跃时段 [active_end, active_start)：idle_interval_min === 0 时暂停，否则相对 active_end 每 idle_interval_min 分钟运行。
+ */
+export function shouldRunContextCycle(ts: number, schedule: ContextSchedule, timeZone: string): boolean {
+  const m = localMinutes(ts, timeZone);
+  const s = parseHHMM(schedule.active_start);
+  const e = parseHHMM(schedule.active_end);
+
+  if (s === undefined || e === undefined || s === e) {
+    const interval = schedule.active_interval_min;
+    return interval > 0 && m % interval === 0;
+  }
+
+  const inActive = s < e ? m >= s && m < e : m >= s || m < e;
+  if (inActive) {
+    const interval = schedule.active_interval_min;
+    if (interval <= 0) return false;
+    return ((m - s + MINUTES_PER_DAY) % MINUTES_PER_DAY) % interval === 0;
+  }
+
+  const interval = schedule.idle_interval_min;
+  if (interval <= 0) return false;
+  return ((m - e + MINUTES_PER_DAY) % MINUTES_PER_DAY) % interval === 0;
+}
 
 type CtxPayload =
   | { task: "cycle" }
@@ -73,7 +104,7 @@ export class ContextService {
         const day = this.today();
         this.app.ledger.emit(
           "context:pw-needs-login",
-          [notify(`⚠️ 飞书个人 Web 独立网关不可用或登录已失效（${truncate(reason, 200)}）。请在网关侧运行 \`feishu-gateway login\` 或检查网关服务；期间每 10 分钟的飞书定时采集仍继续兜底。`, "failure")],
+          [notify(`⚠️ 飞书个人 Web 独立网关不可用或登录已失效（${truncate(reason, 200)}）。请在网关侧运行 \`feishu-gateway login\` 或检查网关服务；期间定时飞书采集仍继续兜底。`, "failure")],
           `pw-needs-login-${day}`,
         );
         this.app.engine.kick();
@@ -210,7 +241,7 @@ export class ContextService {
 
   /**
    * 快通道单会话理解：收到个人 Web 的「@我」或对方私聊时触发，
-   * 不等待 10 分钟定时周期与全量来源采集，直接理解当前会话并立刻推送提醒卡片（可选预起草，仍需你确认才发）。
+   * 不等待定时采集周期与全量来源采集，直接理解当前会话并立刻推送提醒卡片（可选预起草，仍需你确认才发）。
    */
   async fastCycle(
     workId: string,
@@ -486,7 +517,18 @@ export class ContextService {
       }
     };
     const crons = [
-      new Cron(c.schedule, opts, guard("工作上下文采集", (cr) => void this.enqueue(`cycle:${slot(cr)}`, { task: "cycle" }))),
+      // 使用 UTC 分钟边界驱动 tick，避免 croner 在 DST 回拨重复小时内跳小时或陷入紧循环；
+      // 活跃/非活跃时段判断在 shouldRunContextCycle 内按 owner.timezone 实时换算。
+      new Cron(
+        "* * * * *",
+        { timezone: "UTC", protect: true },
+        guard("工作上下文采集", (cr) => {
+          const at = cr.currentRun() ?? new Date();
+          if (shouldRunContextCycle(at.getTime(), this.cfg.context.schedule, this.cfg.owner.timezone)) {
+            void this.enqueue(`cycle:${at.toISOString().slice(0, 16)}`, { task: "cycle" });
+          }
+        }),
+      ),
       new Cron(c.morning, opts, guard("晨间卡", () => this.sendDigest("morning"))),
       new Cron(c.evening, opts, guard("收尾卡", () => this.sendDigest("evening"))),
       new Cron(c.weekly, opts, guard("周报草稿", (cr) => void this.enqueue(`weekly:${slot(cr)}`, { task: "weekly", days: 7 }))),

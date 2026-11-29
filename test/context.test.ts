@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { createApp, type App } from "../src/app.ts";
 import type { CtxCycleReport, CtxItemDetail, CtxItemView, CtxToday } from "../src/api/types.ts";
 import { loadConfig } from "../src/config.ts";
-import { ContextService } from "../src/context/index.ts";
+import { ContextService, shouldRunContextCycle } from "../src/context/index.ts";
 import type { Ctx } from "../src/engine.ts";
 import type { Effect } from "../src/ledger.ts";
 import { serverToken, startServer } from "../src/server/index.ts";
@@ -791,4 +791,183 @@ test("断线补采分页与游标原子性：has_more 翻完所有页；分页�
   } finally {
     svc.store.addObs = origAddObs;
   }
+});
+
+test("分时段采集调度：活跃时段高频、非活跃时段低频/暂停、跨午夜与时区", () => {
+  const SH = "Asia/Shanghai";
+  // 构造上海时间当天 HH:MM 对应的 UTC 毫秒时间戳（2026-11-29 +08:00）
+  const sh = (hhmm: string) => Date.parse(`2026-11-29T${hhmm}:00+08:00`);
+  const dayStart = sh("00:00");
+
+  // 1) 默认策略：10:00–23:30 每 10 分钟，其余每 60 分钟
+  const def = { active_start: "10:00", active_end: "23:30", active_interval_min: 10, idle_interval_min: 60 };
+  assert.equal(shouldRunContextCycle(sh("09:30"), def, SH), true);
+  assert.equal(shouldRunContextCycle(sh("09:59"), def, SH), false);
+  assert.equal(shouldRunContextCycle(sh("10:00"), def, SH), true);
+  assert.equal(shouldRunContextCycle(sh("10:05"), def, SH), false);
+  assert.equal(shouldRunContextCycle(sh("10:10"), def, SH), true);
+  assert.equal(shouldRunContextCycle(sh("23:20"), def, SH), true);
+  assert.equal(shouldRunContextCycle(sh("23:29"), def, SH), false);
+  assert.equal(shouldRunContextCycle(sh("23:30"), def, SH), true);
+  assert.equal(shouldRunContextCycle(sh("23:40"), def, SH), false);
+  assert.equal(shouldRunContextCycle(sh("00:00"), def, SH), false);
+  assert.equal(shouldRunContextCycle(sh("00:30"), def, SH), true);
+  assert.equal(shouldRunContextCycle(sh("01:30"), def, SH), true);
+
+  let activeHits = 0;
+  let idleHits = 0;
+  for (let m = 0; m < 1440; m++) {
+    const hit = shouldRunContextCycle(dayStart + m * 60_000, def, SH);
+    if (!hit) continue;
+    if (m >= 600 && m < 1410) activeHits++;
+    else idleHits++;
+  }
+  assert.equal(activeHits, 81, "10:00–23:20 每 10 分钟共 81 次");
+  assert.equal(idleHits, 11, "23:30–09:30 每 60 分钟共 11 次");
+
+  // 2) 半点起始（10:30–23:30）
+  const half = { active_start: "10:30", active_end: "23:30", active_interval_min: 10, idle_interval_min: 60 };
+  assert.equal(shouldRunContextCycle(sh("10:20"), half, SH), false);
+  assert.equal(shouldRunContextCycle(sh("10:30"), half, SH), true);
+  assert.equal(shouldRunContextCycle(sh("10:40"), half, SH), true);
+  assert.equal(shouldRunContextCycle(sh("09:30"), half, SH), true);
+  assert.equal(shouldRunContextCycle(sh("10:00"), half, SH), false);
+
+  // 3) 跨午夜活跃时段（22:00–02:30，活跃 15 分钟、非活跃 120 分钟）
+  const cross = { active_start: "22:00", active_end: "02:30", active_interval_min: 15, idle_interval_min: 120 };
+  assert.equal(shouldRunContextCycle(sh("21:59"), cross, SH), false);
+  assert.equal(shouldRunContextCycle(sh("22:00"), cross, SH), true);
+  assert.equal(shouldRunContextCycle(sh("00:00"), cross, SH), true);
+  assert.equal(shouldRunContextCycle(sh("02:15"), cross, SH), true);
+  assert.equal(shouldRunContextCycle(sh("02:30"), cross, SH), true);
+  assert.equal(shouldRunContextCycle(sh("04:30"), cross, SH), true);
+  assert.equal(shouldRunContextCycle(sh("20:30"), cross, SH), true);
+  assert.equal(shouldRunContextCycle(sh("21:30"), cross, SH), false);
+
+  // 4) 非活跃时段暂停（idle_interval_min = 0）
+  const paused = { active_start: "10:00", active_end: "23:30", active_interval_min: 10, idle_interval_min: 0 };
+  assert.equal(shouldRunContextCycle(sh("10:00"), paused, SH), true);
+  assert.equal(shouldRunContextCycle(sh("23:20"), paused, SH), true);
+  assert.equal(shouldRunContextCycle(sh("23:30"), paused, SH), false);
+  assert.equal(shouldRunContextCycle(sh("03:30"), paused, SH), false);
+
+  // 5) 起止留空：全天按 active_interval_min 统一采集
+  const allDay = { active_start: "", active_end: "", active_interval_min: 15, idle_interval_min: 0 };
+  let allDayHits = 0;
+  for (let m = 0; m < 1440; m++) {
+    if (shouldRunContextCycle(dayStart + m * 60_000, allDay, SH)) allDayHits++;
+  }
+  assert.equal(allDayHits, 96, "全天每 15 分钟共 96 次");
+
+  // 6) 时区生效：同一 UTC 时刻 02:00Z 在上海是 10:00（命中活跃开始），在 UTC 是 02:00（非活跃且偏移 150 分钟不整除 60）
+  const utc0200 = Date.parse("2026-11-29T02:00:00Z");
+  assert.equal(shouldRunContextCycle(utc0200, def, "Asia/Shanghai"), true);
+  assert.equal(shouldRunContextCycle(utc0200, def, "UTC"), false);
+});
+
+test("ContextService.start：DST 回拨重复小时不跳小时/不死循环，且支持热更新调度配置", async (t) => {
+  const prevTz = app.cfg.owner.timezone;
+  const prevSched = structuredClone(app.cfg.context.schedule);
+  const prevMorning = app.cfg.context.morning;
+  const prevEvening = app.cfg.context.evening;
+  const prevWeekly = app.cfg.context.weekly;
+  const origEnqueue = svc.enqueue.bind(svc);
+  const enqueued: string[] = [];
+  svc.enqueue = (id) => {
+    enqueued.push(id);
+    return true;
+  };
+  let handle: { stop(): void } | undefined;
+  // croner._trigger 是 async 函数，每次 tick 后需让出微任务队列释放 protect 锁
+  const advanceMinutes = async (mins: number) => {
+    for (let i = 0; i < mins; i++) {
+      t.mock.timers.tick(60_000);
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+  };
+  try {
+    // America/New_York 2026-11-01：05:59Z=01:59 EDT，06:00Z=01:00 EST（回拨重复小时）
+    app.cfg.owner.timezone = "America/New_York";
+    app.cfg.context.morning = "30 8 1 1 *";
+    app.cfg.context.evening = "30 18 1 1 *";
+    app.cfg.context.weekly = "0 17 1 1 *";
+    app.cfg.context.schedule = { active_start: "22:00", active_end: "03:00", active_interval_min: 10, idle_interval_min: 60 };
+
+    // 1) 跨过 DST 回拨边界（05:55Z → 07:05Z）：重复小时内每 10 分钟正常触发，槽位互不碰撞
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.parse("2026-11-01T05:55:00Z") });
+    handle = svc.start();
+    await advanceMinutes(70);
+    handle.stop();
+    handle = undefined;
+    const crossedSlots = enqueued.filter((id) => id.startsWith("cycle:2026-11-01T"));
+    assert.deepEqual(crossedSlots, [
+      "cycle:2026-11-01T06:00",
+      "cycle:2026-11-01T06:10",
+      "cycle:2026-11-01T06:20",
+      "cycle:2026-11-01T06:30",
+      "cycle:2026-11-01T06:40",
+      "cycle:2026-11-01T06:50",
+      "cycle:2026-11-01T07:00",
+    ]);
+
+    // 2) 直接在重复小时内启动（06:15Z）：不会陷入紧循环，且随后在运行时热改 schedule 立即生效
+    enqueued.length = 0;
+    t.mock.timers.setTime(Date.parse("2026-11-01T06:15:00Z"));
+    handle = svc.start();
+    await advanceMinutes(15);
+    assert.deepEqual(
+      enqueued.filter((id) => id.startsWith("cycle:2026-11-01T")),
+      ["cycle:2026-11-01T06:20", "cycle:2026-11-01T06:30"],
+    );
+
+    // 切到空闲暂停（当前本地 01:30 EST 落入非活跃时段 [23:30, 10:00)）→ 20 分钟内不再入队
+    enqueued.length = 0;
+    Object.assign(app.cfg.context.schedule, { active_start: "10:00", active_end: "23:30", idle_interval_min: 0 });
+    await advanceMinutes(20);
+    assert.deepEqual(enqueued.filter((id) => id.startsWith("cycle:2026-11-01T")), []);
+
+    // 热更新为非活跃每 10 分钟（相对 23:30 对齐）→ 不重启立刻恢复触发
+    app.cfg.context.schedule.idle_interval_min = 10;
+    await advanceMinutes(20);
+    assert.deepEqual(
+      enqueued.filter((id) => id.startsWith("cycle:2026-11-01T")),
+      ["cycle:2026-11-01T07:00", "cycle:2026-11-01T07:10"],
+    );
+  } finally {
+    handle?.stop();
+    t.mock.timers.reset();
+    svc.enqueue = origEnqueue;
+    app.cfg.owner.timezone = prevTz;
+    app.cfg.context.schedule = prevSched;
+    app.cfg.context.morning = prevMorning;
+    app.cfg.context.evening = prevEvening;
+    app.cfg.context.weekly = prevWeekly;
+  }
+});
+
+test("loadConfig 校验分时段采集调度非法配置", () => {
+  const baseYaml = (scheduleBlock: string) => `
+owner: { open_id: ou_owner }
+data_dir: ${path.join(tmp, "cfg-check-data")}
+harnesses: { claude: { agent: claude } }
+roles: { brain: claude }
+context:
+  ${scheduleBlock}
+`;
+  const badCases: [string, RegExp][] = [
+    [`schedule: "*/10 * * * *"`, /active_start.*config\.example\.yaml/],
+    [`schedule: { active_start: "25:00", active_end: "23:30" }`, /HH:MM/],
+    [`schedule: { active_start: "9:00", active_end: "23:30" }`, /HH:MM/],
+    [`schedule: { active_start: " 10:00 ", active_end: "23:30" }`, /HH:MM/],
+    [`schedule: { active_start: "10:00", active_end: "" }`, /同时填写/],
+    [`schedule: { active_start: "10:00", active_end: "10:00" }`, /不能相同/],
+    [`schedule: { active_interval_min: 0 }`, /active_interval_min/],
+    [`schedule: { idle_interval_min: -5 }`, /idle_interval_min/],
+  ];
+  badCases.forEach(([block, re], idx) => {
+    const f = path.join(tmp, `bad-sched-${idx}.yaml`);
+    fs.writeFileSync(f, baseYaml(block));
+    assert.throws(() => loadConfig(f), re);
+  });
 });
