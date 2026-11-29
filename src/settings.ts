@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { Cron } from "croner";
@@ -195,14 +196,14 @@ function deleteIn(o: Obj, p: string[]): void {
  * 把补丁合并进 YAML 文档：已有映射逐键合并（保留注释），其余位置整体写入。
  * 与当前生效值（current，带默认值）相同的叶子跳过，前端回传整份配置时文件里只落真正的改动。
  */
-function applyPatch(doc: Document, patch: Obj, current: unknown, prefix: string[] = []): void {
+export function applyConfigYamlPatch(doc: Document, patch: Obj, current: unknown, prefix: string[] = []): void {
   for (const [k, v] of Object.entries(patch)) {
     const p = [...prefix, k];
     const node = doc.getIn(p, true);
     if (v === null) {
       doc.deleteIn(p);
     } else if (isObj(v) && (isMap(node) || node === undefined)) {
-      applyPatch(doc, v, current, p);
+      applyConfigYamlPatch(doc, v, current, p);
     } else if (JSON.stringify(getIn(current, p)) === JSON.stringify(v)) {
       continue; // 与当前生效值相同
     } else {
@@ -210,6 +211,63 @@ function applyPatch(doc: Document, patch: Obj, current: unknown, prefix: string[
       doc.setIn(p, typeof v === "object" ? doc.createNode(v) : v);
     }
   }
+}
+
+function inspectWritableRegularOrAbsent(file: string): fs.Stats | undefined {
+  try {
+    const st = fs.lstatSync(file);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw new Error(`拒绝写入非普通文件或符号链接：${file}`);
+    }
+    return st;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw e;
+  }
+}
+
+/** 经随机独占临时文件（O_CREAT | O_EXCL | O_NOFOLLOW）+ fchmod + fsync + rename 原子写入。 */
+function writeFileAtomicSecure(file: string, text: string, mode: number): void {
+  const dir = path.dirname(file);
+  const rand = crypto.randomBytes(6).toString("hex");
+  const tmp = path.join(dir, `.${path.basename(file)}.${process.pid}.${rand}.tmp`);
+  const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0);
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(tmp, flags, mode);
+    fs.fchmodSync(fd, mode);
+    fs.writeFileSync(fd, text, "utf8");
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = undefined;
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // 忽略关闭异常，保留原始错误
+      }
+    }
+    fs.rmSync(tmp, { force: true });
+    throw e;
+  }
+}
+
+/**
+ * 原子写入配置文件：校验非符号链接/非目录，若目标已存在则保留原文件权限并原子备份 .bak，
+ * 若目标尚不存在则以 createMode（默认 0600）创建。
+ */
+export function writeConfigAtomic(file: string, text: string, opts: { createMode?: number } = {}): void {
+  const existing = inspectWritableRegularOrAbsent(file);
+  if (existing) inspectWritableRegularOrAbsent(`${file}.bak`);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const mode = existing ? existing.mode & 0o777 : (opts.createMode ?? 0o600);
+  if (existing) {
+    const prevText = fs.readFileSync(file, "utf8");
+    writeFileAtomicSecure(`${file}.bak`, prevText, mode);
+  }
+  writeFileAtomicSecure(file, text, mode);
 }
 
 /** 去掉补丁里 harness.env 的打码占位符（保持原值） */
@@ -295,7 +353,7 @@ export class SettingsService {
     // data_dir / bins：回传原值（前端提交整份配置）可以，改动一律拒绝
     const trial = doc.clone();
     const before = (doc.toJS() ?? {}) as Obj;
-    applyPatch(trial, patch, cur.data);
+    applyConfigYamlPatch(trial, patch, cur.data);
     const after = (trial.toJS() ?? {}) as Obj;
     const forbidden = FORBIDDEN.filter((k) => {
       if (!Object.hasOwn(patch, k)) return false;
@@ -322,7 +380,7 @@ export class SettingsService {
     }
     for (const k of FORBIDDEN) delete patch[k]; // 没有改动：不写进文件
     for (const p of FORBIDDEN_NESTED) deleteIn(patch, p); // 没有改动：不写进文件
-    applyPatch(doc, patch, cur.data);
+    applyConfigYamlPatch(doc, patch, cur.data);
     const v = validateConfig(doc.toJS());
     if (!v.ok) return fail(v.errors);
     const unknown = leaves(patch)
@@ -355,23 +413,7 @@ export class SettingsService {
 
   /** 临时文件 + rename；原文件先复制为 .bak；保持原文件权限 */
   private writeAtomic(text: string): void {
-    const file = this.file;
-    const tmp = path.join(path.dirname(file), `.${path.basename(file)}.${process.pid}.tmp`);
-    const mode = fs.statSync(file).mode & 0o777;
-    const fd = fs.openSync(tmp, "w", mode);
-    try {
-      fs.writeFileSync(fd, text);
-      fs.fsyncSync(fd);
-    } finally {
-      fs.closeSync(fd);
-    }
-    try {
-      fs.copyFileSync(file, `${file}.bak`);
-      fs.renameSync(tmp, file);
-    } catch (e) {
-      fs.rmSync(tmp, { force: true });
-      throw e;
-    }
+    writeConfigAtomic(this.file, text);
   }
 
   /** 可热加载的分组原地同步到 app.cfg */

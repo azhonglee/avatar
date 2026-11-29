@@ -26,7 +26,7 @@ const USAGE = `用法：feishu-gateway <命令> [选项]
   stop [--config <gateway.yaml>]                    优雅停止后台常驻的飞书个人 Web 网关
   login [--config <file>] [--out qr.svg] [--force-switch-account]
                                                     扫码登录并保存 AES-256-GCM 加密凭据（自动读取 gw.key / FEISHU_GW_KEY / LoadCredential）
-  status [--config <file>] [--verify]               查看网关凭据、缓存与连接状态（--verify 在线核验飞书会话）
+  status [--config <file>] [--verify] [--json]      查看网关凭据、缓存与连接状态（--verify 在线核验飞书会话）
   logout [--config <file>]                          清除网关本地加密凭据（运行中的网关将在数秒内自动断开）
   tokens [--config <file>] [--rotate-read] [--rotate-reply] [--force-file]
                                                     查看或轮换读写分离双令牌（read_token / reply_token）
@@ -64,6 +64,7 @@ async function main(): Promise<void> {
       config: { type: "string" },
       out: { type: "string" },
       verify: { type: "boolean" },
+      json: { type: "boolean" },
       help: { type: "boolean", short: "h" },
       verbose: { type: "boolean", short: "v" },
       foreground: { type: "boolean" },
@@ -300,8 +301,38 @@ async function main(): Promise<void> {
         const loginStore = new WebLoginStore(cfg.dataDir);
         const keyInfo = loginStore.inspectEncryptionKey();
         const service = new FeishuGatewayService(cfg, store);
-        const st = service.status();
+        let st = service.status();
         const listenDesc = cfg.socketPath ? `unix://${cfg.socketPath} (mode ${cfg.listen.socket_mode})` : `http://${cfg.listen.host}:${cfg.listen.port}`;
+        if (values.json) {
+          if (values.verify) {
+            st = await service.verifyStatus();
+          }
+          // 仅输出公开非敏感状态字段（不含密钥、Cookie 或令牌）
+          console.log(
+            JSON.stringify({
+              config_file: cfg.file,
+              data_dir: cfg.dataDir,
+              listen: listenDesc,
+              key_has_key: keyInfo.hasKey,
+              key_source: keyInfo.source,
+              key_error: keyInfo.error ?? "",
+              allow_reply: cfg.allow_reply,
+              deny_chats_count: cfg.deny_chats.length,
+              logged_in: st.logged_in,
+              credential_status: st.credential_status,
+              state: st.state,
+              owner_id: st.owner_id,
+              owner_name: st.owner_name,
+              cached_events: st.cached_events,
+              min_seq: st.min_seq,
+              latest_seq: st.latest_seq,
+              last_message_at: st.last_message_at,
+              last_error: st.last_error,
+              verified: !!values.verify,
+            }),
+          );
+          return;
+        }
         console.log(`配置文件：${cfg.file}`);
         console.log(`数据目录：${cfg.dataDir}`);
         console.log(`监听目标：${listenDesc}`);
