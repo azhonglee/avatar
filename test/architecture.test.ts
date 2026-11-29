@@ -2,8 +2,8 @@
  * 架构与模块边界约束测试（零新增依赖，复用 devDependencies 中的 TypeScript AST 解析器）。
  * 守护 docs/开发规范.md 与 AGENTS.md 中的核心硬约束：
  *   1. src/gateway/ 独立部署边界：零依赖 Avatar 上层业务模块；
- *   2. 网关客户端隔离边界：Avatar 主进程仅允许从 src/gateway/ 导入 {client,protocol,config}.ts，
- *      且这三个公开文件自身的本地依赖也必须封闭在白名单内，防止直接或间接引入网关服务端与 feishu-web 协议层；
+ *   2. 网关客户端隔离边界：Avatar 主进程仅允许从 src/gateway/ 导入 {client,protocol,config,daemon-core}.ts，
+ *      且这些公开白名单文件自身的本地依赖也必须封闭在白名单内，防止直接或间接引入网关服务端与 feishu-web 协议层；
  *   3. 前后端契约边界：web/src/ 禁止任何逃出 web/src/ 的本地导入，唯一例外是 web/src/api/types.ts
  *      对 src/api/types.ts 的顶层纯类型导入/再导出（确保 verbatimModuleSyntax 下零运行时依赖）；
  *   4. Node 内置模块必须显式带 node: 前缀。
@@ -23,6 +23,7 @@ const GATEWAY_PUBLIC_CLIENT_FILES = new Set([
   path.join(GATEWAY_DIR, "client.ts"),
   path.join(GATEWAY_DIR, "protocol.ts"),
   path.join(GATEWAY_DIR, "config.ts"),
+  path.join(GATEWAY_DIR, "daemon-core.ts"),
 ]);
 const API_TYPES_FILE = path.join(SRC_DIR, "api", "types.ts");
 const WEB_SRC_DIR = path.join(ROOT, "web", "src");
@@ -133,7 +134,7 @@ test("架构边界：src/gateway/ 不得依赖目录之外的 Avatar 业务模�
   );
 });
 
-test("架构边界：Avatar 主进程仅允许导入 src/gateway/{client,protocol,config}.ts 且公开模块不得传递引入服务端/协议层", () => {
+test("架构边界：Avatar 主进程仅允许导入 src/gateway/{client,protocol,config,daemon-core}.ts 且公开模块不得传递引入服务端/协议层", () => {
   const violations: string[] = [];
   for (const file of listTsFiles(SRC_DIR)) {
     if (isInside(file, GATEWAY_DIR)) continue;
@@ -146,19 +147,19 @@ test("架构边界：Avatar 主进程仅允许导入 src/gateway/{client,protoco
     }
   }
   for (const file of GATEWAY_PUBLIC_CLIENT_FILES) {
-    assert.ok(fs.existsSync(file), `网关公开客户端文件缺失：${relFromRoot(file)}`);
+    assert.ok(fs.existsSync(file), `网关公开白名单文件缺失：${relFromRoot(file)}`);
     for (const ref of extractModuleRefs(file)) {
       const resolved = resolveLocalPath(file, ref.specifier);
       if (!resolved) continue;
       if (!GATEWAY_PUBLIC_CLIENT_FILES.has(resolved)) {
-        violations.push(`${relFromRoot(file)}:${ref.line} -> ${ref.specifier} (公开客户端文件不得依赖非白名单本地模块)`);
+        violations.push(`${relFromRoot(file)}:${ref.line} -> ${ref.specifier} (公开白名单文件不得依赖非白名单本地模块)`);
       }
     }
   }
   assert.deepEqual(
     violations,
     [],
-    `Avatar 主进程仅允许通过 src/gateway/{client,protocol,config}.ts 与网关交互，禁止直接或间接引入网关服务端或 feishu-web 协议层：\n${violations.join("\n")}`,
+    `Avatar 主进程仅允许通过 src/gateway/{client,protocol,config,daemon-core}.ts 引用网关目录，禁止直接或间接引入网关服务端或 feishu-web 协议层：\n${violations.join("\n")}`,
   );
 });
 
