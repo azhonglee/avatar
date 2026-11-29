@@ -1,4 +1,4 @@
-# personal-agent (Avatar)
+# Avatar
 
 飞书个人 superagent，替你维护一份始终最新的**工作上下文**：从飞书消息、Meego、妙记、日历、飞书任务和文档评论里识别你的项目、事项、知识、动态和人，每天告诉你先做什么、谁在等你、你答应过什么、哪里说法不一致，并帮你推进——起草回复 / 跟进 / Meego 评论 / 周报，**你确认后才以你本人身份发出**。需要动手的事可以一键交给 Claude Code / Codex / Gemini 等 harness 执行（经 [acpx](https://github.com/openclaw/acpx)），执行后经确定性校验与交叉审查，打通到 PR / MR / 本地合并。
 
