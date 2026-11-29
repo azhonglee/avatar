@@ -64,7 +64,7 @@ export function createApp(cfg: Config) {
   engine.register(dispatcher.handler());
   engine.register(jobHandler(cfg, store, ledger));
   engine.register(eventHandler(app));
-  registerCoreCommands(commands, { cfg, ledger, board, dispatcher });
+  registerCoreCommands(commands, { cfg, ledger, store, board, dispatcher, ext });
   registerModules(app);
   return app;
 }

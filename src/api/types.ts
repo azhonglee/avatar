@@ -233,6 +233,31 @@ export interface DoctorReport {
   ready: boolean;
 }
 
+export interface SetupEventChecklistItem {
+  key: string;
+  kind: "event" | "callback";
+  what: string;
+  enabled: boolean;
+}
+
+export interface SetupStatusView {
+  events: SetupEventChecklistItem[];
+  handshake: {
+    mode: "card" | "notify" | "";
+    last_sent_at: number | null;
+    last_verified_at: number | null;
+    last_nonce: string;
+    verified: boolean;
+  };
+  context: {
+    enabled: boolean;
+    last_cycle: number | null;
+    running: boolean;
+  };
+  repos_count: number;
+  cards_enabled: boolean;
+}
+
 // ───────── 审计 ─────────
 
 export interface AuditView {
@@ -276,7 +301,9 @@ export type CommandName =
   | "context.draft_approve"
   | "context.draft_discard"
   | "context.weekly_report"
-  | "context.project_split";
+  | "context.project_split"
+  | "setup.send_test_card"
+  | "setup.verify_card";
 
 export interface CommandArgs {
   "dispatch.create": { summary: string; description?: string; harness?: string; repo?: string };
@@ -308,6 +335,8 @@ export interface CommandArgs {
   "context.draft_discard": { id: string };
   "context.weekly_report": { days?: number };
   "context.project_split": { id: string };
+  "setup.send_test_card": { nonce?: string };
+  "setup.verify_card": { nonce: string };
 }
 
 export interface CommandResult {

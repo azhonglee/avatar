@@ -633,6 +633,66 @@ test("默认配置下模块自动注册（cards.enabled 默认开启）", () => 
   const a = createApp(loadConfig(file));
   assert.ok(a.ext.cards?.onAction);
   assert.ok(a.ext.cards?.brief);
+  assert.ok(a.ext.cards?.setupHandshakeCard);
   assert.ok(a.bot.doForm);
   a.store.db.close();
+});
+
+test("引导握手测试卡：免打扰放行发送、点击回调记录 verified_nonce 并原地刷新为绿色已验证卡片", async () => {
+  const dir = path.join(tmp, "setup-handshake");
+  const file = writeConfig(dir, { cards: { enabled: true } });
+  const a = createApp(loadConfig(file));
+  // 模拟当前正处于 00:00-23:59 全天免打扰时段，验证 setup: 握手测试卡不会被延后拦截
+  a.cfg.notify.quiet_start = "00:00";
+  a.cfg.notify.quiet_end = "23:59";
+  try {
+    const sent = await a.commands.exec("setup.send_test_card", { nonce: "hs_card_01" }, { source: "cli", actor: "owner" });
+    assert.equal(sent.ok, true);
+    assert.equal(sent.target, "hs_card_01");
+    assert.equal(a.store.get("setup.handshake.nonce"), "hs_card_01");
+
+    const beforeCard = lastCard(a, "setup:hs_card_01");
+    assert.ok(beforeCard, "应入队 setup:hs_card_01 卡片");
+    assert.equal((beforeCard.card.header as J).template, "blue");
+    assert.deepEqual(cmds(beforeCard.card), ["setup.verify_card"]);
+
+    // 验证免打扰门控放行
+    const gate = a.effectHooks.gate?.(undefined, { op: "card.upsert", args: { key: "setup:hs_card_01", card: beforeCard.card } });
+    assert.equal(gate, undefined, "引导握手测试卡不应受免打扰延后拦截");
+
+    // 模拟用户在飞书点击「点我验证长连接回调」按钮
+    const cbVal = callbackValue(buttonFor(beforeCard.card, "setup.verify_card"))!;
+    await a.ext.cards!.onAction(ev({ event_id: "hs_ev_1", action_value: JSON.stringify(cbVal) }), ctxStub);
+
+    assert.equal(a.store.get("setup.handshake.verified_nonce"), "hs_card_01");
+    assert.ok(Number(a.store.get("setup.handshake.verified_at")) > 0);
+    const afterCard = lastCard(a, "setup:hs_card_01");
+    assert.ok(afterCard);
+    assert.equal((afterCard.card.header as J).template, "green");
+    assert.match(text(afterCard.card), /飞书长连接与卡片回调已全部打通/);
+
+    // M5 回归：发了第 2 张卡并验证后，误点旧卡 #1 不得把最新已验证 nonce 倒退回旧值
+    await a.commands.exec("setup.send_test_card", { nonce: "hs_card_02" }, { source: "cli", actor: "owner" });
+    await a.commands.exec("setup.verify_card", { nonce: "hs_card_02" }, { source: "card", actor: "ou_owner" });
+    assert.equal(a.store.get("setup.handshake.verified_nonce"), "hs_card_02");
+    await a.commands.exec("setup.verify_card", { nonce: "hs_card_01" }, { source: "card", actor: "ou_owner" });
+    assert.equal(a.store.get("setup.handshake.verified_nonce"), "hs_card_02", "旧卡回调不得覆写最新已验证 nonce");
+  } finally {
+    a.store.db.close();
+  }
+});
+
+test("M5 回归：cards.enabled=false 时发送测试私信不写入待点击 nonce，mode 记为 notify", async () => {
+  const dir = path.join(tmp, "setup-handshake-nocard");
+  const file = writeConfig(dir, { cards: { enabled: false } });
+  const a = createApp(loadConfig(file));
+  try {
+    const sent = await a.commands.exec("setup.send_test_card", { nonce: "hs_notify_1" }, { source: "cli", actor: "owner" });
+    assert.equal(sent.ok, true);
+    assert.equal(a.store.get("setup.handshake.mode"), "notify");
+    assert.equal(a.store.get("setup.handshake.nonce"), "");
+    assert.ok(Number(a.store.get("setup.handshake.sent_at")) > 0);
+  } finally {
+    a.store.db.close();
+  }
 });

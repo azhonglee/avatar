@@ -538,3 +538,39 @@ export function doFormCard(v: DoFormView, ctx: Pick<RenderCtx, "consoleBase" | "
   const elements: El[] = [form("f_do", fields, { text: "派单", name: "btn_do", value: val, type: "primary_filled" }), ...noticeEl(ctx.notice)];
   return card(header("新建派单", "blue", "填好后点「派单」，进度会实时更新"), elements, "新建派单");
 }
+
+// ───────── 引导握手测试卡 ─────────
+
+export interface SetupHandshakeCardView {
+  nonce: string;
+  verifiedAt?: number;
+}
+
+export function setupHandshakeCard(
+  v: SetupHandshakeCardView,
+  ctx: Pick<RenderCtx, "consoleBase" | "consoleTicket" | "timezone" | "notice">,
+): Card {
+  const key = `setup:${v.nonce}`;
+  const url = consoleLinkUrl(ctx.consoleBase, "/setup", ctx.consoleTicket);
+  if (v.verifiedAt) {
+    const elements: El[] = [
+      md(
+        `✅ **飞书长连接与卡片回调已全部打通**（${fmtTime(v.verifiedAt, ctx.timezone)}）\n\n私聊机器人、飞书交互卡片与控制台均可正常使用。后续的晨间卡、实时提醒与草稿都会发到这里。`,
+      ),
+    ];
+    if (url) elements.push(buttonRow([linkButton("打开 Web 控制台", url, "primary_filled")]));
+    elements.push(...noticeEl(ctx.notice));
+    return card(header("Avatar 双向通信已打通", "green", "引导联通测试通过", { text: "已验证", color: "green" }), elements, "✅ Avatar 飞书联通测试已通过");
+  }
+  const elements: El[] = [
+    md(
+      "这是 Avatar 引导启动发出的联通测试卡片。\n\n点击下方按钮即可立即验证：**长连接事件** 与 **`card.action.trigger` 回调** 已在飞书开发者后台配置生效。",
+    ),
+  ];
+  const buttons: El[] = [
+    button("点我验证长连接回调", { cmd: "setup.verify_card", args: { nonce: v.nonce }, card: key }, { type: "primary_filled" }),
+  ];
+  if (url) buttons.push(linkButton("打开控制台", url));
+  elements.push(buttonRow(buttons), ...noticeEl(ctx.notice));
+  return card(header("Avatar 已上线 · 飞书联通测试", "blue", "请点击按钮确认卡片回调正常", { text: "待验证", color: "blue" }), elements, "Avatar 飞书联通测试：请点击按钮确认回调");
+}

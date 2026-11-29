@@ -397,6 +397,9 @@ export async function startServer(app: App, o: { version: string; port?: number;
           return send(res, 200, ext("settings").get());
         case "doctor":
           return send(res, 200, await ext("doctor").run());
+        case "setup":
+          if (seg[1] === "status") return send(res, 200, Q.setupStatus(app));
+          break;
         case "audit":
           return send(res, 200, Q.auditViews(app, url.searchParams.get("target") ?? undefined, Number(url.searchParams.get("limit") ?? 100)));
         case "commands":

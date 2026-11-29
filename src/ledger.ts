@@ -328,12 +328,17 @@ export class Ledger {
   /** 不伴随状态迁移的副作用（例如晨报私信），同样落库后由发布器投递。key 用于去重。 */
   emit(parent: string, effects: Effect[], key?: string): void {
     this.tx(() => {
-      if (key) {
-        const exists = this.db.prepare("SELECT 1 FROM work WHERE id = ?").get(`fx:${key}`);
-        if (exists) return;
-      }
-      this.insertEffects(parent, effects, Date.now(), key);
+      this.emitInTx(parent, effects, key);
     });
+  }
+
+  /** 在调用方已开启的 tx() 事务内原子写入副作用（禁止嵌套 BEGIN IMMEDIATE）。 */
+  emitInTx(parent: string, effects: Effect[], key?: string): void {
+    if (key) {
+      const exists = this.db.prepare("SELECT 1 FROM work WHERE id = ?").get(`fx:${key}`);
+      if (exists) return;
+    }
+    this.insertEffects(parent, effects, Date.now(), key);
   }
 
   private insertEffects(parent: string, effects: Effect[], now: number, key?: string): void {

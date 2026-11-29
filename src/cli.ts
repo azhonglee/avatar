@@ -564,7 +564,7 @@ async function doctor(app: ReturnType<typeof createApp>): Promise<void> {
 
 main().catch((e) => {
   if (e instanceof SetupCancelledError) {
-    console.log(`\n${e.message}`);
+    if (!e.reported) console.log(`\n${e.message}`);
     process.exit(130);
   }
   console.error(`错误：${errMsg(e)}`);

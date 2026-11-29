@@ -14,10 +14,13 @@ import { createApp } from "../src/app.ts";
 import { serverToken, verifyLoginTicket } from "../src/server/index.ts";
 import { writeConfigAtomic } from "../src/settings.ts";
 import {
+  SetupBackSignal,
   SetupCancelledError,
   buildGatewaySubprocessEnv,
   buildHarnessCandidates,
+  buildRecommendedSelection,
   createTerminalPromptIO,
+  formatLarkEventsGuideLines,
   inspectLocalGatewayMatch,
   runPaDown,
   runPaSetup,
@@ -47,9 +50,12 @@ function withTmp<T>(prefix: string, fn: (dir: string) => Promise<T> | T): Promis
     });
 }
 
-/** 内存脚本化 PromptIO，支持离线精确模拟所有交互选择并记录 suspend() 调用。 */
+const BACK = Symbol("BACK");
+type ScriptAnswer = string | boolean | typeof BACK;
+
+/** 内存脚本化 PromptIO，支持离线精确模拟所有交互选择、Esc 返回上一步并记录 suspend() 调用。 */
 function createScriptedIO(
-  answers: Array<string | boolean>,
+  answers: ScriptAnswer[],
   opts: { isTTY?: boolean } = {},
 ): PromptIO & { lines: string[]; recordedChoices: ChoiceOption[][]; suspendCount: number; remaining: () => number } {
   const queue = [...answers];
@@ -57,7 +63,7 @@ function createScriptedIO(
   const recordedChoices: ChoiceOption[][] = [];
   let suspendCount = 0;
 
-  const next = (kind: string, prompt: string): string | boolean => {
+  const next = (kind: string, prompt: string): ScriptAnswer => {
     if (!queue.length) {
       throw new Error(`ScriptedIO 答案已耗尽（等待 ${kind}: ${prompt}）`);
     }
@@ -77,6 +83,7 @@ function createScriptedIO(
     },
     async ask(prompt, o = {}) {
       const a = next("ask", prompt);
+      if (a === BACK) throw new SetupBackSignal();
       const raw = typeof a === "string" ? a : String(a);
       const val = raw === "" && o.defaultValue !== undefined ? o.defaultValue : raw;
       const err = o.validate?.(val);
@@ -85,6 +92,7 @@ function createScriptedIO(
     },
     async confirm(prompt, defaultYes = true) {
       const a = next("confirm", prompt);
+      if (a === BACK) throw new SetupBackSignal();
       if (typeof a === "boolean") return a;
       if (a === "") return defaultYes;
       return ["y", "yes", "true"].includes(a.toLowerCase());
@@ -92,9 +100,10 @@ function createScriptedIO(
     async choose<T extends string>(prompt: string, options: ChoiceOption<T>[], defaultValue?: T): Promise<T> {
       recordedChoices.push(options);
       const a = next("choose", prompt);
+      if (a === BACK) throw new SetupBackSignal();
       const raw = String(a);
       if (raw === "") {
-        const def = defaultValue ? options.find((o) => o.value === defaultValue) : undefined;
+        const def = defaultValue !== undefined ? options.find((o) => o.value === defaultValue) : undefined;
         return (def ?? options[0]).value;
       }
       const match = options.find((o) => o.value === raw);
@@ -454,13 +463,13 @@ describe("pa setup 辅助工具与安全边界", () => {
       fs.writeFileSync(path.join(rootDir, "web", "dist", "index.html"), "<!doctype html>");
       const cfgFile = path.join(dir, "config.yaml");
       const io = createScriptedIO([
+        "custom", // 进入自定义选择
         "full", // 工作模式
         "codex-cli", // brain 选 codex-cli
         "", // reviewer 留空
         "https://feishu.cn", // 飞书域名
         "local", // 控制台仅本机
-        false, // 跳过 lark-cli config init
-        false, // 跳过 lark-cli auth login
+        "skip", // 跳过飞书登录
         "off", // 个人 Web 保持关闭
       ]);
       const res = await runPaSetup({
@@ -608,12 +617,14 @@ describe("pa setup 交互引导全流程（离线模拟）", () => {
       );
 
       const io = createScriptedIO([
+        "custom", // 进入自定义调整
         "full", // 1) 工作模式
         "doubao", // 2) 主模型
         "", //    不配 reviewer
         "https://acme.feishu.cn/", // 3) 飞书域名（自动去末尾斜杠）
         "local", // 4) 仅本机 127.0.0.1
         "off", // 5) 暂不启用个人 Web
+        false, // 跳过启动后握手测试卡
       ]);
 
       let initCalled = false;
@@ -709,10 +720,9 @@ describe("pa setup 交互引导全流程（离线模拟）", () => {
       let loggedIn = false;
       const calls: Array<{ cmd: string; args: string[]; inherit?: boolean }> = [];
       const io = createScriptedIO([
-        true, // 沿用已有基础配置
-        true, // 确认执行 lark-cli config init --new
-        true, // 确认执行 lark-cli auth login --recommend
-        "off", // 暂不启用个人 Web
+        "fix_boot", // 已有合法配置进入管理面板，一键修复未就绪项并启动
+        "init_and_login", // 依次执行 lark-cli config init --new 与 auth login --recommend
+        false, // 跳过启动后握手测试卡
       ]);
 
       const deps: Partial<SetupDeps> = {
@@ -778,8 +788,10 @@ describe("pa setup 交互引导全流程（离线模拟）", () => {
       let receivedSetupOpts: Record<string, unknown> | undefined;
 
       const io = createScriptedIO([
-        true, // 沿用基础配置
+        "personal_web", // 已有配置管理面板直达个人 Web 通道
         "local", // 选择本机一键托管个人 Web 网关
+        "fix_boot", // 回到面板后启动服务
+        false, // 跳过启动后握手测试卡
       ]);
 
       const deps: Partial<SetupDeps> = {
@@ -873,14 +885,16 @@ describe("pa setup 交互引导全流程（离线模拟）", () => {
       const startCalls: string[] = [];
 
       const io = createScriptedIO([
-        false, // 不沿用，重新选择基础配置
+        "core", // 已有配置管理面板直达核心配置修改
         "deterministic", // 改为仅确定性采集
         "claude", // brain
         "", // reviewer 留空
         "", // 飞书域名沿用默认
         "lan", // 改为局域网 0.0.0.0
-        "off", // 个人 Web 保持关闭
+        true, // 确认变更对比并写入 config.yaml
+        "fix_boot", // 回到面板后应用配置变更并重启服务
         true, // 确认重启已运行的 daemon
+        false, // 跳过握手测试卡
       ]);
 
       const deps: Partial<SetupDeps> = {
@@ -1007,13 +1021,13 @@ roles:
       );
 
       const io = createScriptedIO([
+        "custom", // 受损修复进入自定义核对
         "full", // 工作模式
         "claude", // brain
         "", // reviewer 留空
         "https://feishu.cn", // 飞书域名
         "local", // 控制台仅本机
-        false, // 跳过 lark-cli config init
-        false, // 跳过 lark-cli auth login
+        "skip", // 跳过飞书登录
         "off", // 个人 Web 保持关闭
       ]);
 
@@ -1096,13 +1110,13 @@ context:
       // 场景 1：仅旧版字符串 schedule 导致校验失败——提前输出原因与升级提示，保留自定义 bins/域名/host/端口/harness/personal_web 与注释
       const probedBins: string[] = [];
       const io = createScriptedIO([
+        "custom", // 受损修复选择逐项核对
         "", // 沿用默认工作模式 full
         "doubao", // brain 改选 doubao
         "trae", // reviewer 改选 trae
         "", // 飞书域名沿用原有 https://tenant.feishu.cn
         "", // Web 控制台默认选 keep（保留 100.64.0.1:8899）
-        false, // 跳过 lark-cli config init
-        false, // 跳过 lark-cli auth login
+        "skip", // 跳过飞书登录
         "off", // 个人 Web 保持关闭
       ]);
       const res = await runPaSetup({
@@ -1130,8 +1144,8 @@ context:
       assert.equal(io.remaining(), 0, "所有脚本答案应被精确消费");
       assert.ok(probedBins.includes("/custom/bin/lark-cli"), "修复模式探测阶段应沿用自定义 bins.lark");
       assert.ok(probedBins.includes("/custom/bin/acpx"), "修复模式探测阶段应沿用自定义 bins.acpx");
-      assert.ok(io.lines.some((l) => l.includes("原因：") && l.includes("context.schedule")), "应提前展示校验失败原因");
-      assert.ok(io.lines.some((l) => l.includes("自动更新为新版分时段默认调度")), "应提示旧版 schedule 将自动升级");
+      assert.ok(io.lines.some((l) => l.includes("校验问题：") && l.includes("context.schedule")), "应提前展示校验失败原因");
+      assert.ok(io.lines.some((l) => l.includes("自动升级为分时段默认调度")), "应提示旧版 schedule 将自动升级");
       assert.equal(fs.readFileSync(`${cfgFile}.bak`, "utf8"), origYaml, "应保留 .bak 原文件备份");
       const rawAfter = fs.readFileSync(cfgFile, "utf8");
       assert.ok(rawAfter.includes("# 用户自定义注释"), "应保留原有 YAML 注释");
@@ -1187,10 +1201,10 @@ context:
 `,
         "utf8",
       );
-      const ioDual = createScriptedIO(["", "claude", "", "", "", false, false, "off"]);
+      const ioDual = createScriptedIO(["custom", "", "claude", "", "", "", "skip", "off"]);
       await runPaSetup({ configPath: dualBroken, noStart: true, io: ioDual, deps: baseDeps });
       assert.equal(ioDual.remaining(), 0);
-      const dualReasonLine = ioDual.lines.find((l) => l.includes("原因：")) ?? "";
+      const dualReasonLine = ioDual.lines.find((l) => l.includes("校验问题：")) ?? "";
       assert.match(dualReasonLine, /context\.schedule/, "应包含旧版 schedule 错误");
       assert.match(dualReasonLine, /roles\.brain/, "旧版 schedule 不得遮蔽 roles.brain 交叉校验错误");
       const repairedDual = loadConfig(dualBroken);
@@ -1205,7 +1219,7 @@ context:
         idle_interval_min: 60,
       });
 
-      // 场景 3：无旧版 schedule 的其他受损配置（仅 roles.brain 失效）——同样保留原有域名与自定义 host/端口
+      // 场景 3：无旧版 schedule 的其他受损配置（仅 roles.brain 失效）——一键修复同样保留原有域名与自定义 host/端口
       const nonLegacyBroken = path.join(dir, "non-legacy-broken.yaml");
       fs.writeFileSync(
         nonLegacyBroken,
@@ -1223,7 +1237,7 @@ server:
 `,
         "utf8",
       );
-      const ioNonLegacy = createScriptedIO(["", "claude", "", "", "", false, false, "off"]);
+      const ioNonLegacy = createScriptedIO(["quick", "skip", "off"]);
       await runPaSetup({ configPath: nonLegacyBroken, noStart: true, io: ioNonLegacy, deps: baseDeps });
       assert.equal(ioNonLegacy.remaining(), 0);
       const repairedNonLegacy = loadConfig(nonLegacyBroken);
@@ -1245,14 +1259,14 @@ context: null
 `,
         "utf8",
       );
-      const ioNullCtx = createScriptedIO(["full", "claude", "", "", "local", false, false, "off"]);
+      const ioNullCtx = createScriptedIO(["custom", "full", "claude", "", "", "local", "skip", "off"]);
       await runPaSetup({ configPath: nullCtxCfg, noStart: true, io: ioNullCtx, deps: baseDeps });
       assert.equal(loadConfig(nullCtxCfg).context.enabled, true);
 
       // 场景 5：空文件不误报顶层非对象；YAML 语法错误与顶层数组在提问前 fail-fast
       const emptyCfg = path.join(dir, "empty.yaml");
       fs.writeFileSync(emptyCfg, "   \n", "utf8");
-      const ioEmpty = createScriptedIO(["full", "claude", "", "", "local", false, false, "off"]);
+      const ioEmpty = createScriptedIO(["custom", "full", "claude", "", "", "local", "skip", "off"]);
       await runPaSetup({ configPath: emptyCfg, noStart: true, io: ioEmpty, deps: baseDeps });
       assert.equal(ioEmpty.remaining(), 0);
       assert.ok(ioEmpty.lines.some((l) => l.includes("配置文件为空")), "空文件应给出清晰空文件提示");
@@ -1323,7 +1337,7 @@ roles:
 `,
         "utf8",
       );
-      const ioRepair = createScriptedIO(["full", "claude", "", "https://feishu.cn", "local", false, false, "off"]);
+      const ioRepair = createScriptedIO(["custom", "full", "claude", "", "https://feishu.cn", "local", "skip", "off"]);
       await runPaSetup({
         configPath: brokenCfg,
         noStart: true,
@@ -1379,15 +1393,16 @@ context:
         "utf8",
       );
       const ioKeepCustom = createScriptedIO([
-        false, // 重配基础项
+        "core", // 管理面板进入核心配置
         "deterministic", // 仅确定性采集
         "doubao", // brain 改选 doubao
         "codex-ro", // 保留 reviewer
         "", // 飞书域名沿用
         "off", // 关闭控制台（保留 127.0.0.1）
-        false, // 跳过 lark init
-        false, // 跳过 lark login
+        true, // 确认变更对比写入
+        "personal_web", // 进入个人 Web 通道
         "off", // 省略 personal_web 块时选 off 不触发冗余写盘
+        "exit", // 退出面板
       ]);
       const resCustom = await runPaSetup({
         configPath: customCfg,
@@ -1434,7 +1449,7 @@ roles:
 `,
         "utf8",
       );
-      const ioMin = createScriptedIO([true, "off"]);
+      const ioMin = createScriptedIO(["personal_web", "off", "exit"]);
       const resMin = await runPaSetup({
         configPath: minimalCfg,
         noStart: true,
@@ -1475,7 +1490,7 @@ roles:
       });
       let receivedGwCfg: string | undefined;
 
-      const io = createScriptedIO([true, "local"]);
+      const io = createScriptedIO(["personal_web", "local", "exit"]);
       await runPaSetup({
         configPath: cfgFile,
         noStart: true,
@@ -1543,7 +1558,7 @@ roles:
     await withTmp("pa-setup-sigint-child-", async (dir) => {
       const rootDir = makeStubRoot(dir);
       const cfgFile = writeBasicConfig(dir);
-      const io = createScriptedIO([true, "local"]);
+      const io = createScriptedIO(["personal_web", "local", "exit"]);
       const sigintCountBefore = process.listenerCount("SIGINT");
       let gwRunCalled = false;
       let pwSetupCalled = false;
@@ -1634,15 +1649,16 @@ context:
         "utf8",
       );
 
-      // 重配：换 brain 为 codex，其余一路直接回车采用默认（含 server.host 应默认选中 keep 保留 100.64.0.5）
+      // 重配：管理面板进入核心配置，换 brain 为 codex，其余一路直接回车采用默认（含 server.host 应默认选中 keep 保留 100.64.0.5）
       const io = createScriptedIO([
-        false, // 不沿用，进入重配
+        "core", // 进入核心配置
         "", // 模式沿用默认 full
         "codex", // 切换主模型
         "", // reviewer 沿用默认
         "", // 飞书域名沿用默认
         "", // Web 控制台监听范围直接回车 -> 应默认选中 keep 保留 100.64.0.5
-        "off", // 个人 Web 保持关闭
+        true, // 确认变更对比写入
+        "exit", // 退出面板（--no-start 输出对应模式重启命令）
       ]);
       const res = await runPaSetup({
         configPath: cfgFile,
@@ -1693,7 +1709,7 @@ context:
 
       // 场景 A：网关已登录 -> 跳过 login 扫码
       const gwSubs: string[] = [];
-      const ioLocal = createScriptedIO([true, "local"]);
+      const ioLocal = createScriptedIO(["personal_web", "local", "exit"]);
       const resA = await runPaSetup({
         configPath: cfgFile,
         noStart: true,
@@ -1756,12 +1772,13 @@ context:
 
       // 场景 B：外部网关首次接入抛错 -> 选择不重试，优雅跳过并继续完成体检
       const ioExt = createScriptedIO([
-        true, // 沿用基础配置
+        "personal_web", // 管理面板进入个人 Web 通道
         "external", // 选择外部独立网关
         "socket", // Unix Socket
         "/run/feishu-gateway/gateway.sock", // socket 路径
         "/etc/feishu-gateway/secrets/read-token", // readTokenFile
         false, // 出错后不重试，跳过此步继续
+        "exit", // 退出面板
       ]);
       let extSetupOpts: Record<string, unknown> | undefined;
       const resB = await runPaSetup({
@@ -1802,8 +1819,508 @@ context:
       assert.equal(extSetupOpts?.readTokenFile, "/etc/feishu-gateway/secrets/read-token");
       assert.equal(extSetupOpts?.noReply, true);
       assert.equal(resB.personalWebMode, "skipped");
-      assert.equal(resB.doctorReady, true);
+      assert.equal(resB.configChanged, false);
     });
+  });
+
+  it("首次启动 Express 一键推荐：自动推荐 claude + codex、展示显性 5 事件清单、启动后完成飞书握手验证与首轮采集", async () => {
+    await withTmp("pa-setup-express-handshake-", async (dir) => {
+      const rootDir = makeStubRoot(dir, { withWebDist: true });
+      const cfgFile = path.join(dir, "config.yaml");
+      const dataDir = path.join(dir, "pa-data");
+      const tplPath = path.join(rootDir, "config.example.yaml");
+      fs.writeFileSync(
+        tplPath,
+        fs.readFileSync(tplPath, "utf8").replace("data_dir: ~/.personal-agent", `data_dir: ${dataDir}`),
+        "utf8",
+      );
+
+      let loggedIn = false;
+      let handshakeNonce = "";
+      let refreshCalled = false;
+      const io = createScriptedIO([
+        "express", // 采用自动推荐方案（claude + codex）
+        "login_only", // 已有应用直接浏览器授权登录（同时展示 5 事件清单）
+        "off", // 暂不启用个人 Web
+        true, // 启动后确认发送欢迎测试卡并触发首轮工作上下文采集
+      ]);
+
+      const res = await runPaSetup({
+        configPath: cfgFile,
+        io,
+        deps: {
+          rootDir,
+          home: dir,
+          nodeVersion: "22.15.0",
+          env: { ...process.env, SSH_CONNECTION: "10.0.0.1 50000 10.0.0.2 22" },
+          isBinExecutable: (bin) => ["lark-cli", "git", "acpx", "claude", "codex"].includes(bin),
+          resolveBin: (bin) => bin,
+          runProc: async (cmd, args) => {
+            if (args[0] === "--version") return { code: 0, stdout: "1.0.120\n", stderr: "", timedOut: false };
+            if (cmd === "lark-cli" && args[0] === "auth" && args[1] === "status") {
+              if (!loggedIn) return { code: 1, stdout: "", stderr: "not logged in", timedOut: false };
+              return {
+                code: 0,
+                stdout: JSON.stringify({ identities: { user: { available: true, userName: "王五", openId: "ou_ww" }, bot: { available: true } } }),
+                stderr: "",
+                timedOut: false,
+              };
+            }
+            if (cmd === "lark-cli" && args[0] === "auth" && args[1] === "login") {
+              loggedIn = true;
+              return { code: 0, stdout: "", stderr: "", timedOut: false };
+            }
+            return { code: 0, stdout: "", stderr: "", timedOut: false };
+          },
+          initApp: async (app) => {
+            app.cfg.owner.open_id = "ou_ww";
+            app.store.set("owner.open_id", "ou_ww");
+            app.store.set("board.tasklist", "tl_ww");
+            app.store.set("kb.space", "sp_ww");
+          },
+          runDoctor: async () => makeReadyDoctorReport(),
+          isPaLockHeld: () => false,
+          startPaDaemon: async ({ dataDir: d }) => mockStarted(d, 51234),
+          sendHandshakeCard: async () => {
+            handshakeNonce = "hs_express_01";
+            return { ok: true, nonce: handshakeNonce, cardsEnabled: true, message: "已发送测试卡" };
+          },
+          triggerContextRefresh: async () => {
+            refreshCalled = true;
+            return { ok: true, message: "已触发刷新" };
+          },
+          waitForHandshakeVerified: async (_cfg, nonce) => {
+            assert.equal(nonce, "hs_express_01");
+            return true;
+          },
+          handshakeTimeoutMs: 1_000,
+        },
+      });
+
+      assert.equal(io.remaining(), 0);
+      assert.equal(res.entryFlow, "first_run");
+      assert.equal(res.configCreated, true);
+      assert.equal(res.handshakeSent, true);
+      assert.equal(res.handshakeVerified, true);
+      assert.equal(res.contextRefreshed, true);
+      assert.equal(refreshCalled, true);
+
+      const savedCfg = loadConfig(cfgFile);
+      assert.equal(savedCfg.roles.brain, "claude");
+      assert.equal(savedCfg.roles.reviewer, "codex", "本机同时检测到 claude 与 codex 时首次推荐应自动配置交叉审查");
+
+      const outputText = io.lines.join("\n");
+      assert.match(outputText, /card\.action\.trigger/, "未登录阶段必须显性展示 card.action.trigger 回调配置项");
+      assert.match(outputText, /回调配置/, "必须区分事件配置与回调配置");
+      assert.match(outputText, /远程终端提示/, "SSH 环境下应展示远程浏览器打开提示");
+      assert.match(outputText, /飞书双向通信已打通/);
+    });
+  });
+
+  it("依赖缺失当场闭环（方案 B）：缺少 lark-cli 时授权向导二次确认执行白名单安装，重检通过后继续", async () => {
+    await withTmp("pa-setup-dep-install-", async (dir) => {
+      const rootDir = makeStubRoot(dir, { withWebDist: true });
+      const cfgFile = path.join(dir, "config.yaml");
+      const dataDir = path.join(dir, "pa-data");
+      const tplPath = path.join(rootDir, "config.example.yaml");
+      fs.writeFileSync(
+        tplPath,
+        fs.readFileSync(tplPath, "utf8").replace("data_dir: ~/.personal-agent", `data_dir: ${dataDir}`),
+        "utf8",
+      );
+
+      let larkInstalled = false;
+      const installCalls: string[] = [];
+      const io = createScriptedIO([
+        "install", // 依赖缺失：选择授权向导执行安装
+        true, // 二次确认执行 npm i -g @larksuite/cli
+        "express", // 采用推荐配置
+        "off", // 个人 Web 暂不启用
+      ]);
+
+      const res = await runPaSetup({
+        configPath: cfgFile,
+        noStart: true,
+        io,
+        deps: {
+          rootDir,
+          home: dir,
+          nodeVersion: "22.15.0",
+          isBinExecutable: (bin) => (bin === "lark-cli" ? larkInstalled : ["git", "acpx", "claude"].includes(bin)),
+          resolveBin: (bin) => bin,
+          runProc: async (cmd, args) => {
+            if (cmd === "npm" && args.join(" ") === "i -g @larksuite/cli") {
+              installCalls.push(`${cmd} ${args.join(" ")}`);
+              larkInstalled = true;
+              return { code: 0, stdout: "added 1 package\n", stderr: "", timedOut: false };
+            }
+            if (args[0] === "--version") return { code: 0, stdout: "1.0.120\n", stderr: "", timedOut: false };
+            if (cmd === "lark-cli" && args[0] === "auth") {
+              return {
+                code: 0,
+                stdout: JSON.stringify({ identities: { user: { available: true, openId: "ou_dep" }, bot: { available: true } } }),
+                stderr: "",
+                timedOut: false,
+              };
+            }
+            return { code: 0, stdout: "", stderr: "", timedOut: false };
+          },
+          initApp: async (app) => {
+            app.cfg.owner.open_id = "ou_dep";
+            app.store.set("owner.open_id", "ou_dep");
+            app.store.set("board.tasklist", "tl_dep");
+            app.store.set("kb.space", "sp_dep");
+          },
+          runDoctor: async () => makeReadyDoctorReport(),
+        },
+      });
+
+      assert.equal(io.remaining(), 0);
+      assert.deepEqual(installCalls, ["npm i -g @larksuite/cli"]);
+      assert.equal(res.larkLoggedIn, true);
+      assert.equal(res.initialized, true);
+    });
+  });
+
+  it("自定义配置支持 Esc（SetupBackSignal）返回上一题并可退回推荐方案卡", async () => {
+    await withTmp("pa-setup-back-nav-", async (dir) => {
+      const rootDir = makeStubRoot(dir, { withWebDist: true });
+      const cfgFile = path.join(dir, "config.yaml");
+      const dataDir = path.join(dir, "pa-data");
+      const tplPath = path.join(rootDir, "config.example.yaml");
+      fs.writeFileSync(
+        tplPath,
+        fs.readFileSync(tplPath, "utf8").replace("data_dir: ~/.personal-agent", `data_dir: ${dataDir}`),
+        "utf8",
+      );
+
+      const io = createScriptedIO([
+        "custom", // 先选自定义
+        "dispatch_only", // 步骤 0 误选仅派单
+        BACK, // 步骤 1 按 Esc 退回步骤 0
+        BACK, // 步骤 0 再按 Esc 退回推荐方案预览卡
+        "express", // 改回采用一键推荐方案
+        "skip", // 跳过飞书登录
+        "off", // 个人 Web 暂不启用
+      ]);
+
+      const res = await runPaSetup({
+        configPath: cfgFile,
+        noStart: true,
+        io,
+        deps: {
+          rootDir,
+          home: dir,
+          nodeVersion: "22.15.0",
+          isBinExecutable: (bin) => ["lark-cli", "git", "acpx", "claude"].includes(bin),
+          resolveBin: (bin) => bin,
+          runProc: async (cmd, args) => {
+            if (args[0] === "--version") return { code: 0, stdout: "1.0.120\n", stderr: "", timedOut: false };
+            if (cmd === "lark-cli") return { code: 1, stdout: "", stderr: "not logged in", timedOut: false };
+            return { code: 0, stdout: "", stderr: "", timedOut: false };
+          },
+          runDoctor: async () => makeReadyDoctorReport(),
+        },
+      });
+
+      assert.equal(io.remaining(), 0);
+      assert.equal(res.configCreated, true);
+      const saved = loadConfig(cfgFile);
+      assert.equal(saved.context.enabled, true, "退回推荐方案后应采用完整模式而非中途误选的 dispatch_only");
+    });
+  });
+
+  it("飞书握手测试卡超时不阻断退出并提示核查 card.action.trigger 回调配置；管理面板支持 verify_console 与改前取消保存", async () => {
+    await withTmp("pa-setup-manage-verify-", async (dir) => {
+      const rootDir = makeStubRoot(dir);
+      const cfgFile = writeBasicConfig(dir);
+      // 预先标记看板与知识库已初始化，模拟日常已初始化的运行环境
+      const seedApp = createApp(loadConfig(cfgFile));
+      try {
+        seedApp.store.set("owner.open_id", "ou_owner_test");
+        seedApp.store.set("board.tasklist", "tl_1");
+        for (const k of Object.keys(seedApp.cfg.board.sections)) {
+          seedApp.store.set(`board.section.${k}`, `sec_${k}`);
+        }
+        seedApp.store.set("kb.space", "sp_1");
+      } finally {
+        seedApp.store.db.close();
+      }
+
+      let refreshCalls = 0;
+      const io = createScriptedIO([
+        "core", // 进入修改核心配置
+        "deterministic",
+        "claude",
+        "",
+        "",
+        "lan",
+        false, // 看到变更对比后取消保存，回到面板
+        "verify_console", // 进入握手与控制台入口
+        false, // M3：选否只取控制台链接，不发送测试卡
+        "verify_console", // 再次进入并确认发送测试卡
+        true, // M3：确认后才发握手测试卡（且不无故触发 context.refresh）
+        "exit", // 退出面板
+      ]);
+
+      const res = await runPaSetup({
+        configPath: cfgFile,
+        noStart: true,
+        io,
+        deps: {
+          rootDir,
+          home: dir,
+          nodeVersion: "22.15.0",
+          isBinExecutable: (bin) => ["lark-cli", "git", "acpx", "claude"].includes(bin),
+          resolveBin: (bin) => bin,
+          runProc: async (cmd, args) => {
+            if (args[0] === "--version") return { code: 0, stdout: "1.0.120\n", stderr: "", timedOut: false };
+            return {
+              code: 0,
+              stdout: JSON.stringify({ identities: { user: { available: true, openId: "ou_owner_test" }, bot: { available: true } } }),
+              stderr: "",
+              timedOut: false,
+            };
+          },
+          initApp: async (app) => {
+            app.store.set("owner.open_id", "ou_owner_test");
+            app.store.set("board.tasklist", "tl_1");
+            app.store.set("kb.space", "sp_1");
+          },
+          runDoctor: async () => makeReadyDoctorReport(),
+          isPaLockHeld: () => true,
+          readPaLockInfo: () => ({ pid: 2222, mode: "supervisor" }),
+          sendHandshakeCard: async () => ({ ok: true, nonce: "hs_timeout_1", cardsEnabled: true, message: "ok" }),
+          triggerContextRefresh: async () => {
+            refreshCalls += 1;
+            return { ok: true, message: "ok" };
+          },
+          waitForHandshakeVerified: async () => false,
+          handshakeTimeoutMs: 50,
+        },
+      });
+
+      assert.equal(io.remaining(), 0);
+      assert.equal(res.entryFlow, "manage");
+      assert.equal(res.configChanged, false, "变更对比取消后不得写入 config.yaml");
+      assert.equal(res.handshakeSent, true);
+      assert.equal(res.handshakeVerified, false);
+      assert.equal(res.consoleLinkPrinted, true);
+      assert.equal(refreshCalls, 0, "M3：管理面板 verify_console 不得无故触发全量工作上下文采集");
+      const out = io.lines.join("\n");
+      assert.match(out, /card\.action\.trigger/, "握手超时时应明确提醒核对回调配置中的 card.action.trigger");
+    });
+  });
+
+  it("M2 & M3 回归：manage 面板选退出不误跑 doctor/不误报 --no-start/不擅自启动；fix_boot 修复未就绪项后按承诺询问重启", async () => {
+    await withTmp("pa-setup-m2-m3-", async (dir) => {
+      const rootDir = makeStubRoot(dir);
+      const cfgFile = writeBasicConfig(dir);
+
+      // 场景 1：未传 --no-start，未改配置直接选 exit -> 不跑 runDoctor、不提 --no-start、不拉起 daemon
+      let doctorCalls = 0;
+      let startCalls = 0;
+      const ioExitClean = createScriptedIO(["exit"]);
+      const resClean = await runPaSetup({
+        configPath: cfgFile,
+        io: ioExitClean,
+        deps: {
+          rootDir,
+          home: dir,
+          nodeVersion: "22.15.0",
+          isBinExecutable: (bin) => ["lark-cli", "git", "acpx", "claude"].includes(bin),
+          resolveBin: (bin) => bin,
+          runProc: async (cmd, args) => {
+            if (args[0] === "--version") return { code: 0, stdout: "1.0.120\n", stderr: "", timedOut: false };
+            return {
+              code: 0,
+              stdout: JSON.stringify({ identities: { user: { available: true, openId: "ou_owner_test" }, bot: { available: true } } }),
+              stderr: "",
+              timedOut: false,
+            };
+          },
+          runDoctor: async () => {
+            doctorCalls += 1;
+            return makeReadyDoctorReport();
+          },
+          isPaLockHeld: () => false,
+          startPaDaemon: async ({ dataDir }) => {
+            startCalls += 1;
+            return mockStarted(dataDir, 30001);
+          },
+        },
+      });
+      assert.equal(doctorCalls, 0, "选退出不应无故触发重型 runDoctor");
+      assert.equal(startCalls, 0, "选退出不得拉起后台进程");
+      assert.equal(resClean.paStarted, false);
+      assert.ok(!ioExitClean.lines.some((l) => l.includes("--no-start")), "未传 --no-start 时绝不能误报指定了 --no-start");
+
+      // 场景 2：改了核心配置但服务原本未运行，选 exit -> 不静默启动服务，仅提示 bin/pa up
+      const ioExitChanged = createScriptedIO(["core", "deterministic", "claude", "", "", "local", true, "exit"]);
+      const resChanged = await runPaSetup({
+        configPath: cfgFile,
+        io: ioExitChanged,
+        deps: {
+          rootDir,
+          home: dir,
+          nodeVersion: "22.15.0",
+          isBinExecutable: (bin) => ["lark-cli", "git", "acpx", "claude"].includes(bin),
+          resolveBin: (bin) => bin,
+          runProc: async (cmd, args) => {
+            if (args[0] === "--version") return { code: 0, stdout: "1.0.120\n", stderr: "", timedOut: false };
+            return {
+              code: 0,
+              stdout: JSON.stringify({ identities: { user: { available: true, openId: "ou_owner_test" }, bot: { available: true } } }),
+              stderr: "",
+              timedOut: false,
+            };
+          },
+          runDoctor: async () => makeReadyDoctorReport(),
+          isPaLockHeld: () => false,
+          startPaDaemon: async ({ dataDir }) => {
+            startCalls += 1;
+            return mockStarted(dataDir, 30002);
+          },
+        },
+      });
+      assert.equal(resChanged.configChanged, true);
+      assert.equal(startCalls, 0, "后台原本未运行时选退出不得静默拉起服务");
+      assert.ok(ioExitChanged.lines.some((l) => l.includes("bin/pa up")));
+
+      // 场景 3：服务已在运行、config.yaml 未变但看板未初始化 -> 选 fix_boot 完成 initApp 后必须询问并重启服务
+      let stopCount = 0;
+      const ioFixRestart = createScriptedIO(["fix_boot", true, false]);
+      const resFix = await runPaSetup({
+        configPath: cfgFile,
+        io: ioFixRestart,
+        deps: {
+          rootDir,
+          home: dir,
+          nodeVersion: "22.15.0",
+          isBinExecutable: (bin) => ["lark-cli", "git", "acpx", "claude"].includes(bin),
+          resolveBin: (bin) => bin,
+          runProc: async (cmd, args) => {
+            if (args[0] === "--version") return { code: 0, stdout: "1.0.120\n", stderr: "", timedOut: false };
+            return {
+              code: 0,
+              stdout: JSON.stringify({ identities: { user: { available: true, openId: "ou_owner_test" }, bot: { available: true } } }),
+              stderr: "",
+              timedOut: false,
+            };
+          },
+          initApp: async (app) => {
+            app.store.set("owner.open_id", "ou_owner_test");
+            app.store.set("board.tasklist", "tl_fix");
+            for (const k of Object.keys(app.cfg.board.sections)) app.store.set(`board.section.${k}`, `sec_${k}`);
+            app.store.set("kb.space", "sp_fix");
+          },
+          runDoctor: async () => makeReadyDoctorReport(),
+          isPaLockHeld: () => true,
+          readPaLockInfo: () => ({ pid: 4444, mode: "supervisor" }),
+          stopPaDaemon: async ({ dataDir }) => {
+            stopCount += 1;
+            return { status: "stopped", pid: 4444, forced: false, lockFile: path.join(dataDir, "daemon.lock") };
+          },
+          startPaDaemon: async ({ dataDir }) => mockStarted(dataDir, 5555),
+        },
+      });
+      assert.equal(ioFixRestart.remaining(), 0);
+      assert.equal(resFix.configChanged, false);
+      assert.equal(resFix.initialized, true);
+      assert.equal(stopCount, 1, "fix_boot 修复未就绪项后即使配置未变也应兑现重启服务承诺");
+      assert.equal(resFix.paRestarted, true);
+    });
+  });
+
+  it("M6 回归：依赖缺失选 skip 仅生成 config.yaml 即退出；首次引导不吞旧版 lark-cli 与缺失 git 警告", async () => {
+    await withTmp("pa-setup-m6-", async (dir) => {
+      const rootDir = makeStubRoot(dir, { withWebDist: true });
+      const tplPath = path.join(rootDir, "config.example.yaml");
+      const dataDir = path.join(dir, "pa-data");
+      fs.writeFileSync(
+        tplPath,
+        fs.readFileSync(tplPath, "utf8").replace("data_dir: ~/.personal-agent", `data_dir: ${dataDir}`),
+        "utf8",
+      );
+
+      // 场景 1：缺 lark-cli 选 skip -> 仅生成配置即退出，不进入飞书登录、个人 Web 和启动
+      const cfgSkip = path.join(dir, "skip-config.yaml");
+      let doctorCalled = false;
+      const ioSkip = createScriptedIO(["skip", "express"]);
+      const resSkip = await runPaSetup({
+        configPath: cfgSkip,
+        io: ioSkip,
+        deps: {
+          rootDir,
+          home: dir,
+          nodeVersion: "22.15.0",
+          isBinExecutable: (bin) => ["acpx", "claude"].includes(bin), // 缺 lark-cli 与 git
+          resolveBin: (bin) => bin,
+          runProc: async () => ({ code: 0, stdout: "0.5.0\n", stderr: "", timedOut: false }),
+          runDoctor: async () => {
+            doctorCalled = true;
+            return makeReadyDoctorReport();
+          },
+        },
+      });
+      assert.equal(ioSkip.remaining(), 0);
+      assert.equal(resSkip.configCreated, true);
+      assert.equal(resSkip.paStarted, false);
+      assert.equal(doctorCalled, false, "选 skip 后仅生成配置即退出，不应继续登录/体检/启动");
+      assert.ok(ioSkip.lines.some((l) => l.includes("未检测到 git")), "首次引导不得吞掉缺失 git 提醒");
+
+      // 场景 2：lark-cli 版本过低（<1.0.100）在首次引导中明确发出升级提醒
+      const cfgOldLark = path.join(dir, "old-lark.yaml");
+      const ioOld = createScriptedIO(["express", "skip", "off"]);
+      await runPaSetup({
+        configPath: cfgOldLark,
+        noStart: true,
+        io: ioOld,
+        deps: {
+          rootDir,
+          home: dir,
+          nodeVersion: "22.15.0",
+          isBinExecutable: (bin) => ["lark-cli", "acpx", "claude"].includes(bin),
+          resolveBin: (bin) => bin,
+          runProc: async (cmd, args) => {
+            if (cmd === "lark-cli" && args[0] === "--version") return { code: 0, stdout: "lark-cli 1.0.50\n", stderr: "", timedOut: false };
+            if (args[0] === "--version") return { code: 0, stdout: "0.5.0\n", stderr: "", timedOut: false };
+            return { code: 1, stdout: "", stderr: "not logged in", timedOut: false };
+          },
+          runDoctor: async () => makeReadyDoctorReport(),
+        },
+      });
+      assert.equal(ioOld.remaining(), 0);
+      assert.ok(ioOld.lines.some((l) => l.includes("版本偏低") && l.includes("1.0.100")), "首次引导不得吞掉旧版 lark-cli 提醒");
+    });
+  });
+
+  it("buildRecommendedSelection 与 formatLarkEventsGuideLines 正确输出推荐方案与 5 事件分区", () => {
+    const probe: EnvironmentProbe = {
+      nodeVersion: "22.15.0",
+      nodeOk: true,
+      larkInstalled: true,
+      larkVersion: "1.0.120",
+      larkSupportsCards: true,
+      gitInstalled: true,
+      webDistBuilt: true,
+      acpxInstalled: true,
+      acpxVersion: "0.5.0",
+      acpxCustomAgents: new Set(),
+      detectedBins: { claude: true, codex: true, gemini: false, doubao: false, dsh: false, trae: false },
+    };
+    const rec = buildRecommendedSelection(probe, undefined, { isFirstRun: true });
+    assert.equal(rec.brain.name, "claude");
+    assert.equal(rec.reviewer?.name, "codex");
+
+    const guide = formatLarkEventsGuideLines({
+      cards: { enabled: true },
+      events: { bot_messages: true, task_updates: true, doc_comments: true, minutes: true, card_actions: true },
+    }).join("\n");
+    assert.match(guide, /事件配置/);
+    assert.match(guide, /回调配置/);
+    assert.match(guide, /card\.action\.trigger/);
+    assert.match(guide, /发布新版本/);
   });
 });
 

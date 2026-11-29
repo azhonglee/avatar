@@ -15,6 +15,7 @@ import {
   dispatchCard,
   doFormCard,
   failureCard,
+  setupHandshakeCard,
   type Card,
   type CandidateCardView,
   type DispatchCardView,
@@ -70,6 +71,8 @@ const CMD_TEXT: Partial<Record<CommandName, string>> = {
   "context.weekly_report": "起草周报",
   "context.refresh": "刷新",
   "context.project_split": "拆分子项目",
+  "setup.send_test_card": "发送联通测试卡",
+  "setup.verify_card": "验证卡片回调",
 };
 
 const EVENT_TEXT: Record<string, string> = {
@@ -124,6 +127,7 @@ export class CardService {
     app.ext.cards = {
       onAction: (ev) => this.onAction(ev),
       brief: (mode, text) => briefCard(mode, text, this.ctx()),
+      setupHandshakeCard: (nonce, verifiedAt) => setupHandshakeCard({ nonce, verifiedAt }, this.ctx()),
       register: (type, render, target) => {
         this.renderers.set(type, render);
         if (target) this.targetResolvers.set(type, target);
@@ -480,6 +484,10 @@ export class CardService {
       }
       case "failure":
         return this.renderFailure(id, notice);
+      case "setup": {
+        const verifiedAt = res.ok ? Date.now() : undefined;
+        return this.emit(key, setupHandshakeCard({ nonce: id, verifiedAt }, this.ctx(res.ok ? undefined : notice)));
+      }
       default: {
         // 其他模块注册的卡片类型（如工作上下文的 ctx-item / ctx-morning）
         const r = this.renderers.get(type);
@@ -527,6 +535,7 @@ export class CardService {
     }
     if (cmd.startsWith("candidate.") && typeof args.signal_id === "string") return `candidate:${args.signal_id}`;
     if (cmd.startsWith("work.") && id && this.app.store.get(`cards.failure.${id}`)) return `failure:${id}`;
+    if (cmd === "setup.verify_card" && typeof args.nonce === "string" && args.nonce) return `setup:${args.nonce}`;
     return undefined;
   }
 }

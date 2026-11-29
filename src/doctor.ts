@@ -3,7 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import YAML from "yaml";
 import type { App } from "./app.ts";
-import type { DoctorCheck, DoctorReport } from "./api/types.ts";
+import type { DoctorCheck, DoctorReport, SetupEventChecklistItem } from "./api/types.ts";
+import type { Config } from "./config.ts";
 import { repoSpec } from "./config.ts";
 import { inspectPersonalWebBoundary, inspectPersonalWebGateway, legacyPersonalWebArtifacts } from "./context/personal-web.ts";
 import { inspectCodexSandbox, resolveBin } from "./harness.ts";
@@ -42,14 +43,29 @@ const warn = (detail: string, fix: string): Result => ({ status: "warn", detail,
 const fail = (detail: string, fix: string): Result => ({ status: "fail", detail, fix });
 const skip = (detail: string, fix = ""): Result => ({ status: "skip", detail, fix });
 
-/** 飞书事件（配置开关 → 事件 key → 用途） */
-const EVENTS: { flag: "bot_messages" | "task_updates" | "doc_comments" | "minutes" | "card_actions"; key: string; what: string }[] = [
-  { flag: "bot_messages", key: "im.message.receive_v1", what: "私聊机器人发指令" },
-  { flag: "task_updates", key: "task.task.update_user_access_v2", what: "任务变更后尽快对账派单列" },
-  { flag: "doc_comments", key: "drive.notice.comment_add_v1", what: "文档评论 @我 → 识别任务" },
-  { flag: "minutes", key: "minutes.minute.generated_v1", what: "妙记生成 → 识别待办、写会议纪要" },
-  { flag: "card_actions", key: "card.action.trigger", what: "卡片上的按钮 / 表单（回调）" },
+/** 飞书事件与回调（配置开关 → 事件/回调 key → 位置分类 → 用途） */
+export const REQUIRED_LARK_EVENTS: readonly {
+  flag: "bot_messages" | "task_updates" | "doc_comments" | "minutes" | "card_actions";
+  key: string;
+  kind: "event" | "callback";
+  what: string;
+}[] = [
+  { flag: "bot_messages", key: "im.message.receive_v1", kind: "event", what: "私聊机器人发指令" },
+  { flag: "task_updates", key: "task.task.update_user_access_v2", kind: "event", what: "任务变更后尽快对账派单列" },
+  { flag: "doc_comments", key: "drive.notice.comment_add_v1", kind: "event", what: "文档评论 @我 → 识别任务" },
+  { flag: "minutes", key: "minutes.minute.generated_v1", kind: "event", what: "妙记生成 → 识别待办、写会议纪要" },
+  { flag: "card_actions", key: "card.action.trigger", kind: "callback", what: "卡片上的按钮 / 表单（回调）" },
 ];
+
+/** 导出当前配置对应的飞书开发者后台事件与回调订阅清单（单一事实源，供 doctor / setup / Web /setup 共用）。 */
+export function listLarkEventChecklist(cfg: Pick<Config, "events" | "cards">): SetupEventChecklistItem[] {
+  return REQUIRED_LARK_EVENTS.map((e) => ({
+    key: e.key,
+    kind: e.kind,
+    what: e.what,
+    enabled: Boolean(cfg.events[e.flag] && (e.flag !== "card_actions" || cfg.cards.enabled)),
+  }));
+}
 
 /** 卡片原地更新与回调需要的最低 lark-cli 版本 */
 export const MIN_LARK_FOR_CARDS = [1, 0, 100];
@@ -478,8 +494,8 @@ export async function runDoctor(app: App, o: DoctorOptions = {}): Promise<Doctor
   });
 
   add("events", "飞书事件订阅", async () => {
-    const wanted = EVENTS.filter((e) => cfg.events[e.flag] && (e.flag !== "card_actions" || cfg.cards.enabled));
-    const list = wanted.map((e) => `- ${code(e.key)}：${e.what}`).join("\n");
+    const wanted = REQUIRED_LARK_EVENTS.filter((e) => cfg.events[e.flag] && (e.flag !== "card_actions" || cfg.cards.enabled));
+    const list = wanted.map((e) => `- ${code(e.key)}（${e.kind === "callback" ? "回调配置" : "事件配置"}）：${e.what}`).join("\n");
     const fix =
       `在飞书开发者后台（你的应用 → 事件与回调）选择“使用长连接接收”，开启以下事件${wanted.some((e) => e.flag === "card_actions") ? `；${code("card.action.trigger")} 在“回调配置”里开启` : ""}，然后**发布新版本**：\n\n${list}` +
       "\n\n订阅是否生效无法在本机检测；如果私聊指令或卡片按钮没反应，先检查这里。";
