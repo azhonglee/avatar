@@ -6,7 +6,7 @@ import type { App } from "./app.ts";
 import type { DoctorCheck, DoctorReport } from "./api/types.ts";
 import { repoSpec } from "./config.ts";
 import { inspectPersonalWebBoundary, inspectPersonalWebGateway, legacyPersonalWebArtifacts } from "./context/personal-web.ts";
-import { resolveBin } from "./harness.ts";
+import { inspectCodexSandbox, resolveBin } from "./harness.ts";
 import { consoleBaseUrl, isLoopbackHost } from "./server/index.ts";
 import { validateConfig } from "./settings.ts";
 import { deepFind, errMsg, runProcess, truncate } from "./util.ts";
@@ -363,7 +363,30 @@ export async function runDoctor(app: App, o: DoctorOptions = {}): Promise<Doctor
               : `安装 Codex CLI 或在 ${code(`harnesses.${name}.cmd`)} 里写绝对路径`,
           );
         }
-        const how = h.type === "doubao-cli" ? `${cmdPath} -p（豆包 CLI）` : `${cmdPath} exec（Codex CLI）`;
+        let how: string;
+        if (h.type === "doubao-cli") {
+          how = `${cmdPath} -p（豆包 CLI）`;
+        } else {
+          const sb = inspectCodexSandbox(h);
+          const sbLabel = sb.mode === "external" ? "外部配置" : sb.mode;
+          how = `${cmdPath} exec（Codex CLI，sandbox=${sbLabel}）`;
+          if (sb.mode === "read-only" && (cfg.dispatch.default_harness || cfg.roles.brain) === name) {
+            problems.push("只读沙箱（read-only）不能执行需要写代码的派单");
+            fixes.push(
+              sb.explicitInArgs
+                ? `先移除 ${code(`harnesses.${name}.extraArgs`)} 中的只读沙箱参数（如 ${code("-s")} / ${code("--sandbox")} / ${code("-c sandbox_mode=read-only")}）并设置 ${code("sandbox: danger-full-access")}，或改用 acpx / doubao-cli`
+                : `在 ${code(`harnesses.${name}`)} 中显式设置 ${code("sandbox: danger-full-access")}，或将派单执行者改为 acpx / doubao-cli`,
+            );
+          }
+          if (sb.networkRestricted) {
+            problems.push("workspace-write / --full-auto / --approve-for-me 默认禁网，可能影响 lark-cli 与 bytedcli 调用");
+            fixes.push(
+              sb.explicitInArgs
+                ? `在 ${code(`harnesses.${name}.extraArgs`)} 中添加 ${code("-c sandbox_workspace_write.network_access=true")}，或移除 ${code("--full-auto")} / ${code("--approve-for-me")} / ${code("workspace-write")} 参数后改设 ${code("sandbox: danger-full-access")}`
+                : `在 ${code(`harnesses.${name}`)} 中改设 ${code("sandbox: danger-full-access")}，或在 ${code("extraArgs")} 添加 ${code("-c sandbox_workspace_write.network_access=true")}`,
+            );
+          }
+        }
         const detail = `${how}${h.model ? `，模型 ${h.model}` : ""}${roles.length ? `，角色：${roles.join("、")}` : ""}（未实际调用模型）`;
         return problems.length ? warn(`${detail}；${problems.join("；")}`, fixes.join("\n\n")) : ok(detail);
       }

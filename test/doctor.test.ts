@@ -246,6 +246,13 @@ test("doctor：codex-exec 执行者检查 cmd 可执行性，不要求 agent/age
       bins: { lark: path.join(STUBS, "lark-cli"), acpx: "/no/such/acpx" },
       harnesses: {
         "codex-ro": { type: "codex-exec", cmd: fakeCmd },
+        "codex-full": { type: "codex-exec", cmd: fakeCmd, sandbox: "danger-full-access" },
+        "codex-auto": { type: "codex-exec", cmd: fakeCmd, extraArgs: ["--full-auto"] },
+        "codex-auto-net": {
+          type: "codex-exec",
+          cmd: fakeCmd,
+          extraArgs: ["--full-auto", "-c", "sandbox_workspace_write.network_access=true"],
+        },
         "codex-missing": { type: "codex-exec", cmd: "/no/such/codex" },
         doubao: { type: "doubao-cli", cmd: fakeCmd },
       },
@@ -259,10 +266,45 @@ test("doctor：codex-exec 执行者检查 cmd 可执行性，不要求 agent/age
     assert.equal(byId(r, "acpx").status, "skip", "未用到 acpx 类型时不报错");
     assert.equal(byId(r, "harness:codex-ro").status, "ok");
     assert.match(byId(r, "harness:codex-ro").detail, /工作上下文/);
+    assert.match(byId(r, "harness:codex-ro").detail, /sandbox=read-only/);
+    assert.equal(byId(r, "harness:codex-full").status, "ok");
+    assert.match(byId(r, "harness:codex-full").detail, /sandbox=danger-full-access/);
+    assert.equal(byId(r, "harness:codex-auto").status, "warn");
+    assert.match(byId(r, "harness:codex-auto").detail, /默认禁网/);
+    assert.match(byId(r, "harness:codex-auto").fix, /extraArgs.*network_access=true/);
+    assert.equal(byId(r, "harness:codex-auto-net").status, "ok", "显式开启 network_access=true 时不误报禁网告警");
     assert.equal(byId(r, "harness:doubao").status, "ok");
     assert.match(byId(r, "harness:doubao").detail, /豆包 CLI/);
     assert.equal(byId(r, "harness:codex-missing").status, "fail");
   } finally {
     a.store.db.close();
+  }
+
+  // 只读 codex-exec 作为默认派单执行者时应告警，并区分默认只读与 extraArgs 只读的修复指引
+  for (const [sub, extraArgs, expectFix] of [
+    ["default-ro", [] as string[], /显式设置 `sandbox: danger-full-access`/],
+    ["extra-ro", ["-s", "read-only"], /先移除.*extraArgs.*只读沙箱参数/],
+  ] as const) {
+    const d2 = path.join(dir, sub);
+    fs.mkdirSync(d2);
+    const cf2 = path.join(d2, "config.yaml");
+    fs.writeFileSync(
+      cf2,
+      JSON.stringify({
+        data_dir: path.join(d2, "data"),
+        bins: { lark: path.join(STUBS, "lark-cli"), acpx: "/no/such/acpx" },
+        harnesses: { cx: { type: "codex-exec", cmd: fakeCmd, extraArgs } },
+        roles: { brain: "cx" },
+      }),
+    );
+    const a2 = createApp(loadConfig(cf2));
+    try {
+      const r2 = await runDoctor(a2);
+      assert.equal(byId(r2, "harness:cx").status, "warn", `${sub} 作为默认派单执行者应告警`);
+      assert.match(byId(r2, "harness:cx").detail, /只读沙箱（read-only）不能执行需要写代码的派单/);
+      assert.match(byId(r2, "harness:cx").fix, expectFix);
+    } finally {
+      a2.store.db.close();
+    }
   }
 });

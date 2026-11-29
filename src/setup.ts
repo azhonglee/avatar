@@ -22,7 +22,7 @@ import { MIN_LARK_FOR_CARDS, cmpVersion, formatReport, parseLarkAuthStatus, runD
 import type { DoctorReport } from "./api/types.ts";
 import { GatewayConfigSchema, expandHomePath } from "./gateway/config.ts";
 import { ENV_NAME_RE, isLoopbackHostname, validateLoopbackGatewayUrl } from "./gateway/protocol.ts";
-import { resolveBin } from "./harness.ts";
+import { inspectCodexSandbox, resolveBin } from "./harness.ts";
 import { consoleBaseUrl, isLoopbackHost, resolveConsoleHost, serverToken, signLoginTicket } from "./server/index.ts";
 import { applyConfigYamlPatch, validateConfig, writeConfigAtomic } from "./settings.ts";
 import { errMsg, expandHome, registerScrubbedEnvKeys, runProcess, scrubPersonalWebEnv, type ProcResult, type RunOpts } from "./util.ts";
@@ -763,24 +763,10 @@ export function buildHarnessCandidates(
   ];
   const acpxPresetByName = new Map(acpxPresets.map((p) => [p.name, p]));
 
-  const isCodexReadOnly = (h: Harness): boolean => {
-    if (h.type !== "codex-exec") return false;
-    let mode: string | undefined;
-    for (let i = 0; i < h.extraArgs.length; i++) {
-      const a = h.extraArgs[i];
-      if (a === "--dangerously-bypass-approvals-and-sandbox") return false;
-      if (a === "--approve-for-me" || a === "--full-auto") mode = "workspace-write";
-      else if (a === "--sandbox" || a === "-s") mode = h.extraArgs[++i];
-      else if (a.startsWith("--sandbox=")) mode = a.slice("--sandbox=".length);
-      else if (a.startsWith("-s=")) mode = a.slice("-s=".length);
-      else if (a.startsWith("-s") && a.length > 2) mode = a.slice(2);
-    }
-    return mode === "read-only";
-  };
-
   const evaluateExistingHarness = (name: string, h: Harness): DetectedHarnessOption => {
     const requiresAcpx = h.type === "acpx";
-    const supportsDispatch = !isCodexReadOnly(h);
+    const codexSandbox = h.type === "codex-exec" ? inspectCodexSandbox(h) : undefined;
+    const supportsDispatch = !codexSandbox || codexSandbox.mode !== "read-only";
     let detected = false;
     let hint = "";
     if (requiresAcpx) {
@@ -800,7 +786,9 @@ export function buildHarnessCandidates(
       detected = checkBin(bin);
       hint = !supportsDispatch
         ? detected
-          ? "已有配置，只读沙箱（适合工作上下文，不能执行写派单）"
+          ? codexSandbox?.explicitInArgs
+            ? "已有配置，只读沙箱（由 extraArgs 指定，不能执行写派单；如需派单请移除只读参数并设 sandbox: danger-full-access）"
+            : "已有配置，只读沙箱（适合工作上下文，不能执行写派单；如需派单请设 sandbox: danger-full-access）"
           : `已有配置，未检测到 ${bin}（只读，不能执行写派单）`
         : detected
           ? "已有配置，免 acpx 直连"
@@ -854,11 +842,12 @@ export function buildHarnessCandidates(
     {
       name: "codex-cli",
       label: `codex-cli — Codex CLI 直连${checkBin("codex") ? " [已检测到]" : ""}`,
-      hint: "免 acpx，支持工作上下文与派单",
+      hint: "免 acpx，显式启用 danger-full-access，支持工作上下文、bytedcli 与派单",
       detected: checkBin("codex"),
       harness: {
         type: "codex-exec",
         cmd: "codex",
+        sandbox: "danger-full-access",
         env: {},
         extraArgs: ["-c", "model_reasoning_effort=medium"],
       },
@@ -956,6 +945,7 @@ function serializeHarnessForYaml(h: Harness): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   if (h.type !== "acpx") out.type = h.type;
   if (h.cmd) out.cmd = h.cmd;
+  if (h.sandbox) out.sandbox = h.sandbox;
   if (h.agent) out.agent = h.agent;
   if (h.agentCommand) out.agentCommand = h.agentCommand;
   if (h.model) out.model = h.model;
@@ -1587,7 +1577,11 @@ export async function runPaSetup(opts: PaSetupOptions = {}): Promise<PaSetupResu
       );
       const brainOpt = harnessCandidates.find((c) => c.name === brainName) ?? harnessCandidates[0];
       if (!brainOpt.supportsDispatch && mode !== "deterministic") {
-        io.print("  ℹ️  提示：所选执行者配置了只读沙箱（--sandbox read-only），可用于工作上下文理解，但不能执行需要写代码的派单。");
+        const sbHint =
+          brainOpt.harness.type === "codex-exec" && inspectCodexSandbox(brainOpt.harness).explicitInArgs
+            ? "如需派单与完整工具请移除 extraArgs 中的只读沙箱参数并设置 sandbox: danger-full-access。"
+            : "如需派单与完整工具请在 config.yaml 设置 sandbox: danger-full-access。";
+        io.print(`  ℹ️  提示：所选执行者为只读沙箱（codex-exec read-only），可用于工作上下文理解，但不能执行需要写代码的派单；${sbHint}`);
       }
 
       let reviewerOpt: DetectedHarnessOption | undefined;

@@ -157,6 +157,28 @@ test("验收关卡：审查一直打回 → 返工一轮后进“需人工介入
   );
 });
 
+test("审查不可变性：审查者擅自改文件并提交时自动回滚 worktree 且按审查器故障进需人工介入", () => {
+  addCard("task_mut_1", "[codex] 审查擅自改代码 的任务", "repo: demo");
+  pa("dispatch");
+
+  const mutated = state().tasks.task_mut_1;
+  assert.equal(mutated.section, "sec_需人工介入", "审查者篡改代码绝不能放行进待验收");
+  assert.match(mutated.comments.join("\n"), /审查者修改了分支或提交历史.*已自动回滚/);
+  assert.ok(!mutated.comments.some((c: string) => c.includes("✅")), "不能出现通过验收字样");
+
+  const wt = path.join(tmp, "data", "worktrees", "task_mut");
+  assert.ok(fs.existsSync(path.join(wt, "hello.txt")), "执行者的已提交成果应保留");
+  assert.ok(!fs.existsSync(path.join(wt, "reviewer-sneak.txt")), "审查者的提交必须已回滚");
+  assert.ok(!fs.existsSync(path.join(wt, "reviewer-dirty.txt")), "审查者的未跟踪文件必须已清理");
+  assert.equal(execFileSync("git", ["-C", wt, "status", "--porcelain"], { encoding: "utf8" }).trim(), "");
+  assert.doesNotMatch(execFileSync("git", ["-C", wt, "log", "--oneline"], { encoding: "utf8" }), /sneak commit/);
+
+  const d = db();
+  const row = d.prepare("SELECT state, reason FROM work WHERE kind = 'dispatch' AND ref = 'task_mut_1'").get() as { state: string; reason: string };
+  d.close();
+  assert.deepEqual([row.state, row.reason], ["needs_human", "verifier_error"]);
+});
+
 test("崩溃恢复：执行中 kill -9 常驻进程，再次运行时结束遗留进程、回到检查点重跑并完成", async () => {
   const hangFile = path.join(tmp, "hang");
   fs.writeFileSync(hangFile, "armed");

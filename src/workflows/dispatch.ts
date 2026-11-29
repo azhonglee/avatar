@@ -405,37 +405,68 @@ export class Dispatcher {
     }
     const logFile = path.join(this.logDir(p.guid), `worker-${round}-${ctx.attempt}.log`);
     const step = this.ledger.startStep({ work_id: it.id, name: `worker#${round}`, harness: p.harness, log: logFile });
-    const r = await runHarness(this.cfg, {
-      harness: p.harness,
-      prompt: render(loadPrompt("worker.md"), {
-        summary: p.summary.replace(/^\s*\[[\w-]+\]\s*/, ""),
-        description: p.description,
+    let r: Awaited<ReturnType<typeof runHarness>>;
+    try {
+      r = await runHarness(this.cfg, {
+        harness: p.harness,
+        prompt: render(loadPrompt("worker.md"), {
+          summary: p.summary.replace(/^\s*\[[\w-]+\]\s*/, ""),
+          description: p.description,
+          cwd: p.cwd,
+          feedback: p.feedback || "（无）",
+        }),
         cwd: p.cwd,
-        feedback: p.feedback || "（无）",
-      }),
-      cwd: p.cwd,
-      tools: "write",
-      lark: "agent",
-      timeoutSec: this.cfg.dispatch.timeout_sec,
-      logFile,
-      signal: ctx.signal,
-      onSpawn: (pid) => this.ledger.setStepPid(step, pid),
-      stepId: step,
-    });
+        tools: "write",
+        requireWrite: true,
+        lark: "agent",
+        timeoutSec: this.cfg.dispatch.timeout_sec,
+        logFile,
+        signal: ctx.signal,
+        onSpawn: (pid) => this.ledger.setStepPid(step, pid),
+        stepId: step,
+      });
+    } catch (e) {
+      this.ledger.endStep(step, "failed", truncate(errMsg(e), 500));
+      throw e;
+    }
     const report = r.text || "（无输出）";
     if (!r.ok) {
       this.ledger.endStep(step, "failed", r.aborted ? "中止" : truncate(report, 500));
       checkpoint(ctx);
       throw new Error(`${p.harness} 执行失败（exit ${r.exitCode}${r.timedOut ? "，超时" : ""}）：${truncate(report, 800)}`);
     }
-    if (p.base) await autoCommit(p.cwd, `pa: 第 ${round} 轮（${p.harness}）`);
+    let checkpoints = p.checkpoints;
+    if (p.base) {
+      await autoCommit(p.cwd, `pa: 第 ${round} 轮（${p.harness}）`);
+      // 记录本轮已提交的预期 HEAD，崩溃恢复重入 verifying 时据此识别并回滚审查者残留的提交或分支切换
+      checkpoints = { ...p.checkpoints, [`verified:${round}`]: (await git(p.cwd, ["rev-parse", "HEAD"])).trim() };
+    }
     this.ledger.endStep(step, "ok", truncate(report, 500));
-    return this.ledger.transition(it, { state: "verifying", payload: { ...p, report } });
+    return this.ledger.transition(it, { state: "verifying", payload: { ...p, checkpoints, report } });
   }
 
-  /** verifying：确定性校验 → LLM 审查 → 验收关卡决定下一步。 */
+  /** verifying：先确保 worktree 回到本轮已提交的干净基线（防止崩溃前审查或校验残留）→ 确定性校验 → LLM 审查 → 验收关卡决定下一步。 */
   private async verify(it: Item, ctx: Ctx): Promise<Item> {
     const p = it.payload;
+    const expectedHead = p.base ? p.checkpoints[`verified:${p.round}`] : undefined;
+    if (p.base && expectedHead) {
+      const cur = await gitWorktreeSnapshot(p.cwd);
+      if (cur.head !== expectedHead || (p.branch && cur.branch !== p.branch) || cur.status !== "") {
+        await rollbackReviewerMutation(p.cwd, {
+          head: expectedHead,
+          branch: p.branch,
+          status: "",
+          diff: "",
+          untracked: new Set(),
+        });
+        log("warn", "检测到 verifying 阶段残留的工作树改动或提交，已回滚到本轮已校验提交", {
+          task: p.summary,
+          expectedHead: expectedHead.slice(0, 8),
+          actualHead: cur.head.slice(0, 8),
+          dirty: cur.status !== "",
+        });
+      }
+    }
     const checks: CheckResult[] = [];
     if (p.verify) checks.push(await this.runVerifyCommand(it, ctx));
     // 确定性校验没过就不必再花钱审查，直接返工
@@ -504,25 +535,59 @@ export class Dispatcher {
     let lastErr = "";
     for (let i = 0; i <= this.cfg.acceptance.review_retries; i++) {
       checkpoint(ctx);
+      const before = p.base ? await gitWorktreeSnapshot(p.cwd) : undefined;
       const logFile = path.join(this.logDir(p.guid), `review-${p.round}-${ctx.attempt}-${i + 1}.log`);
       const step = this.ledger.startStep({ work_id: it.id, name: `review#${p.round}`, harness: p.reviewer, log: logFile });
-      const rv = await runHarness(this.cfg, {
-        harness: p.reviewer,
-        prompt: render(loadPrompt("review.md"), {
-          summary: p.summary,
-          description: p.description,
-          report: truncate(p.report, 8000),
-          diff: diff ? truncate(diff, 30000) : "（非代码任务，无 diff）",
-        }),
-        cwd: p.cwd,
-        tools: "write",
-        lark: "agent",
-        timeoutSec: this.cfg.acceptance.review_timeout_sec,
-        logFile,
-        signal: ctx.signal,
-        onSpawn: (pid) => this.ledger.setStepPid(step, pid),
-        stepId: step,
-      });
+      let rv: Awaited<ReturnType<typeof runHarness>>;
+      let dirtyErr = "";
+      try {
+        rv = await runHarness(this.cfg, {
+          harness: p.reviewer,
+          prompt: render(loadPrompt("review.md"), {
+            summary: p.summary,
+            description: p.description,
+            report: truncate(p.report, 8000),
+            diff: diff ? truncate(diff, 30000) : "（非代码任务，无 diff）",
+          }),
+          cwd: p.cwd,
+          tools: "write",
+          lark: "agent",
+          timeoutSec: this.cfg.acceptance.review_timeout_sec,
+          logFile,
+          signal: ctx.signal,
+          onSpawn: (pid) => this.ledger.setStepPid(step, pid),
+          stepId: step,
+        });
+        // 审查者拥有完整工具权限：核验被审查的 git worktree 未被改动、切换分支或产生新提交；
+        // 一旦改动则先回滚工作树（防止未经审查/校验的改动进入交付分支或下一轮返工），再按审查器故障处理。
+        if (before) {
+          const after = await gitWorktreeSnapshot(p.cwd);
+          if (after.branch !== before.branch || after.head !== before.head || after.status !== before.status || after.diff !== before.diff) {
+            await rollbackReviewerMutation(p.cwd, before);
+            dirtyErr =
+              after.head !== before.head || after.branch !== before.branch
+                ? `审查者修改了分支或提交历史（${before.branch || "HEAD"}@${before.head.slice(0, 8)} → ${after.branch || "HEAD"}@${(after.head || "unborn").slice(0, 8)}），已自动回滚`
+                : "审查者在工作目录改动或新增了文件，已自动回滚";
+          }
+        }
+      } catch (e) {
+        if (before) {
+          try {
+            await rollbackReviewerMutation(p.cwd, before);
+          } catch (rbErr) {
+            log("error", "审查异常后回滚 worktree 失败", { task: p.summary, err: errMsg(rbErr) });
+          }
+        }
+        this.ledger.endStep(step, "failed", truncate(errMsg(e), 500));
+        throw e;
+      }
+      if (dirtyErr) {
+        lastErr = dirtyErr;
+        this.ledger.endStep(step, "failed", lastErr);
+        log("warn", "审查者改动了工作树，已回滚并判为审查器故障", { task: p.summary, try: i + 1, err: lastErr });
+        checkpoint(ctx);
+        continue;
+      }
       checkpoint(ctx);
       const parsed = rv.text ? parseReview(rv.text) : undefined;
       if (parsed) {
@@ -595,4 +660,87 @@ async function gitDiff(cwd: string, base: string): Promise<string> {
 
 async function gitDiffStat(cwd: string, base: string): Promise<string> {
   return (await runProcess("git", ["-C", cwd, "diff", "--stat", base, "HEAD"])).stdout.trim();
+}
+
+export interface WorktreeSnapshot {
+  head: string;
+  branch: string;
+  status: string;
+  diff: string;
+  untracked: Set<string>;
+}
+
+function parseUntrackedFromPorcelainZ(raw: string): Set<string> {
+  const out = new Set<string>();
+  const parts = raw.split("\0");
+  for (let i = 0; i < parts.length; i++) {
+    const entry = parts[i];
+    if (!entry) continue;
+    if (entry.startsWith("?? ")) {
+      out.add(entry.slice(3));
+    } else if (/^[RC]/.test(entry[0] ?? "") || /^[RC]/.test(entry[1] ?? "")) {
+      // 重命名/复制在 -z 格式下紧跟一条原路径，需跳过
+      i++;
+    }
+  }
+  return out;
+}
+
+/** 采集 git worktree 完整快照（容忍 unborn/orphan HEAD，同时覆盖工作区、暂存区与二进制差异）。 */
+export async function gitWorktreeSnapshot(cwd: string): Promise<WorktreeSnapshot> {
+  const headRes = await runProcess("git", ["-C", cwd, "rev-parse", "--verify", "-q", "HEAD"]);
+  const head = headRes.code === 0 ? headRes.stdout.trim() : "";
+  const sym = await runProcess("git", ["-C", cwd, "symbolic-ref", "--short", "-q", "HEAD"]);
+  const branch = sym.code === 0 ? sym.stdout.trim() : "";
+  const status = await git(cwd, ["status", "--porcelain=v1", "-uall", "-z"]);
+  let diff = "";
+  if (head) {
+    const workDiff = await git(cwd, ["diff", "--binary", head]);
+    const cachedDiff = await git(cwd, ["diff", "--cached", "--binary", head]);
+    diff = `${workDiff}\0${cachedDiff}`;
+  }
+  return { head, branch, status, diff, untracked: parseUntrackedFromPorcelainZ(status) };
+}
+
+/**
+ * 将被审查者改动的 git worktree 原子回滚到 before 快照：
+ *   - 原在具名分支上：`checkout -f -B <branch> <head>`（原分支被改名/删除也能重建，且绝不触碰审查者切走的其他分支）；
+ *   - 原在 detached HEAD：`checkout -f --detach <head>`（绝不改写任何分支）；
+ *   - 无前置未跟踪文件时用 `git clean -ffd`（一并清理嵌套 git 仓库）；
+ *   - 存在前置未跟踪文件（如 verify 产物）时，在 checkout/reset 后重扫差集并自底向上删除新变空的父目录。
+ */
+export async function rollbackReviewerMutation(cwd: string, before: WorktreeSnapshot): Promise<void> {
+  if (!before.head) throw new Error("无法回滚：审查前快照缺少有效 HEAD");
+  if (before.branch) {
+    await git(cwd, ["checkout", "-f", "-B", before.branch, before.head]);
+  } else {
+    await git(cwd, ["checkout", "-f", "--detach", before.head]);
+  }
+  if (before.untracked.size === 0) {
+    await git(cwd, ["clean", "-ffd"]);
+    return;
+  }
+  const postStatus = await git(cwd, ["status", "--porcelain=v1", "-uall", "-z"]);
+  const postUntracked = parseUntrackedFromPorcelainZ(postStatus);
+  const root = path.resolve(cwd);
+  const candidateDirs = new Set<string>();
+  for (const rel of postUntracked) {
+    if (before.untracked.has(rel)) continue;
+    const target = path.resolve(root, rel);
+    if (!target.startsWith(`${root}${path.sep}`)) continue;
+    fs.rmSync(target, { recursive: true, force: true });
+    let dir = path.dirname(target);
+    while (dir !== root && dir.startsWith(`${root}${path.sep}`)) {
+      candidateDirs.add(dir);
+      dir = path.dirname(dir);
+    }
+  }
+  // 按路径深度从深到浅清理空目录，保留仍含前置未跟踪文件的目录
+  for (const dir of [...candidateDirs].sort((a, b) => b.length - a.length)) {
+    try {
+      if (fs.existsSync(dir) && fs.readdirSync(dir).length === 0) fs.rmdirSync(dir);
+    } catch {
+      // 目录非空或已删除，忽略
+    }
+  }
 }

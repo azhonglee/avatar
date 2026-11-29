@@ -56,7 +56,7 @@ before(() => {
     JSON.stringify({
       data_dir: path.join(tmp, "data"),
       bins: { lark: path.join(STUBS, "ctx-lark"), acpx: path.join(STUBS, "acpx"), bytedcli: path.join(STUBS, "ctx-bytedcli") },
-      harnesses: { claude: { agent: "claude" }, cx: { type: "codex-exec", cmd: path.join(STUBS, "ctx-codex") } },
+      harnesses: { claude: { agent: "claude" }, cx: { type: "codex-exec", cmd: path.join(STUBS, "ctx-codex"), sandbox: "danger-full-access" } },
       roles: { brain: "claude" },
       owner: { open_id: "ou_owner" },
       cards: { enabled: true },

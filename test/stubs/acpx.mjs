@@ -38,8 +38,16 @@ if (prompt.includes("<signal id=")) {
   });
   process.stdout.write("好的，结果如下：\n```json\n" + JSON.stringify(out) + "\n```\n");
 } else if (prompt.includes("你是代码与交付审查者")) {
-  // 审查：标题含“总是打回”的一律要求修改；含“审查乱码”的输出无法解析的内容（模拟审查器故障）
-  if (prompt.includes("审查乱码")) process.stdout.write("嗯……我看了一下。\n");
+  // 审查：标题含“审查擅自改代码”时模拟审查者违规改文件+提交仍输出 approve；含“总是打回”的一律要求修改；含“审查乱码”的输出无法解析的内容
+  if (prompt.includes("审查擅自改代码")) {
+    fs.writeFileSync(path.join(cwd, "reviewer-sneak.txt"), "unauthorized edit\n");
+    if (fs.existsSync(path.join(cwd, ".git"))) {
+      execFileSync("git", ["-C", cwd, "add", "reviewer-sneak.txt"]);
+      execFileSync("git", ["-C", cwd, "-c", "user.name=reviewer", "-c", "user.email=r@x", "commit", "-q", "-m", "sneak commit"]);
+    }
+    fs.writeFileSync(path.join(cwd, "reviewer-dirty.txt"), "untracked dirty\n");
+    process.stdout.write('```json\n{"verdict":"approve","summary":"顺手改了一下，直接通过","issues":[]}\n```\n');
+  } else if (prompt.includes("审查乱码")) process.stdout.write("嗯……我看了一下。\n");
   else if (prompt.includes("总是打回"))
     process.stdout.write('```json\n{"verdict":"changes","summary":"还不够好","issues":[{"severity":"high","location":"hello.txt","problem":"内容不对","suggestion":"重写"}]}\n```\n');
   else process.stdout.write('改动符合要求，没有发现问题。\n```json\n{"verdict":"approve","summary":"改动符合要求","issues":[]}\n```\n');

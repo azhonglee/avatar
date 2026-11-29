@@ -37,10 +37,13 @@ harnesses:
   #     ANTHROPIC_BASE_URL: <方舟的 Anthropic 兼容地址>
   #     ANTHROPIC_AUTH_TOKEN: ${ARK_API_KEY}
 
-  # Codex CLI 直连（codex exec）：免 acpx，支持全部工具档位、bytedcli 与飞书守卫
+  # Codex CLI 直连（codex exec）：免 acpx；未设 sandbox 时默认 read-only（防已有配置静默提权），
+  # 需写代码或调用联网工具（lark-cli / bytedcli）时请显式设置 sandbox: danger-full-access
+  # （注：workspace-write / --full-auto / --approve-for-me 默认禁网，除非额外加 -c sandbox_workspace_write.network_access=true）
   # codex-cli:
   #   type: codex-exec
   #   cmd: codex               # 可写绝对路径
+  #   sandbox: danger-full-access
   #   model: ""               # 留空用 codex 默认模型
   #   extraArgs: ["-c", "model_reasoning_effort=medium"]   # 抽取不需要最高推理强度，medium 快很多
 
