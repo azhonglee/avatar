@@ -77,7 +77,7 @@ function Daemon({ h }: { h: Health }) {
       {h.daemon.owner && <p className="muted small">进程标识 {h.daemon.owner}</p>}
       {!alive && (
         <p className="small">
-          常驻进程负责接收飞书事件、推进派单、写回飞书。在开发机上运行 <code>pa run</code> 启动（建议用 systemd / tmux 常驻）。
+          常驻进程负责接收飞书事件、推进派单、写回飞书。在开发机上运行 <code>pa run</code> 后台常驻启动（前台输出加 <code>-v</code>，停止用 <code>pa stop</code>，生产亦可用 systemd）。
         </p>
       )}
     </Card>

@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { createApp, initApp, runConfiguredJob, runDaemon, runDispatchOnce, sendBrief } from "./app.ts";
 import { loadConfig } from "./config.ts";
@@ -12,6 +13,15 @@ import {
   verifyGatewayOwnerForWorkspace,
 } from "./context/personal-web.ts";
 import { runPersonalWebSetup, type SetupTokenOrigin } from "./context/personal-web-setup.ts";
+import {
+  acquirePaLock,
+  detectPaManagedForegroundMode,
+  runPaSupervisor,
+  startPaDaemon,
+  stopPaDaemon,
+  type PaDaemonMode,
+  type PaLockHandle,
+} from "./daemon.ts";
 import { decide, type Profile } from "./guard.ts";
 import { consoleBaseUrl, isLoopbackHost, resolveConsoleHost, serverToken } from "./server/index.ts";
 import { formatReport, runDoctor } from "./doctor.ts";
@@ -23,7 +33,8 @@ const USAGE = `用法：pa <命令>
 
   doctor                      检查依赖、登录状态和初始化情况
   init                        建看板清单/分组、知识空间/节点，记录你的 open_id（可重复执行）
-  run                         常驻运行（事件长连接 + 定时任务）
+  run [-v]                    后台常驻运行（单实例锁 + 崩溃自动重启）；加 -v 在当前终端前台输出
+  stop                        优雅停止后台常驻的 personal-agent 进程
   brief [morning|evening]     生成概览并私信给你（--print 只打印不发送）
   capture                     立即识别一轮任务
   dispatch                    立即对账“派给Agent”列并执行派单（含崩溃后未完成的），等待完成
@@ -44,14 +55,126 @@ const USAGE = `用法：pa <命令>
   guard-check <profile> -- <lark-cli 参数…>   查看守卫对一条命令的判定
 `;
 
+function formatPaRunningModeHint(mode: PaDaemonMode | undefined): string {
+  if (mode === "systemd") return "停止/重启请使用：systemctl --user stop|restart personal-agent";
+  if (mode === "container") return "当前为容器主进程，请通过容器命令停止或重启";
+  if (mode === "foreground") return "当前正在前台终端运行，请在对应终端按 Ctrl+C 停止";
+  return "停止命令：bin/pa stop";
+}
+
 async function main(): Promise<void> {
   const [cmd, ...rest] = process.argv.slice(2);
-  if (!cmd || cmd === "help" || cmd === "--help") return void process.stdout.write(USAGE);
+  if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h") return void process.stdout.write(USAGE);
 
   if (cmd === "guard-check") {
     const [profile, ...args] = rest.filter((a, i) => !(a === "--" && i === 1));
     const d = decide(args, profile as Profile, process.env.PA_OWNER_OPEN_ID ?? "ou_owner");
     return void console.log(`${d.allow ? "ALLOW" : "DENY "} ${d.reason}`);
+  }
+
+  if (cmd === "stop") {
+    const { values } = parseArgs({
+      args: rest,
+      options: {
+        help: { type: "boolean", short: "h" },
+      },
+      allowPositionals: false,
+    });
+    if (values.help) {
+      console.log("用法：pa stop\n\n优雅停止后台常驻的 personal-agent 进程（兼容 `pa run` 与 `deploy/run-forever.sh`）。");
+      return;
+    }
+    const cfg = loadConfig();
+    const cliFile = fileURLToPath(import.meta.url);
+    const res = await stopPaDaemon({ dataDir: cfg.dataDir, cliFile });
+    if (res.status === "not_running") {
+      console.log(`personal-agent 后台进程未在运行（锁文件：${res.lockFile}）`);
+    } else {
+      console.log(`✅ personal-agent 后台进程已停止（PID ${res.pid}${res.forced ? "，超时强制终止" : ""}）`);
+    }
+    return;
+  }
+
+  if (cmd === "run") {
+    const { values } = parseArgs({
+      args: rest,
+      options: {
+        help: { type: "boolean", short: "h" },
+        verbose: { type: "boolean", short: "v" },
+        foreground: { type: "boolean" },
+        _supervisor: { type: "boolean" },
+        _supervised: { type: "boolean" },
+      },
+      allowPositionals: false,
+    });
+
+    if (values.help) {
+      console.log("用法：pa run [-v|--verbose|--foreground]\n\n默认后台常驻运行（单实例锁 + 崩溃自动重启）；加 -v 在当前终端前台输出。");
+      return;
+    }
+
+    const cfg = loadConfig();
+    const cliFile = fileURLToPath(import.meta.url);
+
+    if (values._supervisor) {
+      await runPaSupervisor({ dataDir: cfg.dataDir, cliFile });
+      return;
+    }
+
+    const managedMode = detectPaManagedForegroundMode();
+    const runForeground = !!values.verbose || !!values.foreground || !!values._supervised || !!managedMode;
+
+    if (!runForeground) {
+      const res = await startPaDaemon({ dataDir: cfg.dataDir, cliFile });
+      if (res.status === "already_running") {
+        const modeDesc =
+          res.mode === "systemd"
+            ? "由 systemd 托管运行中"
+            : res.mode === "container"
+              ? "在容器主进程中运行"
+              : res.mode === "foreground"
+                ? "在前台运行"
+                : "在后台运行";
+        console.log(`personal-agent 已${modeDesc}${res.pid ? `（PID ${res.pid}）` : ""}，无需重复启动。`);
+        if (!res.mode || res.mode === "supervisor") console.log(`日志文件：${res.logFile}`);
+        console.log(formatPaRunningModeHint(res.mode));
+        return;
+      }
+      console.log(`✅ personal-agent 已在后台常驻启动（PID ${res.pid}）`);
+      if (res.timedOutReady) console.log("⚠️  守护进程已启动但等待就绪超时，请检查日志确认运行状态。");
+      console.log(`日志文件：${res.logFile}`);
+      if (cfg.server.enabled) console.log("控制台链接：bin/pa console");
+      console.log(`查看日志：tail -f ${res.logFile}`);
+      console.log("停止命令：bin/pa stop");
+      return;
+    }
+
+    // 非 supervisor 托管的前台运行（`run -v` / systemd / 容器 PID 1）也必须持同一把 daemon.lock，杜绝双实例
+    let fgLock: PaLockHandle | undefined;
+    if (!values._supervised) {
+      const fgMode: PaDaemonMode = managedMode ?? "foreground";
+      const acquired = await acquirePaLock({
+        dataDir: cfg.dataDir,
+        ownerPid: process.pid,
+        mode: fgMode,
+      });
+      if (acquired.status === "conflict") {
+        throw new Error(
+          `personal-agent 已在运行${acquired.holderPid ? `（PID ${acquired.holderPid}${acquired.holderMode ? `，模式：${acquired.holderMode}` : ""}）` : ""}，拒绝重复启动。${formatPaRunningModeHint(acquired.holderMode)}`,
+        );
+      }
+      fgLock = acquired.handle;
+    }
+
+    let app: ReturnType<typeof createApp> | undefined;
+    try {
+      app = createApp(cfg);
+      await runDaemon(app, { watchParentDeath: !!values._supervised });
+    } finally {
+      app?.store.db.close();
+      await fgLock?.release();
+    }
+    return;
   }
 
   const cfg = loadConfig();
@@ -86,8 +209,6 @@ async function main(): Promise<void> {
       }
       return;
     }
-    case "run":
-      return runDaemon(app);
     case "brief": {
       const { values, positionals } = parseArgs({ args: rest, options: { print: { type: "boolean" } }, allowPositionals: true });
       const mode = positionals[0] === "evening" ? "evening" : "morning";
@@ -191,7 +312,9 @@ async function context(app: ReturnType<typeof createApp>, rest: string[]): Promi
       );
     }
     if (legacy.envKeys.length) {
-      console.log(`请从 Avatar 的运行环境（shell / systemd 单元）中移除：${legacy.envKeys.join("、")}，然后重启 pa run。`);
+      console.log(
+        `请从 Avatar 的运行环境（shell / systemd 单元）中移除：${legacy.envKeys.join("、")}，然后重启常驻进程（后台模式：\`bin/pa stop && bin/pa run\`；systemd：\`systemctl --user restart personal-agent\`）。`,
+      );
     }
     console.log("旧会话在飞书侧仍可能有效：请在飞书 App 的登录设备管理中移除对应的网页登录；网关的登录/登出请使用 feishu-gateway login / logout。");
     return;
@@ -292,7 +415,9 @@ async function context(app: ReturnType<typeof createApp>, rest: string[]): Promi
     }
     for (const w of res.warnings) console.log(`⚠️  ${w}`);
     if (res.daemonRunning) {
-      console.log("提示：检测到 Avatar 常驻进程正在运行，请重启 `bin/pa run` 使新配置生效。");
+      console.log(
+        "提示：检测到 Avatar 常驻进程正在运行，请重启以使新配置生效（后台模式：`bin/pa stop && bin/pa run`；systemd：`systemctl --user restart personal-agent`）。",
+      );
     }
     return;
   }

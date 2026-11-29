@@ -32,7 +32,7 @@ bin/pa publish-doc docs/方案.md --parent 项目   # 把方案发布成飞书�
 bin/pa context run && bin/pa context today
 
 # 5. 常驻运行 & 打开控制台
-bin/pa run                             # 前台试跑；常驻见 deploy/
+bin/pa run                             # 默认后台常驻（单实例锁 + 崩溃自动重启）；前台输出加 -v，停止用 bin/pa stop
 bin/pa console                         # 打印带令牌的控制台登录链接（默认 http://<局域网IP>:7878）
 
 # 6. 可选：个人 Web 实时通道（任意群 @我 与私聊秒级触发），需单独部署 feishu-gateway
@@ -58,7 +58,7 @@ bin/pa console                         # 打印带令牌的控制台登录链接
 ## 命令
 
 ```
-pa doctor | init | run | brief [morning|evening] [--print] | capture | dispatch | status
+pa doctor | init | run [-v] | stop | brief [morning|evening] [--print] | capture | dispatch | status
 pa context run | today | digest [morning|evening] [--print] | split <项目>   工作上下文：采集理解一轮 / 看今天 / 发晨间卡 / 拆子项目
 pa context web-setup [选项]            自动配置个人 Web 网关并同步只读令牌到 <data_dir>/gateway.env（0600）
 pa context web-status [--verify]       查询独立飞书个人 Web 网关状态（网关部署见下）
@@ -66,7 +66,7 @@ pa context web-unbind                  解除当前工作区与个人 Web 账号
 pa context web-logout                  删除旧版进程内个人 Web 残留在数据目录的会话凭据
 feishu-gateway init [--config <file>] [--force-file]
                                        初始化 gateway.yaml、0600 本地加密密钥（gw.key）与双令牌（幂等，不改 shell rc）
-feishu-gateway login [--force-switch-account] | run [--force-file] | status [--verify] | logout
+feishu-gateway login [--force-switch-account] | run [-v] [--force-file] | stop | status [--verify] | logout
 feishu-gateway tokens [--rotate-read] [--rotate-reply] [--force-file]
                                        独立飞书个人 Web 常驻网关（单独进程 / OS 用户 / 容器部署）
 pa console [--rotate]                  打印控制台登录链接（--rotate 作废旧令牌）

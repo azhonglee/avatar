@@ -154,7 +154,7 @@ test("崩溃恢复：执行中 kill -9 常驻进程，再次运行时结束遗�
   fs.writeFileSync(hangFile, "armed");
   addCard("task_crash_1", "[codex] 崩溃恢复", "repo: demo");
   const env2 = { ...env, STUB_HANG_FILE: hangFile };
-  const daemon = spawn(path.join(ROOT, "bin", "pa"), ["run"], { env: env2, cwd: tmp, stdio: ["ignore", "pipe", "pipe"] });
+  const daemon = spawn(path.join(ROOT, "bin", "pa"), ["run", "-v"], { env: env2, cwd: tmp, stdio: ["ignore", "pipe", "pipe"] });
   let output = "";
   daemon.stdout.on("data", (d) => (output += d));
   daemon.stderr.on("data", (d) => (output += d));
@@ -210,7 +210,7 @@ test("取消：执行中把卡片拖回 Inbox，对账按 ID 核实后取消，�
   fs.writeFileSync(hangFile, "armed");
   addCard("task_cancel_1", "[codex] 取消测试", "repo: demo");
   const env2 = { ...env, STUB_HANG_FILE: hangFile };
-  const daemon = spawn(path.join(ROOT, "bin", "pa"), ["run"], { env: env2, cwd: tmp, stdio: ["ignore", "pipe", "pipe"] });
+  const daemon = spawn(path.join(ROOT, "bin", "pa"), ["run", "-v"], { env: env2, cwd: tmp, stdio: ["ignore", "pipe", "pipe"] });
   let output = "";
   daemon.stdout.on("data", (d) => (output += d));
   daemon.stderr.on("data", (d) => (output += d));
@@ -292,7 +292,7 @@ test("run：常驻进程处理主人私信指令和文档评论事件，并能�
   st.failOnce = { "drive +batch-query-comments": 1 };
   fs.writeFileSync(env.STUB_STATE, JSON.stringify(st));
   const before = state().messages.length;
-  const daemon = spawn(path.join(ROOT, "bin", "pa"), ["run"], { env, cwd: tmp, stdio: ["ignore", "pipe", "pipe"] });
+  const daemon = spawn(path.join(ROOT, "bin", "pa"), ["run", "-v"], { env, cwd: tmp, stdio: ["ignore", "pipe", "pipe"] });
   let output = "";
   daemon.stdout.on("data", (d) => (output += d));
   daemon.stderr.on("data", (d) => (output += d));
