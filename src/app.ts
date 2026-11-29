@@ -163,7 +163,7 @@ export async function runDispatchOnce(app: App): Promise<{ enqueued: number; ite
 }
 
 /** 常驻运行：事件长连接 + 定时任务 + 工作引擎。 */
-export async function runDaemon(app: App): Promise<void> {
+export async function runDaemon(app: App, daemonOpts: { watchParentDeath?: boolean } = {}): Promise<void> {
   const { cfg, store, ledger, board, capture, dispatcher, engine, hooks } = app;
   if (!cfg.owner.open_id || !store.get("board.tasklist")) throw new Error("尚未初始化，请先运行 pa init");
   if (!board.isInitialized()) {
@@ -261,7 +261,30 @@ export async function runDaemon(app: App): Promise<void> {
   notifyPaDaemonReady();
 
   await new Promise<void>((resolve) => {
+    let shuttingDown = false;
+    let ppidTimer: NodeJS.Timeout | undefined;
+    const onSigTerm = () => void shutdown("SIGTERM");
+    const onSigInt = () => void shutdown("SIGINT");
+    const onParentExit = () => void shutdown("parent-exit");
+
+    const cleanupWatchers = () => {
+      process.off("SIGTERM", onSigTerm);
+      process.off("SIGINT", onSigInt);
+      if (ppidTimer) {
+        clearInterval(ppidTimer);
+        ppidTimer = undefined;
+      }
+      if (daemonOpts.watchParentDeath) {
+        process.stdin.off("end", onParentExit);
+        process.stdin.off("close", onParentExit);
+        process.stdin.pause();
+      }
+    };
+
     const shutdown = async (sig: string) => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      cleanupWatchers();
       log("info", "收到退出信号，正在停止", { sig });
       crons.forEach((c) => c.stop());
       contextSchedule?.stop();
@@ -269,12 +292,27 @@ export async function runDaemon(app: App): Promise<void> {
       triageSoon.cancel();
       ctxSoon?.cancel();
       clearInterval(heartbeat);
-      await server?.close();
-      await events.stop();
-      await engine.stop(); // 中止进行中的 harness；租约释放，下次启动从检查点继续
+      // 并行停止控制台、事件订阅与工作引擎，收到退出信号即刻中止进行中的 harness（不再串行等待事件订阅超时）
+      await Promise.allSettled([server?.close(), events.stop(), engine.stop()]);
       resolve();
     };
-    process.once("SIGTERM", () => void shutdown("SIGTERM"));
-    process.once("SIGINT", () => void shutdown("SIGINT"));
+
+    process.once("SIGTERM", onSigTerm);
+    process.once("SIGINT", onSigInt);
+
+    if (daemonOpts.watchParentDeath) {
+      const initialPpid = process.ppid;
+      process.stdin.once("end", onParentExit);
+      process.stdin.once("close", onParentExit);
+      if (process.stdin.readableEnded || process.stdin.destroyed) {
+        onParentExit();
+      } else {
+        process.stdin.resume();
+      }
+      ppidTimer = setInterval(() => {
+        if (process.ppid !== initialPpid) onParentExit();
+      }, 2_000);
+      ppidTimer.unref();
+    }
   });
 }

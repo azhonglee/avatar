@@ -1,31 +1,55 @@
-import { spawn, spawnSync } from "node:child_process";
-import crypto from "node:crypto";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import type { Readable } from "node:stream";
 
 /**
- * 独立飞书个人 Web 网关后台常驻管理（零外部依赖，封闭在 src/gateway/ 边界内）。
+ * 独立飞书个人 Web 网关后台常驻与单实例锁管理（零外部依赖，封闭在 src/gateway/ 边界内）。
  *
- * 机制：
- *   - 与 deploy/feishu-gateway-forever.sh 共用同一把内核级 flock 文件锁（默认 <data_dir>/daemon.lock），
- *     无论是 `feishu-gateway run` 还是 `deploy/feishu-gateway-forever.sh` 启动均严格单实例互斥；
- *   - 锁由后台 supervisor 进程独占（工作子进程 exec 前显式关闭 fd 9，避免子孙进程滞留锁）；
- *   - 首轮工作进程就绪前若直接失败，supervisor 将真实错误回传给 CLI 并立即退出（不空转刷日志）；
- *     首轮就绪后进入崩溃自动重启守护循环，并支持 `feishu-gateway stop` 优雅停止与锁释放确认。
+ * 核心设计：
+ *   - 独占锁由轻量 lock-holder 子进程通过 stdin 管道生命周期持有：宿主正常退出、崩溃或被 kill -9 时，
+ *     内核立即关闭管道、释放 flock，且宿主及其任何子孙进程都不会继承锁 fd；
+ *   - 后台 run（supervisor）、前台 run -v、systemd 与容器 PID 1 共用同一把 <data_dir>/daemon.lock；
+ *   - supervisor 与 worker 经 stdin 管道绑定生死，supervisor 异常退出时 worker 毫秒级自动优雅退出，不留孤儿；
+ *   - 就绪握手使用 fd 3 匿名管道（零磁盘临时文件，仅收到真实 ready 才进入崩溃自动重启）；
+ *   - supervisor 内置按大小轮转日志（默认 20 MiB + 1 份备份）与 SIGHUP 热重开，不篡改用户 umask。
  */
 
-export const GATEWAY_READY_ENV = "FEISHU_GW_DAEMON_READY_FILE";
+export const GATEWAY_READY_FD_ENV = "FEISHU_GW_DAEMON_READY_FD";
 export const GATEWAY_RESTART_DELAY_ENV = "FEISHU_GW_RESTART_DELAY_MS";
+export const GATEWAY_LOG_MAX_BYTES_ENV = "FEISHU_GW_LOG_MAX_BYTES";
+
 const LOCK_CONFLICT_EXIT = 75;
+const LOCK_IO_EXIT = 74;
 const DEFAULT_RESTART_DELAY_MS = 5_000;
 const DEFAULT_START_TIMEOUT_MS = 15_000;
-const DEFAULT_STOP_TIMEOUT_MS = 15_000;
-const EXPECTED_PROCESS_TOKENS = ["feishu-gateway", "gateway/cli.ts"];
+const DEFAULT_STOP_TIMEOUT_MS = 20_000;
+const DEFAULT_LOG_MAX_BYTES = 20 * 1024 * 1024;
+const MIN_LOG_MAX_BYTES = 1024;
+const MAX_FIRST_ERROR_TAIL = 4096;
+
+export type GatewayDaemonMode = "supervisor" | "foreground" | "systemd" | "container";
 
 export interface GatewayDaemonPaths {
   lockFile: string;
   logFile: string;
 }
+
+export interface GatewayLockInfo {
+  pid?: number;
+  mode?: GatewayDaemonMode;
+}
+
+export interface GatewayLockHandle {
+  readonly lockFile: string;
+  readonly pid: number;
+  readonly mode: GatewayDaemonMode;
+  release(): Promise<void>;
+}
+
+export type AcquireGatewayLockResult =
+  | { status: "acquired"; handle: GatewayLockHandle }
+  | { status: "conflict"; holderPid?: number; holderMode?: GatewayDaemonMode; lockFile: string };
 
 export interface StartGatewayDaemonOptions {
   dataDir: string;
@@ -36,7 +60,7 @@ export interface StartGatewayDaemonOptions {
 }
 
 export type StartGatewayDaemonResult =
-  | { status: "already_running"; pid?: number; logFile: string; lockFile: string }
+  | { status: "already_running"; pid?: number; mode?: GatewayDaemonMode; logFile: string; lockFile: string }
   | { status: "started"; pid: number; childPid?: number; address?: string; timedOutReady?: boolean; logFile: string; lockFile: string };
 
 export interface RunGatewaySupervisorOptions {
@@ -44,10 +68,12 @@ export interface RunGatewaySupervisorOptions {
   cliFile: string;
   workerArgs: string[];
   restartDelayMs?: number;
+  logMaxBytes?: number;
 }
 
 export interface StopGatewayDaemonOptions {
   dataDir: string;
+  cliFile?: string;
   gracefulTimeoutMs?: number;
   env?: NodeJS.ProcessEnv;
 }
@@ -56,12 +82,34 @@ export type StopGatewayDaemonResult =
   | { status: "not_running"; lockFile: string }
   | { status: "stopped"; pid: number; forced: boolean; lockFile: string };
 
-interface ReadyPayload {
+interface HandshakePayload {
   ok: boolean;
+  code?: "already_running";
   pid?: number;
   childPid?: number;
+  holderPid?: number;
+  holderMode?: GatewayDaemonMode;
   address?: string;
   error?: string;
+}
+
+const LOCK_HOLDER_SCRIPT = [
+  "set -u",
+  "trap '' INT TERM HUP",
+  'command -v flock >/dev/null 2>&1 || { echo "缺少 flock 命令，无法启用单实例锁" >&2; exit 127; }',
+  `exec 9>>"$1" || { echo "无法打开锁文件 $1" >&2; exit ${LOCK_IO_EXIT}; }`,
+  "flock -n 9",
+  "rc=$?",
+  `if [ "$rc" -eq 1 ]; then exit ${LOCK_CONFLICT_EXIT}; fi`,
+  'if [ "$rc" -ne 0 ]; then echo "获取进程锁失败（flock 退出码 $rc）" >&2; exit "$rc"; fi',
+  'printf "%s\\nmode=%s\\n" "$2" "$3" >"$1"',
+  'printf "LOCKED\\n"',
+  "IFS= read -r _ || true",
+].join("\n");
+
+/** 仅向 /bin/sh 锁辅助子进程传递最小 PATH，不暴露网关密钥、令牌或 CREDENTIALS_DIRECTORY。 */
+function minimalLockEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return env.PATH !== undefined ? { PATH: env.PATH } : {};
 }
 
 function sleep(ms: number): Promise<void> {
@@ -73,35 +121,21 @@ function isInsideDir(target: string, baseDir: string): boolean {
   return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 }
 
-/**
- * 确保目录存在；仅对 privateRoot（dataDir）自身及其内部子目录收紧为 0700，
- * 绝不篡改用户自定义的外部目录（如 /run/feishu-gateway 0750、$HOME 或 /tmp）的既有权限。
- */
+/** 仅对 dataDir 自身及其内部子目录收紧为 0700，绝不修改外部自定义父目录的既有权限。 */
 function ensureDir(dir: string, privateRoot: string): void {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   if (isInsideDir(dir, privateRoot)) {
     try {
       fs.chmodSync(dir, 0o700);
     } catch {
-      // 非属主目录可能无法 chmod，忽略
+      // 非属主目录忽略
     }
   }
 }
 
-function ensurePrivateLogFile(logFile: string, privateRoot: string): void {
-  ensureDir(path.dirname(logFile), privateRoot);
-  const fd = fs.openSync(logFile, "a", 0o600);
-  fs.closeSync(fd);
-  try {
-    fs.chmodSync(logFile, 0o600);
-  } catch {
-    // ignore
-  }
-}
-
-function touchPrivateFile(file: string, privateRoot: string): void {
+function ensurePrivateFile(file: string, privateRoot: string): void {
   ensureDir(path.dirname(file), privateRoot);
-  const fd = fs.openSync(file, "w", 0o600);
+  const fd = fs.openSync(file, "a", 0o600);
   fs.closeSync(fd);
   try {
     fs.chmodSync(file, 0o600);
@@ -110,31 +144,16 @@ function touchPrivateFile(file: string, privateRoot: string): void {
   }
 }
 
-function writeJsonAtomicIfExists(file: string, data: unknown): void {
-  if (!fs.existsSync(file)) return;
-  const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-  const fd = fs.openSync(tmp, "w", 0o600);
-  try {
-    fs.writeFileSync(fd, JSON.stringify(data), "utf8");
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
-  }
-  if (!fs.existsSync(file)) {
-    fs.rmSync(tmp, { force: true });
-    return;
-  }
-  fs.renameSync(tmp, file);
-}
-
-function readJsonFile<T>(file: string): T | undefined {
-  try {
-    const raw = fs.readFileSync(file, "utf8").trim();
-    if (!raw) return undefined;
-    return JSON.parse(raw) as T;
-  } catch {
-    return undefined;
-  }
+/**
+ * 检测当前是否已处于 systemd 托管或容器 PID 1 前台环境（避免旧单元/容器运行 `run` 进入重启循环）。
+ * 仅在非交互式 TTY 下才采信 INVOCATION_ID / NOTIFY_SOCKET，避免 gnome-terminal / code-server / tmux.service 等
+ * 继承了 INVOCATION_ID 的交互式终端被误判为 systemd 服务。
+ */
+export function detectManagedForegroundMode(env: NodeJS.ProcessEnv = process.env): "systemd" | "container" | undefined {
+  if (process.pid === 1) return "container";
+  const isTty = !!(process.stdin.isTTY || process.stdout.isTTY);
+  if (!isTty && (env.INVOCATION_ID?.trim() || env.NOTIFY_SOCKET?.trim())) return "systemd";
+  return undefined;
 }
 
 export function resolveGatewayDaemonPaths(dataDir: string, env: NodeJS.ProcessEnv = process.env): GatewayDaemonPaths {
@@ -143,46 +162,23 @@ export function resolveGatewayDaemonPaths(dataDir: string, env: NodeJS.ProcessEn
   return { lockFile, logFile };
 }
 
-/**
- * 通过共享锁（flock -s -n）探测 daemon.lock 是否正被独占持有：
- *   - 共享锁探测彼此不互斥，降低与并发 run/stop 的瞬时冲突；
- *   - 显式检测 flock 是否存在（缺 flock 返回 127 并抛错，绝不伪装成“已在运行”）；
- *   - 仅在 flock 返回标准冲突码 1 时视为锁已被持有。
- */
-export function isLockHeld(lockFile: string, env: NodeJS.ProcessEnv = process.env): boolean {
-  if (!fs.existsSync(lockFile)) return false;
-  const probeScript = [
-    "command -v flock >/dev/null 2>&1 || exit 127",
-    'exec 9<"$1" 2>/dev/null || exit 0',
-    "flock -s -n 9",
-    "rc=$?",
-    '[ "$rc" -eq 0 ] && exit 0',
-    `[ "$rc" -eq 1 ] && exit ${LOCK_CONFLICT_EXIT}`,
-    'exit "$rc"',
-  ].join("\n");
-  const res = spawnSync("/bin/sh", ["-c", probeScript, "_", lockFile], {
-    env,
-    stdio: ["ignore", "ignore", "pipe"],
-    encoding: "utf8",
-  });
-  if (res.error) throw new Error(`检测进程锁失败：${res.error.message}`);
-  if (res.status === LOCK_CONFLICT_EXIT) return true;
-  if (res.status === 0) return false;
-  const detail = (res.stderr ?? "").trim();
-  throw new Error(
-    `检测进程锁失败（退出码 ${res.status ?? "null"}，请确认系统已安装 flock）${detail ? `：${detail}` : ""}`,
-  );
+export function readLockInfo(lockFile: string): GatewayLockInfo {
+  try {
+    const lines = fs.readFileSync(lockFile, "utf8").split(/\r?\n/);
+    const first = lines[0]?.trim() ?? "";
+    const second = lines[1]?.trim() ?? "";
+    const m = second.match(/^mode=(supervisor|foreground|systemd|container)$/);
+    const mode = m ? (m[1] as GatewayDaemonMode) : undefined;
+    const minPid = mode === "container" ? 1 : 2;
+    const pid = /^\d+$/.test(first) && Number(first) >= minPid ? Number(first) : undefined;
+    return { pid, mode };
+  } catch {
+    return {};
+  }
 }
 
 export function readLockPid(lockFile: string): number | undefined {
-  try {
-    const firstLine = fs.readFileSync(lockFile, "utf8").split(/\r?\n/, 1)[0]?.trim() ?? "";
-    if (!/^\d+$/.test(firstLine)) return undefined;
-    const pid = Number(firstLine);
-    return Number.isSafeInteger(pid) && pid > 1 ? pid : undefined;
-  } catch {
-    return undefined;
-  }
+  return readLockInfo(lockFile).pid;
 }
 
 function isZombieOrDead(pid: number): boolean {
@@ -207,27 +203,71 @@ function isAlive(pid: number): boolean {
   }
 }
 
-export async function waitGatewayLockPid(lockFile: string, timeoutMs = 500, requireAlive = true): Promise<number | undefined> {
-  const deadline = Date.now() + timeoutMs;
-  while (true) {
-    const pid = readLockPid(lockFile);
-    if (pid && (!requireAlive || isAlive(pid))) return pid;
-    if (Date.now() >= deadline) return pid && (!requireAlive || isAlive(pid)) ? pid : undefined;
-    await sleep(20);
+/**
+ * 共享锁探测（flock -s -n）：
+ *   - 锁文件不存在返回 false；存在但不可读返回错误（fail-closed）；
+ *   - 缺失 flock 返回 127 并抛错，绝不伪装为已运行。
+ */
+export function isLockHeld(lockFile: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  try {
+    fs.lstatSync(lockFile);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw new Error(`无法访问锁文件 ${lockFile}：${(e as Error).message}`);
   }
+  const probeScript = [
+    "set -u",
+    'command -v flock >/dev/null 2>&1 || { echo "缺少 flock 命令" >&2; exit 127; }',
+    '[ -e "$1" ] || exit 0',
+    `exec 9<"$1" || { echo "无法读取锁文件 $1" >&2; exit ${LOCK_IO_EXIT}; }`,
+    "flock -s -n 9",
+    "rc=$?",
+    '[ "$rc" -eq 0 ] && exit 0',
+    `[ "$rc" -eq 1 ] && exit ${LOCK_CONFLICT_EXIT}`,
+    'exit "$rc"',
+  ].join("\n");
+  const res = spawnSync("/bin/sh", ["-c", probeScript, "_", lockFile], {
+    env: minimalLockEnv(env),
+    stdio: ["ignore", "ignore", "pipe"],
+    encoding: "utf8",
+  });
+  if (res.error) throw new Error(`检测进程锁失败：${res.error.message}`);
+  if (res.status === LOCK_CONFLICT_EXIT) return true;
+  if (res.status === 0) return false;
+  const detail = (res.stderr ?? "").trim();
+  throw new Error(
+    `检测进程锁失败（退出码 ${res.status ?? "null"}，请确认系统已安装 flock 且锁文件可读）${detail ? `：${detail}` : ""}`,
+  );
 }
 
-function isExpectedProcess(pid: number, expectedTokens: string[]): boolean {
-  if (!fs.existsSync("/proc/self")) return isAlive(pid);
+/** 精确校验目标 PID 的 argv，非 procfs 或读取失败均 fail-closed 返回 false，防止宽松子串误杀无关进程。 */
+export function isExpectedGatewayProcess(pid: number, cliFile?: string): boolean {
+  if (!fs.existsSync("/proc/self")) return false;
+  let argv: string[];
   try {
     const raw = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8");
-    const cmdline = raw.replace(/\0/g, " ").trim();
-    if (!cmdline) return false;
-    return expectedTokens.some((tok) => cmdline.includes(tok));
+    argv = raw.split("\0").filter(Boolean);
   } catch {
-    // Linux procfs 可用但读取目标进程 cmdline 失败时 fail-closed，拒绝误杀
     return false;
   }
+  if (!argv.length) return false;
+  const exe = path.basename(argv[0]);
+  const allowedExes = new Set(["node", "nodejs", path.basename(process.execPath), "sh", "bash", "dash", "feishu-gateway"]);
+  if (!allowedExes.has(exe)) return false;
+  if (!argv.includes("run")) return false;
+
+  const normalizedCli = cliFile ? path.resolve(cliFile) : undefined;
+  return argv.some((arg, idx) => {
+    if (idx === 0 && path.basename(arg) === "feishu-gateway") return true;
+    const norm = arg.replace(/\\/g, "/");
+    if (normalizedCli && path.resolve(arg) === normalizedCli) return true;
+    return (
+      norm.endsWith("/src/gateway/cli.ts") ||
+      norm === "src/gateway/cli.ts" ||
+      norm.endsWith("/bin/feishu-gateway") ||
+      norm === "bin/feishu-gateway"
+    );
+  });
 }
 
 function getProcessGroupId(pid: number): number | undefined {
@@ -243,7 +283,7 @@ function getProcessGroupId(pid: number): number | undefined {
   }
 }
 
-function findExpectedChildPids(parentPid: number, expectedTokens: string[]): number[] {
+function findExpectedChildPids(parentPid: number, cliFile?: string): number[] {
   const pids: number[] = [];
   if (!fs.existsSync("/proc/self")) return pids;
   for (const entry of fs.readdirSync("/proc")) {
@@ -256,31 +296,212 @@ function findExpectedChildPids(parentPid: number, expectedTokens: string[]): num
       if (closeIdx < 0) continue;
       const fields = stat.slice(closeIdx + 2).trim().split(/\s+/);
       const ppid = Number(fields[1]);
-      if (ppid === parentPid && isExpectedProcess(pid, expectedTokens)) pids.push(pid);
+      if (ppid === parentPid && isExpectedGatewayProcess(pid, cliFile)) pids.push(pid);
     } catch {
-      // ignore exited processes
+      // ignore
     }
   }
   return pids;
 }
 
-function readTailFromOffset(file: string, offset: number, maxBytes = 2048): string {
-  try {
-    const size = fs.statSync(file).size;
-    if (size <= offset) return "";
-    const len = Math.min(size - offset, maxBytes);
-    const start = size - len;
-    const fd = fs.openSync(file, "r");
-    try {
-      const buf = Buffer.alloc(len);
-      const bytesRead = fs.readSync(fd, buf, 0, len, start);
-      return buf.subarray(0, bytesRead).toString("utf8").trim();
-    } finally {
-      fs.closeSync(fd);
-    }
-  } catch {
-    return "";
+function tryAcquireLockOnce(
+  lockFile: string,
+  ownerPid: number,
+  mode: GatewayDaemonMode,
+  env: NodeJS.ProcessEnv,
+): Promise<{ status: "acquired"; handle: GatewayLockHandle } | { status: "conflict" }> {
+  return new Promise((resolve, reject) => {
+    const holder = spawn("/bin/sh", ["-c", LOCK_HOLDER_SCRIPT, "_", lockFile, String(ownerPid), mode], {
+      env: minimalLockEnv(env),
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    holder.stdin?.on("error", () => undefined);
+
+    let settled = false;
+    let outBuf = "";
+    let errBuf = "";
+
+    const cleanupFailure = () => {
+      holder.stdout?.destroy();
+      holder.stderr?.destroy();
+      try {
+        holder.stdin?.end();
+      } catch {
+        // ignore
+      }
+    };
+
+    holder.stdout?.on("data", (chunk: Buffer) => {
+      if (settled) return;
+      outBuf += chunk.toString("utf8");
+      if (!outBuf.includes("LOCKED\n")) return;
+      settled = true;
+      holder.stdout?.destroy();
+      holder.stderr?.destroy();
+      holder.unref();
+      let released = false;
+      const release = async (): Promise<void> => {
+        if (released) return;
+        released = true;
+        if (holder.exitCode !== null || holder.signalCode !== null) return;
+        await new Promise<void>((done) => {
+          const t = setTimeout(() => {
+            try {
+              holder.kill("SIGKILL");
+            } catch {
+              // ignore
+            }
+            done();
+          }, 2_000);
+          t.unref?.();
+          holder.once("exit", () => {
+            clearTimeout(t);
+            done();
+          });
+          try {
+            holder.stdin?.end();
+          } catch {
+            clearTimeout(t);
+            done();
+          }
+        });
+      };
+      resolve({ status: "acquired", handle: { lockFile, pid: ownerPid, mode, release } });
+    });
+
+    holder.stderr?.on("data", (chunk: Buffer) => {
+      if (errBuf.length < 2048) errBuf += chunk.toString("utf8");
+    });
+
+    holder.once("error", (err) => {
+      if (settled) return;
+      settled = true;
+      cleanupFailure();
+      reject(new Error(`启动锁守护进程失败：${err.message}`));
+    });
+
+    holder.once("exit", (code) => {
+      if (settled) return;
+      settled = true;
+      cleanupFailure();
+      if (code === LOCK_CONFLICT_EXIT) {
+        resolve({ status: "conflict" });
+        return;
+      }
+      const detail = errBuf.trim();
+      reject(new Error(`获取进程锁失败（退出码 ${code ?? "null"}）${detail ? `：${detail}` : ""}`));
+    });
+  });
+}
+
+/**
+ * 原子获取网关单实例独占锁（由轻量 lock-holder 经 stdin 管道持有，宿主退出/kill -9 即刻自动释放）。
+ * 遇瞬时探测冲突（例如并发 stop 的 1ms 共享锁探测）自动退避重试，只有确认锁仍被持久持有时才返回 conflict。
+ */
+export async function acquireGatewayLock(opts: {
+  dataDir: string;
+  ownerPid?: number;
+  mode: GatewayDaemonMode;
+  env?: NodeJS.ProcessEnv;
+}): Promise<AcquireGatewayLockResult> {
+  const env = opts.env ?? process.env;
+  const { lockFile } = resolveGatewayDaemonPaths(opts.dataDir, env);
+  ensureDir(opts.dataDir, opts.dataDir);
+  ensurePrivateFile(lockFile, opts.dataDir);
+
+  const ownerPid = opts.ownerPid ?? process.pid;
+  const backoff = [50, 100, 150];
+  for (let i = 0; i <= backoff.length; i++) {
+    const attempt = await tryAcquireLockOnce(lockFile, ownerPid, opts.mode, env);
+    if (attempt.status === "acquired") return attempt;
+    if (i < backoff.length) await sleep(backoff[i]);
   }
+
+  // 所有重试均冲突：最后复核锁确实仍被持有（绝不在锁空闲时误报 conflict）
+  if (!isLockHeld(lockFile, env)) {
+    const finalTry = await tryAcquireLockOnce(lockFile, ownerPid, opts.mode, env);
+    if (finalTry.status === "acquired") return finalTry;
+    throw new Error(`无法获取进程锁 ${lockFile}（持续发生并发竞争），请稍后重试`);
+  }
+
+  const info = readLockInfo(lockFile);
+  const holderPid =
+    info.mode === "container" && info.pid === 1 ? 1 : info.pid && isAlive(info.pid) ? info.pid : undefined;
+  return {
+    status: "conflict",
+    holderPid,
+    holderMode: info.mode,
+    lockFile,
+  };
+}
+
+function writeHandshakeFd(fd: number, payload: HandshakePayload): void {
+  try {
+    fs.writeSync(fd, JSON.stringify(payload) + "\n", undefined, "utf8");
+  } catch {
+    // 对端可能已关闭（例如 CLI 超时或 Ctrl+C），忽略 EPIPE
+  } finally {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function readHandshakeLine(stream: Readable): { promise: Promise<HandshakePayload | undefined>; cancel(): void } {
+  let done = false;
+  let buf = "";
+  let resolveFn!: (v: HandshakePayload | undefined) => void;
+  const promise = new Promise<HandshakePayload | undefined>((resolve) => {
+    resolveFn = resolve;
+  });
+
+  const finish = (v: HandshakePayload | undefined) => {
+    if (done) return;
+    done = true;
+    stream.off("data", onData);
+    stream.off("end", onEnd);
+    stream.off("close", onEnd);
+    stream.off("error", onEnd);
+    resolveFn(v);
+  };
+
+  const onData = (chunk: Buffer) => {
+    buf += chunk.toString("utf8");
+    const nl = buf.indexOf("\n");
+    if (nl < 0) return;
+    const line = buf.slice(0, nl).trim();
+    try {
+      finish(JSON.parse(line) as HandshakePayload);
+    } catch {
+      finish(undefined);
+    }
+  };
+  const onEnd = () => {
+    const trimmed = buf.trim();
+    if (trimmed) {
+      try {
+        return finish(JSON.parse(trimmed) as HandshakePayload);
+      } catch {
+        // fallthrough
+      }
+    }
+    finish(undefined);
+  };
+
+  stream.on("data", onData);
+  stream.once("end", onEnd);
+  stream.once("close", onEnd);
+  stream.once("error", onEnd);
+
+  return {
+    promise,
+    cancel() {
+      finish(undefined);
+      stream.destroy();
+    },
+  };
 }
 
 function extractReadableError(snippet: string): string {
@@ -294,66 +515,152 @@ function extractReadableError(snippet: string): string {
   return lines.slice(-3).join(" | ");
 }
 
-/** 供前台工作进程（`feishu-gateway run -v`）在监听就绪后通知后台 supervisor。未由后台拉起时静默忽略。 */
-export function notifyGatewayDaemonReady(payload: { address?: string } = {}): void {
-  const readyFile = process.env[GATEWAY_READY_ENV]?.trim();
-  delete process.env[GATEWAY_READY_ENV];
-  if (!readyFile) return;
-  try {
-    writeJsonAtomicIfExists(readyFile, {
-      ok: true,
-      pid: process.pid,
-      ...(payload.address ? { address: payload.address } : {}),
-    } satisfies ReadyPayload);
-  } catch {
-    // 父进程可能已超时退出并删除文件，不影响服务本身继续运行
+/** 内置按大小轮转日志写入器（支持 SIGHUP 热重开配合标准 logrotate，I/O 异常降级不击溃 supervisor）。 */
+class RotatingLogWriter {
+  readonly file: string;
+  readonly privateRoot: string;
+  readonly maxBytes: number;
+  private fd: number | undefined;
+  private bytesWritten = 0;
+
+  constructor(file: string, privateRoot: string, maxBytes: number) {
+    this.file = file;
+    this.privateRoot = privateRoot;
+    this.maxBytes = Math.max(MIN_LOG_MAX_BYTES, maxBytes);
+    this.open();
+  }
+
+  private open(): void {
+    ensureDir(path.dirname(this.file), this.privateRoot);
+    const fd = fs.openSync(this.file, "a", 0o600);
+    this.fd = fd;
+    try {
+      fs.fchmodSync(fd, 0o600);
+    } catch {
+      // ignore
+    }
+    try {
+      this.bytesWritten = fs.fstatSync(fd).size;
+    } catch {
+      this.bytesWritten = 0;
+    }
+  }
+
+  private rotate(): void {
+    this.close();
+    try {
+      fs.renameSync(this.file, `${this.file}.1`);
+    } catch {
+      // 外部可能已轮转，继续重新打开即可
+    }
+    this.open();
+  }
+
+  reopen(): void {
+    this.close();
+    try {
+      this.open();
+    } catch {
+      // 外部轮转瞬间或磁盘临时异常不击溃 supervisor，下次 write 再尝试重新打开
+    }
+  }
+
+  write(chunk: Buffer | string): void {
+    const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+    if (!buf.length) return;
+    try {
+      if (this.fd === undefined) this.open();
+      if (this.bytesWritten > 0 && this.bytesWritten + buf.length > this.maxBytes) {
+        this.rotate();
+      }
+      if (this.fd !== undefined) {
+        let offset = 0;
+        while (offset < buf.length) {
+          const n = fs.writeSync(this.fd, buf, offset, buf.length - offset);
+          if (n <= 0) break;
+          offset += n;
+        }
+        this.bytesWritten += offset;
+      }
+    } catch {
+      // ENOSPC / EACCES 等 I/O 异常降级丢弃该条日志，关闭异常 fd 以便后续恢复，绝不击溃健康 worker
+      this.close();
+    }
+  }
+
+  close(): void {
+    if (this.fd !== undefined) {
+      try {
+        fs.closeSync(this.fd);
+      } catch {
+        // ignore
+      }
+      this.fd = undefined;
+    }
   }
 }
 
-async function tryStartGatewayDaemonOnce(
-  opts: StartGatewayDaemonOptions,
-  baseEnv: NodeJS.ProcessEnv,
-  lockFile: string,
-  logFile: string,
-): Promise<StartGatewayDaemonResult | { status: "transient_conflict" }> {
+/** 供工作进程（`feishu-gateway run -v --_supervised`）在监听就绪后通过 fd 3 通知 supervisor。 */
+export function notifyGatewayDaemonReady(payload: { address?: string } = {}): void {
+  const rawFd = process.env[GATEWAY_READY_FD_ENV]?.trim();
+  delete process.env[GATEWAY_READY_FD_ENV];
+  if (!rawFd || !/^\d+$/.test(rawFd)) return;
+  const fd = Number(rawFd);
+  if (fd < 3) return;
+  writeHandshakeFd(fd, {
+    ok: true,
+    pid: process.pid,
+    ...(payload.address ? { address: payload.address } : {}),
+  });
+}
+
+/** 监听父 supervisor 死亡（stdin pipe EOF + ppid 兜底），防止 supervisor 异常退出遗留孤儿 worker。 */
+export function watchGatewayParentDeath(onParentExit: () => void): () => void {
+  const initialPpid = process.ppid;
+  let triggered = false;
+  const fire = () => {
+    if (triggered) return;
+    triggered = true;
+    cleanup();
+    onParentExit();
+  };
+  const ppidTimer = setInterval(() => {
+    if (process.ppid !== initialPpid) fire();
+  }, 2_000);
+  ppidTimer.unref();
+
+  process.stdin.once("end", fire);
+  process.stdin.once("close", fire);
+  if (process.stdin.readableEnded || process.stdin.destroyed) {
+    fire();
+  } else {
+    process.stdin.resume();
+  }
+
+  const cleanup = () => {
+    clearInterval(ppidTimer);
+    process.stdin.off("end", fire);
+    process.stdin.off("close", fire);
+    process.stdin.pause();
+  };
+  return cleanup;
+}
+
+/** 启动后台常驻守护进程（零临时文件，经 fd 3 匿名管道握手，自动保留用户 umask）。 */
+export async function startGatewayDaemon(opts: StartGatewayDaemonOptions): Promise<StartGatewayDaemonResult> {
+  const baseEnv = opts.env ?? process.env;
+  const { lockFile, logFile } = resolveGatewayDaemonPaths(opts.dataDir, baseEnv);
+
   ensureDir(opts.dataDir, opts.dataDir);
-  ensureDir(path.dirname(lockFile), opts.dataDir);
-  ensurePrivateLogFile(logFile, opts.dataDir);
 
-  const initialLogOffset = fs.existsSync(logFile) ? fs.statSync(logFile).size : 0;
-  const readyFile = path.join(opts.dataDir, `.daemon-ready.${process.pid}.${crypto.randomBytes(6).toString("hex")}.json`);
-  touchPrivateFile(readyFile, opts.dataDir);
-
-  const shScript = [
-    "set -u",
-    "umask 077",
-    'command -v flock >/dev/null 2>&1 || { echo "缺少 flock 命令，无法启用单实例锁" >&2; exit 127; }',
-    'exec 9>>"$1"',
-    "flock -n 9",
-    "rc=$?",
-    `if [ "$rc" -eq 1 ]; then exit ${LOCK_CONFLICT_EXIT}; fi`,
-    'if [ "$rc" -ne 0 ]; then echo "获取进程锁失败（flock 退出码 $rc）" >&2; exit "$rc"; fi',
-    'printf "%s\\n" "$$" >"$1"',
-    'exec >>"$2" 2>&1',
-    "shift 2",
-    'exec "$@"',
-  ].join("\n");
-
-  // 仅向 supervisor 注入本次握手路径，不强行写入 FEISHU_GW_LOCK / FEISHU_GW_LOG（保留用户显式设置或按 dataDir 计算）
   const childEnv: NodeJS.ProcessEnv = {
     ...baseEnv,
-    [GATEWAY_READY_ENV]: readyFile,
+    [GATEWAY_READY_FD_ENV]: "3",
   };
 
   const child = spawn(
-    "/bin/sh",
+    process.execPath,
     [
-      "-c",
-      shScript,
-      "_",
-      lockFile,
-      logFile,
-      process.execPath,
       "--experimental-strip-types",
       "--disable-warning=ExperimentalWarning",
       opts.cliFile,
@@ -363,138 +670,140 @@ async function tryStartGatewayDaemonOnce(
     ],
     {
       detached: true,
-      stdio: ["ignore", "ignore", "pipe"],
+      stdio: ["ignore", "ignore", "pipe", "pipe"],
       env: childEnv,
     },
   );
 
   let stderrBuf = "";
   child.stderr?.on("data", (chunk: Buffer) => {
-    if (stderrBuf.length < 4096) stderrBuf += chunk.toString("utf8");
+    if (stderrBuf.length < MAX_FIRST_ERROR_TAIL) stderrBuf += chunk.toString("utf8");
   });
 
-  let exitCode: number | null | undefined;
-  let exitSignal: NodeJS.Signals | null = null;
-  let spawnErr: Error | undefined;
-  child.once("error", (err) => {
-    spawnErr = err;
-  });
-  child.once("exit", (code, sig) => {
-    exitCode = code;
-    exitSignal = sig;
+  const handshakeStream = child.stdio[3] as Readable | null;
+  if (!handshakeStream) {
+    child.kill("SIGKILL");
+    throw new Error("内部错误：未能建立后台握手管道");
+  }
+  const handshake = readHandshakeLine(handshakeStream);
+
+  const exitPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null; error?: Error }>((resolve) => {
+    child.once("error", (error) => resolve({ code: null, signal: null, error }));
+    child.once("close", (code, signal) => resolve({ code, signal }));
   });
 
   const timeoutMs = opts.startTimeoutMs ?? DEFAULT_START_TIMEOUT_MS;
-  const deadline = Date.now() + timeoutMs;
+  let timer: NodeJS.Timeout | undefined;
+  let interrupted = false;
+  const onSigInt = () => {
+    interrupted = true;
+    handshake.cancel();
+  };
+  process.once("SIGINT", onSigInt);
+
+  const timeoutPromise = new Promise<"timeout">((resolve) => {
+    timer = setTimeout(() => resolve("timeout"), timeoutMs);
+    timer.unref?.();
+  });
 
   try {
-    while (true) {
-      if (spawnErr) throw new Error(`启动后台进程失败：${spawnErr.message}`);
+    const race = await Promise.race([
+      handshake.promise.then((p) => ({ kind: "handshake" as const, payload: p })),
+      exitPromise.then((e) => ({ kind: "exit" as const, exit: e })),
+      timeoutPromise.then(() => ({ kind: "timeout" as const })),
+    ]);
 
-      const ready = readJsonFile<ReadyPayload>(readyFile);
-      if (ready) {
-        if (ready.ok) {
-          child.stderr?.destroy();
-          child.unref();
-          return {
-            status: "started",
-            pid: ready.pid ?? child.pid ?? 0,
-            childPid: ready.childPid,
-            address: ready.address,
-            logFile,
-            lockFile,
-          };
-        }
-        const failWaitEnd = Date.now() + 2_000;
-        while (exitCode === undefined && Date.now() < failWaitEnd) await sleep(30);
-        throw new Error(ready.error || "feishu-gateway 后台启动失败");
-      }
+    if (interrupted) {
+      child.unref();
+      throw new Error("已中断等待后台启动（进程仍在后台初始化，可用 status / stop 查看或停止）");
+    }
 
-      if (exitCode !== undefined) {
-        if (exitCode === LOCK_CONFLICT_EXIT) {
-          await sleep(50);
-          if (!isLockHeld(lockFile, baseEnv)) {
-            return { status: "transient_conflict" };
-          }
-          const pid = await waitGatewayLockPid(lockFile, 500, true);
-          return { status: "already_running", pid, logFile, lockFile };
-        }
-        const detail = stderrBuf.trim() || extractReadableError(readTailFromOffset(logFile, initialLogOffset));
-        throw new Error(
-          `feishu-gateway 后台启动失败（退出码 ${exitCode ?? "null"}${exitSignal ? `，信号 ${exitSignal}` : ""}）${detail ? `：${detail}` : `，请查看日志：${logFile}`}`,
-        );
-      }
+    if (race.kind === "timeout") {
+      handshake.cancel();
+      child.stderr?.destroy();
+      child.unref();
+      return {
+        status: "started",
+        pid: child.pid ?? 0,
+        timedOutReady: true,
+        logFile,
+        lockFile,
+      };
+    }
 
-      if (Date.now() >= deadline) {
+    const payload = race.kind === "handshake" ? race.payload : await Promise.race([handshake.promise, sleep(100).then(() => undefined)]);
+
+    if (payload) {
+      if (payload.ok) {
+        handshake.cancel();
         child.stderr?.destroy();
         child.unref();
         return {
           status: "started",
-          pid: child.pid ?? (await waitGatewayLockPid(lockFile, 200, true)) ?? 0,
-          timedOutReady: true,
+          pid: payload.pid ?? child.pid ?? 0,
+          childPid: payload.childPid,
+          address: payload.address,
           logFile,
           lockFile,
         };
       }
-
-      await sleep(30);
+      if (payload.code === "already_running") {
+        handshake.cancel();
+        child.stderr?.destroy();
+        await Promise.race([exitPromise, sleep(500)]);
+        return {
+          status: "already_running",
+          pid: payload.holderPid,
+          mode: payload.holderMode,
+          logFile,
+          lockFile,
+        };
+      }
+      handshake.cancel();
+      await Promise.race([exitPromise, sleep(2_000)]);
+      throw new Error(payload.error || "feishu-gateway 后台启动失败");
     }
+
+    const ex = race.kind === "exit" ? race.exit : await Promise.race([exitPromise, sleep(1_000).then(() => ({ code: null, signal: null }))]);
+    if ("error" in ex && ex.error) throw new Error(`启动后台进程失败：${ex.error.message}`);
+    const detail = extractReadableError(stderrBuf);
+    throw new Error(
+      `feishu-gateway 后台启动失败（退出码 ${ex.code ?? "null"}${ex.signal ? `，信号 ${ex.signal}` : ""}）${detail ? `：${detail}` : `，请查看日志：${logFile}`}`,
+    );
   } finally {
-    fs.rmSync(readyFile, { force: true });
-    fs.rmSync(`${readyFile}.child`, { force: true });
+    if (timer) clearTimeout(timer);
+    process.off("SIGINT", onSigInt);
+    handshake.cancel();
+    child.stderr?.destroy();
   }
 }
 
-/** 启动后台常驻守护进程（flock 单实例锁 + 崩溃自动重启 + 日志落盘）。 */
-export async function startGatewayDaemon(opts: StartGatewayDaemonOptions): Promise<StartGatewayDaemonResult> {
-  const baseEnv = opts.env ?? process.env;
-  const { lockFile, logFile } = resolveGatewayDaemonPaths(opts.dataDir, baseEnv);
-
-  if (isLockHeld(lockFile, baseEnv)) {
-    const pid = await waitGatewayLockPid(lockFile, 500, true);
-    return { status: "already_running", pid, logFile, lockFile };
-  }
-
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const res = await tryStartGatewayDaemonOnce(opts, baseEnv, lockFile, logFile);
-    if (res.status !== "transient_conflict") return res;
-  }
-
-  const pid = await waitGatewayLockPid(lockFile, 500, true);
-  return { status: "already_running", pid, logFile, lockFile };
-}
-
-/** 内部后台守护循环（由 `feishu-gateway run` 持有 flock 锁后拉起，不建议手工直接调用）。 */
+/** 内部后台守护循环（持有 flock 锁、按大小轮转日志、仅首轮真实就绪后才启用崩溃自动重启）。 */
 export async function runGatewaySupervisor(opts: RunGatewaySupervisorOptions): Promise<void> {
-  const { logFile } = resolveGatewayDaemonPaths(opts.dataDir);
-  ensurePrivateLogFile(logFile, opts.dataDir);
+  // 父 CLI 握手后关闭 stderr 读端：忽略断管 EPIPE，防止 supervisor 因意外 stderr 写入崩溃
+  process.stderr.on("error", () => undefined);
+  process.stdout.on("error", () => undefined);
 
-  const readyFile = process.env[GATEWAY_READY_ENV]?.trim() || undefined;
-  const envDelay = Number(process.env[GATEWAY_RESTART_DELAY_ENV] ?? "");
-  const restartDelayMs =
-    opts.restartDelayMs ?? (Number.isFinite(envDelay) && envDelay >= 50 ? envDelay : DEFAULT_RESTART_DELAY_MS);
+  const readyFdRaw = process.env[GATEWAY_READY_FD_ENV]?.trim();
+  delete process.env[GATEWAY_READY_FD_ENV];
+  let parentReadyFd: number | undefined = readyFdRaw && /^\d+$/.test(readyFdRaw) && Number(readyFdRaw) >= 3 ? Number(readyFdRaw) : undefined;
 
+  const reportParent = (payload: HandshakePayload) => {
+    if (parentReadyFd === undefined) return;
+    const fd = parentReadyFd;
+    parentReadyFd = undefined;
+    writeHandshakeFd(fd, payload);
+  };
+
+  let lockHandle: GatewayLockHandle | undefined;
+  let logger: RotatingLogWriter | undefined;
   let stopping = false;
-  let everReady = !readyFile || !fs.existsSync(readyFile);
-  let currentChild: ReturnType<typeof spawn> | undefined;
+  let everReady = parentReadyFd === undefined;
+  let currentChild: ChildProcess | undefined;
   let sleepCancel: (() => void) | undefined;
 
   const appendSupervisorLog = (level: "info" | "warn" | "error", msg: string) => {
-    const line = JSON.stringify({ t: new Date().toISOString(), level, service: "feishu-gateway", msg }) + "\n";
-    try {
-      fs.appendFileSync(logFile, line, { encoding: "utf8", mode: 0o600 });
-    } catch {
-      process.stderr.write(line);
-    }
-  };
-
-  const reportReady = (payload: ReadyPayload) => {
-    if (!readyFile) return;
-    try {
-      writeJsonAtomicIfExists(readyFile, payload);
-    } catch {
-      // ignore if parent exited
-    }
+    logger?.write(JSON.stringify({ t: new Date().toISOString(), level, service: "feishu-gateway", msg }) + "\n");
   };
 
   const onStop = () => {
@@ -507,79 +816,103 @@ export async function runGatewaySupervisor(opts: RunGatewaySupervisorOptions): P
       } catch {
         // ignore
       }
+      try {
+        currentChild.stdin?.end();
+      } catch {
+        // ignore
+      }
     }
+  };
+  const onHup = () => {
+    logger?.reopen();
   };
 
   process.on("SIGTERM", onStop);
   process.on("SIGINT", onStop);
+  process.on("SIGHUP", onHup);
 
   try {
-    while (!stopping) {
-      const logOffset = fs.existsSync(logFile) ? fs.statSync(logFile).size : 0;
-      const childReadyFile = !everReady && readyFile && fs.existsSync(readyFile) ? `${readyFile}.child` : undefined;
-      if (childReadyFile) touchPrivateFile(childReadyFile, opts.dataDir);
+    const acquired = await acquireGatewayLock({
+      dataDir: opts.dataDir,
+      ownerPid: process.pid,
+      mode: "supervisor",
+    });
+    if (acquired.status === "conflict") {
+      reportParent({
+        ok: false,
+        code: "already_running",
+        holderPid: acquired.holderPid,
+        holderMode: acquired.holderMode,
+      });
+      return;
+    }
+    lockHandle = acquired.handle;
 
-      // 工作子进程不需要锁/日志/重启间隔等 supervisor 控制变量，显式剥离防止向下泄漏
+    const { logFile } = resolveGatewayDaemonPaths(opts.dataDir);
+    const envMaxBytes = Number(process.env[GATEWAY_LOG_MAX_BYTES_ENV] ?? "");
+    const logMaxBytes =
+      opts.logMaxBytes ?? (Number.isFinite(envMaxBytes) && envMaxBytes >= MIN_LOG_MAX_BYTES ? envMaxBytes : DEFAULT_LOG_MAX_BYTES);
+    logger = new RotatingLogWriter(logFile, opts.dataDir, logMaxBytes);
+
+    const envDelay = Number(process.env[GATEWAY_RESTART_DELAY_ENV] ?? "");
+    const restartDelayMs =
+      opts.restartDelayMs ?? (Number.isFinite(envDelay) && envDelay >= 50 ? envDelay : DEFAULT_RESTART_DELAY_MS);
+
+    while (!stopping) {
       const childEnv: NodeJS.ProcessEnv = { ...process.env };
       delete childEnv.FEISHU_GW_LOCK;
       delete childEnv.FEISHU_GW_LOG;
+      delete childEnv[GATEWAY_LOG_MAX_BYTES_ENV];
       delete childEnv[GATEWAY_RESTART_DELAY_ENV];
-      if (childReadyFile) childEnv[GATEWAY_READY_ENV] = childReadyFile;
-      else delete childEnv[GATEWAY_READY_ENV];
+      const needHandshake = !everReady;
+      if (needHandshake) childEnv[GATEWAY_READY_FD_ENV] = "3";
+      else delete childEnv[GATEWAY_READY_FD_ENV];
 
-      const logFd = fs.openSync(logFile, "a", 0o600);
-      let child: ReturnType<typeof spawn>;
-      try {
-        // 子进程 exec 前显式关闭继承的 fd 9（daemon.lock），防止工作子进程或孙进程滞留锁
-        child = spawn(
-          "/bin/sh",
-          [
-            "-c",
-            'exec 9>&-; exec "$@"',
-            "_",
-            process.execPath,
-            "--experimental-strip-types",
-            "--disable-warning=ExperimentalWarning",
-            opts.cliFile,
-            "run",
-            "-v",
-            ...opts.workerArgs,
-          ],
-          {
-            stdio: ["ignore", logFd, logFd],
-            env: childEnv,
-          },
-        );
-      } finally {
-        fs.closeSync(logFd);
-      }
+      const child = spawn(
+        process.execPath,
+        [
+          "--experimental-strip-types",
+          "--disable-warning=ExperimentalWarning",
+          opts.cliFile,
+          "run",
+          "-v",
+          "--_supervised",
+          ...opts.workerArgs,
+        ],
+        {
+          stdio: needHandshake ? ["pipe", "pipe", "pipe", "pipe"] : ["pipe", "pipe", "pipe"],
+          env: childEnv,
+        },
+      );
+      child.stdin?.on("error", () => undefined);
       currentChild = child;
 
-      let readyTimer: NodeJS.Timeout | undefined;
-      if (childReadyFile) {
-        const readyWatchDeadline = Date.now() + 25_000;
-        readyTimer = setInterval(() => {
-          if (Date.now() >= readyWatchDeadline || (readyFile && !fs.existsSync(readyFile))) {
-            everReady = true;
-            clearInterval(readyTimer);
-            readyTimer = undefined;
-            fs.rmSync(childReadyFile, { force: true });
-            return;
+      let firstOutputTail = "";
+      const captureOutput = (chunk: Buffer) => {
+        logger?.write(chunk);
+        if (!everReady) {
+          firstOutputTail += chunk.toString("utf8");
+          if (firstOutputTail.length > MAX_FIRST_ERROR_TAIL) {
+            firstOutputTail = firstOutputTail.slice(-MAX_FIRST_ERROR_TAIL);
           }
-          const data = readJsonFile<ReadyPayload>(childReadyFile);
+        }
+      };
+      child.stdout?.on("data", captureOutput);
+      child.stderr?.on("data", captureOutput);
+
+      let workerHandshake: ReturnType<typeof readHandshakeLine> | undefined;
+      if (needHandshake && child.stdio[3]) {
+        workerHandshake = readHandshakeLine(child.stdio[3] as Readable);
+        void workerHandshake.promise.then((data) => {
           if (!data?.ok) return;
           everReady = true;
-          clearInterval(readyTimer);
-          readyTimer = undefined;
-          fs.rmSync(childReadyFile, { force: true });
-          reportReady({
+          reportParent({
             ok: true,
             pid: process.pid,
             childPid: child.pid,
             ...(data.address ? { address: data.address } : {}),
           });
-        }, 30);
-        readyTimer.unref?.();
+        });
       }
 
       const exitResult = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
@@ -587,38 +920,21 @@ export async function runGatewaySupervisor(opts: RunGatewaySupervisorOptions): P
           appendSupervisorLog("error", `拉起 feishu-gateway 失败：${err.message}`);
           resolve({ code: 1, signal: null });
         });
-        child.once("exit", (code, signal) => resolve({ code, signal }));
+        child.once("close", (code, signal) => resolve({ code, signal }));
       });
 
-      if (readyTimer) {
-        clearInterval(readyTimer);
-        readyTimer = undefined;
-      }
+      workerHandshake?.cancel();
       currentChild = undefined;
 
-      if (!everReady && childReadyFile) {
-        const late = readJsonFile<ReadyPayload>(childReadyFile);
-        fs.rmSync(childReadyFile, { force: true });
-        if (late?.ok) {
-          everReady = true;
-          reportReady({
-            ok: true,
-            pid: process.pid,
-            childPid: child.pid,
-            ...(late.address ? { address: late.address } : {}),
-          });
-        }
-      }
-
       if (stopping) {
-        if (!everReady) reportReady({ ok: false, error: "启动过程中收到停止信号" });
+        if (!everReady) reportParent({ ok: false, error: "启动过程中收到停止信号" });
         break;
       }
 
       if (!everReady) {
-        const snippet = readTailFromOffset(logFile, logOffset);
-        const reason = extractReadableError(snippet) || `feishu-gateway 启动失败（退出码 ${exitResult.code ?? "null"}）`;
-        reportReady({ ok: false, error: reason });
+        const reason =
+          extractReadableError(firstOutputTail) || `feishu-gateway 启动失败（退出码 ${exitResult.code ?? "null"}）`;
+        reportParent({ ok: false, error: reason });
         process.exitCode = 1;
         break;
       }
@@ -639,13 +955,19 @@ export async function runGatewaySupervisor(opts: RunGatewaySupervisorOptions): P
         };
       });
     }
+  } catch (e) {
+    reportParent({ ok: false, error: e instanceof Error ? e.message : String(e) });
+    process.exitCode = 1;
   } finally {
     process.off("SIGTERM", onStop);
     process.off("SIGINT", onStop);
+    process.off("SIGHUP", onHup);
+    logger?.close();
+    await lockHandle?.release();
   }
 }
 
-/** 优雅停止后台运行的 feishu-gateway（兼容 `feishu-gateway run` 与 `deploy/feishu-gateway-forever.sh`）。 */
+/** 优雅停止后台运行的 feishu-gateway（拒绝误停 systemd/前台实例，精确校验 argv）。 */
 export async function stopGatewayDaemon(opts: StopGatewayDaemonOptions): Promise<StopGatewayDaemonResult> {
   const baseEnv = opts.env ?? process.env;
   const { lockFile } = resolveGatewayDaemonPaths(opts.dataDir, baseEnv);
@@ -654,12 +976,26 @@ export async function stopGatewayDaemon(opts: StopGatewayDaemonOptions): Promise
     return { status: "not_running", lockFile };
   }
 
-  const pid = await waitGatewayLockPid(lockFile, 500, true);
-  if (!pid) {
+  const info = readLockInfo(lockFile);
+  if (info.mode === "container") {
+    throw new Error(`当前 feishu-gateway 作为容器主进程运行${info.pid ? `（PID ${info.pid}）` : ""}，请通过容器命令停止`);
+  }
+
+  const pid = info.pid;
+  if (!pid || pid <= 1 || !isAlive(pid)) {
     throw new Error(`检测到进程锁 ${lockFile} 仍被占用，但未读取到有效存活 PID，请手动检查进程`);
   }
 
-  if (!isExpectedProcess(pid, EXPECTED_PROCESS_TOKENS)) {
+  if (info.mode === "systemd") {
+    throw new Error(
+      `当前 feishu-gateway 由 systemd 托管运行（PID ${pid}），请使用 \`sudo systemctl stop feishu-gateway\`（或 \`systemctl --user stop feishu-gateway\`）停止`,
+    );
+  }
+  if (info.mode === "foreground") {
+    throw new Error(`当前 feishu-gateway 正在前台运行（PID ${pid}），请在对应终端按 Ctrl+C 停止`);
+  }
+
+  if (!isExpectedGatewayProcess(pid, opts.cliFile)) {
     throw new Error(`拒绝终止 PID ${pid}：目标进程命令行与 feishu-gateway 不匹配，请手动核查（锁文件：${lockFile}）`);
   }
 
@@ -691,7 +1027,6 @@ export async function stopGatewayDaemon(opts: StopGatewayDaemonOptions): Promise
     await sleep(100);
   }
 
-  // SIGKILL 前再次校验身份与存活状态，防止 TOCTOU / PID 复用误杀
   if (!isAlive(pid)) {
     if (!isLockHeld(lockFile, baseEnv)) {
       return { status: "stopped", pid, forced: false, lockFile };
@@ -702,7 +1037,7 @@ export async function stopGatewayDaemon(opts: StopGatewayDaemonOptions): Promise
     );
   }
 
-  if (!isExpectedProcess(pid, EXPECTED_PROCESS_TOKENS)) {
+  if (!isExpectedGatewayProcess(pid, opts.cliFile)) {
     throw new Error(`拒绝强制终止 PID ${pid}：复核目标进程身份失败，可能已发生 PID 复用（锁文件：${lockFile}）`);
   }
 
@@ -719,8 +1054,7 @@ export async function stopGatewayDaemon(opts: StopGatewayDaemonOptions): Promise
   if (isGroupLeader && getProcessGroupId(pid) === pid) {
     killTarget(pid, true);
   } else {
-    // 非进程组长（例如普通终端/脚本内运行的 forever.sh）时，一并清理其直属 gateway worker 子进程防残留孤儿
-    const childWorkers = findExpectedChildPids(pid, EXPECTED_PROCESS_TOKENS);
+    const childWorkers = findExpectedChildPids(pid, opts.cliFile);
     killTarget(pid, false);
     for (const childPid of childWorkers) killTarget(childPid, false);
   }

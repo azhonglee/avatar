@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess, type SpawnOptions, type SpawnSyncOptionsWithStringEncoding, type SpawnSyncReturns } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 
@@ -132,7 +132,8 @@ export function scrubPersonalWebEnv(base: NodeJS.ProcessEnv, extraKeys?: Iterabl
   delete out.PA_FEISHU_WEB_CRED_FILE;
   delete out.PA_LOCK;
   delete out.PA_LOG;
-  delete out.PA_DAEMON_READY_FILE;
+  delete out.PA_LOG_MAX_BYTES;
+  delete out.PA_DAEMON_READY_FD;
   delete out.PA_RESTART_DELAY_MS;
   delete out.FEISHU_GW_KEY;
   delete out.FEISHU_GW_CRED_FILE;
@@ -141,7 +142,8 @@ export function scrubPersonalWebEnv(base: NodeJS.ProcessEnv, extraKeys?: Iterabl
   delete out.FEISHU_GW_REPLY_TOKEN;
   delete out.FEISHU_GW_LOCK;
   delete out.FEISHU_GW_LOG;
-  delete out.FEISHU_GW_DAEMON_READY_FILE;
+  delete out.FEISHU_GW_LOG_MAX_BYTES;
+  delete out.FEISHU_GW_DAEMON_READY_FD;
   delete out.FEISHU_GW_RESTART_DELAY_MS;
   delete out.CREDENTIALS_DIRECTORY;
   for (const k of extraScrubEnvKeys) delete out[k];
@@ -206,5 +208,37 @@ export function runProcess(cmd: string, args: string[], opts: RunOpts = {}): Pro
       if (opts.input) child.stdin.end(opts.input);
       else child.stdin.end();
     }
+  });
+}
+
+/**
+ * 显式豁免的子进程启动入口：仅供 Avatar 自身守护进程管理（src/daemon.ts）拉起自身 supervisor / worker / flock 锁进程。
+ * - 默认同样以 scrubPersonalWebEnv(process.env) 剥离敏感环境变量；
+ * - 仅当 preserveHostEnv: true（自拉起 pa supervisor/worker 需要保留 PA_CONFIG、网关只读令牌等宿主配置）时保留调用方传入的完整 env。
+ * 严禁用于执行外部仓库代码、git hooks、校验命令或 harness。
+ */
+export function spawnDaemonProcess(
+  cmd: string,
+  args: string[],
+  opts: Omit<SpawnOptions, "env"> & { env?: NodeJS.ProcessEnv; preserveHostEnv?: boolean } = {},
+): ChildProcess {
+  const { env, preserveHostEnv, ...rest } = opts;
+  const finalEnv = preserveHostEnv ? (env ?? { ...process.env }) : scrubPersonalWebEnv(env ?? process.env);
+  return spawn(cmd, args, { ...rest, env: finalEnv });
+}
+
+/**
+ * 显式豁免的同步探测入口：仅供 src/daemon.ts 执行短期 flock 状态探测，强制剥离所有敏感环境变量。
+ */
+export function spawnDaemonProbeSync(
+  cmd: string,
+  args: string[],
+  opts: Omit<SpawnSyncOptionsWithStringEncoding, "env" | "encoding"> & { env?: NodeJS.ProcessEnv } = {},
+): SpawnSyncReturns<string> {
+  const { env, ...rest } = opts;
+  return spawnSync(cmd, args, {
+    ...rest,
+    env: scrubPersonalWebEnv(env ?? process.env),
+    encoding: "utf8",
   });
 }

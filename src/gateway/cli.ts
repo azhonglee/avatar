@@ -3,13 +3,15 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { defaultGatewayConfigPath, loadGatewayConfig } from "./config.ts";
 import {
-  isLockHeld,
+  acquireGatewayLock,
+  detectManagedForegroundMode,
   notifyGatewayDaemonReady,
-  resolveGatewayDaemonPaths,
   runGatewaySupervisor,
   startGatewayDaemon,
   stopGatewayDaemon,
-  waitGatewayLockPid,
+  watchGatewayParentDeath,
+  type GatewayDaemonMode,
+  type GatewayLockHandle,
 } from "./daemon.ts";
 import { beginLogin, pollLogin, renderQrSvg, renderQrTerminal, WebLoginStore, type EncryptionKeyInspection } from "./feishu-web/index.ts";
 import { initGateway } from "./init.ts";
@@ -32,6 +34,13 @@ const USAGE = `用法：feishu-gateway <命令> [选项]
 
 function errMsg(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
+}
+
+function formatRunningModeHint(mode: GatewayDaemonMode | undefined, explicitCfg: string | undefined, cfgPath: string): string {
+  if (mode === "systemd") return "停止/重启请使用：sudo systemctl stop|restart feishu-gateway（或 systemctl --user）";
+  if (mode === "container") return "当前为容器主进程，请通过容器命令停止或重启";
+  if (mode === "foreground") return "当前正在前台终端运行，请在对应终端按 Ctrl+C 停止";
+  return `停止命令：bin/feishu-gateway stop${explicitCfg ? ` --config ${cfgPath}` : ""}`;
 }
 
 function formatKeyStatus(keyInfo: EncryptionKeyInspection): string {
@@ -59,6 +68,7 @@ async function main(): Promise<void> {
       verbose: { type: "boolean", short: "v" },
       foreground: { type: "boolean" },
       _supervisor: { type: "boolean" },
+      _supervised: { type: "boolean" },
       "force-switch-account": { type: "boolean" },
       "rotate-read": { type: "boolean" },
       "rotate-reply": { type: "boolean" },
@@ -116,7 +126,7 @@ async function main(): Promise<void> {
   if (values["force-file"]) forwardRunArgs.push("--force-file");
 
   if (cmd === "stop") {
-    const res = await stopGatewayDaemon({ dataDir: cfg.dataDir });
+    const res = await stopGatewayDaemon({ dataDir: cfg.dataDir, cliFile });
     if (res.status === "not_running") {
       console.log(`feishu-gateway 后台进程未在运行（锁文件：${res.lockFile}）`);
     } else {
@@ -134,35 +144,27 @@ async function main(): Promise<void> {
     return;
   }
 
-  if (cmd === "run" && !values.verbose && !values.foreground) {
-    const { lockFile, logFile } = resolveGatewayDaemonPaths(cfg.dataDir);
-    if (isLockHeld(lockFile)) {
-      const pid = await waitGatewayLockPid(lockFile, 500, true);
-      console.log(`feishu-gateway 已在后台运行${pid ? `（PID ${pid}）` : ""}，无需重复启动。`);
-      console.log(`日志文件：${logFile}`);
-      console.log(`停止命令：bin/feishu-gateway stop${explicitCfg ? ` --config ${cfgPath}` : ""}`);
-      return;
-    }
-    // 后台启动前先快速校验令牌来源，避免明显配置错误被推迟到后台
-    const preflightStore = new GatewayStore(cfg.dataDir);
-    try {
-      preflightStore.resolveTokens({
-        rejectConflictingFileGeneration: !values["force-file"],
-      });
-    } finally {
-      preflightStore.close();
-    }
+  const managedMode = detectManagedForegroundMode();
+  const runForeground = !!values.verbose || !!values.foreground || !!values._supervised || !!managedMode;
+
+  if (cmd === "run" && !runForeground) {
     const res = await startGatewayDaemon({
       dataDir: cfg.dataDir,
       cliFile,
       forwardArgs: forwardRunArgs,
     });
     if (res.status === "already_running") {
-      console.log(
-        `feishu-gateway 已在后台运行${res.pid ? `（PID ${res.pid}）` : ""}，无需重复启动。`,
-      );
-      console.log(`日志文件：${res.logFile}`);
-      console.log(`停止命令：bin/feishu-gateway stop${explicitCfg ? ` --config ${cfgPath}` : ""}`);
+      const modeDesc =
+        res.mode === "systemd"
+          ? "由 systemd 托管运行中"
+          : res.mode === "container"
+            ? "在容器主进程中运行"
+            : res.mode === "foreground"
+              ? "在前台运行"
+              : "在后台运行";
+      console.log(`feishu-gateway 已${modeDesc}${res.pid ? `（PID ${res.pid}）` : ""}，无需重复启动。`);
+      if (!res.mode || res.mode === "supervisor") console.log(`日志文件：${res.logFile}`);
+      console.log(formatRunningModeHint(res.mode, explicitCfg, cfgPath));
       return;
     }
     console.log(`✅ 飞书个人 Web 网关已在后台常驻启动（PID ${res.pid}）`);
@@ -174,9 +176,26 @@ async function main(): Promise<void> {
     return;
   }
 
-  const store = new GatewayStore(cfg.dataDir);
+  // 非 supervisor 托管的前台运行（`run -v` / systemd / 容器 PID 1）也必须持同一把 daemon.lock，杜绝双实例
+  let fgLock: GatewayLockHandle | undefined;
+  if (cmd === "run" && !values._supervised) {
+    const fgMode: GatewayDaemonMode = managedMode ?? "foreground";
+    const acquired = await acquireGatewayLock({
+      dataDir: cfg.dataDir,
+      ownerPid: process.pid,
+      mode: fgMode,
+    });
+    if (acquired.status === "conflict") {
+      throw new Error(
+        `feishu-gateway 已在运行${acquired.holderPid ? `（PID ${acquired.holderPid}${acquired.holderMode ? `，模式：${acquired.holderMode}` : ""}）` : ""}，拒绝重复启动。${formatRunningModeHint(acquired.holderMode, explicitCfg, cfgPath)}`,
+      );
+    }
+    fgLock = acquired.handle;
+  }
 
+  let store: GatewayStore | undefined;
   try {
+    store = new GatewayStore(cfg.dataDir);
     switch (cmd) {
       case "run": {
         const tokens = store.resolveTokens({
@@ -200,9 +219,21 @@ async function main(): Promise<void> {
         console.log(`登录状态：${st.logged_in ? `${st.owner_name || st.owner_id}` : `${st.credential_status}（运行 feishu-gateway login 扫码）`}`);
 
         await new Promise<void>((resolve) => {
-          const shutdown = () => resolve();
+          let done = false;
+          let unwatchParent: (() => void) | undefined;
+          const shutdown = () => {
+            if (done) return;
+            done = true;
+            process.off("SIGINT", shutdown);
+            process.off("SIGTERM", shutdown);
+            unwatchParent?.();
+            resolve();
+          };
           process.once("SIGINT", shutdown);
           process.once("SIGTERM", shutdown);
+          if (values._supervised) {
+            unwatchParent = watchGatewayParentDeath(shutdown);
+          }
         });
         console.log("正在停止飞书个人 Web 网关…");
         await service.stop();
@@ -310,7 +341,9 @@ async function main(): Promise<void> {
           console.log("  # 当前 gateway.yaml 的 allow_reply 为 false，未开启回复能力");
         }
         if (values["rotate-read"] || values["rotate-reply"]) {
-          console.log("\n⚠️ 令牌已轮换：请重启 `feishu-gateway run` 并更新客户端环境变量。");
+          console.log(
+            "\n⚠️ 令牌已轮换：请重启网关（后台模式：`bin/feishu-gateway stop && bin/feishu-gateway run`；systemd：`sudo systemctl restart feishu-gateway`）并更新客户端环境变量。",
+          );
         }
         return;
       }
@@ -320,7 +353,8 @@ async function main(): Promise<void> {
         process.exitCode = 2;
     }
   } finally {
-    store.close();
+    store?.close();
+    await fgLock?.release();
   }
 }
 
