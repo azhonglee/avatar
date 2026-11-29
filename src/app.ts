@@ -15,7 +15,7 @@ import { loadPrompt } from "./harness.ts";
 import { extractOwnerOpenId, Lark } from "./lark.ts";
 import { Ledger, type WorkItem } from "./ledger.ts";
 import { startServer, type ConsoleServer } from "./server/index.ts";
-import { notifyPaDaemonReady } from "./daemon.ts";
+import { notifyPaDaemonReady, watchPaParentDeath } from "./daemon.ts";
 import { Store } from "./store.ts";
 import { errMsg, log, render, truncate } from "./util.ts";
 import { BotHandler, enqueueJob, jobHandler, type JobPayload } from "./workflows/agent.ts";
@@ -262,7 +262,7 @@ export async function runDaemon(app: App, daemonOpts: { watchParentDeath?: boole
 
   await new Promise<void>((resolve) => {
     let shuttingDown = false;
-    let ppidTimer: NodeJS.Timeout | undefined;
+    let stopWatchingParent: (() => void) | undefined;
     const onSigTerm = () => void shutdown("SIGTERM");
     const onSigInt = () => void shutdown("SIGINT");
     const onParentExit = () => void shutdown("parent-exit");
@@ -270,15 +270,8 @@ export async function runDaemon(app: App, daemonOpts: { watchParentDeath?: boole
     const cleanupWatchers = () => {
       process.off("SIGTERM", onSigTerm);
       process.off("SIGINT", onSigInt);
-      if (ppidTimer) {
-        clearInterval(ppidTimer);
-        ppidTimer = undefined;
-      }
-      if (daemonOpts.watchParentDeath) {
-        process.stdin.off("end", onParentExit);
-        process.stdin.off("close", onParentExit);
-        process.stdin.pause();
-      }
+      stopWatchingParent?.();
+      stopWatchingParent = undefined;
     };
 
     const shutdown = async (sig: string) => {
@@ -301,18 +294,7 @@ export async function runDaemon(app: App, daemonOpts: { watchParentDeath?: boole
     process.once("SIGINT", onSigInt);
 
     if (daemonOpts.watchParentDeath) {
-      const initialPpid = process.ppid;
-      process.stdin.once("end", onParentExit);
-      process.stdin.once("close", onParentExit);
-      if (process.stdin.readableEnded || process.stdin.destroyed) {
-        onParentExit();
-      } else {
-        process.stdin.resume();
-      }
-      ppidTimer = setInterval(() => {
-        if (process.ppid !== initialPpid) onParentExit();
-      }, 2_000);
-      ppidTimer.unref();
+      stopWatchingParent = watchPaParentDeath(onParentExit);
     }
   });
 }

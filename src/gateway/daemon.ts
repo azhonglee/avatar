@@ -40,7 +40,7 @@ export type AcquireGatewayLockResult = AcquireDaemonLockResult;
 export type StartGatewayDaemonOptions = StartDaemonOptions & { forwardArgs: string[] };
 export type StartGatewayDaemonResult = StartDaemonResult;
 export type RunGatewaySupervisorOptions = RunSupervisorOptions & { workerArgs: string[] };
-export type StopGatewayDaemonOptions = Omit<StopDaemonOptions, "beforeForceKill" | "afterForceKill">;
+export type StopGatewayDaemonOptions = Omit<StopDaemonOptions, "prepareForceKill">;
 export type StopGatewayDaemonResult = StopDaemonResult;
 
 const GATEWAY_PROFILE: DaemonProfile = {
@@ -63,7 +63,8 @@ const GATEWAY_PROFILE: DaemonProfile = {
   },
   processIdentity: {
     allowedBinaryNames: ["feishu-gateway"],
-    scriptSuffixes: ["/src/gateway/cli.ts", "src/gateway/cli.ts", "/bin/feishu-gateway", "bin/feishu-gateway"],
+    scriptSuffixes: ["/src/gateway/cli.ts", "/bin/feishu-gateway"],
+    packageName: "personal-agent",
   },
   systemdStopHint: (pid) =>
     `当前 feishu-gateway 由 systemd 托管运行（PID ${pid}），请使用 \`sudo systemctl stop feishu-gateway\`（或 \`systemctl --user stop feishu-gateway\`）停止`,

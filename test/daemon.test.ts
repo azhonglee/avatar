@@ -23,6 +23,7 @@ import {
 import {
   isDirectSystemdParent,
   isNonServiceScopeCgroup,
+  type SystemdProbeIo,
 } from "../src/gateway/daemon-core.ts";
 import {
   acquireGatewayLock,
@@ -498,58 +499,137 @@ describe("daemon run / run -v / stop & flock single-instance", () => {
     assert.equal(isNonServiceScopeCgroup("1:name=systemd:/user.slice/user-1000.slice/session-1.scope\n0::/\n"), true);
     assert.equal(isNonServiceScopeCgroup(undefined), false);
 
-    // Unit-level verification of isDirectSystemdParent (systemd PID 1, container tini PID 1, hidepid=2, user systemd, sh/bash wrappers)
+    // Unit-level verification of isDirectSystemdParent (systemd PID 1, container tini PID 1, hidepid=2, user systemd,
+    // multi-layer wrappers zsh/flock/timeout/env/shebang, same-cgroup check, non-wrapper service rejection, cycle guard)
+    const defaultServiceCg = "0::/system.slice/personal-agent.service\n";
+    const mockProbe = (overrides: SystemdProbeIo): SystemdProbeIo => ({
+      hasProcSelf: () => true,
+      readComm: () => undefined,
+      readCmdline: () => undefined,
+      readPpid: () => undefined,
+      hasSystemdBootMarker: () => false,
+      readSelfCgroup: () => defaultServiceCg,
+      readCgroup: () => defaultServiceCg,
+      ...overrides,
+    });
+
+    assert.equal(isDirectSystemdParent(1, mockProbe({ readComm: () => "systemd" })), true);
+    assert.equal(isDirectSystemdParent(1, mockProbe({ readComm: () => "tini", hasSystemdBootMarker: () => true })), false);
+    assert.equal(isDirectSystemdParent(1, mockProbe({ hasSystemdBootMarker: () => true })), true);
+    assert.equal(isDirectSystemdParent(1, mockProbe({ hasSystemdBootMarker: () => false })), false);
+    assert.equal(isDirectSystemdParent(2000, mockProbe({ readComm: (p) => (p === 2000 ? "systemd" : undefined) })), true);
+    assert.equal(isDirectSystemdParent(2000, mockProbe({ hasSystemdBootMarker: () => true })), false);
     assert.equal(
-      isDirectSystemdParent(1, { hasProcSelf: () => true, readComm: () => "systemd", hasSystemdBootMarker: () => false }),
+      isDirectSystemdParent(
+        3000,
+        mockProbe({
+          readComm: (p) => (p === 3000 ? "sh" : p === 2000 ? "systemd" : undefined),
+          readPpid: (p) => (p === 3000 ? 2000 : undefined),
+        }),
+      ),
       true,
     );
     assert.equal(
-      isDirectSystemdParent(1, { hasProcSelf: () => true, readComm: () => "tini", hasSystemdBootMarker: () => true }),
-      false,
-    );
-    assert.equal(
-      isDirectSystemdParent(1, { hasProcSelf: () => true, readComm: () => undefined, hasSystemdBootMarker: () => true }),
+      isDirectSystemdParent(
+        3000,
+        mockProbe({
+          readComm: (p) => (p === 3000 ? "zsh" : p === 2000 ? "systemd" : undefined),
+          readPpid: (p) => (p === 3000 ? 2000 : undefined),
+        }),
+      ),
       true,
     );
     assert.equal(
-      isDirectSystemdParent(1, { hasProcSelf: () => true, readComm: () => undefined, hasSystemdBootMarker: () => false }),
-      false,
-    );
-    assert.equal(
-      isDirectSystemdParent(2000, { hasProcSelf: () => true, readComm: (p) => (p === 2000 ? "systemd" : undefined) }),
+      isDirectSystemdParent(
+        3000,
+        mockProbe({
+          readComm: (p) => (p === 3000 ? "flock" : p === 1 ? "systemd" : undefined),
+          readPpid: (p) => (p === 3000 ? 1 : undefined),
+        }),
+      ),
       true,
     );
+    // Multi-layer wrapper chain: systemd -> timeout -> env -> bash -> pa
     assert.equal(
-      isDirectSystemdParent(2000, { hasProcSelf: () => true, readComm: () => undefined, hasSystemdBootMarker: () => true }),
-      false,
-    );
-    assert.equal(
-      isDirectSystemdParent(3000, {
-        hasProcSelf: () => true,
-        readComm: (p) => (p === 3000 ? "sh" : p === 2000 ? "systemd" : undefined),
-        readPpid: (p) => (p === 3000 ? 2000 : undefined),
-      }),
+      isDirectSystemdParent(
+        2300,
+        mockProbe({
+          readComm: (p) =>
+            p === 2300 ? "bash" : p === 2200 ? "env" : p === 2100 ? "timeout" : p === 2000 ? "systemd" : undefined,
+          readPpid: (p) => (p === 2300 ? 2200 : p === 2200 ? 2100 : p === 2100 ? 2000 : undefined),
+        }),
+      ),
       true,
     );
+    // Shebang wrapper script (`comm` is script basename while `cmdline[0]` is `/bin/bash`)
     assert.equal(
-      isDirectSystemdParent(3000, {
-        hasProcSelf: () => true,
-        readComm: (p) => (p === 3000 ? "bash" : p === 1 ? "tini" : undefined),
-        readPpid: (p) => (p === 3000 ? 1 : undefined),
-        hasSystemdBootMarker: () => false,
-      }),
+      isDirectSystemdParent(
+        3000,
+        mockProbe({
+          readComm: (p) => (p === 3000 ? "start-pa.sh" : p === 2000 ? "systemd" : undefined),
+          readCmdline: (p) => (p === 3000 ? ["/bin/bash", "/usr/local/bin/start-pa.sh"] : undefined),
+          readPpid: (p) => (p === 3000 ? 2000 : undefined),
+        }),
+      ),
+      true,
+    );
+    // Wrapper in a different cgroup is rejected
+    assert.equal(
+      isDirectSystemdParent(
+        3000,
+        mockProbe({
+          readComm: (p) => (p === 3000 ? "bash" : p === 2000 ? "systemd" : undefined),
+          readPpid: (p) => (p === 3000 ? 2000 : undefined),
+          readCgroup: (p) => (p === 3000 ? "0::/system.slice/other.service\n" : defaultServiceCg),
+        }),
+      ),
+      false,
+    );
+    // Non-wrapper long-running service (e.g. code-server.service -> bash -> pa) is rejected
+    assert.equal(
+      isDirectSystemdParent(
+        3000,
+        mockProbe({
+          readComm: (p) => (p === 3000 ? "bash" : p === 2500 ? "code-server" : p === 2000 ? "systemd" : undefined),
+          readPpid: (p) => (p === 3000 ? 2500 : p === 2500 ? 2000 : undefined),
+        }),
+      ),
+      false,
+    );
+    // Container PID 1 (`tini`) behind shell wrapper is rejected
+    assert.equal(
+      isDirectSystemdParent(
+        3000,
+        mockProbe({
+          readComm: (p) => (p === 3000 ? "bash" : p === 1 ? "tini" : undefined),
+          readPpid: (p) => (p === 3000 ? 1 : undefined),
+        }),
+      ),
       false,
     );
     assert.equal(
-      isDirectSystemdParent(3000, {
-        hasProcSelf: () => true,
-        readComm: (p) => (p === 3000 ? "bash" : p === 2500 ? "gnome-terminal-server" : undefined),
-        readPpid: (p) => (p === 3000 ? 2500 : undefined),
-      }),
+      isDirectSystemdParent(
+        3000,
+        mockProbe({
+          readComm: (p) => (p === 3000 ? "bash" : p === 2500 ? "gnome-terminal-server" : undefined),
+          readPpid: (p) => (p === 3000 ? 2500 : undefined),
+        }),
+      ),
+      false,
+    );
+    // Ancestor ppid cycle terminates safely with false
+    assert.equal(
+      isDirectSystemdParent(
+        3000,
+        mockProbe({
+          readComm: () => "sh",
+          readPpid: (p) => (p === 3000 ? 3001 : 3000),
+        }),
+      ),
       false,
     );
     assert.equal(
-      isDirectSystemdParent(1, { hasProcSelf: () => false, readComm: () => "systemd", hasSystemdBootMarker: () => true }),
+      isDirectSystemdParent(1, mockProbe({ hasProcSelf: () => false, readComm: () => "systemd", hasSystemdBootMarker: () => true })),
       false,
     );
 
@@ -1035,11 +1115,11 @@ describe("daemon run / run -v / stop & flock single-instance", () => {
 
       await assert.rejects(
         () => stopGatewayDaemon({ dataDir: gwDir, cliFile: GW_CLI, env: { ...process.env, FEISHU_GW_LOCK: foreignLock } }),
-        /拒绝终止 PID/,
+        /拒绝终止 PID[\s\S]*实际命令：.*tail/,
       );
       await assert.rejects(
         () => stopPaDaemon({ dataDir: paDir, cliFile: PA_CLI, env: { ...process.env, PA_LOCK: foreignLock } }),
-        /拒绝终止 PID/,
+        /拒绝终止 PID[\s\S]*实际命令：.*tail/,
       );
       assert.equal(decoy.exitCode, null, "unrelated lock-holding process must remain untouched");
     } finally {
@@ -1222,18 +1302,34 @@ if (args.includes("--_supervisor")) {
     }
   });
 
-  it("regression strict-cliFile: resolves relative argv via /proc/<pid>/cwd, canonicalizes symlinks, and rejects unrelated repos & spoofed args", async () => {
+  it("regression strict-cliFile: allows same-package checkouts/worktrees, enforces suffix path boundaries, resolves relative argv via /proc/<pid>/cwd, canonicalizes symlinks, and rejects unrelated repos & spoofed args", async () => {
     const dir = makeTmp("pa-strictcli-");
     const otherRepo = path.join(dir, "other-repo");
     const otherPaCli = path.join(otherRepo, "src", "cli.ts");
     const otherGwCli = path.join(otherRepo, "src", "gateway", "cli.ts");
+    const avatarWorktree = path.join(dir, "avatar-worktree");
+    const wtPaCli = path.join(avatarWorktree, "src", "cli.ts");
+    const wtGwCli = path.join(avatarWorktree, "src", "gateway", "cli.ts");
+    const mysrcPaCli = path.join(dir, "mysrc", "cli.ts");
+    const xbinPa = path.join(dir, "xbin", "pa");
+    const xbinGw = path.join(dir, "xbin", "feishu-gateway");
     const linkToOtherPa = path.join(dir, "pa-cli-link.ts");
     const decoyScript = path.join(dir, "decoy.mjs");
     const preloadScript = path.join(dir, "preload.mjs");
     fs.mkdirSync(path.dirname(otherGwCli), { recursive: true });
+    fs.mkdirSync(path.dirname(wtGwCli), { recursive: true });
+    fs.mkdirSync(path.dirname(mysrcPaCli), { recursive: true });
+    fs.mkdirSync(path.dirname(xbinPa), { recursive: true });
     const sleeperCode = "setInterval(() => undefined, 10_000);\n";
+    fs.writeFileSync(path.join(otherRepo, "package.json"), JSON.stringify({ name: "other-app" }), "utf8");
     fs.writeFileSync(otherPaCli, sleeperCode, "utf8");
     fs.writeFileSync(otherGwCli, sleeperCode, "utf8");
+    fs.writeFileSync(path.join(avatarWorktree, "package.json"), JSON.stringify({ name: "personal-agent" }), "utf8");
+    fs.writeFileSync(wtPaCli, sleeperCode, "utf8");
+    fs.writeFileSync(wtGwCli, sleeperCode, "utf8");
+    fs.writeFileSync(mysrcPaCli, sleeperCode, "utf8");
+    fs.writeFileSync(xbinPa, sleeperCode, "utf8");
+    fs.writeFileSync(xbinGw, sleeperCode, "utf8");
     fs.symlinkSync(otherPaCli, linkToOtherPa);
     fs.writeFileSync(decoyScript, sleeperCode, "utf8");
     fs.writeFileSync(preloadScript, "// empty preload\n", "utf8");
@@ -1246,19 +1342,27 @@ if (args.includes("--_supervisor")) {
     };
 
     const nodeFlags = ["--experimental-strip-types", "--disable-warning=ExperimentalWarning"];
-    // 1. Absolute path in unrelated repo
+    // 1. Absolute path in unrelated repo (different package.json name)
     const paAbsOther = launch(process.execPath, [...nodeFlags, otherPaCli, "run"]);
     const gwAbsOther = launch(process.execPath, [...nodeFlags, otherGwCli, "run"]);
     // 2. Relative path in unrelated repo (while caller process.cwd() is Avatar ROOT containing its own src/cli.ts)
     const paRelOther = launch(process.execPath, [...nodeFlags, "src/cli.ts", "run"], otherRepo);
     const gwRelOther = launch(process.execPath, [...nodeFlags, "src/gateway/cli.ts", "run"], otherRepo);
-    // 3. Symlink pointing to otherPaCli
+    // 3. Another Avatar worktree / release checkout (package.json name === "personal-agent")
+    const paWorktreeAbs = launch(process.execPath, [...nodeFlags, wtPaCli, "run"]);
+    const paWorktreeRel = launch(process.execPath, [...nodeFlags, "src/cli.ts", "run"], avatarWorktree);
+    const gwWorktreeAbs = launch(process.execPath, [...nodeFlags, wtGwCli, "run"]);
+    // 4. Symlink pointing to otherPaCli
     const paSymlink = launch(process.execPath, [...nodeFlags, linkToOtherPa, "run"]);
-    // 4. Trailing argument after "run" carrying real PA_CLI / GW_CLI
+    // 5. Prefix-collision paths (must NOT match without leading `/` boundary even when cliFile is omitted)
+    const paMysrc = launch(process.execPath, [...nodeFlags, mysrcPaCli, "run"]);
+    const paXbin = launch(process.execPath, [xbinPa, "run"]);
+    const gwXbin = launch(process.execPath, [xbinGw, "run"]);
+    // 6. Spoofed trailing args after "run", `sh -c "..." <PA_CLI> run`, and pre-script `--import` option values
     const decoyTrailingPa = launch(process.execPath, [decoyScript, "run", PA_CLI]);
     const decoyTrailingGw = launch(process.execPath, [decoyScript, "run", GW_CLI]);
     const shTrailingPa = launch("/bin/sh", ["-c", "sleep 30", "run", PA_CLI]);
-    // 5. Option value before script carrying cliFile (`node --import <file> decoy.mjs run`)
+    const shArg0SpoofPa = launch("/bin/sh", ["-ec", "sleep 30", PA_CLI, "run"]);
     const decoyPreload = launch(process.execPath, ["--import", preloadScript, decoyScript, "run"]);
 
     try {
@@ -1267,7 +1371,7 @@ if (args.includes("--_supervisor")) {
         true,
       );
 
-      // 1. Absolute path: without cliFile suffix fallback matches; WITH cliFile only exact canonical path matches
+      // 1. Unrelated repo: without cliFile boundary suffix matches; WITH cliFile unrelated repo is rejected
       assert.equal(isExpectedPaProcess(paAbsOther.pid!), true);
       assert.equal(isExpectedPaProcess(paAbsOther.pid!, PA_CLI), false);
       assert.equal(isExpectedPaProcess(paAbsOther.pid!, otherPaCli), true);
@@ -1285,17 +1389,28 @@ if (args.includes("--_supervisor")) {
       assert.equal(isExpectedGatewayProcess(gwRelOther.pid!, GW_CLI), false);
       assert.equal(isExpectedGatewayProcess(gwRelOther.pid!, otherGwCli), true);
 
-      // 3. Symlink invocation canonicalized cleanly
+      // 3. Same-package worktree / release checkout is stoppable from main checkout
+      assert.equal(isExpectedPaProcess(paWorktreeAbs.pid!, PA_CLI), true);
+      assert.equal(isExpectedPaProcess(paWorktreeRel.pid!, PA_CLI), true);
+      assert.equal(isExpectedGatewayProcess(gwWorktreeAbs.pid!, GW_CLI), true);
+
+      // 4. Symlink invocation canonicalized cleanly
       assert.equal(isExpectedPaProcess(paSymlink.pid!, otherPaCli), true);
       assert.equal(isExpectedPaProcess(paSymlink.pid!, linkToOtherPa), true);
       assert.equal(isExpectedPaProcess(paSymlink.pid!, PA_CLI), false);
 
-      // 4 & 5. Spoofed trailing args after "run" or pre-script option values are rejected
+      // 5. Prefix-collision paths rejected even when cliFile is omitted
+      assert.equal(isExpectedPaProcess(paMysrc.pid!), false);
+      assert.equal(isExpectedPaProcess(paXbin.pid!), false);
+      assert.equal(isExpectedGatewayProcess(gwXbin.pid!), false);
+
+      // 6. Spoofed trailing args after "run", `sh -ec` arg0, or pre-script option values are rejected
       assert.equal(isExpectedPaProcess(decoyTrailingPa.pid!, PA_CLI), false);
       assert.equal(isExpectedPaProcess(decoyTrailingPa.pid!), false);
       assert.equal(isExpectedGatewayProcess(decoyTrailingGw.pid!, GW_CLI), false);
       assert.equal(isExpectedGatewayProcess(decoyTrailingGw.pid!), false);
       assert.equal(isExpectedPaProcess(shTrailingPa.pid!, PA_CLI), false);
+      assert.equal(isExpectedPaProcess(shArg0SpoofPa.pid!, PA_CLI), false);
       assert.equal(isExpectedPaProcess(decoyPreload.pid!, preloadScript), false);
     } finally {
       for (const p of procs) {

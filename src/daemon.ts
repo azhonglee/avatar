@@ -15,6 +15,7 @@ import {
   runSupervisor,
   startDaemon,
   stopDaemon,
+  watchParentDeath,
   type AcquireDaemonLockResult,
   type DaemonLockHandle,
   type DaemonLockInfo,
@@ -50,7 +51,7 @@ export type AcquirePaLockResult = AcquireDaemonLockResult;
 export type StartPaDaemonOptions = Omit<StartDaemonOptions, "forwardArgs">;
 export type StartPaDaemonResult = StartDaemonResult;
 export type RunPaSupervisorOptions = Omit<RunSupervisorOptions, "workerArgs">;
-export type StopPaDaemonOptions = Omit<StopDaemonOptions, "beforeForceKill" | "afterForceKill">;
+export type StopPaDaemonOptions = Omit<StopDaemonOptions, "prepareForceKill">;
 export type StopPaDaemonResult = StopDaemonResult;
 
 const PA_PROFILE: DaemonProfile = {
@@ -72,7 +73,8 @@ const PA_PROFILE: DaemonProfile = {
   },
   processIdentity: {
     allowedBinaryNames: ["pa"],
-    scriptSuffixes: ["/src/cli.ts", "src/cli.ts", "/bin/pa", "bin/pa"],
+    scriptSuffixes: ["/src/cli.ts", "/bin/pa"],
+    packageName: "personal-agent",
   },
   systemdStopHint: (pid) =>
     `当前 personal-agent 由 systemd 托管运行（PID ${pid}），请使用 \`systemctl --user stop personal-agent\`（或重启 \`systemctl --user restart personal-agent\`）`,
@@ -210,6 +212,10 @@ export function notifyPaDaemonReady(): void {
   notifyDaemonReady(PA_PROFILE);
 }
 
+export function watchPaParentDeath(onParentExit: () => void): () => void {
+  return watchParentDeath(onParentExit);
+}
+
 export function startPaDaemon(opts: StartPaDaemonOptions): Promise<StartPaDaemonResult> {
   return startDaemon(PA_PROFILE, opts);
 }
@@ -221,8 +227,9 @@ export function runPaSupervisor(opts: RunPaSupervisorOptions): Promise<void> {
 export function stopPaDaemon(opts: StopPaDaemonOptions): Promise<StopPaDaemonResult> {
   return stopDaemon(PA_PROFILE, {
     ...opts,
-    beforeForceKill: ({ pid, childWorkers, dataDir }) =>
-      collectOwnedRunningHarnessGroups(dataDir, new Set<number>([pid, ...childWorkers])),
-    afterForceKill: (pgids) => terminateHarnessGroups((pgids as number[] | undefined) ?? []),
+    prepareForceKill: ({ pid, childWorkers, dataDir }) => {
+      const pgids = collectOwnedRunningHarnessGroups(dataDir, new Set<number>([pid, ...childWorkers]));
+      return () => terminateHarnessGroups(pgids);
+    },
   });
 }

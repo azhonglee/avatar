@@ -83,7 +83,10 @@ export interface DaemonProfile {
   };
   processIdentity: {
     allowedBinaryNames: string[];
+    /** 带 `/` 前缀的路径边界后缀（如 `/src/cli.ts`、`/bin/pa`），同时精确允许对应的无前导 `/` 相对路径。 */
     scriptSuffixes: string[];
+    /** 同项目跨 worktree / checkout / 滚动发布目录的 package.json name 校验（如 `"personal-agent"`）。 */
+    packageName: string;
   };
   systemdStopHint: (pid: number) => string;
   /** 可选自定义子进程启动器（Avatar 注入 src/util.ts 显式 helper；网关使用默认最小环境启动器） */
@@ -115,8 +118,12 @@ export interface StopDaemonOptions {
   cliFile?: string;
   gracefulTimeoutMs?: number;
   env?: NodeJS.ProcessEnv;
-  beforeForceKill?: (ctx: { pid: number; childWorkers: number[]; dataDir: string }) => unknown;
-  afterForceKill?: (state: unknown) => Promise<void>;
+  /** 强杀前准备钩子：返回可选的强杀后异步清理函数，通过闭包保持编译期强类型。 */
+  prepareForceKill?: (ctx: {
+    pid: number;
+    childWorkers: number[];
+    dataDir: string;
+  }) => (() => Promise<void>) | void;
 }
 
 export type StopDaemonResult =
@@ -228,9 +235,50 @@ function readProcPpid(pid: number): number | undefined {
 export interface SystemdProbeIo {
   hasProcSelf?: () => boolean;
   readComm?: (pid: number) => string | undefined;
+  readCmdline?: (pid: number) => string[] | undefined;
   readPpid?: (pid: number) => number | undefined;
   hasSystemdBootMarker?: () => boolean;
   readSelfCgroup?: () => string | undefined;
+  readCgroup?: (pid: number) => string | undefined;
+}
+
+const SYSTEMD_WRAPPER_COMMS = new Set([
+  "sh",
+  "dash",
+  "bash",
+  "zsh",
+  "fish",
+  "ksh",
+  "ash",
+  "env",
+  "flock",
+  "timeout",
+  "nice",
+  "ionice",
+  "chrt",
+  "stdbuf",
+  "sudo",
+  "su",
+  "runuser",
+]);
+const MAX_SYSTEMD_ANCESTOR_DEPTH = 8;
+
+function readProcCmdline(pid: number): string[] | undefined {
+  try {
+    const raw = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8");
+    const argv = raw.split("\0").filter(Boolean);
+    return argv.length ? argv : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function readProcCgroup(pid: number): string | undefined {
+  try {
+    return fs.readFileSync(`/proc/${pid}/cgroup`, "utf8");
+  } catch {
+    return undefined;
+  }
 }
 
 const DEFAULT_SYSTEMD_PROBE_IO: Required<SystemdProbeIo> = {
@@ -242,6 +290,7 @@ const DEFAULT_SYSTEMD_PROBE_IO: Required<SystemdProbeIo> = {
       return undefined;
     }
   },
+  readCmdline: readProcCmdline,
   readPpid: readProcPpid,
   hasSystemdBootMarker: () => fs.existsSync("/run/systemd/system"),
   readSelfCgroup: () => {
@@ -251,15 +300,11 @@ const DEFAULT_SYSTEMD_PROBE_IO: Required<SystemdProbeIo> = {
       return undefined;
     }
   },
+  readCgroup: readProcCgroup,
 };
 
-/**
- * 判断 cgroup 内容是否明确处于非 service 的 `.scope`（如 session-*.scope、vte-spawn-*.scope、app-*.scope）。
- * systemd service 单元运行在 `*.service` 下，不会直接落在 `*.scope` 内，可用于拦截桌面终端 / SSH 孤儿 reparent 误判。
- * 混合模式下优先采用 systemd 权威层级 `name=systemd`，纯 cgroup v2 下采用统一层级 `0::`。
- */
-export function isNonServiceScopeCgroup(cgroupText: string | undefined): boolean {
-  if (!cgroupText) return false;
+function extractSystemdCgroupPath(cgroupText: string | undefined): string | undefined {
+  if (!cgroupText) return undefined;
   let systemdV1Path: string | undefined;
   let unifiedV2Path: string | undefined;
   for (const rawLine of cgroupText.split(/\r?\n/)) {
@@ -272,7 +317,16 @@ export function isNonServiceScopeCgroup(cgroupText: string | undefined): boolean
     if (controllers === "name=systemd") systemdV1Path = cgroupPath;
     else if (controllers === "") unifiedV2Path = cgroupPath;
   }
-  const unitPath = systemdV1Path ?? unifiedV2Path;
+  return systemdV1Path ?? unifiedV2Path;
+}
+
+/**
+ * 判断 cgroup 内容是否明确处于非 service 的 `.scope`（如 session-*.scope、vte-spawn-*.scope、app-*.scope）。
+ * systemd service 单元运行在 `*.service` 下，不会直接落在 `*.scope` 内，可用于拦截桌面终端 / SSH 孤儿 reparent 误判。
+ * 混合模式下优先采用 systemd 权威层级 `name=systemd`，纯 cgroup v2 下采用统一层级 `0::`。
+ */
+export function isNonServiceScopeCgroup(cgroupText: string | undefined): boolean {
+  const unitPath = extractSystemdCgroupPath(cgroupText);
   if (!unitPath) return false;
   const leaf = unitPath.split("/").filter(Boolean).at(-1) ?? "";
   return leaf.endsWith(".scope");
@@ -288,20 +342,44 @@ function isSystemdPid(pid: number, io: Required<SystemdProbeIo>): boolean {
   return false;
 }
 
+function isSystemdWrapperProcess(pid: number, io: Required<SystemdProbeIo>): boolean {
+  const comm = io.readComm(pid);
+  if (comm && SYSTEMD_WRAPPER_COMMS.has(comm)) return true;
+  // 兼容带 shebang 的包装脚本（如 ExecStart=/usr/local/bin/start-pa.sh，comm 为脚本名而 argv[0] 为 /bin/bash）
+  const argv = io.readCmdline(pid);
+  if (argv?.length && SYSTEMD_WRAPPER_COMMS.has(path.basename(argv[0]))) return true;
+  return false;
+}
+
 /**
- * 核验目标父进程是否为直接的 systemd 服务管理器：
- * - 支持直接 ExecStart（父进程即为 systemd），也兼容 ExecStart=/bin/sh -c "... bin/pa run"（祖父进程为 systemd）；
+ * 核验目标祖先链是否由 systemd 直接或经常见 ExecStart 包装层托管启动：
+ * - 支持直接 ExecStart（父进程为 systemd），也兼容多层 shell / 包装器（zsh/bash/sh/flock/timeout/env/sudo/shebang 脚本等）；
+ * - 中间包装祖先仅放行已知包装器白名单且（当 cgroup 可读时）必须与自身位于同一 cgroup，防止 code-server / terminal service 误判；
  * - 容器中 PID 1 为 tini/sh/node 时通过 /proc/1/comm !== "systemd" 精确排除，绝不无条件信任 ppid === 1。
  */
 export function isDirectSystemdParent(ppid: number, ioOverrides?: SystemdProbeIo): boolean {
   const io: Required<SystemdProbeIo> = { ...DEFAULT_SYSTEMD_PROBE_IO, ...ioOverrides };
   if (!Number.isSafeInteger(ppid) || ppid < 1) return false;
-  if (isSystemdPid(ppid, io)) return true;
   if (!io.hasProcSelf()) return false;
-  const comm = io.readComm(ppid);
-  if (comm === "sh" || comm === "dash" || comm === "bash") {
-    const gppid = io.readPpid(ppid);
-    if (gppid !== undefined) return isSystemdPid(gppid, io);
+
+  const selfCgroupPath = extractSystemdCgroupPath(io.readSelfCgroup());
+  const visited = new Set<number>();
+  let cur: number | undefined = ppid;
+
+  for (let depth = 0; depth < MAX_SYSTEMD_ANCESTOR_DEPTH && cur !== undefined && cur >= 1; depth++) {
+    if (visited.has(cur)) return false;
+    visited.add(cur);
+
+    if (isSystemdPid(cur, io)) return true;
+    if (cur === 1) return false;
+    if (!isSystemdWrapperProcess(cur, io)) return false;
+
+    if (selfCgroupPath) {
+      const ancestorCgroupPath = extractSystemdCgroupPath(io.readCgroup(cur));
+      if (ancestorCgroupPath && ancestorCgroupPath !== selfCgroupPath) return false;
+    }
+
+    cur = io.readPpid(cur);
   }
   return false;
 }
@@ -432,25 +510,56 @@ export function isDaemonLockHeld(
   );
 }
 
+function normalizeBoundarySuffix(suffix: string): string {
+  return suffix.startsWith("/") ? suffix : `/${suffix}`;
+}
+
+function matchesScriptSuffix(scriptPath: string, suffixes: string[]): boolean {
+  const norm = scriptPath.replace(/\\/g, "/");
+  return suffixes.some((suffix) => {
+    const boundary = normalizeBoundarySuffix(suffix);
+    return norm.endsWith(boundary) || norm === boundary.slice(1);
+  });
+}
+
+function matchesSamePackageCheckout(resolvedScriptPath: string, profile: DaemonProfile): boolean {
+  const norm = resolvedScriptPath.replace(/\\/g, "/");
+  for (const suffix of profile.processIdentity.scriptSuffixes) {
+    const boundary = normalizeBoundarySuffix(suffix);
+    if (!norm.endsWith(boundary)) continue;
+    const repoRoot = norm.slice(0, -boundary.length) || "/";
+    try {
+      const parsed = JSON.parse(fs.readFileSync(path.join(repoRoot, "package.json"), "utf8")) as { name?: unknown };
+      if (parsed.name === profile.processIdentity.packageName) return true;
+    } catch {
+      // 无 package.json 或解析失败视为不匹配
+    }
+  }
+  return false;
+}
+
+function describeProcessCommand(pid: number): string | undefined {
+  const argv = readProcCmdline(pid);
+  if (!argv?.length) return undefined;
+  const joined = argv.join(" ").replace(/[\r\n\t]+/g, " ").trim();
+  if (!joined) return undefined;
+  return joined.length > 240 ? `${joined.slice(0, 240)}...` : joined;
+}
+
 /**
  * 精确校验目标 PID 的 argv，非 procfs 或读取失败均 fail-closed 返回 false。
  * - 强制要求存在 `"run"` 子命令，且只核验紧邻 `"run"` 之前的脚本/可执行入口 `argv[runIdx - 1]`
- *   （避免 `"run"` 后的普通尾参或 `--import <cliFile> decoy.js run` / `sh -c <cliFile> run` 伪造）；
- * - 若调用方传入了 cliFile，仅接受规范路径严格匹配 canonicalPath(cliFile)；
- *   目标进程 argv 中的相对路径必须基于目标进程自身的 `/proc/<pid>/cwd` 解析（读不到 cwd 时 fail-closed，
- *   绝不使用调用方的 process.cwd()）；
- * - 未传 cliFile 时才回退到精确可执行名或脚本后缀匹配。
+ *   （避免 `"run"` 后的普通尾参、`--import <cliFile> decoy.js run` 及 `sh -c`/`sh -ec` 伪造）；
+ * - 若调用方传入了 cliFile：
+ *   1. 目标进程相对路径必须基于目标进程自身的 `/proc/<pid>/cwd` 解析（读不到 cwd 时 fail-closed，绝不使用调用方的 process.cwd()）；
+ *   2. 优先要求规范路径严格等于 `canonicalPath(cliFile)`；
+ *   3. 兼容同项目的跨 worktree / checkout / 滚动发布目录：当规范路径命中带 `/` 边界后缀且对应项目根 `package.json` 的 `name` 与 profile 一致时放行，同时仍拒绝无关仓库脚本；
+ * - 未传 cliFile 时才回退到精确可执行名或带路径边界的脚本后缀匹配（杜绝 `/usr/sbin/pa` 等前缀粘连误匹配）。
  */
 export function isExpectedDaemonProcess(pid: number, profile: DaemonProfile, cliFile?: string): boolean {
   if (!fs.existsSync("/proc/self")) return false;
-  let argv: string[];
-  try {
-    const raw = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8");
-    argv = raw.split("\0").filter(Boolean);
-  } catch {
-    return false;
-  }
-  if (!argv.length) return false;
+  const argv = readProcCmdline(pid);
+  if (!argv?.length) return false;
   const exe = path.basename(argv[0]);
   const allowedExes = new Set([
     "node",
@@ -467,29 +576,41 @@ export function isExpectedDaemonProcess(pid: number, profile: DaemonProfile, cli
   if (runIdx <= 0) return false;
   const scriptArg = argv[runIdx - 1];
   if (runIdx > 1 && scriptArg.startsWith("-")) return false;
-  if (runIdx >= 2 && (exe === "sh" || exe === "bash" || exe === "dash") && argv[runIdx - 2] === "-c") {
+  if (
+    runIdx >= 2 &&
+    (exe === "sh" || exe === "bash" || exe === "dash") &&
+    argv.slice(1, runIdx).some((a) => /^-[A-Za-z]*c[A-Za-z]*$/.test(a))
+  ) {
     return false;
   }
 
   if (cliFile) {
     const target = canonicalPath(cliFile);
+    let resolvedScript: string;
     if (path.isAbsolute(scriptArg)) {
-      return canonicalPath(scriptArg) === target;
+      resolvedScript = canonicalPath(scriptArg);
+    } else {
+      let procCwd: string;
+      try {
+        procCwd = fs.readlinkSync(`/proc/${pid}/cwd`);
+      } catch {
+        return false;
+      }
+      resolvedScript = canonicalPath(path.resolve(procCwd, scriptArg));
     }
-    let procCwd: string;
-    try {
-      procCwd = fs.readlinkSync(`/proc/${pid}/cwd`);
-    } catch {
-      return false;
-    }
-    return canonicalPath(path.resolve(procCwd, scriptArg)) === target;
+    if (resolvedScript === target) return true;
+    return matchesSamePackageCheckout(resolvedScript, profile);
   }
 
-  if (runIdx === 1 && profile.processIdentity.allowedBinaryNames.includes(path.basename(scriptArg))) {
+  if (
+    runIdx === 1 &&
+    !scriptArg.includes("/") &&
+    !scriptArg.includes("\\") &&
+    profile.processIdentity.allowedBinaryNames.includes(scriptArg)
+  ) {
     return true;
   }
-  const norm = scriptArg.replace(/\\/g, "/");
-  return profile.processIdentity.scriptSuffixes.some((suffix) => norm === suffix || norm.endsWith(suffix));
+  return matchesScriptSuffix(scriptArg, profile.processIdentity.scriptSuffixes);
 }
 
 function findExpectedChildPids(parentPid: number, profile: DaemonProfile, cliFile?: string): number[] {
@@ -827,13 +948,26 @@ export function notifyDaemonReady(profile: DaemonProfile, payload: { address?: s
 export function watchParentDeath(onParentExit: () => void): () => void {
   const initialPpid = process.ppid;
   let triggered = false;
+  let ppidTimer: NodeJS.Timeout | undefined;
+
+  const cleanup = () => {
+    if (ppidTimer) {
+      clearInterval(ppidTimer);
+      ppidTimer = undefined;
+    }
+    process.stdin.off("end", fire);
+    process.stdin.off("close", fire);
+    process.stdin.pause();
+  };
+
   const fire = () => {
     if (triggered) return;
     triggered = true;
     cleanup();
     onParentExit();
   };
-  const ppidTimer = setInterval(() => {
+
+  ppidTimer = setInterval(() => {
     if (process.ppid !== initialPpid) fire();
   }, 2_000);
   ppidTimer.unref();
@@ -846,12 +980,6 @@ export function watchParentDeath(onParentExit: () => void): () => void {
     process.stdin.resume();
   }
 
-  const cleanup = () => {
-    clearInterval(ppidTimer);
-    process.stdin.off("end", fire);
-    process.stdin.off("close", fire);
-    process.stdin.pause();
-  };
   return cleanup;
 }
 
@@ -1212,7 +1340,10 @@ export async function stopDaemon(profile: DaemonProfile, opts: StopDaemonOptions
   }
 
   if (!isExpectedDaemonProcess(pid, profile, opts.cliFile)) {
-    throw new Error(`拒绝终止 PID ${pid}：目标进程命令行与 ${profile.serviceName} 不匹配，请手动核查（锁文件：${lockFile}）`);
+    const actual = describeProcessCommand(pid);
+    throw new Error(
+      `拒绝终止 PID ${pid}：目标进程命令行与 ${profile.serviceName} 不匹配${actual ? `（实际命令：${actual}）` : ""}，请手动核查（锁文件：${lockFile}）`,
+    );
   }
 
   const pgid = getDaemonProcessGroupId(pid);
@@ -1254,11 +1385,14 @@ export async function stopDaemon(profile: DaemonProfile, opts: StopDaemonOptions
   }
 
   if (!isExpectedDaemonProcess(pid, profile, opts.cliFile)) {
-    throw new Error(`拒绝强制终止 PID ${pid}：复核目标进程身份失败，可能已发生 PID 复用（锁文件：${lockFile}）`);
+    const actual = describeProcessCommand(pid);
+    throw new Error(
+      `拒绝强制终止 PID ${pid}：复核目标进程身份失败，可能已发生 PID 复用${actual ? `（实际命令：${actual}）` : ""}（锁文件：${lockFile}）`,
+    );
   }
 
   const childWorkers = findExpectedChildPids(pid, profile, opts.cliFile);
-  const preForceState = opts.beforeForceKill?.({ pid, childWorkers, dataDir: opts.dataDir });
+  const afterForceKill = opts.prepareForceKill?.({ pid, childWorkers, dataDir: opts.dataDir });
 
   const killTarget = (targetPid: number, group: boolean) => {
     try {
@@ -1277,8 +1411,8 @@ export async function stopDaemon(profile: DaemonProfile, opts: StopDaemonOptions
     for (const childPid of childWorkers) killTarget(childPid, false);
   }
 
-  if (opts.afterForceKill) {
-    await opts.afterForceKill(preForceState);
+  if (afterForceKill) {
+    await afterForceKill();
   }
 
   const forceDeadline = Date.now() + 3_000;
