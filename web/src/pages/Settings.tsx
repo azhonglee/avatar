@@ -100,7 +100,7 @@ function Text({ path, label, hint, placeholder, type = "text" }: { path: string;
   );
 }
 
-function Num({ path, label, hint, min, step = 1, suffix }: { path: string; label: string; hint?: ReactNode; min?: number; step?: number; suffix?: string }) {
+function Num({ path, label, hint, min, max, step = 1, suffix }: { path: string; label: string; hint?: ReactNode; min?: number; max?: number; step?: number; suffix?: string }) {
   const f = useContext(Form);
   const id = useId();
   const v = getIn(f.draft, path);
@@ -114,9 +114,10 @@ function Num({ path, label, hint, min, step = 1, suffix }: { path: string; label
           className="input"
           value={v ?? ""}
           min={min}
+          max={max}
           step={step}
           aria-invalid={!!f.error(path)}
-          onChange={(e) => f.set(path, e.target.value === "" ? undefined : Number(e.target.value))}
+          onChange={(e) => f.set(path, e.target.value === "" ? "" : Number(e.target.value))}
         />
         {suffix && <span className="input-suffix">{suffix}</span>}
       </div>
@@ -652,10 +653,16 @@ export function SettingsForm({ view, onSaved }: { view: SettingsView; onSaved: (
               <Num path="context.max_groups" label="最多读几个群" min={1} />
               <Num path="context.min_confidence" label="待确认阈值" min={0} step={0.05} hint="识别把握低于它的事项标为「待确认」" />
               <Num path="context.legacy_days" label="历史遗留天数" min={30} suffix="天" hint="Meego / 飞书任务超过这么久没动静视为历史遗留" />
-              <Text path="context.schedule" label="采集周期" hint="cron；改后需重启" />
               <Text path="context.morning" label="晨间卡" hint="cron；改后需重启" />
               <Text path="context.evening" label="收尾卡" hint="cron；改后需重启" />
               <Text path="context.weekly" label="周报草稿" hint="cron；改后需重启" />
+            </div>
+            <h3 className="group-title">采集调度（按你的时区，保存即生效）</h3>
+            <div className="form-grid">
+              <Text path="context.schedule.active_start" label="活跃时段开始" type="time" hint="与结束时间同留空则全天按活跃间隔采集" />
+              <Text path="context.schedule.active_end" label="活跃时段结束" type="time" hint="支持跨午夜，如 10:00–01:30" />
+              <Num path="context.schedule.active_interval_min" label="活跃时段间隔" min={1} max={1440} suffix="分钟" hint="活跃时段内每隔多少分钟采集一轮" />
+              <Num path="context.schedule.idle_interval_min" label="非活跃时段间隔" min={0} max={1440} suffix="分钟" hint="非活跃时段的采集间隔；0 表示暂停定时采集" />
             </div>
             <h3 className="group-title">自主等级（只影响你自己的低风险动作）</h3>
             <div className="toggles">
@@ -666,7 +673,7 @@ export function SettingsForm({ view, onSaved }: { view: SettingsView; onSaved: (
             <h3 className="group-title">个人 Web 独立网关（秒级接收任意群 @我 与私聊）</h3>
             <div className="toggles">
               <Toggle path="context.personal_web.enabled" label="启用独立个人 Web 网关客户端" hint="需先独立部署并启动 feishu-gateway，并在 config.yaml 配置 gateway_socket 或回环 gateway_url 与令牌环境变量；改后需重启常驻进程" />
-              <Toggle path="context.personal_web.fast_lane" label="@我 与私聊秒级快通道" hint="不等 10 分钟定时周期，立刻做单会话理解并推送提醒卡片" />
+              <Toggle path="context.personal_web.fast_lane" label="@我 与私聊秒级快通道" hint="不等定时采集周期，立刻做单会话理解并推送提醒卡片" />
               <Toggle path="context.personal_web.pre_draft" label="高优先级请求自动预起草" hint="只生成待确认草稿，永远不会自动在群里发言" />
               <Toggle path="context.personal_web.send_replies" label="确认草稿后允许经网关发送回复" hint="仅对尚未拿到开放平台 ID 的实时消息生效，同时需网关侧开启 allow_reply 并提供独立 reply_token" />
             </div>

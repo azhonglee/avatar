@@ -705,7 +705,7 @@ export async function inspectPersonalWebGateway(
     return {
       personalWeb: {
         status: "warn",
-        detail: `无法连接到个人 Web 网关 ${resolved.endpointLabel}（${tokenSourceDesc}）：${errMsg(e)}（期间由每 10 分钟的飞书轮询兜底）`,
+        detail: `无法连接到个人 Web 网关 ${resolved.endpointLabel}（${tokenSourceDesc}）：${errMsg(e)}（期间由定时飞书轮询兜底）`,
         fix: `确认独立网关正在运行（${backtick("bin/feishu-gateway run")}）且当前用户对 socket 有访问权限`,
       },
       boundary,

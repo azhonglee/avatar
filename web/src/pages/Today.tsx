@@ -135,7 +135,7 @@ export function TodayPage() {
                 </span>
                 <div className="banner-text">
                   <strong>还没有采集过你的工作信息</strong>
-                  <span>点「立即刷新」从 Meego、飞书消息、妙记、日历和飞书任务采集最近 7 天的信息；常驻进程运行时每 10 分钟自动更新。</span>
+                  <span>点「立即刷新」从 Meego、飞书消息、妙记、日历和飞书任务采集最近 7 天的信息；常驻进程运行时按采集调度自动更新。</span>
                 </div>
               </div>
             )}
