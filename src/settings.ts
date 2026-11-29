@@ -6,7 +6,7 @@ import YAML, { isMap, type Document } from "yaml";
 import { z } from "zod";
 import type { App } from "./app.ts";
 import type { SettingsUpdateResult, SettingsView } from "./api/types.ts";
-import { ConfigSchema, validatePersonalWebConfig } from "./config.ts";
+import { ConfigSchema, validateContextScheduleConfig, validatePersonalWebConfig } from "./config.ts";
 import { parseHHMM } from "./notify-prefs.ts";
 import { errMsg, log } from "./util.ts";
 
@@ -29,7 +29,6 @@ const HOT = new Set(["notify", "budget", "acceptance", "capture", "dispatch", "d
 const COLD_PATHS = new Set([
   "dispatch.max_parallel",
   "context.enabled",
-  "context.schedule",
   "context.morning",
   "context.evening",
   "context.weekly",
@@ -133,7 +132,7 @@ export function crossCheck(cfg: z.infer<typeof ConfigSchema>): Issue[] {
   const crons: [string, string][] = [
     ...Object.entries(cfg.schedules).map(([k, v]) => [`schedules.${k}`, v] as [string, string]),
     ...Object.entries(cfg.jobs).map(([n, j]) => [`jobs.${n}.cron`, j.cron] as [string, string]),
-    ...(["schedule", "morning", "evening", "weekly"] as const).map((k) => [`context.${k}`, cfg.context[k]] as [string, string]),
+    ...(["morning", "evening", "weekly"] as const).map((k) => [`context.${k}`, cfg.context[k]] as [string, string]),
   ];
   for (const [p, expr] of crons) {
     try {
@@ -151,6 +150,7 @@ export function crossCheck(cfg: z.infer<typeof ConfigSchema>): Issue[] {
   });
   if (cfg.capture.auto_inbox_confidence < cfg.capture.min_confidence)
     issues.push({ path: "capture.auto_inbox_confidence", message: "直接进 Inbox 的置信度不能低于进“待确认”的置信度" });
+  issues.push(...validateContextScheduleConfig(cfg.context.schedule));
   issues.push(...validatePersonalWebConfig(cfg.context.personal_web));
   return issues;
 }

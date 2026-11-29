@@ -153,4 +153,110 @@ describe("SettingsPage", () => {
     const putInit = fetchSpy.mock.calls[1][1] as RequestInit;
     expect(JSON.parse(String(putInit.body))).toEqual({ delivery: { providers: { gh: null } } });
   });
+
+  it("edits context.schedule active/idle fields with incremental patch and hot reload", async () => {
+    const user = userEvent.setup();
+    const baseContext = {
+      understand: true,
+      nudge: true,
+      sources: { meego: true, im: true, minutes: true, calendar: true, tasks: true, docs: true },
+      harness: "",
+      groups: "spoken",
+      max_groups: 40,
+      min_confidence: 0.5,
+      legacy_days: 180,
+      schedule: { active_start: "10:00", active_end: "23:30", active_interval_min: 10, idle_interval_min: 60 },
+      morning: "30 8 * * 1-5",
+      evening: "30 18 * * 1-5",
+      weekly: "0 17 * * 5",
+      autonomy: { auto_close: true, mute_legacy: true, create_own_todo: false },
+      personal_web: { enabled: false, fast_lane: true, pre_draft: false, send_replies: false, debounce_ms: 2500 },
+    };
+    const view = makeSettingsView({
+      hot_reload: { ...makeSettingsView().hot_reload, context: true },
+      config: { ...makeSettingsView().config, context: baseContext },
+    });
+    const updatedView = makeSettingsView({
+      hot_reload: view.hot_reload,
+      config: {
+        ...view.config,
+        context: {
+          ...baseContext,
+          schedule: { ...baseContext.schedule, active_start: "10:30", idle_interval_min: 30 },
+        },
+      },
+    });
+    const okRes: SettingsUpdateResult = { ok: true, errors: [], restart_required: false };
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify(view), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(okRes), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(updatedView), { status: 200 }));
+
+    renderSettings();
+
+    const startInput = await screen.findByLabelText("活跃时段开始");
+    const idleInput = screen.getByLabelText("非活跃时段间隔");
+    expect((startInput as HTMLInputElement).value).toBe("10:00");
+    expect((idleInput as HTMLInputElement).value).toBe("60");
+
+    await user.clear(startInput);
+    await user.type(startInput, "10:30");
+    await user.clear(idleInput);
+    await user.type(idleInput, "30");
+    await user.click(screen.getByRole("button", { name: "保存" }));
+
+    await waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(3));
+    const putInit = fetchSpy.mock.calls[1][1] as RequestInit;
+    expect(JSON.parse(String(putInit.body))).toEqual({
+      context: { schedule: { active_start: "10:30", idle_interval_min: 30 } },
+    });
+    expect(screen.queryByText(/需要重启常驻进程/)).toBeNull();
+  });
+
+  it("sends empty string instead of null when clearing a numeric schedule field so backend validates it", async () => {
+    const user = userEvent.setup();
+    const baseContext = {
+      understand: true,
+      nudge: true,
+      sources: { meego: true, im: true, minutes: true, calendar: true, tasks: true, docs: true },
+      harness: "",
+      groups: "spoken",
+      max_groups: 40,
+      min_confidence: 0.5,
+      legacy_days: 180,
+      schedule: { active_start: "10:00", active_end: "23:30", active_interval_min: 10, idle_interval_min: 0 },
+      morning: "30 8 * * 1-5",
+      evening: "30 18 * * 1-5",
+      weekly: "0 17 * * 5",
+      autonomy: { auto_close: true, mute_legacy: true, create_own_todo: false },
+      personal_web: { enabled: false, fast_lane: true, pre_draft: false, send_replies: false, debounce_ms: 2500 },
+    };
+    const view = makeSettingsView({
+      hot_reload: { ...makeSettingsView().hot_reload, context: true },
+      config: { ...makeSettingsView().config, context: baseContext },
+    });
+    const errRes: SettingsUpdateResult = {
+      ok: false,
+      restart_required: false,
+      errors: [{ path: "context.schedule.idle_interval_min", message: "无效输入：期望数字" }],
+    };
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify(view), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(errRes), { status: 400 }));
+
+    renderSettings();
+    const idleInput = await screen.findByLabelText("非活跃时段间隔");
+    await user.clear(idleInput);
+    await user.click(screen.getByRole("button", { name: "保存" }));
+
+    await waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(2));
+    const putInit = fetchSpy.mock.calls[1][1] as RequestInit;
+    expect(JSON.parse(String(putInit.body))).toEqual({
+      context: { schedule: { idle_interval_min: "" } },
+    });
+    const field = idleInput.closest('[data-path="context.schedule.idle_interval_min"]');
+    expect(field?.textContent).toContain("无效输入：期望数字");
+  });
 });
