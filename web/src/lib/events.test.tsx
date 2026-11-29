@@ -56,6 +56,8 @@ describe("eventTags", () => {
     expect(eventTags({ type: "work", id: "job:1", kind: "job", ref: "kb", state: "done", terminal: true })).toEqual(["jobs", "health", "overview"]);
     expect(eventTags({ type: "candidate", signal_id: "s1" })).toEqual(["candidates", "overview"]);
     expect(eventTags({ type: "command", name: "dispatch.cancel", ok: true, target: "dispatch:1" })).toEqual(["dispatch:dispatch:1", "audit"]);
+    expect(eventTags({ type: "command", name: "setup.verify_card", ok: true, target: "hs_1" })).toEqual(["setup", "audit"]);
+    expect(eventTags({ type: "work", id: "fx:1", kind: "effect", ref: "card:setup:hs_1", state: "done", terminal: true })).toEqual(["setup", "health"]);
     expect(eventTags({ type: "refresh" })).toBe("all");
     expect(eventTags({ type: "ping", at: 1 })).toEqual([]);
   });

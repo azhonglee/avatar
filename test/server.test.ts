@@ -321,3 +321,37 @@ test("默认监听 0.0.0.0 返回局域网地址；显式 127.0.0.1 返回回环
   assert.ok(outLoop.includes("http://127.0.0.1:7878/login?token="), outLoop);
   assert.match(outLoop, /ssh -L 7878:127\.0\.0\.1:7878/);
 });
+
+test("就绪清单接口 GET /api/setup/status（轻量不跑 doctor）与握手测试命令闭环", async () => {
+  const s1 = await api("/api/setup/status");
+  assert.equal(s1.status, 200);
+  const d1 = (await s1.json()) as {
+    doctor?: unknown;
+    events: { key: string; kind: string; enabled: boolean }[];
+    handshake: { mode: string; verified: boolean; last_sent_at: number | null; last_verified_at: number | null };
+    repos_count: number;
+  };
+  assert.equal(d1.doctor, undefined, "M1：/api/setup/status 不应同步内嵌重型 doctor 报告");
+  assert.ok(d1.events.some((e) => e.key === "card.action.trigger" && e.kind === "callback"));
+  assert.ok(d1.events.some((e) => e.key === "im.message.receive_v1" && e.kind === "event"));
+  assert.equal(d1.handshake.verified, false);
+
+  const sendRes = await cmd("setup.send_test_card", { nonce: "hs_api_01" });
+  assert.equal(sendRes.status, 200);
+  const sendBody = (await sendRes.json()) as { ok: boolean; target: string };
+  assert.equal(sendBody.ok, true);
+  assert.equal(sendBody.target, "hs_api_01");
+
+  const verifyRes = await cmd("setup.verify_card", { nonce: "hs_api_01" });
+  assert.equal(verifyRes.status, 200);
+  const verifyBody = (await verifyRes.json()) as { ok: boolean };
+  assert.equal(verifyBody.ok, true);
+
+  const s2 = await api("/api/setup/status");
+  assert.equal(s2.status, 200);
+  const d2 = (await s2.json()) as { handshake: { verified: boolean; last_sent_at: number | null; last_verified_at: number | null; last_nonce: string } };
+  assert.equal(d2.handshake.verified, true);
+  assert.equal(d2.handshake.last_nonce, "hs_api_01");
+  assert.ok(d2.handshake.last_sent_at);
+  assert.ok(d2.handshake.last_verified_at);
+});

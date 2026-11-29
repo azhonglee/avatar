@@ -69,6 +69,8 @@ export function notifyGate(app: Pick<App, "cfg" | "store">, now: () => number = 
     if (k === "failure") return undefined; // 失败告警：总是立即发送
     // 已发出的卡片：原地更新不提醒，保持卡片最新（即使该类型后来被关闭）
     if (e.op === "card.upsert" && app.store.get(`card.msg.${e.args.key}`)) return undefined;
+    // 用户主动发起的引导握手测试卡：不受免打扰时段拦截
+    if (e.op === "card.upsert" && e.args.key.startsWith("setup:")) return undefined;
     const n = app.cfg.notify;
     if (k && n.types[k] === false) return false;
     if (!k && e.op === "notify") return undefined;

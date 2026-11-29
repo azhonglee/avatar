@@ -4,6 +4,7 @@ import type { CtxStatus, CtxToday } from "../api/types.ts";
 import { ConflictBox, DraftList, HealthPill, ItemList, projectHref, sourceLabel } from "../components/context.tsx";
 import { Card, Empty, ExternalLink, PageHeader, Pill, QueryView, RelTime, Spinner, Tabs } from "../components/ui.tsx";
 import { useCommand } from "../lib/command.ts";
+import { useMeta } from "../lib/meta.ts";
 import { useQuery } from "../lib/query.ts";
 
 const WEEK = ["日", "一", "二", "三", "四", "五", "六"];
@@ -121,99 +122,115 @@ function SourcesCard({ s }: { s: CtxStatus }) {
 }
 
 export function TodayPage() {
+  const meta = useMeta();
+  const cmd = useCommand();
   const q = useQuery<CtxToday>("/api/context/today", { tags: ["context"] });
   return (
     <div className="page">
       <QueryView q={q} what="工作上下文">
-        {(t) => (
-          <>
-            <PageHeader title={`今天 · ${dateTitle(t.date)}`} subtitle={summary(t)} actions={<RefreshControl s={t.status} />} />
-            {!t.status.last_cycle && (
-              <div className="banner banner-info" role="status">
-                <span className="banner-icon" aria-hidden>
-                  i
-                </span>
-                <div className="banner-text">
-                  <strong>还没有采集过你的工作信息</strong>
-                  <span>点「立即刷新」从 Meego、飞书消息、妙记、日历和飞书任务采集最近 7 天的信息；常驻进程运行时按采集调度自动更新。</span>
+        {(t) => {
+          const refreshing = t.status.running || cmd.isPending("context.refresh");
+          return (
+            <>
+              <PageHeader title={`今天 · ${dateTitle(t.date)}`} subtitle={summary(t)} actions={<RefreshControl s={t.status} />} />
+              {!t.status.last_cycle && (
+                <div className="banner banner-info" role="status">
+                  <span className="banner-icon" aria-hidden>
+                    i
+                  </span>
+                  <div className="banner-text">
+                    <strong>还没有采集过你的工作信息</strong>
+                    <span>点「立即采集一轮」从 Meego、飞书消息、妙记、日历和飞书任务采集最近 7 天的信息；常驻进程运行时按采集调度自动更新。</span>
+                  </div>
+                  <div className="banner-actions row-gap">
+                    <button className="btn btn-sm btn-primary" disabled={refreshing} onClick={() => void cmd.run("context.refresh", {})}>
+                      {refreshing && <Spinner label="采集中" />}
+                      {refreshing ? "采集中…" : "立即采集一轮"}
+                    </button>
+                    {meta.features.doctor && (
+                      <Link className="btn btn-sm" to="/setup">
+                        就绪清单
+                      </Link>
+                    )}
+                  </div>
+                </div>
+              )}
+              <div className="grid-overview">
+                <div className="col-main">
+                  <Card title={<>先做这几件{t.focus.length > 0 && <span className="count">{t.focus.length}</span>}</>} className="card-attn">
+                    <ItemList ranked items={t.focus} empty={<Empty title="今天没有需要你优先处理的事" icon="✓" />} />
+                  </Card>
+                  {t.conflicts.length > 0 && (
+                    <Card title={<>需要你判断<span className="count">{t.conflicts.length}</span></>}>
+                      <p className="muted small">不同的人对同一件事说法不一致。选一个为准，会记成项目的决策知识。</p>
+                      {t.conflicts.map((c) => (
+                        <ConflictBox key={c.id} c={c} />
+                      ))}
+                    </Card>
+                  )}
+                  {t.drafts.length > 0 && (
+                    <Card title={<>待你确认的草稿<span className="count">{t.drafts.length}</span></>} actions={<Link to="/drafts">全部草稿</Link>}>
+                      <DraftList drafts={t.drafts} />
+                    </Card>
+                  )}
+                  <Lanes t={t} />
+                </div>
+                <div className="col-side">
+                  <Card title="今天的会">
+                    {t.meetings.length ? (
+                      <ul className="meet-list">
+                        {t.meetings.map((m) => (
+                          <li key={`${m.start}-${m.summary}`} className={m.end < Date.now() ? "muted" : ""}>
+                            <span className="meet-time">
+                              {hm(m.start)}–{hm(m.end)}
+                            </span>
+                            {m.url ? <ExternalLink href={m.url}>{m.summary}</ExternalLink> : <span>{m.summary}</span>}
+                          </li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <p className="muted small">今天没有会</p>
+                    )}
+                  </Card>
+                  <Card title="过去 24 小时" actions={<Link to="/updates">全部动态</Link>}>
+                    {t.changes.length ? (
+                      <ul className="upd-list">
+                        {t.changes.slice(0, 8).map((u) => (
+                          <li key={u.id}>
+                            <div className="small muted">
+                              <RelTime ts={u.time} /> {u.project_name && <Link to={projectHref(u.project_id)}>{u.project_name}</Link>}
+                            </div>
+                            <div>{u.summary}</div>
+                          </li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <p className="muted small">没有新的项目动态</p>
+                    )}
+                  </Card>
+                  <Card title="项目" actions={<Link to="/projects">全部</Link>}>
+                    {t.projects.length ? (
+                      <ul className="proj-mini">
+                        {t.projects.slice(0, 8).map((p) => (
+                          <li key={p.id}>
+                            <Link to={projectHref(p.id)}>{p.parent_name ? `${p.parent_name} · ${p.name}` : p.name}</Link>
+                            <span className="spacer" />
+                            {p.open_items > 0 && <span className="muted small">{p.open_items} 件</span>}
+                            <HealthPill p={p} />
+                          </li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <p className="muted small">还没有识别出项目</p>
+                    )}
+                  </Card>
+                  <SourcesCard s={t.status} />
+                  {t.status.running && <Pill tone="info">正在采集与理解…</Pill>}
                 </div>
               </div>
-            )}
-            <div className="grid-overview">
-              <div className="col-main">
-                <Card title={<>先做这几件{t.focus.length > 0 && <span className="count">{t.focus.length}</span>}</>} className="card-attn">
-                  <ItemList ranked items={t.focus} empty={<Empty title="今天没有需要你优先处理的事" icon="✓" />} />
-                </Card>
-                {t.conflicts.length > 0 && (
-                  <Card title={<>需要你判断<span className="count">{t.conflicts.length}</span></>}>
-                    <p className="muted small">不同的人对同一件事说法不一致。选一个为准，会记成项目的决策知识。</p>
-                    {t.conflicts.map((c) => (
-                      <ConflictBox key={c.id} c={c} />
-                    ))}
-                  </Card>
-                )}
-                {t.drafts.length > 0 && (
-                  <Card title={<>待你确认的草稿<span className="count">{t.drafts.length}</span></>} actions={<Link to="/drafts">全部草稿</Link>}>
-                    <DraftList drafts={t.drafts} />
-                  </Card>
-                )}
-                <Lanes t={t} />
-              </div>
-              <div className="col-side">
-                <Card title="今天的会">
-                  {t.meetings.length ? (
-                    <ul className="meet-list">
-                      {t.meetings.map((m) => (
-                        <li key={`${m.start}-${m.summary}`} className={m.end < Date.now() ? "muted" : ""}>
-                          <span className="meet-time">
-                            {hm(m.start)}–{hm(m.end)}
-                          </span>
-                          {m.url ? <ExternalLink href={m.url}>{m.summary}</ExternalLink> : <span>{m.summary}</span>}
-                        </li>
-                      ))}
-                    </ul>
-                  ) : (
-                    <p className="muted small">今天没有会</p>
-                  )}
-                </Card>
-                <Card title="过去 24 小时" actions={<Link to="/updates">全部动态</Link>}>
-                  {t.changes.length ? (
-                    <ul className="upd-list">
-                      {t.changes.slice(0, 8).map((u) => (
-                        <li key={u.id}>
-                          <div className="small muted">
-                            <RelTime ts={u.time} /> {u.project_name && <Link to={projectHref(u.project_id)}>{u.project_name}</Link>}
-                          </div>
-                          <div>{u.summary}</div>
-                        </li>
-                      ))}
-                    </ul>
-                  ) : (
-                    <p className="muted small">没有新的项目动态</p>
-                  )}
-                </Card>
-                <Card title="项目" actions={<Link to="/projects">全部</Link>}>
-                  {t.projects.length ? (
-                    <ul className="proj-mini">
-                      {t.projects.slice(0, 8).map((p) => (
-                        <li key={p.id}>
-                          <Link to={projectHref(p.id)}>{p.parent_name ? `${p.parent_name} · ${p.name}` : p.name}</Link>
-                          <span className="spacer" />
-                          {p.open_items > 0 && <span className="muted small">{p.open_items} 件</span>}
-                          <HealthPill p={p} />
-                        </li>
-                      ))}
-                    </ul>
-                  ) : (
-                    <p className="muted small">还没有识别出项目</p>
-                  )}
-                </Card>
-                <SourcesCard s={t.status} />
-                {t.status.running && <Pill tone="info">正在采集与理解…</Pill>}
-              </div>
-            </div>
-          </>
-        )}
+            </>
+          );
+        }}
       </QueryView>
     </div>
   );

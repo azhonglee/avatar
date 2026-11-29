@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
@@ -5,8 +6,11 @@ import type { CommandName, DeliveryStatus } from "./api/types.ts";
 import { CommandError, S, type Commands } from "./commands.ts";
 import type { Config } from "./config.ts";
 import type { Board } from "./board.ts";
+import { card as cardEffect, notify } from "./effects.ts";
+import type { Extensions } from "./ext.ts";
 import { loadPrompt } from "./harness.ts";
 import type { Ledger, WorkItem } from "./ledger.ts";
+import type { Store } from "./store.ts";
 import { expandHome } from "./util.ts";
 import { enqueueJob } from "./workflows/agent.ts";
 import type { Dispatcher, DispatchPayload } from "./workflows/dispatch.ts";
@@ -34,8 +38,10 @@ export function availableActions(
 export interface CoreDeps {
   cfg: Config;
   ledger: Ledger;
+  store?: Store;
   board: Board;
   dispatcher: Dispatcher;
+  ext?: Extensions;
 }
 
 function terminalDispatch(ledger: Ledger, id: string): WorkItem<DispatchPayload> {
@@ -160,6 +166,70 @@ export function registerCoreCommands(commands: Commands, d: CoreDeps): void {
       const id = `${a.name}:manual-${Date.now()}`;
       enqueueJob(ledger, id, { name: a.name, task: loadPrompt(j.prompt), harness: j.harness, notify: j.notify });
       return { ok: true, message: "作业已排队", target: `job:${id}` };
+    },
+  });
+
+  const nonceSchema = z
+    .string()
+    .trim()
+    .regex(/^[a-zA-Z0-9_-]{4,64}$/, "nonce 格式无效");
+
+  commands.register({
+    name: "setup.send_test_card",
+    title: "发送飞书联通测试卡",
+    schema: z.object({ nonce: nonceSchema.optional() }),
+    target: (a) => a.nonce ?? "handshake",
+    run: async (a) => {
+      if (!cfg.owner.open_id) {
+        throw new CommandError("conflict", "尚未初始化主人 open_id，请先完成飞书登录并运行 bin/pa init");
+      }
+      const nonce = a.nonce ?? `hs_${randomBytes(6).toString("hex")}`;
+      const now = Date.now();
+      const cardJson = d.ext?.cards?.setupHandshakeCard?.(nonce);
+      const effect = cardJson
+        ? cardEffect(`setup:${nonce}`, cardJson)
+        : notify("✅ Avatar 飞书私信通道已连通（当前未启用交互卡片，跳过卡片回调验证）。");
+
+      ledger.tx(() => {
+        if (d.store) {
+          d.store.set("setup.handshake.mode", cardJson ? "card" : "notify");
+          d.store.set("setup.handshake.nonce", cardJson ? nonce : "");
+          d.store.set("setup.handshake.sent_at", String(now));
+        }
+        ledger.emitInTx(cardJson ? `card:setup:${nonce}` : `setup:${nonce}`, [effect], `setup-handshake-${nonce}`);
+      });
+
+      return {
+        ok: true,
+        message: cardJson ? "已发送飞书联通测试卡，请在飞书点击卡片按钮完成验证" : "已发送飞书联通测试私信",
+        target: nonce,
+      };
+    },
+  });
+
+  commands.register({
+    name: "setup.verify_card",
+    title: "验证飞书卡片回调",
+    schema: z.object({ nonce: nonceSchema }),
+    target: (a) => a.nonce,
+    run: async (a) => {
+      const now = Date.now();
+      ledger.tx(() => {
+        if (d.store) {
+          const latestNonce = d.store.get("setup.handshake.nonce") ?? "";
+          const prevVerifiedNonce = d.store.get("setup.handshake.verified_nonce") ?? "";
+          d.store.set("setup.handshake.verified_at", String(now));
+          // 若当前最新发送的测试卡已被验证，点击更早的旧卡不得把 verified_nonce 回退为旧值
+          if (!latestNonce || a.nonce === latestNonce || prevVerifiedNonce !== latestNonce) {
+            d.store.set("setup.handshake.verified_nonce", a.nonce);
+          }
+        }
+      });
+      return {
+        ok: true,
+        message: "飞书长连接与卡片回调已打通",
+        target: a.nonce,
+      };
     },
   });
 }

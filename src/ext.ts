@@ -52,6 +52,8 @@ export interface Extensions {
     onAction(ev: Record<string, unknown>, ctx: Ctx): Promise<void>;
     /** 把晨报 / 晚报的 Markdown 渲染成卡片 JSON（schema 2.0）；未提供时按私信发送 */
     brief?(mode: "morning" | "evening", text: string): Record<string, unknown>;
+    /** 渲染引导握手测试卡 JSON（schema 2.0），用于在飞书端验证长连接与 card.action.trigger 回调 */
+    setupHandshakeCard?(nonce: string, verifiedAt?: number): Record<string, unknown>;
     /** 注册其他模块的卡片类型：按钮操作后用 render 原地刷新；表单兜底时用 target 补操作对象 */
     register?(type: string, render: (id: string, notice: string, cmd: string, args: Record<string, unknown>, res: { ok: boolean; message: string; target: string }) => void, target?: (id: string) => Record<string, unknown>): void;
   };

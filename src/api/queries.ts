@@ -3,6 +3,7 @@ import path from "node:path";
 import { Cron } from "croner";
 import type { App } from "../app.ts";
 import { availableActions } from "../core-commands.ts";
+import { listLarkEventChecklist } from "../doctor.ts";
 import type { Effect, WorkItem } from "../ledger.ts";
 import { runProcess } from "../util.ts";
 import type { DispatchPayload } from "../workflows/dispatch.ts";
@@ -19,6 +20,7 @@ import type {
   LogChunk,
   Meta,
   Overview,
+  SetupStatusView,
   StepView,
 } from "./types.ts";
 
@@ -392,4 +394,42 @@ export function jobs(app: App): JobView[] {
       last: last ? { id: last.id, state: last.state, updated: last.updated, result: last.payload.result ?? "", error: last.error } : null,
     };
   });
+}
+
+function parseTimestamp(raw: string | undefined): number | null {
+  if (!raw) return null;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+/** 就绪清单轻量实时视图（纯内存与 SQLite 查询，<1ms，不触发重型 doctor 外部探测）。 */
+export function setupStatus(app: App): SetupStatusView {
+  const sentAt = parseTimestamp(app.store.get("setup.handshake.sent_at"));
+  const verifiedAt = parseTimestamp(app.store.get("setup.handshake.verified_at"));
+  const lastNonce = app.store.get("setup.handshake.nonce") ?? "";
+  const verifiedNonce = app.store.get("setup.handshake.verified_nonce") ?? "";
+  const rawMode = app.store.get("setup.handshake.mode");
+  const mode: SetupStatusView["handshake"]["mode"] = rawMode === "card" || rawMode === "notify" ? rawMode : "";
+  const verified = Boolean(
+    verifiedAt && (!lastNonce || verifiedNonce === lastNonce || (sentAt !== null && verifiedAt >= sentAt)),
+  );
+
+  const ctxStatus = app.ext.context?.status();
+  return {
+    events: listLarkEventChecklist(app.cfg),
+    handshake: {
+      mode,
+      last_sent_at: sentAt,
+      last_verified_at: verifiedAt,
+      last_nonce: lastNonce,
+      verified,
+    },
+    context: {
+      enabled: Boolean(app.cfg.context.enabled && app.ext.context),
+      last_cycle: ctxStatus?.last_cycle ?? null,
+      running: Boolean(ctxStatus?.running),
+    },
+    repos_count: Object.keys(app.cfg.dispatch.repos).length,
+    cards_enabled: Boolean(app.cfg.cards.enabled && app.ext.cards),
+  };
 }

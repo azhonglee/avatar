@@ -34,6 +34,8 @@ export const ACTION_LABEL: Record<CommandName, string> = {
   "context.draft_discard": "丢弃草稿",
   "context.weekly_report": "起草周报",
   "context.project_split": "拆分子项目",
+  "setup.send_test_card": "发送联通测试卡",
+  "setup.verify_card": "验证卡片回调",
 };
 
 const PRIMARY = new Set<string>(["delivery.create_pr", "dispatch.rework"]);

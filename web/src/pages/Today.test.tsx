@@ -183,4 +183,29 @@ describe("工作上下文", () => {
     expect(screen.getAllByText("别人在等你").length).toBeGreaterThan(0);
     expect(screen.getAllByRole("button", { name: "起草回复" }).length).toBe(2);
   });
+
+  it("尚未采集过时在首访横幅提供一键采集与就绪清单入口", async () => {
+    const posts: { name: string; args: unknown }[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      const ok = (v: unknown) => new Response(JSON.stringify(v), { status: 200 });
+      if (init?.method === "POST") {
+        posts.push({ name: url.split("/").pop()!, args: JSON.parse(String(init.body)).args });
+        return ok({ ok: true, message: "已触发刷新", target: "" });
+      }
+      if (url === "/api/meta") return ok({ ...meta, features: { ...meta.features, doctor: true } });
+      if (url === "/api/context/today") {
+        const t = today();
+        t.status.last_cycle = null;
+        return ok(t);
+      }
+      return ok({});
+    });
+    const user = userEvent.setup();
+    renderAt("/");
+    expect(await screen.findByText("还没有采集过你的工作信息")).toBeTruthy();
+    expect(screen.getByRole("link", { name: "就绪清单" })).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "立即采集一轮" }));
+    await waitFor(() => expect(posts).toContainEqual({ name: "context.refresh", args: {} }));
+  });
 });

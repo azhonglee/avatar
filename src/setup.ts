@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import readline from "node:readline";
+import { DatabaseSync } from "node:sqlite";
 import YAML, { isMap } from "yaml";
 import { createApp, initApp, type App } from "./app.ts";
 import { ConfigSchema, ROOT, defaultConfigPath, loadConfig, type Config, type Harness } from "./config.ts";
@@ -18,14 +18,44 @@ import {
   type StartPaDaemonResult,
   type StopPaDaemonResult,
 } from "./daemon.ts";
-import { MIN_LARK_FOR_CARDS, cmpVersion, formatReport, parseLarkAuthStatus, runDoctor, type DoctorOptions, type ParsedLarkAuthStatus } from "./doctor.ts";
-import type { DoctorReport } from "./api/types.ts";
+import {
+  MIN_LARK_FOR_CARDS,
+  cmpVersion,
+  listLarkEventChecklist,
+  parseLarkAuthStatus,
+  runDoctor,
+  type DoctorOptions,
+  type ParsedLarkAuthStatus,
+} from "./doctor.ts";
+import type { DoctorCheck, DoctorReport } from "./api/types.ts";
 import { GatewayConfigSchema, expandHomePath } from "./gateway/config.ts";
 import { ENV_NAME_RE, isLoopbackHostname, validateLoopbackGatewayUrl } from "./gateway/protocol.ts";
 import { inspectCodexSandbox, resolveBin } from "./harness.ts";
 import { consoleBaseUrl, isLoopbackHost, resolveConsoleHost, serverToken, signLoginTicket } from "./server/index.ts";
 import { applyConfigYamlPatch, validateConfig, writeConfigAtomic } from "./settings.ts";
+import {
+  SetupBackSignal,
+  SetupCancelledError,
+  createAutoPromptIO,
+  createTerminalPromptIO,
+  tuiIntro,
+  tuiNote,
+  tuiOutro,
+  tuiStep,
+  tuiWithSpinner,
+  type ChoiceOption,
+  type PromptIO,
+} from "./tui.ts";
 import { errMsg, expandHome, registerScrubbedEnvKeys, runProcess, scrubPersonalWebEnv, type ProcResult, type RunOpts } from "./util.ts";
+
+export {
+  SetupBackSignal,
+  SetupCancelledError,
+  createAutoPromptIO,
+  createTerminalPromptIO,
+  type ChoiceOption,
+  type PromptIO,
+};
 
 /**
  * 交互式引导启动（`pa setup`）与一键联动启停（`pa up` / `pa down`）。
@@ -35,250 +65,16 @@ import { errMsg, expandHome, registerScrubbedEnvKeys, runProcess, scrubPersonalW
  *     全部通过独立子进程执行，既守住独立部署边界，也能兼容 systemd / Docker 跨用户部署。
  *   - 个人 Web 通道在引导中默认保持只读（send_replies: false，绝不搬运 reply_token）。
  *   - 所有配置写入保留 YAML 注释、经 validateConfig 全量校验并原子落盘。
+ *   - 交互设计采用三态分流：首次启动（依赖闭环 + Express 推荐方案卡 / 可 Esc 回退自定义）·
+ *     已有配置（现状健康面板 + 非线性动作菜单）· 配置损坏/旧版迁移（诊断修复预览卡）。
  */
-
-export class SetupCancelledError extends Error {
-  constructor(message = "已取消引导配置") {
-    super(message);
-    this.name = "SetupCancelledError";
-  }
-}
-
-export interface ChoiceOption<T extends string = string> {
-  value: T;
-  label: string;
-  hint?: string;
-}
-
-export interface PromptIO {
-  readonly isTTY: boolean;
-  /** 若用户在任意时刻（含异步探测间隙）按 Ctrl+C 取消，变为 true */
-  readonly cancelled?: boolean;
-  print(line?: string): void;
-  ask(prompt: string, opts?: { defaultValue?: string; validate?: (value: string) => string | undefined }): Promise<string>;
-  confirm(prompt: string, defaultYes?: boolean): Promise<boolean>;
-  choose<T extends string>(prompt: string, options: ChoiceOption<T>[], defaultValue?: T): Promise<T>;
-  /** 在启动 inheritStdio 交互子进程（如 lark-cli login / feishu-gateway login）前调用，彻底释放 TTY 控制权 */
-  suspend(): void;
-  close(): void;
-}
 
 function assertNotCancelled(io: PromptIO): void {
   if (io.cancelled) throw new SetupCancelledError();
 }
 
-/**
- * 基于 Node 内置 node:readline 的零依赖终端交互实现：
- *   - 区分临时 suspend() 与真实流 EOF / Ctrl+C 取消，EOF 后再次提问立刻抛 SetupCancelledError 绝不挂死；
- *   - 真实 TTY 使用 setPrompt(q) + prompt()（且默认 prompt: ""），退格/编辑行不会擦除问题文案；
- *   - 异步间隙按 Ctrl+C 会记录 cancelled=true 并关闭 rl，下一次检查立即退出，绝不静默吞掉。
- */
-export function createTerminalPromptIO(
-  input: NodeJS.ReadableStream = process.stdin,
-  output: NodeJS.WritableStream = process.stdout,
-  isTTY = Boolean((input as NodeJS.ReadStream).isTTY && (output as NodeJS.WriteStream).isTTY),
-): PromptIO {
-  const isRealTerminal = Boolean((input as NodeJS.ReadStream).isTTY && (output as NodeJS.WriteStream).isTTY);
-  let rl: readline.Interface | undefined;
-  let eof = false;
-  let cancelled = false;
-  let suspending = false;
-  const pendingLines: string[] = [];
-  let waiter: { resolve: (line: string) => void; reject: (err: Error) => void } | undefined;
-
-  const isInputEnded = (): boolean => {
-    const s = input as NodeJS.ReadableStream & { readableEnded?: boolean; destroyed?: boolean };
-    return Boolean(s.readableEnded || s.destroyed);
-  };
-
-  const rejectWaiter = (err: Error) => {
-    const w = waiter;
-    waiter = undefined;
-    w?.reject(err);
-  };
-
-  const closeRlOnly = (): void => {
-    if (rl) {
-      const prev = rl;
-      rl = undefined;
-      suspending = true;
-      try {
-        prev.close();
-      } finally {
-        suspending = false;
-      }
-    }
-    if (typeof (input as NodeJS.ReadStream).pause === "function") {
-      (input as NodeJS.ReadStream).pause();
-    }
-  };
-
-  const ensureRl = (): readline.Interface => {
-    if (cancelled) throw new SetupCancelledError();
-    if (!rl) {
-      if (eof || isInputEnded()) {
-        eof = true;
-        throw new SetupCancelledError();
-      }
-      const iface = readline.createInterface({
-        input,
-        output,
-        prompt: "",
-        terminal: isRealTerminal,
-      });
-      iface.on("line", (line) => {
-        if (waiter) {
-          const w = waiter;
-          waiter = undefined;
-          w.resolve(line);
-        } else {
-          pendingLines.push(line);
-        }
-      });
-      iface.on("SIGINT", () => {
-        cancelled = true;
-        pendingLines.length = 0;
-        closeRlOnly();
-        rejectWaiter(new SetupCancelledError());
-      });
-      iface.on("close", () => {
-        if (rl === iface) rl = undefined;
-        if (!suspending) {
-          eof = true;
-          rejectWaiter(new SetupCancelledError());
-        }
-      });
-      rl = iface;
-    }
-    return rl;
-  };
-
-  const suspend = (): void => {
-    pendingLines.length = 0;
-    closeRlOnly();
-  };
-
-  const print = (line = ""): void => {
-    output.write(`${line}\n`);
-  };
-
-  const rawQuestion = async (q: string): Promise<string> => {
-    if (cancelled) throw new SetupCancelledError();
-    if (pendingLines.length > 0) {
-      output.write(`${q}\n`);
-      return pendingLines.shift()!;
-    }
-    if (eof || isInputEnded()) {
-      eof = true;
-      throw new SetupCancelledError();
-    }
-    const iface = ensureRl();
-    if (isRealTerminal) {
-      iface.setPrompt(q);
-      iface.prompt();
-    } else {
-      output.write(q);
-    }
-    return new Promise<string>((resolve, reject) => {
-      waiter = { resolve, reject };
-    });
-  };
-
-  const ask: PromptIO["ask"] = async (prompt, opts = {}) => {
-    const def = opts.defaultValue;
-    const suffix = def !== undefined && def !== "" ? ` [默认: ${def}]` : "";
-    while (true) {
-      const answer = (await rawQuestion(`${prompt}${suffix}: `)).trim();
-      const val = answer === "" && def !== undefined ? def : answer;
-      const err = opts.validate?.(val);
-      if (!err) return val;
-      print(`  ⚠️  ${err}`);
-    }
-  };
-
-  const confirm: PromptIO["confirm"] = async (prompt, defaultYes = true) => {
-    const tag = defaultYes ? "[Y/n]" : "[y/N]";
-    while (true) {
-      const answer = (await rawQuestion(`${prompt} ${tag}: `)).trim().toLowerCase();
-      if (answer === "") return defaultYes;
-      if (["y", "yes", "是"].includes(answer)) return true;
-      if (["n", "no", "否"].includes(answer)) return false;
-      print("  ⚠️  请输入 y 或 n（直接回车采用默认选项）");
-    }
-  };
-
-  const choose: PromptIO["choose"] = async <T extends string>(
-    prompt: string,
-    options: ChoiceOption<T>[],
-    defaultValue?: T,
-  ): Promise<T> => {
-    if (!options.length) throw new Error("choose 选项不能为空");
-    const defIdx = Math.max(
-      0,
-      defaultValue ? options.findIndex((o) => o.value === defaultValue) : 0,
-    );
-    print(prompt);
-    options.forEach((opt, i) => {
-      const mark = i === defIdx ? " (默认)" : "";
-      const hint = opt.hint ? ` — ${opt.hint}` : "";
-      print(`  ${i + 1}) ${opt.label}${mark}${hint}`);
-    });
-    while (true) {
-      const answer = (await rawQuestion(`请选择 [1-${options.length}，默认 ${defIdx + 1}]: `)).trim();
-      if (answer === "") return options[defIdx].value;
-      if (/^\d+$/.test(answer)) {
-        const idx = Number(answer) - 1;
-        if (idx >= 0 && idx < options.length) return options[idx].value;
-      }
-      const byVal = options.find((o) => o.value === answer);
-      if (byVal) return byVal.value;
-      print(`  ⚠️  请输入 1 到 ${options.length} 之间的数字`);
-    }
-  };
-
-  return {
-    isTTY,
-    get cancelled() {
-      return cancelled;
-    },
-    print,
-    ask,
-    confirm,
-    choose,
-    suspend,
-    close: suspend,
-  };
-}
-
-/** 非交互自动采用默认值的 PromptIO（供 `pa setup --yes` 使用）。 */
-export function createAutoPromptIO(printFn: (line: string) => void = (line) => console.log(line)): PromptIO {
-  return {
-    isTTY: false,
-    cancelled: false,
-    print(line = "") {
-      printFn(line);
-    },
-    async ask(_prompt, opts = {}) {
-      const val = opts.defaultValue ?? "";
-      const err = opts.validate?.(val);
-      if (err) throw new Error(err);
-      return val;
-    },
-    async confirm(_prompt, defaultYes = true) {
-      return defaultYes;
-    },
-    async choose<T extends string>(_prompt: string, options: ChoiceOption<T>[], defaultValue?: T): Promise<T> {
-      if (!options.length) throw new Error("choose 选项不能为空");
-      const found = defaultValue ? options.find((o) => o.value === defaultValue) : undefined;
-      return (found ?? options[0]).value;
-    },
-    suspend() {
-      // no-op
-    },
-    close() {
-      // no-op
-    },
-  };
+function isRemoteSshEnv(env: NodeJS.ProcessEnv): boolean {
+  return Boolean(env.SSH_CONNECTION || env.SSH_TTY || env.SSH_CLIENT);
 }
 
 /**
@@ -296,6 +92,24 @@ const GATEWAY_ALLOWED_ENV_KEYS = [
   "FEISHU_GW_LOG_MAX_BYTES",
   "FEISHU_GW_RESTART_DELAY_MS",
 ] as const;
+
+/** 允许向导在用户显式二次确认后代为执行的白名单依赖安装命令（严禁拼接任何用户输入）。 */
+const WHITELISTED_DEPENDENCY_INSTALLS = {
+  lark: {
+    id: "lark",
+    name: "lark-cli",
+    cmd: "npm",
+    args: ["i", "-g", "@larksuite/cli"] as readonly string[],
+    display: "npm i -g @larksuite/cli",
+  },
+  acpx: {
+    id: "acpx",
+    name: "acpx",
+    cmd: "npm",
+    args: ["i", "-g", "acpx"] as readonly string[],
+    display: "npm i -g acpx",
+  },
+} as const;
 
 export function resolveGatewayConfigPath(
   explicit: string | undefined,
@@ -554,6 +368,13 @@ function defaultIsBinExecutable(bin: string): boolean {
   }
 }
 
+export interface HandshakeSendResult {
+  ok: boolean;
+  nonce?: string;
+  cardsEnabled: boolean;
+  message: string;
+}
+
 export interface SetupDeps {
   runProc: (cmd: string, args: string[], opts?: RunOpts) => Promise<ProcResult>;
   isBinExecutable: (bin: string) => boolean;
@@ -567,6 +388,10 @@ export interface SetupDeps {
   stopPaDaemon: (opts: { dataDir: string; cliFile?: string; env?: NodeJS.ProcessEnv }) => Promise<StopPaDaemonResult>;
   isPaLockHeld: (lockFile: string, env?: NodeJS.ProcessEnv) => boolean;
   readPaLockInfo: (lockFile: string) => PaLockInfo;
+  sendHandshakeCard: (cfg: Config) => Promise<HandshakeSendResult>;
+  triggerContextRefresh: (cfg: Config) => Promise<{ ok: boolean; message: string }>;
+  waitForHandshakeVerified: (cfg: Config, nonce: string, signal: AbortSignal) => Promise<boolean>;
+  handshakeTimeoutMs: number;
   env: NodeJS.ProcessEnv;
   home: string;
   rootDir: string;
@@ -577,13 +402,118 @@ export interface SetupDeps {
   now: () => number;
 }
 
+function localApiBaseUrl(cfg: Config): string {
+  const rawHost = cfg.server.host.trim().replace(/^\[|\]$/g, "");
+  const host = !rawHost || rawHost === "0.0.0.0" ? "127.0.0.1" : rawHost === "::" ? "::1" : rawHost;
+  return `http://${host.includes(":") ? `[${host}]` : host}:${cfg.server.port}`;
+}
+
+async function execDaemonOrLocalCommand(
+  cfg: Config,
+  createAppFn: (cfg: Config) => App,
+  name: string,
+  args: Record<string, unknown> = {},
+): Promise<{ ok: boolean; message: string; target?: string }> {
+  // 优先走本机运行中的控制台统一命令 API（POST /api/commands/:name），让后台进程立刻 kick 并推送 SSE
+  if (cfg.server.enabled) {
+    let token = "";
+    const appForToken = createAppFn(cfg);
+    try {
+      token = serverToken(appForToken);
+    } finally {
+      appForToken.store.db.close();
+    }
+    try {
+      const res = await fetch(`${localApiBaseUrl(cfg)}/api/commands/${encodeURIComponent(name)}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ args }),
+        signal: AbortSignal.timeout(5_000),
+      });
+      if (res.ok) {
+        return (await res.json()) as { ok: boolean; message: string; target?: string };
+      }
+      const errBody = (await res.json().catch(() => undefined)) as { error?: { message?: string } } | undefined;
+      if (res.status >= 400 && res.status < 500) {
+        return { ok: false, message: errBody?.error?.message ?? `请求失败（HTTP ${res.status}）` };
+      }
+    } catch {
+      // 守护进程控制台尚未就绪或未开放回环时，回退到本地账本命令入队（守护进程 tick 会立即领取）
+    }
+  }
+
+  const app = createAppFn(cfg);
+  try {
+    const r = await app.commands.exec(name, args, { source: "cli", actor: "owner" });
+    return { ok: r.ok, message: r.message, target: r.target };
+  } catch (e) {
+    return { ok: false, message: errMsg(e) };
+  } finally {
+    app.store.db.close();
+  }
+}
+
+async function defaultSendHandshakeCard(cfg: Config, createAppFn: (cfg: Config) => App = createApp): Promise<HandshakeSendResult> {
+  const r = await execDaemonOrLocalCommand(cfg, createAppFn, "setup.send_test_card", {});
+  return {
+    ok: r.ok,
+    nonce: r.target,
+    cardsEnabled: cfg.cards.enabled,
+    message: r.message,
+  };
+}
+
+async function defaultTriggerContextRefresh(cfg: Config, createAppFn: (cfg: Config) => App = createApp): Promise<{ ok: boolean; message: string }> {
+  const r = await execDaemonOrLocalCommand(cfg, createAppFn, "context.refresh", {});
+  return { ok: r.ok, message: r.message };
+}
+
+function readKvReadOnly(dataDir: string, key: string): string | undefined {
+  const dbPath = path.join(dataDir, "state.db");
+  if (!fs.existsSync(dbPath)) return undefined;
+  let db: DatabaseSync | undefined;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    db.exec("PRAGMA busy_timeout = 1000;");
+    const row = db.prepare("SELECT v FROM kv WHERE k = ?").get(key) as { v: string } | undefined;
+    return row?.v;
+  } catch {
+    return undefined;
+  } finally {
+    db?.close();
+  }
+}
+
+async function defaultWaitForHandshakeVerified(cfg: Config, nonce: string, signal: AbortSignal): Promise<boolean> {
+  while (!signal.aborted) {
+    if (readKvReadOnly(cfg.dataDir, "setup.handshake.verified_nonce") === nonce) return true;
+    await new Promise<void>((resolve) => {
+      const onAbort = () => {
+        clearTimeout(t);
+        resolve();
+      };
+      const t = setTimeout(() => {
+        signal.removeEventListener("abort", onAbort);
+        resolve();
+      }, 600);
+      t.unref();
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+  return readKvReadOnly(cfg.dataDir, "setup.handshake.verified_nonce") === nonce;
+}
+
 export function createDefaultSetupDeps(overrides: Partial<SetupDeps> = {}): SetupDeps {
   const rootDir = overrides.rootDir ?? ROOT;
+  const appFactory = overrides.createApp ?? createApp;
   return {
     runProc: runProcess,
     isBinExecutable: defaultIsBinExecutable,
     resolveBin,
-    createApp,
+    createApp: appFactory,
     initApp,
     runDoctor,
     runPersonalWebSetup,
@@ -592,6 +522,10 @@ export function createDefaultSetupDeps(overrides: Partial<SetupDeps> = {}): Setu
     stopPaDaemon,
     isPaLockHeld,
     readPaLockInfo,
+    sendHandshakeCard: (cfg) => defaultSendHandshakeCard(cfg, appFactory),
+    triggerContextRefresh: (cfg) => defaultTriggerContextRefresh(cfg, appFactory),
+    waitForHandshakeVerified: defaultWaitForHandshakeVerified,
+    handshakeTimeoutMs: 30_000,
     env: process.env,
     home: os.homedir(),
     rootDir,
@@ -810,7 +744,6 @@ export function buildHarnessCandidates(
 
   // 1) 优先按真实类型收录 config.yaml 里已有的所有 harness（避免把自定义的 doubao-Ark 等误判为直连 CLI）
   for (const [name, h] of Object.entries(existingHarnesses)) {
-    // 若与标准模板内置 acpx 项完全一致（未自定义 model/env/extraArgs/agentCommand），留给下方带友好名称的预设展示
     const preset = acpxPresetByName.get(name);
     const isPlainTemplatePreset =
       preset &&
@@ -964,7 +897,7 @@ function isValidHarnessEntry(raw: unknown): boolean {
   return true;
 }
 
-interface CoreConfigSelection {
+export interface CoreConfigSelection {
   mode: "full" | "deterministic" | "dispatch_only";
   brain: DetectedHarnessOption;
   reviewer?: DetectedHarnessOption;
@@ -1043,7 +976,7 @@ function extractConfigHint(rawObj: Record<string, unknown>): ConfigHint {
 /**
  * 探测校验失败的已有 config.yaml：
  *   - 空文件与纯注释文件视为可引导初始化/修复，不误报顶层非对象；
- *   - YAML 语法错误或顶层非映射对象标记 unrepairable，供步骤 2 在提问前 fail-fast；
+ *   - YAML 语法错误或顶层非映射对象标记 unrepairable，供配置阶段在提问前 fail-fast；
  *   - 检测到旧版字符串 context.schedule 时，移除该键后继续校验以暴露其余 schema / crossCheck 错误；
  *   - 独立于 legacySchedule 按字段容错提取 hintConfig，保证各类受损组合均不丢失合法用户配置。
  */
@@ -1109,6 +1042,66 @@ function inspectBrokenConfig(
   }
 }
 
+/** 结合探测结果与已有配置提示，自动推导出可直接落盘的推荐基础配置（供 Express 预览卡与 --yes 共用）。 */
+export function buildRecommendedSelection(
+  probe: EnvironmentProbe,
+  cfgHint: ConfigHint | undefined,
+  opts: { isBinExecutable?: (bin: string) => boolean; isFirstRun?: boolean } = {},
+): CoreConfigSelection {
+  const mode: CoreConfigSelection["mode"] =
+    cfgHint?.context?.enabled === false
+      ? "dispatch_only"
+      : cfgHint?.context?.understand === false
+        ? "deterministic"
+        : "full";
+
+  const harnessCandidates = buildHarnessCandidates(probe, cfgHint?.harnesses, {
+    mode,
+    isBinExecutable: opts.isBinExecutable,
+  });
+
+  const existingBrain = cfgHint?.roles?.brain;
+  const existingBrainOk =
+    Boolean(existingBrain) &&
+    harnessCandidates.some(
+      (c) =>
+        c.name === existingBrain &&
+        (mode !== "dispatch_only" || c.supportsDispatch) &&
+        (c.detected || !harnessCandidates.some((x) => x.detected && (mode !== "dispatch_only" || x.supportsDispatch))),
+    );
+  const brain = (existingBrain && existingBrainOk ? harnessCandidates.find((c) => c.name === existingBrain) : undefined) ?? harnessCandidates[0];
+
+  const existingReviewer = cfgHint?.roles?.reviewer;
+  const reviewerCandidates = harnessCandidates.filter(
+    (c) => c.name !== brain.name && (c.detected || !c.requiresAcpx || probe.acpxInstalled || c.name === existingReviewer),
+  );
+  let reviewer: DetectedHarnessOption | undefined;
+  if (existingReviewer !== undefined) {
+    reviewer = existingReviewer ? reviewerCandidates.find((c) => c.name === existingReviewer) : undefined;
+  } else if (opts.isFirstRun) {
+    // 首次启动时若本机同时装了第二个可用的派单 AI（如 claude + codex），自动推荐交叉审查
+    reviewer = reviewerCandidates.find((c) => c.detected && c.supportsDispatch);
+  }
+
+  const larkWeb = (cfgHint?.lark_web ?? "https://feishu.cn").replace(/\/+$/, "");
+  const serverEnabled = cfgHint?.server ? cfgHint.server.enabled : true;
+  const serverPort = cfgHint?.server?.port ?? 7878;
+  const existingHost = cfgHint?.server?.host.trim() ?? "";
+  const hasCustomHost = Boolean(serverEnabled && existingHost && existingHost !== "0.0.0.0" && existingHost !== "127.0.0.1");
+  const serverHost = !serverEnabled || hasCustomHost ? undefined : existingHost === "127.0.0.1" ? "127.0.0.1" : "0.0.0.0";
+
+  return {
+    mode,
+    brain,
+    reviewer,
+    larkWeb,
+    serverEnabled,
+    serverHost,
+    serverPort,
+    pruneUnusedAcpxPlaceholders: !probe.acpxInstalled && !brain.requiresAcpx && !reviewer?.requiresAcpx,
+  };
+}
+
 /**
  * 新建或保注释更新 config.yaml（严格经 validateConfig 校验后原子落盘）。
  *
@@ -1144,7 +1137,6 @@ function saveCoreConfig(
 
   const curParsed = ConfigSchema.safeParse(rawObj);
   const curData = curParsed.success ? curParsed.data : undefined;
-  // 当已有文件校验失败需要修复时，传入空对象强制落盘本次选择的全部核心字段，避免跳过坏值
   const diffBase: unknown = curData ?? {};
 
   const harnessesPatch: Record<string, unknown> = {};
@@ -1163,7 +1155,6 @@ function saveCoreConfig(
     willHaveHarness.add(selection.reviewer.name);
   }
 
-  // 计算是否保留已有自定义的 dispatch.default_harness 与 context.harness（受损文件修复时也从原始对象回读）
   const rawRoles = asPlainObject(rawObj.roles) ?? {};
   const rawDispatch = asPlainObject(rawObj.dispatch) ?? {};
   const rawContext = asPlainObject(rawObj.context) ?? {};
@@ -1184,7 +1175,6 @@ function saveCoreConfig(
 
   const nextContextHarness = oldContextHarness && willHaveHarness.has(oldContextHarness) ? oldContextHarness : "";
 
-  // 仅在从模板新建且本机无 acpx + 全直连时清理模板占位项，绝不删已有配置文件中的用户定义
   if (created && selection.pruneUnusedAcpxPlaceholders && !selection.brain.requiresAcpx && !selection.reviewer?.requiresAcpx) {
     const referenced = new Set<string>([selection.brain.name, nextDispatchDefault]);
     if (selection.reviewer) referenced.add(selection.reviewer.name);
@@ -1216,7 +1206,6 @@ function saveCoreConfig(
     harness: nextContextHarness,
   };
   if (typeof rawContext.schedule === "string") {
-    // 旧版 cron 字符串写法已移除：引导修复时重置为新版分时段默认调度，后续可在控制台热调整
     contextPatch.schedule = { ...DEFAULT_CONTEXT_SCHEDULE };
   }
 
@@ -1288,7 +1277,7 @@ async function checkLarkAuth(deps: SetupDeps, cfg: Config): Promise<ParsedLarkAu
 }
 
 /**
- * 运行交互式子进程：先释放 readline TTY 控制权，并在子进程执行期间临时在父进程拦截 SIGINT，
+ * 运行交互式子进程：先释放 readline/raw-mode TTY 控制权，并在子进程执行期间临时在父进程拦截 SIGINT，
  * 避免用户在子进程（如 lark-cli / feishu-gateway login）按 Ctrl+C 时内核同步杀死父进程跳过 finally 清理。
  */
 async function runInteractiveProc(
@@ -1298,6 +1287,7 @@ async function runInteractiveProc(
   args: string[],
   opts: Omit<RunOpts, "inheritStdio"> = {},
 ): Promise<ProcResult & { interrupted: boolean }> {
+  assertNotCancelled(io);
   io.suspend();
   let interrupted = false;
   const onSigInt = () => {
@@ -1374,24 +1364,1193 @@ function validateHttpUrl(v: string): string | undefined {
   }
 }
 
-function summarizeExistingConfig(cfg: Config): string[] {
-  const modeLabel = !cfg.context.enabled
-    ? "仅派单模式"
-    : cfg.context.understand
-      ? "完整模式（工作上下文 + 派单）"
-      : "仅确定性采集（不把消息发给模型）";
-  const serverLabel = cfg.server.enabled ? `${cfg.server.host}:${cfg.server.port}` : "已关闭";
-  const pwLabel =
-    cfg.context.enabled && cfg.context.personal_web.enabled
-      ? `已启用（${cfg.context.personal_web.gateway_socket || cfg.context.personal_web.gateway_url}，${cfg.context.personal_web.send_replies ? "含回复" : "只读"}）`
-      : "未启用";
-  return [
-    `  · 使用模式：${modeLabel}`,
-    `  · 模型执行者：brain=${cfg.roles.brain}${cfg.roles.reviewer ? `，reviewer=${cfg.roles.reviewer}` : "（不交叉审查）"}`,
-    `  · 飞书域名：${cfg.lark_web}`,
-    `  · Web 控制台：${serverLabel}`,
-    `  · 个人 Web 通道：${pwLabel}`,
+// ───────── 文案与预览卡片格式化 ─────────
+
+function modeLabelOf(mode: CoreConfigSelection["mode"]): string {
+  if (mode === "dispatch_only") return "仅派单模式（关闭工作上下文，只做看板派单与交付）";
+  if (mode === "deterministic") return "仅确定性采集（采集 Meego / 飞书任务 / 日历，不发消息给模型）";
+  return "完整模式（自动整理工作上下文 + 看板派单）";
+}
+
+function modeShortName(mode: CoreConfigSelection["mode"]): string {
+  if (mode === "dispatch_only") return "仅派单模式";
+  if (mode === "deterministic") return "仅确定性采集";
+  return "完整模式";
+}
+
+function modeShortLabel(cfg: Config): string {
+  if (!cfg.context.enabled) return "仅派单模式";
+  return cfg.context.understand ? "完整模式" : "仅确定性采集";
+}
+
+function formatSelectionPreviewLines(sel: CoreConfigSelection, cfgHint: ConfigHint | undefined, isRemoteSsh: boolean): string[] {
+  const effectiveHost = sel.serverHost ?? cfgHint?.server?.host ?? "0.0.0.0";
+  const serverDesc = !sel.serverEnabled
+    ? "已关闭（仅使用飞书卡片与 CLI）"
+    : isLoopbackHost(effectiveHost)
+      ? `仅本机访问（${effectiveHost}:${sel.serverPort}）`
+      : `局域网可访问（${consoleBaseUrl(effectiveHost, sel.serverPort)}，令牌鉴权）`;
+
+  const lines = [
+    `工作模式    ${modeLabelOf(sel.mode)}`,
+    `主力 AI     ${sel.brain.name}（${sel.brain.hint}）`,
+    `代码审查    ${sel.reviewer ? `${sel.reviewer.name}（派单完成后交叉审查）` : "暂不配置（留空）"}`,
+    `飞书域名    ${sel.larkWeb}`,
+    `Web 控制台  ${serverDesc}`,
   ];
+  if (isRemoteSsh) {
+    lines.push("", "远程终端提示：飞书登录与控制台地址均可在本地浏览器打开。");
+  }
+  return lines;
+}
+
+function formatSelectionDiffLines(sel: CoreConfigSelection, prev: Config): string[] {
+  const diffs: string[] = [];
+  const prevMode: CoreConfigSelection["mode"] = !prev.context.enabled
+    ? "dispatch_only"
+    : prev.context.understand
+      ? "full"
+      : "deterministic";
+  if (prevMode !== sel.mode) diffs.push(`工作模式    ${modeShortName(prevMode)} → ${modeShortName(sel.mode)}`);
+  if (prev.roles.brain !== sel.brain.name) diffs.push(`主力 AI     ${prev.roles.brain} → ${sel.brain.name}`);
+  const nextRev = sel.reviewer?.name ?? "";
+  if (prev.roles.reviewer !== nextRev) diffs.push(`代码审查    ${prev.roles.reviewer || "（无）"} → ${nextRev || "（无）"}`);
+  if (prev.lark_web !== sel.larkWeb) diffs.push(`飞书域名    ${prev.lark_web} → ${sel.larkWeb}`);
+  const nextHost = sel.serverHost ?? prev.server.host;
+  if (prev.server.enabled !== sel.serverEnabled || (sel.serverEnabled && (prev.server.host !== nextHost || prev.server.port !== sel.serverPort))) {
+    const oldS = prev.server.enabled ? `${prev.server.host}:${prev.server.port}` : "关闭";
+    const newS = sel.serverEnabled ? `${nextHost}:${sel.serverPort}` : "关闭";
+    diffs.push(`Web 控制台  ${oldS} → ${newS}`);
+  }
+  return diffs;
+}
+
+/** 构造飞书开发者后台 4 步 / 5 事件分区指引，避免遗漏「回调配置」或「发布版本」。 */
+export function formatLarkEventsGuideLines(cfg: Pick<Config, "events" | "cards">): string[] {
+  const items = listLarkEventChecklist(cfg).filter((i) => i.enabled);
+  const events = items.filter((i) => i.kind === "event");
+  const callbacks = items.filter((i) => i.kind === "callback");
+
+  const lines: string[] = [
+    "1. 安全设置 / 凭证与基础信息",
+    "   ☑ 开启「刷新 user_access_token」",
+  ];
+  if (events.length) {
+    lines.push("", "2. 事件与回调 → 事件配置（订阅方式选：使用长连接接收事件）");
+    for (const e of events) lines.push(`   ☑ ${e.key}  — ${e.what}`);
+  }
+  if (callbacks.length) {
+    lines.push("", "3. 事件与回调 → 回调配置（订阅方式选：使用长连接接收回调）");
+    for (const c of callbacks) lines.push(`   ☑ ${c.key}  — ${c.what}`);
+  }
+  lines.push("", `${callbacks.length ? "4" : "3"}. 版本管理与发布 → 创建并发布新版本（不发布以上配置不会生效）`);
+  return lines;
+}
+
+function summarizeEnvironmentLine(probe: EnvironmentProbe): string {
+  const detectedAi = Object.entries(probe.detectedBins)
+    .filter(([, ok]) => ok)
+    .map(([name]) => name);
+  const parts = [
+    `Node v${probe.nodeVersion}`,
+    probe.larkInstalled ? `lark-cli ${probe.larkVersion}` : "缺少 lark-cli",
+    probe.gitInstalled ? "git" : "缺少 git",
+    probe.acpxInstalled ? "acpx" : "无 acpx",
+    `本机 AI: ${detectedAi.length ? detectedAi.join("、") : "未检测到"}`,
+    probe.webDistBuilt ? "控制台已构建" : "控制台未构建",
+  ];
+  return parts.join(" · ");
+}
+
+function summarizeCompactDoctor(io: PromptIO, report: DoctorReport): void {
+  const okCount = report.checks.filter((c) => c.status === "ok").length;
+  const skipCount = report.checks.filter((c) => c.status === "skip").length;
+  const warns = report.checks.filter((c) => c.status === "warn");
+  const fails = report.checks.filter((c) => c.status === "fail");
+  const total = report.checks.length;
+
+  const summaryParts = [`${okCount}/${total} 项通过`];
+  if (skipCount) summaryParts.push(`${skipCount} 项跳过`);
+  if (warns.length) summaryParts.push(`${warns.length} 项提醒`);
+  if (fails.length) summaryParts.push(`${fails.length} 项未通过`);
+
+  const status = fails.length ? "fail" : warns.length ? "warn" : "ok";
+  tuiStep(
+    io,
+    status,
+    fails.length ? "体检发现阻断项" : warns.length ? "体检通过（有提醒项）" : "体检全部通过",
+    `${summaryParts.join(" · ")}（完整报告可运行 bin/pa doctor）`,
+  );
+
+  const attention: DoctorCheck[] = [...fails, ...warns];
+  if (attention.length) {
+    const lines: string[] = [];
+    for (const c of attention) {
+      const icon = c.status === "fail" ? "✕" : "▲";
+      lines.push(`${icon} ${c.title}：${c.detail}`);
+      if (c.fix) {
+        for (const fl of c.fix.split("\n").map((s) => s.trim()).filter(Boolean).slice(0, 3)) {
+          lines.push(`    → ${fl}`);
+        }
+      }
+    }
+    tuiNote(io, fails.length ? "需处理项" : "体检提醒", lines, fails.length ? "danger" : "warn");
+  }
+}
+
+// ───────── 独立子流程 ─────────
+
+/** 步骤 1：依赖预检闭环（支持重新检测、二次确认后代执行白名单安装、或先跳过仅生成配置）。 */
+async function ensureDependenciesFlow(
+  io: PromptIO,
+  deps: SetupDeps,
+  initialProbe: EnvironmentProbe,
+  bins: { lark: string; acpx: string },
+  opts: { yes?: boolean; allowBlockingLoop: boolean; checkWebDist?: boolean },
+): Promise<{ probe: EnvironmentProbe; skippedDeps: boolean; repaired: boolean }> {
+  let probe = initialProbe;
+  let skippedDeps = false;
+  let repaired = false;
+
+  if (!probe.nodeOk) {
+    throw new Error(`当前 Node.js 版本为 ${probe.nodeVersion}，需要 >= 22.13。请先升级 Node 后重跑 \`bin/pa setup\`。`);
+  }
+
+  const missingInstallTargets = (p: EnvironmentProbe) => {
+    const list: Array<(typeof WHITELISTED_DEPENDENCY_INSTALLS)[keyof typeof WHITELISTED_DEPENDENCY_INSTALLS]> = [];
+    if (!p.larkInstalled) list.push(WHITELISTED_DEPENDENCY_INSTALLS.lark);
+    const hasDirectAi = Boolean(p.detectedBins.doubao || p.detectedBins.codex);
+    const hasAcpxAi = Boolean(p.detectedBins.claude || p.detectedBins.codex || p.detectedBins.gemini || p.detectedBins.trae || p.detectedBins.dsh);
+    if (!p.acpxInstalled && !hasDirectAi && hasAcpxAi) {
+      list.push(WHITELISTED_DEPENDENCY_INSTALLS.acpx);
+    }
+    return list;
+  };
+
+  if (opts.allowBlockingLoop && !opts.yes) {
+    while (true) {
+      assertNotCancelled(io);
+      const missing = missingInstallTargets(probe);
+      if (!missing.length) break;
+
+      const noteLines: string[] = [];
+      for (const m of missing) {
+        const why =
+          m.id === "lark"
+            ? "飞书登录、看板、卡片和知识库必需"
+            : "调用本机 Claude/Gemini/TRAE 等 AI 工具必需";
+        noteLines.push(`✕ ${m.name} 未安装（${why}）`);
+        noteLines.push(`  安装命令：${m.display}`);
+      }
+      if (!probe.gitInstalled) noteLines.push("▲ git 未检测到（代码派单需要 git）");
+      tuiNote(io, `缺少 ${missing.length} 项必需依赖`, noteLines, "warn");
+
+      const installSummary = missing.map((m) => m.display).join(" && ");
+      const action = await io.choose<"recheck" | "install" | "skip">(
+        "依赖缺失，接下来怎么做？",
+        [
+          { value: "recheck", label: "我已在另一终端装好，重新检测" },
+          { value: "install", label: `授权向导执行安装（${installSummary}）`, hint: "执行前会再次确认" },
+          { value: "skip", label: "先跳过，仅生成 config.yaml", hint: "暂不登录与启动" },
+        ],
+        "recheck",
+        { summaryLabel: "依赖处理" },
+      );
+
+      if (action === "skip") {
+        skippedDeps = true;
+        tuiStep(io, "warn", "已跳过缺失依赖", "仅生成基础配置文件，装好依赖后重跑 bin/pa setup 即可续接登录与启动");
+        break;
+      }
+
+      if (action === "install") {
+        const confirmed = await io.confirm(`确认由向导执行 \`${installSummary}\` 吗？`, true);
+        if (!confirmed) continue;
+        for (const m of missing) {
+          tuiStep(io, "info", `正在执行 ${m.display}…`);
+          try {
+            const res = await runInteractiveProc(io, deps, m.cmd, [...m.args], {
+              cwd: deps.rootDir,
+              timeoutMs: 180_000,
+            });
+            if (res.interrupted) throw new SetupCancelledError();
+            if (res.code === 0) {
+              repaired = true;
+              tuiStep(io, "ok", `${m.name} 安装命令执行完成`);
+            } else {
+              tuiStep(io, "warn", `${m.name} 安装退出码 ${res.code}`, `请尝试手动执行：${m.display}`);
+            }
+          } catch (e) {
+            if (e instanceof SetupCancelledError) throw e;
+            tuiStep(io, "warn", `无法执行 ${m.display}`, errMsg(e));
+          }
+        }
+      }
+
+      probe = await tuiWithSpinner(io, "重新探测本地环境…", async (sp) => {
+        const next = await probeEnvironment(deps, bins);
+        const stillMissing = missingInstallTargets(next);
+        if (!stillMissing.length) sp.succeed("本地环境就绪", summarizeEnvironmentLine(next));
+        else sp.warn("仍有缺失依赖", stillMissing.map((x) => x.name).join("、"));
+        return next;
+      });
+      assertNotCancelled(io);
+    }
+  } else if (!probe.larkInstalled) {
+    tuiStep(io, "warn", "未检测到 lark-cli（飞书登录与读写必需）", "安装命令：npm i -g @larksuite/cli");
+  }
+
+  // 非阻断但重要的环境提醒在所有入口统一展示，避免首次引导静默吞掉
+  if (probe.larkInstalled && !probe.larkSupportsCards) {
+    tuiStep(io, "warn", `lark-cli ${probe.larkVersion} 版本偏低`, "建议升级至 >= 1.0.100 以支持飞书交互卡片");
+  }
+  if (!probe.gitInstalled) {
+    tuiStep(io, "warn", "未检测到 git", "派单功能需要 git");
+  }
+
+  // Web 控制台前端构建检查（跳过缺失依赖或显式关闭检查时不打断）
+  if (opts.checkWebDist !== false && !skippedDeps && !probe.webDistBuilt) {
+    const shouldBuild = await io.confirm("Web 控制台尚未构建（缺少 web/dist），现在执行 `npm run build:web` 吗？", true);
+    if (shouldBuild) {
+      tuiStep(io, "info", "正在构建 Web 控制台（npm run build:web）…");
+      try {
+        const buildRes = await runInteractiveProc(io, deps, "npm", ["run", "build:web"], {
+          cwd: deps.rootDir,
+          timeoutMs: 180_000,
+        });
+        if (buildRes.interrupted) throw new SetupCancelledError();
+        if (buildRes.code === 0) {
+          probe = { ...probe, webDistBuilt: true };
+          repaired = true;
+          tuiStep(io, "ok", "Web 控制台构建完成");
+        } else {
+          tuiStep(io, "warn", "Web 控制台构建失败", "可稍后手动执行 npm run build:web");
+        }
+      } catch (e) {
+        if (e instanceof SetupCancelledError) throw e;
+        tuiStep(io, "warn", "无法执行 npm 构建", `${errMsg(e)}；可稍后手动执行 npm run build:web`);
+      }
+    }
+  }
+
+  return { probe, skippedDeps, repaired };
+}
+
+/** 支持 Esc 返回上一步的自定义核心配置表单（5 个核心字段）。 */
+async function runCustomCoreForm(
+  io: PromptIO,
+  deps: SetupDeps,
+  probe: EnvironmentProbe,
+  cfgHint: ConfigHint | undefined,
+): Promise<CoreConfigSelection> {
+  let mode: CoreConfigSelection["mode"] =
+    cfgHint?.context?.enabled === false
+      ? "dispatch_only"
+      : cfgHint?.context?.understand === false
+        ? "deterministic"
+        : "full";
+  let brainName = cfgHint?.roles?.brain ?? "";
+  let reviewerName = cfgHint?.roles?.reviewer ?? "";
+  let larkWeb = cfgHint?.lark_web ?? "https://feishu.cn";
+
+  const serverPort = cfgHint?.server?.port ?? 7878;
+  const existingHost = cfgHint?.server?.host.trim() ?? "";
+  const hasCustomHost = Boolean(
+    cfgHint?.server?.enabled && existingHost && existingHost !== "0.0.0.0" && existingHost !== "127.0.0.1",
+  );
+  let serverMode: "keep" | "lan" | "local" | "off" = cfgHint?.server
+    ? !cfgHint.server.enabled
+      ? "off"
+      : hasCustomHost
+        ? "keep"
+        : existingHost === "127.0.0.1"
+          ? "local"
+          : "lan"
+    : "lan";
+
+  let harnessCandidates = buildHarnessCandidates(probe, cfgHint?.harnesses, {
+    mode,
+    isBinExecutable: deps.isBinExecutable,
+  });
+  let brainOpt: DetectedHarnessOption = harnessCandidates[0];
+  let reviewerOpt: DetectedHarnessOption | undefined;
+  let skippedReviewer = false;
+
+  let stepIdx = 0;
+  while (stepIdx < 5) {
+    assertNotCancelled(io);
+    try {
+      if (stepIdx === 0) {
+        mode = await io.choose<CoreConfigSelection["mode"]>(
+          "选择工作模式",
+          [
+            { value: "full", label: "完整模式（工作上下文 + 派单）", hint: "自动识别事项/冲突/草稿，并支持派单" },
+            { value: "deterministic", label: "仅确定性采集（不发消息给模型）", hint: "只采集 Meego / 飞书任务 / 日历" },
+            { value: "dispatch_only", label: "仅派单模式", hint: "关闭工作上下文，只做看板派单与交付" },
+          ],
+          mode,
+          { allowBack: true, summaryLabel: "工作模式" },
+        );
+        stepIdx = 1;
+      } else if (stepIdx === 1) {
+        harnessCandidates = buildHarnessCandidates(probe, cfgHint?.harnesses, {
+          mode,
+          isBinExecutable: deps.isBinExecutable,
+        });
+        const existingBrainOk =
+          Boolean(brainName) &&
+          harnessCandidates.some(
+            (c) =>
+              c.name === brainName &&
+              (mode !== "dispatch_only" || c.supportsDispatch) &&
+              (c.detected || !harnessCandidates.some((x) => x.detected && (mode !== "dispatch_only" || x.supportsDispatch))),
+          );
+        const preferredBrain = brainName && existingBrainOk ? brainName : harnessCandidates[0].name;
+        brainName = await io.choose(
+          "选择主力 AI 工具（理解、对话与默认派单）",
+          harnessCandidates.map((c) => ({ value: c.name, label: c.label, hint: c.hint })),
+          preferredBrain,
+          { allowBack: true, summaryLabel: "主力 AI" },
+        );
+        brainOpt = harnessCandidates.find((c) => c.name === brainName) ?? harnessCandidates[0];
+        if (!brainOpt.supportsDispatch && mode !== "deterministic") {
+          const sbHint =
+            brainOpt.harness.type === "codex-exec" && inspectCodexSandbox(brainOpt.harness).explicitInArgs
+              ? "如需派单与完整工具请移除 extraArgs 中的只读沙箱参数并设置 sandbox: danger-full-access"
+              : "如需派单与完整工具请在 config.yaml 设置 sandbox: danger-full-access";
+          tuiStep(io, "info", "提示：所选执行者为只读沙箱（codex-exec read-only）", `可用于工作上下文理解，但不能执行需要写代码的派单；${sbHint}`);
+        }
+        stepIdx = 2;
+      } else if (stepIdx === 2) {
+        const reviewerCandidates = harnessCandidates.filter(
+          (c) => c.name !== brainOpt.name && (c.detected || !c.requiresAcpx || probe.acpxInstalled || c.name === reviewerName),
+        );
+        if (reviewerCandidates.length === 0) {
+          reviewerOpt = undefined;
+          skippedReviewer = true;
+          stepIdx = 3;
+        } else {
+          skippedReviewer = false;
+          const defaultReviewer =
+            reviewerName && reviewerCandidates.some((c) => c.name === reviewerName) ? reviewerName : "";
+          const picked = await io.choose(
+            "选择代码交叉审查 AI（可选，派单完成后交叉把关）",
+            [
+              { value: "", label: "暂不配置交叉审查（留空）" },
+              ...reviewerCandidates.map((c) => ({ value: c.name, label: c.label, hint: c.hint })),
+            ],
+            defaultReviewer,
+            { allowBack: true, summaryLabel: "代码审查" },
+          );
+          reviewerName = picked;
+          reviewerOpt = picked ? reviewerCandidates.find((c) => c.name === picked) : undefined;
+          stepIdx = 3;
+        }
+      } else if (stepIdx === 3) {
+        larkWeb = await io.ask("飞书网页域名（企业租户填 https://<租户>.feishu.cn）", {
+          defaultValue: larkWeb,
+          allowBack: true,
+          validate: validateHttpUrl,
+        });
+        stepIdx = 4;
+      } else if (stepIdx === 4) {
+        const serverOptions: ChoiceOption<"keep" | "lan" | "local" | "off">[] = [];
+        if (hasCustomHost) {
+          serverOptions.push({
+            value: "keep",
+            label: `保持当前（${existingHost}:${serverPort}）`,
+            hint: "保留你自定义的监听地址",
+          });
+        }
+        serverOptions.push(
+          { value: "lan", label: `局域网可访问（0.0.0.0:${serverPort}）`, hint: "带令牌鉴权，同局域网浏览器直连" },
+          { value: "local", label: `仅本机访问（127.0.0.1:${serverPort}）`, hint: "远程开发机需 SSH / VS Code 端口转发" },
+          { value: "off", label: "关闭 Web 控制台", hint: "仅使用飞书卡片与 CLI" },
+        );
+        serverMode = await io.choose<"keep" | "lan" | "local" | "off">(
+          "Web 控制台访问范围",
+          serverOptions,
+          serverMode,
+          { allowBack: true, summaryLabel: "Web 控制台" },
+        );
+        stepIdx = 5;
+      }
+    } catch (e) {
+      if (e instanceof SetupBackSignal) {
+        if (stepIdx === 0) throw e;
+        stepIdx = stepIdx === 3 && skippedReviewer ? 1 : stepIdx - 1;
+        continue;
+      }
+      throw e;
+    }
+  }
+
+  return {
+    mode,
+    brain: brainOpt,
+    reviewer: reviewerOpt,
+    larkWeb: larkWeb.replace(/\/+$/, ""),
+    serverEnabled: serverMode !== "off",
+    serverHost:
+      serverMode === "off" || serverMode === "keep" ? undefined : serverMode === "local" ? "127.0.0.1" : "0.0.0.0",
+    serverPort,
+    pruneUnusedAcpxPlaceholders: !probe.acpxInstalled && !brainOpt.requiresAcpx && !reviewerOpt?.requiresAcpx,
+  };
+}
+
+/** 飞书开放平台登录 + 显性 5 事件清单 + 自动初始化看板与知识库。 */
+async function runLarkAuthAndInitFlow(
+  io: PromptIO,
+  deps: SetupDeps,
+  cfg: Config,
+  probe: EnvironmentProbe,
+  opts: { yes?: boolean; forceShowGuide?: boolean },
+): Promise<{ larkLoggedIn: boolean; initialized: boolean }> {
+  let larkLoggedIn = false;
+  let initialized = false;
+  const remoteSsh = isRemoteSshEnv(deps.env);
+
+  if (!probe.larkInstalled) {
+    tuiStep(io, "warn", "未检测到 lark-cli，跳过飞书登录与初始化", "装好 @larksuite/cli 后重跑 bin/pa setup 即可补齐");
+    return { larkLoggedIn, initialized };
+  }
+
+  let auth = await tuiWithSpinner(io, "检查飞书开放平台登录状态…", async (sp) => {
+    const res = await checkLarkAuth(deps, cfg);
+    if (res.status === "ok") sp.succeed("飞书开放平台已登录", res.detail);
+    else if (res.status === "warn") sp.warn("飞书登录即将过期", res.detail);
+    else sp.warn("尚未完成飞书登录", res.detail);
+    return res;
+  });
+  assertNotCancelled(io);
+
+  if (opts.forceShowGuide) {
+    tuiNote(io, "飞书开发者后台必配清单（缺项会导致卡片按钮或私聊无响应）", formatLarkEventsGuideLines(cfg), "info");
+  }
+
+  if (auth.status === "ok" || auth.status === "warn") {
+    larkLoggedIn = true;
+    const askRefresh = auth.expiringSoon || opts.forceShowGuide;
+    if (askRefresh && !opts.yes) {
+      const prompt = auth.expiringSoon ? "飞书登录即将过期，现在重新授权刷新吗？" : "需要重新执行飞书授权登录（lark-cli auth login --recommend）吗？";
+      if (await io.confirm(prompt, false)) {
+        if (remoteSsh) tuiStep(io, "info", "远程终端提示", "如终端打印授权链接，请复制到本地浏览器完成确认");
+        const r = await runInteractiveProc(io, deps, deps.resolveBin(cfg.bins.lark), ["auth", "login", "--recommend"], {
+          cwd: cfg.dataDir,
+        });
+        if (r.interrupted) throw new SetupCancelledError();
+        auth = await checkLarkAuth(deps, cfg);
+        larkLoggedIn = auth.status !== "fail";
+        tuiStep(io, larkLoggedIn ? "ok" : "warn", larkLoggedIn ? "飞书授权已刷新" : "刷新后仍未检测到有效登录", auth.detail);
+      }
+    }
+  } else if (opts.yes) {
+    tuiStep(io, "warn", "--yes 模式跳过交互式浏览器登录", "请手动运行 lark-cli config init --new 与 lark-cli auth login --recommend");
+  } else {
+    if (!opts.forceShowGuide) {
+      tuiNote(io, "飞书开发者后台必配清单（缺项会导致卡片按钮或私聊无响应）", formatLarkEventsGuideLines(cfg), "info");
+    }
+    if (remoteSsh) {
+      tuiStep(io, "info", "远程终端提示", "终端打印授权 URL 后，复制到本地浏览器打开即可完成登录");
+    }
+
+    let authLoop = true;
+    while (authLoop) {
+      assertNotCancelled(io);
+      const defaultAction = auth.needsConfigInit ? "init_and_login" : "login_only";
+      const action = await io.choose<"init_and_login" | "login_only" | "skip">(
+        "如何完成飞书开放平台授权？",
+        [
+          {
+            value: "init_and_login",
+            label: "创建/绑定飞书自建应用并授权登录",
+            hint: "依次运行 lark-cli config init --new 与 auth login --recommend",
+          },
+          {
+            value: "login_only",
+            label: "已配置过应用，直接浏览器授权登录",
+            hint: "运行 lark-cli auth login --recommend",
+          },
+          { value: "skip", label: "稍后再说（跳过登录与初始化）" },
+        ],
+        defaultAction,
+        { summaryLabel: "飞书接入" },
+      );
+
+      if (action === "skip") {
+        authLoop = false;
+        break;
+      }
+
+      if (action === "init_and_login") {
+        tuiStep(io, "info", "正在启动 `lark-cli config init --new`，请按提示在浏览器完成应用配置…");
+        const rInit = await runInteractiveProc(io, deps, deps.resolveBin(cfg.bins.lark), ["config", "init", "--new"], {
+          cwd: cfg.dataDir,
+        });
+        if (rInit.interrupted) throw new SetupCancelledError();
+        if (rInit.code !== 0) {
+          tuiStep(io, "warn", `lark-cli config init 退出码 ${rInit.code}`);
+        } else {
+          tuiStep(io, "ok", "应用配置向导已结束", "请确认上方 4 步后台配置均已勾选并发布新版本");
+        }
+      }
+
+      tuiStep(io, "info", "正在启动 `lark-cli auth login --recommend`，请在浏览器完成授权…");
+      const rLogin = await runInteractiveProc(io, deps, deps.resolveBin(cfg.bins.lark), ["auth", "login", "--recommend"], {
+        cwd: cfg.dataDir,
+      });
+      if (rLogin.interrupted) throw new SetupCancelledError();
+      if (rLogin.code !== 0) tuiStep(io, "warn", `lark-cli auth login 退出码 ${rLogin.code}`);
+
+      auth = await checkLarkAuth(deps, cfg);
+      larkLoggedIn = auth.status !== "fail";
+      if (larkLoggedIn) {
+        tuiStep(io, "ok", "飞书登录成功", auth.detail);
+        authLoop = false;
+      } else {
+        tuiStep(io, "warn", "仍未检测到有效飞书登录", auth.detail);
+        authLoop = await io.confirm("是否重试飞书登录？（选否将跳过此步继续）", false);
+      }
+    }
+  }
+
+  // 自动初始化主人身份、Agent 看板与个人知识库
+  const app = deps.createApp(cfg);
+  try {
+    const hasOwner = Boolean(app.cfg.owner.open_id);
+    const hasBoard = Boolean(app.store.get("board.tasklist")) && app.board.isInitialized();
+    const hasKb = !app.cfg.kb.enabled || Boolean(app.store.get("kb.space"));
+    if (hasOwner && hasBoard && hasKb) {
+      initialized = true;
+      tuiStep(io, "ok", "看板与知识库已就绪", `主人 ${app.cfg.owner.open_id} · 看板 ${app.store.get("board.tasklist")}`);
+    } else if (!larkLoggedIn) {
+      tuiStep(io, "skip", "飞书尚未登录，暂跳过看板与知识库初始化", "完成登录后重跑 bin/pa setup 或 bin/pa init 即可");
+    } else {
+      let initLoop = true;
+      while (initLoop) {
+        assertNotCancelled(io);
+        try {
+          await tuiWithSpinner(io, "正在初始化主人身份、Agent 看板与个人知识库…", async (sp) => {
+            await deps.initApp(app);
+            sp.succeed("看板与知识库初始化完成", `主人 ${app.cfg.owner.open_id} · 看板 ${app.store.get("board.tasklist")}`);
+          });
+          initialized = true;
+          initLoop = false;
+        } catch (e) {
+          tuiStep(io, "warn", "初始化失败", errMsg(e));
+          if (opts.yes) {
+            initLoop = false;
+          } else {
+            initLoop = await io.confirm("是否重试初始化看板与知识库？", false);
+          }
+        }
+      }
+    }
+  } finally {
+    app.store.db.close();
+  }
+
+  return { larkLoggedIn, initialized };
+}
+
+/** 可选增强：个人 Web 实时通道（人话说明卡 + 默认只读 + 本地/外部切换）。 */
+async function runPersonalWebFlow(
+  io: PromptIO,
+  deps: SetupDeps,
+  cfgFile: string,
+  cfg: Config,
+  childEnv: NodeJS.ProcessEnv,
+  opts: { gatewayConfig?: string; yes?: boolean },
+): Promise<{
+  mode: PaSetupResult["personalWebMode"];
+  configChanged: boolean;
+  gatewayStarted: boolean;
+}> {
+  if (!cfg.context.enabled) {
+    tuiStep(io, "skip", "个人 Web 实时通道已跳过", "当前未启用工作上下文（context.enabled=false）");
+    return { mode: "skipped", configChanged: false, gatewayStarted: false };
+  }
+
+  let configChanged = false;
+  let gatewayStarted = false;
+  let mode: PaSetupResult["personalWebMode"] = "skipped";
+  const remoteSsh = isRemoteSshEnv(deps.env);
+
+  const app = deps.createApp(cfg);
+  try {
+    const currentlyEnabled = cfg.context.personal_web.enabled;
+    let currentHealthy = false;
+    if (currentlyEnabled) {
+      try {
+        const inspected = await deps.inspectPersonalWebGateway(app, { env: childEnv, timeoutMs: 3_000 });
+        currentHealthy = inspected.personalWeb.status === "ok";
+        tuiStep(io, currentHealthy ? "ok" : "warn", "个人 Web 实时通道当前状态", inspected.personalWeb.detail);
+      } catch (e) {
+        tuiStep(io, "warn", "个人 Web 实时通道探测失败", errMsg(e));
+      }
+    } else {
+      tuiNote(
+        io,
+        "可选增强：个人 Web 实时通道（和刚才的飞书登录有什么区别？）",
+        [
+          "· 开放平台登录（必选）：只能看已拉机器人的会话、你的任务 / 日历 / 妙记。",
+          "· 个人 Web 通道（可选）：经独立进程 feishu-gateway，只读监听你在任意普通工作群",
+          "                         里的 @我 与私聊，做到秒级感知。",
+          "· 安全边界            ：引导默认只读（绝不自动发消息），会话凭证 AES-256-GCM 隔离加密。",
+        ],
+        "info",
+      );
+    }
+
+    const pwOptions: ChoiceOption<"keep" | "off" | "local" | "external">[] = [];
+    if (currentlyEnabled) {
+      pwOptions.push({
+        value: "keep",
+        label: "保持当前个人 Web 网关配置不变",
+        hint: currentHealthy ? "已连通可用" : "沿用现有设置",
+      });
+    }
+    pwOptions.push(
+      { value: "off", label: "暂不启用个人 Web 通道", hint: "定时采集 + 开放平台长连接已满足日常使用" },
+      { value: "local", label: "本机一键启用 feishu-gateway（默认只读）", hint: "初始化加密密钥 + 飞书扫码 + 后台常驻" },
+      { value: "external", label: "接入已部署的独立网关（systemd / Docker，默认只读）", hint: "推荐用于跨 OS 用户隔离部署" },
+    );
+
+    const defaultPwChoice: "keep" | "off" | "local" | "external" = currentlyEnabled ? "keep" : "off";
+    let pwDone = false;
+    while (!pwDone) {
+      assertNotCancelled(io);
+      const pwChoice = await io.choose("个人 Web 实时通道方案", pwOptions, defaultPwChoice, {
+        summaryLabel: "个人 Web 通道",
+      });
+      mode = pwChoice;
+
+      try {
+        if (pwChoice === "off") {
+          if (disablePersonalWebInConfig(cfgFile)) {
+            configChanged = true;
+            tuiStep(io, "ok", "已关闭个人 Web 通道（config.yaml）");
+          } else {
+            tuiStep(io, "ok", "个人 Web 通道保持关闭", "后续随时运行 bin/pa setup 可开启");
+          }
+          pwDone = true;
+        } else if (pwChoice === "keep") {
+          tuiStep(io, "ok", "沿用当前个人 Web 网关配置");
+          pwDone = true;
+        } else if (pwChoice === "local") {
+          tuiStep(
+            io,
+            "info",
+            "安全提示：本机同用户模式便于快速上手",
+            "生产如需彻底隔离 worker，请改用 deploy/feishu-gateway.service 或 Docker 部署",
+          );
+          const localGwCfg = resolveGatewayConfigPath(opts.gatewayConfig, deps.env, deps.rootDir);
+
+          await tuiWithSpinner(io, "1/4 初始化网关配置、0600 密钥（gw.key）与读写双令牌…", async (sp) => {
+            const initRes = await runGatewaySubcommand(deps, ["init"], { gatewayConfig: localGwCfg, timeoutMs: 15_000 });
+            if (initRes.code !== 0) {
+              throw new Error(`feishu-gateway init 失败：${(initRes.stderr || initRes.stdout).trim()}`);
+            }
+            sp.succeed("网关密钥与配置初始化完成");
+          });
+          assertNotCancelled(io);
+
+          const gwStatusBefore = await queryGatewayStatusJson(deps, localGwCfg);
+          assertNotCancelled(io);
+          if (gwStatusBefore?.logged_in) {
+            tuiStep(io, "ok", "网关已登录，跳过扫码", gwStatusBefore.owner_name || gwStatusBefore.owner_id);
+          } else if (opts.yes) {
+            tuiStep(io, "warn", "--yes 模式跳过交互扫码", "请稍后运行 bin/feishu-gateway login");
+          } else {
+            if (remoteSsh) {
+              tuiStep(io, "info", "远程终端扫码提示", "如二维码因字体变形无法扫，可另开终端运行 `bin/feishu-gateway login --out qr.svg`");
+            }
+            tuiStep(io, "info", "2/4 即将展示飞书登录二维码，请使用本人飞书 App 扫码确认…");
+            const loginRes = await runGatewaySubcommand(deps, ["login"], {
+              gatewayConfig: localGwCfg,
+              interactiveIo: io,
+            });
+            if (loginRes.interrupted) throw new SetupCancelledError();
+            if (loginRes.code !== 0) {
+              tuiStep(io, "warn", "网关扫码登录未完成", "可稍后运行 bin/feishu-gateway login 补登");
+            }
+          }
+          assertNotCancelled(io);
+
+          await tuiWithSpinner(io, "3/4 后台常驻启动 feishu-gateway…", async (sp) => {
+            const runRes = await runGatewaySubcommand(deps, ["run"], { gatewayConfig: localGwCfg, timeoutMs: 25_000 });
+            if (runRes.code !== 0) {
+              throw new Error(`feishu-gateway run 启动失败：${(runRes.stderr || runRes.stdout).trim()}`);
+            }
+            const firstLine = runRes.stdout.trim().split("\n").find((l) => l.trim().length > 0);
+            sp.succeed("feishu-gateway 已就绪", firstLine);
+          });
+          assertNotCancelled(io);
+          gatewayStarted = true;
+
+          await tuiWithSpinner(io, "4/4 同步只读令牌到 gateway.env（0600）并接入 config.yaml…", async (sp) => {
+            const setupRes = await deps.runPersonalWebSetup(app, {
+              gatewayConfig: localGwCfg,
+              noReply: true,
+              env: childEnv,
+            });
+            if (setupRes.configChanged) configChanged = true;
+            sp.succeed("个人 Web 网关只读接入完成", `${setupRes.endpointLabel} · 凭据 ${setupRes.envFile}`);
+            for (const w of setupRes.warnings) tuiStep(io, "warn", w);
+          });
+          assertNotCancelled(io);
+          pwDone = true;
+        } else if (pwChoice === "external") {
+          const transport = await io.choose<"socket" | "url">(
+            "选择外部网关连接方式",
+            [
+              { value: "socket", label: "Unix Domain Socket（推荐）", hint: "例如 /run/feishu-gateway/gateway.sock" },
+              { value: "url", label: "本机回环 HTTP URL", hint: "例如 http://127.0.0.1:7879" },
+            ],
+            "socket",
+            { summaryLabel: "网关连接方式" },
+          );
+          let socket: string | undefined;
+          let url: string | undefined;
+          if (transport === "socket") {
+            socket = await io.ask("网关 Socket 路径", {
+              defaultValue: cfg.context.personal_web.gateway_socket || "/run/feishu-gateway/gateway.sock",
+              validate: (v) => (v.trim() ? undefined : "Socket 路径不能为空"),
+            });
+          } else {
+            url = await io.ask("网关回环 HTTP 地址", {
+              defaultValue: cfg.context.personal_web.gateway_url || "http://127.0.0.1:7879",
+              validate: validateLoopbackUrlInput,
+            });
+          }
+          const readTokenFile = (
+            await io.ask("只读令牌文件路径（如 /etc/feishu-gateway/secrets/read-token，留空沿用环境变量或已有凭据）", {
+              defaultValue: "",
+            })
+          ).trim();
+
+          await tuiWithSpinner(io, "正在校验外部网关并同步只读凭据…", async (sp) => {
+            const setupRes = await deps.runPersonalWebSetup(app, {
+              socket,
+              url,
+              readTokenFile: readTokenFile || undefined,
+              noReply: true,
+              env: childEnv,
+            });
+            if (setupRes.configChanged) configChanged = true;
+            sp.succeed("外部个人 Web 网关只读接入完成", setupRes.endpointLabel);
+            for (const w of setupRes.warnings) tuiStep(io, "warn", w);
+          });
+          pwDone = true;
+        }
+      } catch (e) {
+        if (e instanceof SetupCancelledError) throw e;
+        tuiStep(io, "warn", "个人 Web 网关配置失败", errMsg(e));
+        if (opts.yes || !(await io.confirm("是否重新选择个人 Web 网关方案？（选否将跳过此步继续）", false))) {
+          mode = "skipped";
+          pwDone = true;
+        }
+      }
+    }
+  } finally {
+    app.store.db.close();
+  }
+
+  return { mode, configChanged, gatewayStarted };
+}
+
+/** 飞书握手测试卡 + 可选首轮工作上下文采集闭环验证。 */
+async function runHandshakeAndFirstCycleFlow(
+  io: PromptIO,
+  deps: SetupDeps,
+  cfg: Config,
+  opts: { askConfirm: boolean; offerFirstCycle?: boolean },
+): Promise<{ handshakeSent: boolean; handshakeVerified: boolean; contextRefreshed: boolean }> {
+  let handshakeSent = false;
+  let handshakeVerified = false;
+  let contextRefreshed = false;
+
+  const hasPreviousCycle = Boolean(Number(readKvReadOnly(cfg.dataDir, "ctx.last_cycle") ?? 0));
+  const shouldTriggerFirstCycle = Boolean(opts.offerFirstCycle && cfg.context.enabled && !hasPreviousCycle);
+
+  if (opts.askConfirm) {
+    const label = shouldTriggerFirstCycle
+      ? "发一张「欢迎测试卡」到你的飞书验证长连接回调，并立即跑一轮工作上下文吗？"
+      : "发一张「欢迎测试卡」到你的飞书验证长连接回调吗？";
+    const go = await io.confirm(label, true);
+    if (!go) return { handshakeSent, handshakeVerified, contextRefreshed };
+  }
+
+  const sendRes = await tuiWithSpinner(io, "正在向你的飞书发送欢迎联通测试卡…", async (sp) => {
+    const r = await deps.sendHandshakeCard(cfg);
+    if (r.ok) sp.succeed("已向你的飞书发送联通测试卡", r.message);
+    else sp.warn("发送测试卡未成功", r.message);
+    return r;
+  });
+  assertNotCancelled(io);
+  handshakeSent = sendRes.ok;
+
+  if (shouldTriggerFirstCycle) {
+    const refRes = await deps.triggerContextRefresh(cfg);
+    if (refRes.ok) {
+      contextRefreshed = true;
+      tuiStep(io, "ok", "已触发后台首轮工作上下文采集", "几分钟内即可在控制台「今天」页看到整理结果");
+    }
+  }
+
+  if (sendRes.ok && sendRes.cardsEnabled && sendRes.nonce) {
+    const timeoutSec = Math.max(1, Math.round(deps.handshakeTimeoutMs / 1000));
+    const ac = new AbortController();
+    let skippedByUser = false;
+    let cancelledByUser = false;
+    const timer = setTimeout(() => ac.abort(), deps.handshakeTimeoutMs);
+    timer.unref();
+    let skipPromise: Promise<void> = Promise.resolve();
+
+    try {
+      handshakeVerified = await tuiWithSpinner(
+        io,
+        `等待你在飞书点击「点我验证长连接回调」…（${timeoutSec}s 超时，Enter 跳过）`,
+        async (sp) => {
+          // 必须在 spinner 启动并完成 closeRlOnly() 之后再开启 raw mode 按键监听，避免被 spinner 关掉
+          if (io.waitForSkipKey) {
+            skipPromise = io.waitForSkipKey(
+              ac.signal,
+              () => {
+                skippedByUser = true;
+                ac.abort();
+              },
+              () => {
+                cancelledByUser = true;
+                ac.abort();
+              },
+            );
+          }
+          const verified = await deps.waitForHandshakeVerified(cfg, sendRes.nonce!, ac.signal);
+          if (cancelledByUser || io.cancelled) {
+            sp.stop();
+            return false;
+          }
+          if (verified) {
+            sp.succeed("飞书双向通信已打通！", "长连接与 card.action.trigger 回调工作正常");
+          } else if (skippedByUser) {
+            sp.warn("已跳过等待卡片回调", "稍后仍可在飞书卡片上点按钮，或进控制台「初始化向导」查看验证状态");
+          } else {
+            sp.warn(
+              `${timeoutSec} 秒内未收到卡片回调`,
+              "如果飞书收到了卡片但点按钮没反应，请检查开发者后台「事件与回调 → 回调配置」中是否已开启 card.action.trigger 并发布新版本",
+            );
+          }
+          return verified;
+        },
+      );
+    } finally {
+      clearTimeout(timer);
+      ac.abort();
+      await skipPromise.catch(() => undefined);
+    }
+    if (cancelledByUser || io.cancelled) throw new SetupCancelledError();
+  }
+
+  return { handshakeSent, handshakeVerified, contextRefreshed };
+}
+
+/** 最终体检、启动/重启守护进程、可选握手验证并打印总览卡片与无框线控制台链接。 */
+async function finalizeBootAndOverview(
+  io: PromptIO,
+  deps: SetupDeps,
+  cfgFile: string,
+  childEnv: NodeJS.ProcessEnv,
+  state: {
+    configChanged: boolean;
+    recommendRestart?: boolean;
+    larkLoggedIn: boolean;
+    initialized: boolean;
+    gatewayStarted: boolean;
+    noStart?: boolean;
+    yes?: boolean;
+    runVerifyPrompt?: boolean;
+  },
+): Promise<{
+  doctorReady: boolean;
+  paStarted: boolean;
+  paRestarted: boolean;
+  paRunning: boolean;
+  consoleLinkPrinted: boolean;
+  handshakeSent: boolean;
+  handshakeVerified: boolean;
+  contextRefreshed: boolean;
+}> {
+  let doctorReady = false;
+  let paStarted = false;
+  let paRestarted = false;
+  let paRunning = false;
+  let consoleLinkPrinted = false;
+  let handshakeSent = false;
+  let handshakeVerified = false;
+  let contextRefreshed = false;
+
+  const cfg = loadConfig(cfgFile);
+  let consoleLines: string[] = [];
+
+  const report = await tuiWithSpinner(io, "运行最终体检…", async (sp) => {
+    const app = deps.createApp(cfg);
+    try {
+      const r = await deps.runDoctor(app, { env: childEnv, home: deps.home, now: deps.now });
+      if (cfg.server.enabled) {
+        // 交互终端输出短期签名票据（15 分钟有效，不暴露长期主令牌）；--yes 非交互模式不打印任何凭据 URL
+        consoleLines =
+          io.isTTY && !state.yes
+            ? formatConsoleLinkLines(app, { authMode: "ticket", now: deps.now() })
+            : formatConsoleHintLines(cfg);
+      }
+      sp.stop();
+      return r;
+    } finally {
+      app.store.db.close();
+    }
+  });
+  assertNotCancelled(io);
+
+  doctorReady = report.ready;
+  summarizeCompactDoctor(io, report);
+
+  if (state.noStart) {
+    const daemonPaths = resolvePaDaemonPaths(cfg.dataDir, childEnv);
+    const alreadyHeld = deps.isPaLockHeld(daemonPaths.lockFile, childEnv);
+    const lockInfo = alreadyHeld ? deps.readPaLockInfo(daemonPaths.lockFile) : {};
+    if (alreadyHeld) {
+      paRunning = true;
+      if (state.configChanged) {
+        tuiStep(
+          io,
+          "warn",
+          `检测到 personal-agent 正在运行${lockInfo.pid ? `（PID ${lockInfo.pid}）` : ""}且配置已变更`,
+          `需重启使新配置生效：${formatPaRestartHint(lockInfo.mode)}`,
+        );
+      } else {
+        tuiStep(io, "info", `personal-agent 已在运行${lockInfo.pid ? `（PID ${lockInfo.pid}）` : ""}`, "配置无变化");
+      }
+    } else {
+      tuiStep(io, "info", "因指定 `--no-start` 暂未启动后台进程", "后续一键启动：bin/pa up");
+    }
+    tuiOutro(io, "已完成引导配置。");
+    return {
+      doctorReady,
+      paStarted,
+      paRestarted,
+      paRunning,
+      consoleLinkPrinted,
+      handshakeSent,
+      handshakeVerified,
+      contextRefreshed,
+    };
+  }
+
+  let shouldStartPa = doctorReady;
+  if (!doctorReady) {
+    if (state.yes) {
+      tuiStep(io, "warn", "存在未通过的体检项，--yes 模式下暂不强制启动", "修完上述问题后运行 bin/pa up 即可启动");
+      shouldStartPa = false;
+    } else {
+      shouldStartPa = await io.confirm("体检仍有未通过项，是否仍尝试启动 personal-agent 后台进程？", false);
+    }
+  }
+
+  let daemonLogFile = "";
+  let daemonPid: number | undefined;
+
+  if (shouldStartPa) {
+    const daemonPaths = resolvePaDaemonPaths(cfg.dataDir, childEnv);
+    const alreadyHeld = deps.isPaLockHeld(daemonPaths.lockFile, childEnv);
+    const lockInfo = alreadyHeld ? deps.readPaLockInfo(daemonPaths.lockFile) : {};
+
+    if (alreadyHeld) {
+      paRunning = true;
+      daemonPid = lockInfo.pid;
+      daemonLogFile = daemonPaths.logFile;
+      if (state.configChanged || state.recommendRestart) {
+        if (!lockInfo.mode || lockInfo.mode === "supervisor") {
+          const reasonText = state.configChanged ? "配置已更新" : "已完成未就绪项修复";
+          const doRestart = await io.confirm(`检测到 personal-agent 已在后台运行且${reasonText}，现在重启使其生效吗？`, true);
+          if (doRestart) {
+            await tuiWithSpinner(io, "正在优雅重启 personal-agent…", async (sp) => {
+              await deps.stopPaDaemon({ dataDir: cfg.dataDir, cliFile: deps.cliFile, env: childEnv });
+              const started = await deps.startPaDaemon({ dataDir: cfg.dataDir, cliFile: deps.cliFile, env: childEnv });
+              paRestarted = true;
+              paStarted = started.status === "started";
+              daemonPid = started.pid;
+              daemonLogFile = started.logFile;
+              if (started.status === "started" && started.timedOutReady) {
+                sp.warn(`personal-agent 已重启（PID ${started.pid}）`, "等待就绪超时，请检查日志确认运行状态");
+              } else {
+                sp.succeed(`personal-agent 已重启${started.pid ? `（PID ${started.pid}）` : ""}`);
+              }
+            });
+            assertNotCancelled(io);
+          }
+        } else {
+          tuiStep(io, "info", `personal-agent 当前处于 ${lockInfo.mode} 模式`, formatPaRunningModeHint(lockInfo.mode));
+        }
+      } else {
+        tuiStep(io, "ok", `personal-agent 已在运行${daemonPid ? `（PID ${daemonPid}）` : ""}`, "无需重复启动");
+      }
+    } else {
+      await tuiWithSpinner(io, "正在后台常驻启动 personal-agent…", async (sp) => {
+        const started = await deps.startPaDaemon({ dataDir: cfg.dataDir, cliFile: deps.cliFile, env: childEnv });
+        paRunning = true;
+        daemonPid = started.pid;
+        daemonLogFile = started.logFile;
+        if (started.status === "started") {
+          paStarted = true;
+          if (started.timedOutReady) {
+            sp.warn(`personal-agent 已启动（PID ${started.pid}）`, "等待就绪超时，请检查日志确认运行状态");
+          } else {
+            sp.succeed(`personal-agent 已在后台常驻启动（PID ${started.pid}）`);
+          }
+        } else {
+          sp.succeed(`personal-agent 已在运行${started.pid ? `（PID ${started.pid}）` : ""}`);
+        }
+      });
+      assertNotCancelled(io);
+    }
+  }
+
+  // 启动成功后：可选发送飞书联通测试卡 +（尚无历史采集时）触发首轮工作上下文采集
+  assertNotCancelled(io);
+  if (
+    state.runVerifyPrompt !== false &&
+    paRunning &&
+    state.larkLoggedIn &&
+    state.initialized &&
+    !state.yes &&
+    io.isTTY
+  ) {
+    const verify = await runHandshakeAndFirstCycleFlow(io, deps, cfg, { askConfirm: true, offerFirstCycle: true });
+    handshakeSent = verify.handshakeSent;
+    handshakeVerified = verify.handshakeVerified;
+    contextRefreshed = verify.contextRefreshed;
+  }
+
+  // 启动总览卡片（不含超长 URL，避免带右边框破坏复制）
+  const overviewLines: string[] = [];
+  if (paRunning) {
+    overviewLines.push(`后台进程    运行中${daemonPid ? `（PID ${daemonPid}）` : ""}`);
+    if (daemonLogFile) overviewLines.push(`运行日志    ${daemonLogFile}`);
+  } else {
+    overviewLines.push("后台进程    未启动（修完问题后执行 bin/pa up 启动）");
+  }
+  if (cfg.context.enabled && cfg.context.personal_web.enabled) {
+    const pwEndpoint = cfg.context.personal_web.gateway_socket || cfg.context.personal_web.gateway_url;
+    const pwModeText = cfg.context.personal_web.send_replies ? "含回复" : "只读";
+    overviewLines.push(`个人 Web    ${pwEndpoint}（${pwModeText}）`);
+  } else if (state.gatewayStarted) {
+    overviewLines.push("个人 Web    本机 feishu-gateway 已启动，尚未接入 config.yaml（可运行 bin/pa context web-setup）");
+  } else {
+    overviewLines.push("个人 Web    未启用（随时运行 bin/pa setup 可开启）");
+  }
+  if (handshakeVerified) {
+    overviewLines.push("飞书回调    已通过握手验证 ✓");
+  }
+  overviewLines.push(
+    "",
+    "常用命令    bin/pa up | down | console | setup | doctor",
+  );
+  tuiNote(io, paRunning ? "Avatar 已就绪" : "启动总览", overviewLines, paRunning ? "success" : "warn");
+
+  // 控制台登录链接独立裸行输出，无右边框干扰，三击可直接完整复制
+  if (paRunning && consoleLines.length) {
+    for (const line of consoleLines) io.print(line);
+    io.print("");
+    consoleLinkPrinted = true;
+  }
+
+  tuiOutro(io, "代码仓库、交付平台、预算与免打扰等进阶项可直接进 Web 控制台「设置」页配置。");
+
+  return {
+    doctorReady,
+    paStarted,
+    paRestarted,
+    paRunning,
+    consoleLinkPrinted,
+    handshakeSent,
+    handshakeVerified,
+    contextRefreshed,
+  };
+}
+
+// ───────── 已有配置：现状仪表盘与非线性管理菜单 ─────────
+
+interface ExistingStatusSnapshot {
+  daemonRunning: boolean;
+  daemonPid?: number;
+  daemonMode?: PaDaemonMode;
+  larkAuth?: ParsedLarkAuthStatus;
+  larkLoggedIn: boolean;
+  initialized: boolean;
+  personalWebEnabled: boolean;
+  personalWebHealthy: boolean;
+  personalWebDetail: string;
+  issueCount: number;
+}
+
+async function collectExistingStatusSnapshot(
+  deps: SetupDeps,
+  cfg: Config,
+  probe: EnvironmentProbe,
+  childEnv: NodeJS.ProcessEnv,
+): Promise<ExistingStatusSnapshot> {
+  const daemonPaths = resolvePaDaemonPaths(cfg.dataDir, childEnv);
+  const daemonRunning = deps.isPaLockHeld(daemonPaths.lockFile, childEnv);
+  const lockInfo = daemonRunning ? deps.readPaLockInfo(daemonPaths.lockFile) : {};
+
+  const app = deps.createApp(cfg);
+  let initialized = false;
+  let personalWebHealthy = false;
+  let personalWebDetail = "未启用";
+  const personalWebEnabled = Boolean(cfg.context.enabled && cfg.context.personal_web.enabled);
+  try {
+    const hasOwner = Boolean(app.cfg.owner.open_id);
+    const hasBoard = Boolean(app.store.get("board.tasklist")) && app.board.isInitialized();
+    const hasKb = !app.cfg.kb.enabled || Boolean(app.store.get("kb.space"));
+    initialized = hasOwner && hasBoard && hasKb;
+
+    const [larkAuth, pwInspected] = await Promise.all([
+      probe.larkInstalled ? checkLarkAuth(deps, cfg) : Promise.resolve(undefined),
+      personalWebEnabled
+        ? deps.inspectPersonalWebGateway(app, { env: childEnv, timeoutMs: 3_000 }).catch((e) => ({
+            personalWeb: { status: "warn" as const, detail: `探测失败（${errMsg(e)}）` },
+          }))
+        : Promise.resolve(undefined),
+    ]);
+
+    const larkLoggedIn = Boolean(larkAuth && larkAuth.status !== "fail");
+    if (pwInspected) {
+      personalWebHealthy = pwInspected.personalWeb.status === "ok";
+      personalWebDetail = pwInspected.personalWeb.detail;
+    }
+
+    let issueCount = 0;
+    if (!probe.larkInstalled || !larkLoggedIn) issueCount += 1;
+    if (!initialized) issueCount += 1;
+    if (personalWebEnabled && !personalWebHealthy) issueCount += 1;
+    if (!probe.webDistBuilt && cfg.server.enabled) issueCount += 1;
+
+    return {
+      daemonRunning,
+      daemonPid: lockInfo.pid,
+      daemonMode: lockInfo.mode,
+      larkAuth,
+      larkLoggedIn,
+      initialized,
+      personalWebEnabled,
+      personalWebHealthy,
+      personalWebDetail,
+      issueCount,
+    };
+  } finally {
+    app.store.db.close();
+  }
 }
 
 export interface PaSetupOptions {
@@ -1416,10 +2575,18 @@ export interface PaSetupResult {
   paRestarted: boolean;
   paRunning: boolean;
   consoleLinkPrinted: boolean;
+  entryFlow?: "first_run" | "manage" | "repair";
+  handshakeSent?: boolean;
+  handshakeVerified?: boolean;
+  contextRefreshed?: boolean;
 }
 
 /**
- * `pa setup` 主流程：逐一引导配置、登录、初始化与可选个人 Web 网关接入，最后一键后台启动并打印控制台链接。
+ * `pa setup` 主流程：
+ *   - 首次启动（无配置/空文件）：环境预检闭环 → 推荐方案预览卡（Express 一键采用 / 可 Esc 回退自定义）→
+ *     飞书接入与显性 5 事件清单 → 自动初始化 → 可选个人 Web 实时通道 → 启动、握手验证与总览；
+ *   - 已有合法配置：秒级现状诊断面板 + 非线性动作菜单（一键修复并启动 / 改核心配置 / 飞书与事件 / 个人 Web / 握手验证与控制台）；
+ *   - 配置损坏或旧版 schema：展示诊断与修复预览卡 → 一键修复或自定义修正（保留合法字段，升级旧版 context.schedule）。
  */
 export async function runPaSetup(opts: PaSetupOptions = {}): Promise<PaSetupResult> {
   const deps = createDefaultSetupDeps(opts.deps);
@@ -1433,6 +2600,9 @@ export async function runPaSetup(opts: PaSetupOptions = {}): Promise<PaSetupResu
   }
 
   const cfgFile = path.resolve(expandHome(opts.configPath?.trim() || defaultConfigPath(deps.env)));
+  const childEnv: NodeJS.ProcessEnv = { ...deps.env, PA_CONFIG: cfgFile };
+  const remoteSsh = isRemoteSshEnv(deps.env);
+
   let configCreated = false;
   let configChanged = false;
   let larkLoggedIn = false;
@@ -1444,514 +2614,297 @@ export async function runPaSetup(opts: PaSetupOptions = {}): Promise<PaSetupResu
   let paRestarted = false;
   let paRunning = false;
   let consoleLinkPrinted = false;
+  let handshakeSent = false;
+  let handshakeVerified = false;
+  let contextRefreshed = false;
+  let entryFlow: PaSetupResult["entryFlow"] = "first_run";
 
   try {
-    io.print("🚀 Avatar（personal-agent）引导启动向导");
-    io.print("   已完成项会自动跳过，随时按 Ctrl+C 取消。\n");
-
-    // ── 步骤 1/6：环境与依赖探测 ──
-    io.print("【1/6】检查本地运行环境与可用工具…");
+    // ── 预检配置文件与本地环境 ──
     let existingCfgRaw: string | undefined;
     let existingCfgParsed: Config | undefined;
     let existingCfgErr: string | undefined;
     let brokenCfg: ReturnType<typeof inspectBrokenConfig> = {};
+
     if (fs.existsSync(cfgFile)) {
       existingCfgRaw = fs.readFileSync(cfgFile, "utf8");
       try {
         existingCfgParsed = loadConfig(cfgFile);
       } catch (e) {
-        // 已有配置文件损坏或不完整时，在步骤 2 中展示原因并引导修复
         existingCfgErr = errMsg(e);
         brokenCfg = inspectBrokenConfig(cfgFile, existingCfgRaw);
       }
     }
-    const cfgHint: ConfigHint | undefined = existingCfgParsed ?? brokenCfg.hintConfig;
 
-    const probe = await probeEnvironment(deps, {
-      lark: cfgHint?.bins.lark ?? "lark-cli",
-      acpx: cfgHint?.bins.acpx ?? "acpx",
+    const isEmptyExisting = existingCfgRaw !== undefined && existingCfgRaw.trim() === "";
+    const isBrokenExisting = existingCfgRaw !== undefined && !existingCfgParsed && !isEmptyExisting;
+    entryFlow = existingCfgParsed ? "manage" : isBrokenExisting ? "repair" : "first_run";
+
+    tuiIntro(
+      io,
+      entryFlow === "manage" ? "Avatar · 配置与启动管理" : "Avatar · 引导启动",
+      "已完成项会自动跳过，随时按 Ctrl+C 安全退出（已保存进度不会丢失）。",
+    );
+
+    const cfgHint: ConfigHint | undefined = existingCfgParsed ?? brokenCfg.hintConfig;
+    const bins = { lark: cfgHint?.bins.lark ?? "lark-cli", acpx: cfgHint?.bins.acpx ?? "acpx" };
+
+    let probe = await tuiWithSpinner(io, "正在探测本地环境与可用 AI 工具…", async (sp) => {
+      const p = await probeEnvironment(deps, bins);
+      if (!p.nodeOk) {
+        sp.fail(`Node.js ${p.nodeVersion} 版本过低`, "需要 >= 22.13");
+      } else {
+        sp.succeed("本地环境探测完成", summarizeEnvironmentLine(p));
+      }
+      return p;
     });
     assertNotCancelled(io);
 
     if (!probe.nodeOk) {
       throw new Error(`当前 Node.js 版本为 ${probe.nodeVersion}，需要 >= 22.13。请先升级 Node 后重跑 \`bin/pa setup\`。`);
     }
-    io.print(`  ✅ Node.js ${probe.nodeVersion}`);
-    if (probe.larkInstalled) {
-      io.print(`  ✅ lark-cli ${probe.larkVersion}${probe.larkSupportsCards ? "" : "（建议升级至 >= 1.0.100 以支持交互卡片）"}`);
-    } else {
-      io.print("  ⚠️  未检测到 lark-cli（飞书登录与读写必需）。安装命令：npm i -g @larksuite/cli");
-    }
-    io.print(probe.gitInstalled ? "  ✅ git 可用" : "  ⚠️  未检测到 git（派单功能需要 git）");
 
-    const detectedCliNames = Object.entries(probe.detectedBins)
-      .filter(([, ok]) => ok)
-      .map(([name]) => name);
-    io.print(
-      `  ${probe.acpxInstalled || detectedCliNames.length ? "✅" : "⚠️ "} 模型工具：acpx ${probe.acpxInstalled ? "可用" : "未安装"}；本机 CLI：${detectedCliNames.length ? detectedCliNames.join("、") : "未检测到"}`,
-    );
-
-    if (!probe.webDistBuilt) {
-      const shouldBuild = await io.confirm("  Web 控制台尚未构建（缺少 web/dist），现在执行 `npm run build:web` 吗？", true);
-      if (shouldBuild) {
-        io.print("  正在构建 Web 控制台…");
-        try {
-          const buildRes = await runInteractiveProc(io, deps, "npm", ["run", "build:web"], {
-            cwd: deps.rootDir,
-            timeoutMs: 180_000,
-          });
-          if (buildRes.interrupted) throw new SetupCancelledError();
-          if (buildRes.code === 0) {
-            io.print("  ✅ Web 控制台构建完成");
-          } else {
-            io.print("  ⚠️  Web 控制台构建失败，可稍后手动执行 `npm run build:web`");
-          }
-        } catch (e) {
-          if (e instanceof SetupCancelledError) throw e;
-          io.print(`  ⚠️  无法执行 npm 构建（${errMsg(e)}），可稍后手动执行 \`npm run build:web\``);
-        }
-      }
-    } else {
-      io.print("  ✅ Web 控制台（web/dist）已就绪");
+    // 不可自动修复的 YAML 语法/顶层类型错误：fail-fast，避免白回答问题
+    if (isBrokenExisting && brokenCfg.unrepairable) {
+      throw new Error(brokenCfg.reason ?? existingCfgErr ?? `配置文件 ${cfgFile} 无法自动修复，请先修正或移走该文件后重试`);
     }
 
-    // ── 步骤 2/6：基础配置（config.yaml） ──
-    assertNotCancelled(io);
-    io.print(`\n【2/6】基础配置（${cfgFile}）`);
-    let shouldConfigureCore = !existingCfgParsed;
-    if (existingCfgParsed) {
-      io.print("检测到已有配置文件，当前摘要：");
-      for (const line of summarizeExistingConfig(existingCfgParsed)) io.print(line);
-      shouldConfigureCore = !(await io.confirm("沿用当前基础配置直接进入下一步吗？", true));
-    } else if (existingCfgRaw !== undefined) {
-      if (brokenCfg.unrepairable) {
-        throw new Error(brokenCfg.reason ?? existingCfgErr ?? `配置文件 ${cfgFile} 无法自动修复，请先修正或移走该文件后重试`);
-      }
-      io.print(`⚠️  检测到已有 ${cfgFile} 但当前校验未通过，将引导修复核心字段。`);
-      const reason = brokenCfg.reason ?? existingCfgErr;
-      if (reason) io.print(`  原因：${reason.replace(/\s*\n\s*/g, " ")}`);
-      if (brokenCfg.legacySchedule !== undefined) {
-        io.print(
-          `  ℹ️  检测到旧版 cron 字符串 context.schedule（${JSON.stringify(brokenCfg.legacySchedule)}），保存时将自动更新为新版分时段默认调度（活跃 ${DEFAULT_CONTEXT_SCHEDULE.active_start}–${DEFAULT_CONTEXT_SCHEDULE.active_end} 每 ${DEFAULT_CONTEXT_SCHEDULE.active_interval_min} 分钟、非活跃每 ${DEFAULT_CONTEXT_SCHEDULE.idle_interval_min} 分钟）。`,
-        );
-      }
-      shouldConfigureCore = true;
-    }
+    // ════════════════════════════════════════════════════════════════
+    // 路径 B：已有合法配置 + 交互态 → 状态仪表盘与非线性管理菜单
+    // ════════════════════════════════════════════════════════════════
+    if (entryFlow === "manage" && existingCfgParsed && !opts.yes) {
+      let cfg = existingCfgParsed;
+      let keepRunningMenu = true;
+      let finalized = false;
 
-    if (shouldConfigureCore) {
-      const defaultMode: CoreConfigSelection["mode"] =
-        cfgHint?.context?.enabled === false
-          ? "dispatch_only"
-          : cfgHint?.context?.understand === false
-            ? "deterministic"
-            : "full";
-      const mode = await io.choose<CoreConfigSelection["mode"]>(
-        "1) 选择工作模式：",
-        [
-          { value: "full", label: "完整模式（工作上下文 + 派单）", hint: "自动识别事项/冲突/草稿，并支持派单" },
-          { value: "deterministic", label: "仅确定性采集（不发消息给模型）", hint: "只采集 Meego / 飞书任务 / 日历" },
-          { value: "dispatch_only", label: "仅派单模式", hint: "关闭工作上下文，只做看板派单与交付" },
-        ],
-        defaultMode,
-      );
-
-      const harnessCandidates = buildHarnessCandidates(probe, cfgHint?.harnesses, {
-        mode,
-        isBinExecutable: deps.isBinExecutable,
-      });
-      const existingBrain = cfgHint?.roles?.brain;
-      const existingBrainOk =
-        Boolean(existingBrain) &&
-        harnessCandidates.some(
-          (c) =>
-            c.name === existingBrain &&
-            (mode !== "dispatch_only" || c.supportsDispatch) &&
-            (c.detected || !harnessCandidates.some((x) => x.detected && (mode !== "dispatch_only" || x.supportsDispatch))),
-        );
-      const preferredBrain = existingBrain && existingBrainOk ? existingBrain : harnessCandidates[0].name;
-
-      const brainName = await io.choose(
-        "2) 选择主模型执行者（roles.brain）：",
-        harnessCandidates.map((c) => ({ value: c.name, label: c.label, hint: c.hint })),
-        preferredBrain,
-      );
-      const brainOpt = harnessCandidates.find((c) => c.name === brainName) ?? harnessCandidates[0];
-      if (!brainOpt.supportsDispatch && mode !== "deterministic") {
-        const sbHint =
-          brainOpt.harness.type === "codex-exec" && inspectCodexSandbox(brainOpt.harness).explicitInArgs
-            ? "如需派单与完整工具请移除 extraArgs 中的只读沙箱参数并设置 sandbox: danger-full-access。"
-            : "如需派单与完整工具请在 config.yaml 设置 sandbox: danger-full-access。";
-        io.print(`  ℹ️  提示：所选执行者为只读沙箱（codex-exec read-only），可用于工作上下文理解，但不能执行需要写代码的派单；${sbHint}`);
-      }
-
-      let reviewerOpt: DetectedHarnessOption | undefined;
-      const existingReviewer = cfgHint?.roles?.reviewer;
-      const reviewerCandidates = harnessCandidates.filter(
-        (c) => c.name !== brainOpt.name && (c.detected || !c.requiresAcpx || probe.acpxInstalled || c.name === existingReviewer),
-      );
-      if (reviewerCandidates.length > 0) {
-        const defaultReviewer =
-          existingReviewer && reviewerCandidates.some((c) => c.name === existingReviewer) ? existingReviewer : "";
-        const reviewerChoice = await io.choose(
-          "   选择派单交叉审查者（roles.reviewer，可选）：",
-          [
-            { value: "", label: "暂不配置交叉审查（留空）" },
-            ...reviewerCandidates.map((c) => ({ value: c.name, label: c.label, hint: c.hint })),
-          ],
-          defaultReviewer,
-        );
-        if (reviewerChoice) {
-          reviewerOpt = reviewerCandidates.find((c) => c.name === reviewerChoice);
-        }
-      }
-
-      const larkWeb = await io.ask("3) 飞书网页域名（企业租户填 https://<租户>.feishu.cn）", {
-        defaultValue: cfgHint?.lark_web ?? "https://feishu.cn",
-        validate: validateHttpUrl,
-      });
-
-      const serverPort = cfgHint?.server?.port ?? 7878;
-      const existingHost = cfgHint?.server?.host.trim() ?? "";
-      const hasCustomHost = Boolean(
-        cfgHint?.server?.enabled && existingHost && existingHost !== "0.0.0.0" && existingHost !== "127.0.0.1",
-      );
-      const serverOptions: ChoiceOption<"keep" | "lan" | "local" | "off">[] = [];
-      if (hasCustomHost) {
-        serverOptions.push({
-          value: "keep",
-          label: `保持当前（${existingHost}:${serverPort}）`,
-          hint: "保留你自定义的监听地址",
-        });
-      }
-      serverOptions.push(
-        { value: "lan", label: `局域网可访问（0.0.0.0:${serverPort}）`, hint: "带令牌鉴权，同局域网浏览器直连" },
-        { value: "local", label: `仅本机访问（127.0.0.1:${serverPort}）`, hint: "远程开发机需 SSH / VS Code 端口转发" },
-        { value: "off", label: "关闭 Web 控制台", hint: "仅使用飞书卡片与 CLI" },
-      );
-      const defaultServerMode: "keep" | "lan" | "local" | "off" = cfgHint?.server
-        ? !cfgHint.server.enabled
-          ? "off"
-          : hasCustomHost
-            ? "keep"
-            : existingHost === "127.0.0.1"
-              ? "local"
-              : "lan"
-        : "lan";
-      const serverMode = await io.choose<"keep" | "lan" | "local" | "off">(
-        "4) Web 控制台监听范围：",
-        serverOptions,
-        defaultServerMode,
-      );
-
-      const saved = saveCoreConfig(
-        cfgFile,
-        deps.rootDir,
-        {
-          mode,
-          brain: brainOpt,
-          reviewer: reviewerOpt,
-          larkWeb: larkWeb.replace(/\/+$/, ""),
-          serverEnabled: serverMode !== "off",
-          serverHost:
-            serverMode === "off" || serverMode === "keep" ? undefined : serverMode === "local" ? "127.0.0.1" : "0.0.0.0",
-          serverPort,
-          pruneUnusedAcpxPlaceholders: !probe.acpxInstalled && !brainOpt.requiresAcpx && !reviewerOpt?.requiresAcpx,
-        },
-        existingCfgRaw,
-      );
-      configCreated = saved.created;
-      configChanged = configChanged || saved.changed;
-      io.print(
-        saved.created
-          ? `  ✅ 已创建 ${cfgFile}（权限 0600，进阶配置可在 Web 控制台「设置」页调整）`
-          : saved.changed
-            ? `  ✅ 已更新 ${cfgFile}（保留原有注释，原文件备份为 .bak）`
-            : `  ✅ ${cfgFile} 无变化`,
-      );
-    }
-
-    // 加载生效配置
-    let cfg = loadConfig(cfgFile);
-    const childEnv: NodeJS.ProcessEnv = { ...deps.env, PA_CONFIG: cfgFile };
-
-    // ── 步骤 3/6：飞书开放平台登录（lark-cli） ──
-    assertNotCancelled(io);
-    io.print("\n【3/6】检查飞书开放平台登录（lark-cli）");
-    if (!probe.larkInstalled) {
-      io.print("  ⚠️  未检测到 lark-cli，跳过登录；请先安装 `npm i -g @larksuite/cli` 后重跑 `bin/pa setup`。");
-    } else {
-      let auth = await checkLarkAuth(deps, cfg);
-      assertNotCancelled(io);
-      if (auth.status === "ok" || auth.status === "warn") {
-        larkLoggedIn = true;
-        io.print(`  ${auth.status === "ok" ? "✅" : "⚠️ "} ${auth.detail}`);
-        if (auth.expiringSoon && (await io.confirm("  登录即将过期，现在重新授权刷新吗？", false))) {
-          const r = await runInteractiveProc(io, deps, deps.resolveBin(cfg.bins.lark), ["auth", "login", "--recommend"], {
-            cwd: cfg.dataDir,
-          });
-          if (r.interrupted) throw new SetupCancelledError();
-          auth = await checkLarkAuth(deps, cfg);
-          larkLoggedIn = auth.status !== "fail";
-        }
-      } else {
-        io.print(`  ℹ️  当前未完成飞书登录（${auth.detail}）`);
-        if (opts.yes) {
-          io.print("  ⚠️  --yes 模式下跳过交互式浏览器登录，请手动运行 `lark-cli config init --new` 与 `lark-cli auth login --recommend`。");
-        } else {
-          if (await io.confirm("  是否需要初始化飞书自建应用（lark-cli config init --new）？", auth.needsConfigInit)) {
-            io.print("  即将启动 `lark-cli config init --new`，请按提示在浏览器完成应用配置…");
-            const rInit = await runInteractiveProc(io, deps, deps.resolveBin(cfg.bins.lark), ["config", "init", "--new"], {
-              cwd: cfg.dataDir,
-            });
-            if (rInit.interrupted) throw new SetupCancelledError();
-            if (rInit.code !== 0) io.print(`  ⚠️  lark-cli config init 退出码 ${rInit.code}`);
-            io.print(
-              "  📌 提醒：请在飞书开发者后台开启「刷新 user_access_token」并在「事件与回调 → 长连接」订阅事件后发布应用版本。",
-            );
-          }
-          if (await io.confirm("  现在执行 `lark-cli auth login --recommend` 完成飞书登录吗？", true)) {
-            const rLogin = await runInteractiveProc(io, deps, deps.resolveBin(cfg.bins.lark), ["auth", "login", "--recommend"], {
-              cwd: cfg.dataDir,
-            });
-            if (rLogin.interrupted) throw new SetupCancelledError();
-            if (rLogin.code !== 0) io.print(`  ⚠️  lark-cli auth login 退出码 ${rLogin.code}`);
-            auth = await checkLarkAuth(deps, cfg);
-            larkLoggedIn = auth.status !== "fail";
-            io.print(larkLoggedIn ? `  ✅ 飞书登录成功：${auth.detail}` : `  ⚠️  仍未检测到有效登录（${auth.detail}），可稍后重跑 \`bin/pa setup\``);
-          }
-        }
-      }
-    }
-
-    // ── 步骤 4/6：初始化飞书看板与知识库（pa init） ──
-    assertNotCancelled(io);
-    io.print("\n【4/6】检查飞书「Agent 看板」与「个人知识库」初始化");
-    {
-      const app = deps.createApp(cfg);
-      try {
-        const hasOwner = Boolean(app.cfg.owner.open_id);
-        const hasBoard = Boolean(app.store.get("board.tasklist")) && app.board.isInitialized();
-        const hasKb = !app.cfg.kb.enabled || Boolean(app.store.get("kb.space"));
-        if (hasOwner && hasBoard && hasKb) {
-          initialized = true;
-          io.print(`  ✅ 已完成初始化（主人：${app.cfg.owner.open_id}，看板：${app.store.get("board.tasklist")}）`);
-        } else if (!larkLoggedIn) {
-          io.print("  ⏭️  飞书尚未登录，暂跳过初始化（完成登录后运行 `bin/pa init` 或重跑 `bin/pa setup` 即可）");
-        } else {
-          io.print("  正在自动初始化主人身份、Agent 看板与个人知识库…");
-          try {
-            await deps.initApp(app);
-            initialized = true;
-            io.print(`  ✅ 初始化完成（主人：${app.cfg.owner.open_id}，看板：${app.store.get("board.tasklist")}）`);
-          } catch (e) {
-            io.print(`  ⚠️  初始化失败：${errMsg(e)}（可修复后运行 \`bin/pa init\` 或重跑 \`bin/pa setup\`）`);
-          }
-        }
-      } finally {
-        app.store.db.close();
-      }
-    }
-
-    // ── 步骤 5/6：个人 Web 实时通道（可选，默认只读） ──
-    assertNotCancelled(io);
-    io.print("\n【5/6】个人 Web 实时通道（可选，默认只读）");
-    if (!cfg.context.enabled) {
-      personalWebMode = "skipped";
-      io.print("  ⏭️  当前未启用工作上下文（context.enabled=false），跳过个人 Web 通道。");
-    } else {
-      const app = deps.createApp(cfg);
-      try {
-        const currentlyEnabled = cfg.context.personal_web.enabled;
-        let currentHealthy = false;
-        if (currentlyEnabled) {
-          try {
-            const inspected = await deps.inspectPersonalWebGateway(app, { env: childEnv, timeoutMs: 3_000 });
-            currentHealthy = inspected.personalWeb.status === "ok";
-            io.print(`  当前状态：${currentHealthy ? "✅" : "⚠️ "} ${inspected.personalWeb.detail}`);
-          } catch (e) {
-            io.print(`  当前状态：⚠️  探测失败（${errMsg(e)}）`);
-          }
-        } else {
-          io.print("  说明：启用后可通过独立网关 feishu-gateway 接收任意群 @我 与私聊的秒级推送；本引导默认只读（不开启发回复）。");
-        }
-
-        const pwOptions: ChoiceOption<"keep" | "off" | "local" | "external">[] = [];
-        if (currentlyEnabled) {
-          pwOptions.push({
-            value: "keep",
-            label: "保持当前个人 Web 网关配置不变",
-            hint: currentHealthy ? "已连通可用" : "沿用现有设置",
-          });
-        }
-        pwOptions.push(
-          { value: "off", label: "暂不启用个人 Web 通道", hint: "仅用定时采集 + 开放平台长连接事件" },
-          { value: "local", label: "本机一键初始化、扫码并后台启动 feishu-gateway（默认只读）", hint: "适合个人开发机快速上手" },
-          { value: "external", label: "接入已部署的独立网关（systemd / Docker，默认只读）", hint: "推荐用于跨 OS 用户隔离部署" },
-        );
-
-        const defaultPwChoice: "keep" | "off" | "local" | "external" = currentlyEnabled ? "keep" : "off";
-        let pwDone = false;
-        while (!pwDone) {
-          assertNotCancelled(io);
-          const pwChoice = await io.choose("选择个人 Web 通道方案：", pwOptions, defaultPwChoice);
-          personalWebMode = pwChoice;
-
-          try {
-            if (pwChoice === "off") {
-              if (disablePersonalWebInConfig(cfgFile)) {
-                configChanged = true;
-                io.print("  ✅ 已在 config.yaml 关闭 context.personal_web.enabled");
-              } else {
-                io.print("  ✅ 个人 Web 通道保持关闭");
-              }
-              pwDone = true;
-            } else if (pwChoice === "keep") {
-              io.print("  ✅ 沿用当前个人 Web 网关配置");
-              pwDone = true;
-            } else if (pwChoice === "local") {
-              io.print("  ℹ️  边界提示：本机同 OS 用户托管模式便于快速上手；如需防止派单 worker 接触网关令牌，生产请改用 deploy/feishu-gateway.service 或 Docker 隔离部署。");
-              // 显式解析本机 gateway.yaml 路径，确保当原 config.yaml 曾指向外部网关时能明确切换回本机网关
-              const localGwCfg = resolveGatewayConfigPath(opts.gatewayConfig, deps.env, deps.rootDir);
-              io.print("  1/4 初始化网关配置、0600 密钥（gw.key）与双令牌…");
-              const initRes = await runGatewaySubcommand(deps, ["init"], { gatewayConfig: localGwCfg, timeoutMs: 15_000 });
-              if (initRes.code !== 0) {
-                throw new Error(`feishu-gateway init 失败：${(initRes.stderr || initRes.stdout).trim()}`);
-              }
-
-              const gwStatusBefore = await queryGatewayStatusJson(deps, localGwCfg);
-              if (gwStatusBefore?.logged_in) {
-                io.print(`  2/4 ✅ 网关已登录（${gwStatusBefore.owner_name || gwStatusBefore.owner_id}），跳过扫码`);
-              } else if (opts.yes) {
-                io.print("  2/4 ⚠️  网关尚未扫码登录（--yes 模式下跳过交互扫码，请稍后运行 `bin/feishu-gateway login`）");
-              } else {
-                io.print("  2/4 即将展示飞书登录二维码，请使用本人飞书 App 扫码确认…");
-                const loginRes = await runGatewaySubcommand(deps, ["login"], {
-                  gatewayConfig: localGwCfg,
-                  interactiveIo: io,
-                });
-                if (loginRes.interrupted) throw new SetupCancelledError();
-                if (loginRes.code !== 0) {
-                  io.print("  ⚠️  网关扫码登录未完成，可稍后运行 `bin/feishu-gateway login` 补登");
-                }
-              }
-
-              io.print("  3/4 后台常驻启动 feishu-gateway…");
-              const runRes = await runGatewaySubcommand(deps, ["run"], { gatewayConfig: localGwCfg, timeoutMs: 25_000 });
-              if (runRes.code !== 0) {
-                throw new Error(`feishu-gateway run 启动失败：${(runRes.stderr || runRes.stdout).trim()}`);
-              }
-              gatewayStarted = true;
-              const runLine = runRes.stdout
-                .trim()
-                .split("\n")
-                .find((l) => l.trim().length > 0);
-              if (runLine) io.print(`      ${runLine}`);
-
-              io.print("  4/4 同步只读令牌到 gateway.env（0600）并更新 config.yaml…");
-              const setupRes = await deps.runPersonalWebSetup(app, {
-                gatewayConfig: localGwCfg,
-                noReply: true,
-                env: childEnv,
-              });
-              if (setupRes.configChanged) configChanged = true;
-              io.print(`  ✅ 个人 Web 网关只读接入完成（${setupRes.endpointLabel}，凭据：${setupRes.envFile}）`);
-              for (const w of setupRes.warnings) io.print(`  ⚠️  ${w}`);
-              pwDone = true;
-            } else if (pwChoice === "external") {
-              const transport = await io.choose<"socket" | "url">(
-                "  选择外部网关连接方式：",
-                [
-                  { value: "socket", label: "Unix Domain Socket（推荐）", hint: "例如 /run/feishu-gateway/gateway.sock" },
-                  { value: "url", label: "本机回环 HTTP URL", hint: "例如 http://127.0.0.1:7879" },
-                ],
-                "socket",
-              );
-              let socket: string | undefined;
-              let url: string | undefined;
-              if (transport === "socket") {
-                socket = await io.ask("  网关 Socket 路径", {
-                  defaultValue: cfg.context.personal_web.gateway_socket || "/run/feishu-gateway/gateway.sock",
-                  validate: (v) => (v.trim() ? undefined : "Socket 路径不能为空"),
-                });
-              } else {
-                url = await io.ask("  网关回环 HTTP 地址", {
-                  defaultValue: cfg.context.personal_web.gateway_url || "http://127.0.0.1:7879",
-                  validate: validateLoopbackUrlInput,
-                });
-              }
-              const readTokenFile = (
-                await io.ask("  只读令牌文件路径（如 /etc/feishu-gateway/secrets/read-token，留空沿用环境变量或已有凭据）", {
-                  defaultValue: "",
-                })
-              ).trim();
-
-              const setupRes = await deps.runPersonalWebSetup(app, {
-                socket,
-                url,
-                readTokenFile: readTokenFile || undefined,
-                noReply: true,
-                env: childEnv,
-              });
-              if (setupRes.configChanged) configChanged = true;
-              io.print(`  ✅ 外部个人 Web 网关只读接入完成（${setupRes.endpointLabel}）`);
-              for (const w of setupRes.warnings) io.print(`  ⚠️  ${w}`);
-              pwDone = true;
-            }
-          } catch (e) {
-            if (e instanceof SetupCancelledError) throw e;
-            io.print(`  ⚠️  个人 Web 网关配置失败：${errMsg(e)}`);
-            if (opts.yes || !(await io.confirm("  是否重新选择个人 Web 网关方案？（选 n 将跳过此步继续）", false))) {
-              personalWebMode = "skipped";
-              pwDone = true;
-            }
-          }
-        }
-      } finally {
-        app.store.db.close();
-      }
-    }
-
-    // ── 步骤 6/6：最终体检、一键启动与输出直达入口 ──
-    assertNotCancelled(io);
-    io.print("\n【6/6】运行最终体检与启动检查…");
-    cfg = loadConfig(cfgFile);
-    let consoleLines: string[] = [];
-    {
-      const app = deps.createApp(cfg);
-      try {
-        const report = await deps.runDoctor(app, { env: childEnv, home: deps.home, now: deps.now });
+      while (keepRunningMenu) {
         assertNotCancelled(io);
-        doctorReady = report.ready;
-        io.print(formatReport(report));
-        if (cfg.server.enabled) {
-          // 交互终端输出短期签名票据（15 分钟有效，不暴露长期主令牌）；--yes 非交互模式不打印任何凭据 URL
-          consoleLines =
-            io.isTTY && !opts.yes
-              ? formatConsoleLinkLines(app, { authMode: "ticket", now: deps.now() })
-              : formatConsoleHintLines(cfg);
-        }
-      } finally {
-        app.store.db.close();
-      }
-    }
+        const snap = await tuiWithSpinner(io, "正在检测当前运行状态…", async (sp) => {
+          const s = await collectExistingStatusSnapshot(deps, cfg, probe, childEnv);
+          sp.stop();
+          return s;
+        });
+        assertNotCancelled(io);
 
-    if (opts.noStart) {
-      const daemonPaths = resolvePaDaemonPaths(cfg.dataDir, childEnv);
-      const alreadyHeld = deps.isPaLockHeld(daemonPaths.lockFile, childEnv);
-      const lockInfo = alreadyHeld ? deps.readPaLockInfo(daemonPaths.lockFile) : {};
-      io.print("\n已完成引导配置（因指定 `--no-start` 暂未启动或重启后台进程）。");
-      if (alreadyHeld) {
-        paRunning = true;
-        if (configChanged) {
-          io.print(
-            `⚠️  检测到 personal-agent 当前正在运行${lockInfo.pid ? `（PID ${lockInfo.pid}）` : ""}且配置已变更，需重启使新配置生效：${formatPaRestartHint(lockInfo.mode)}`,
-          );
-        } else {
-          io.print(`ℹ️  personal-agent 当前已在运行${lockInfo.pid ? `（PID ${lockInfo.pid}）` : ""}，配置无变化。`);
+        larkLoggedIn = snap.larkLoggedIn;
+        initialized = snap.initialized;
+        paRunning = snap.daemonRunning;
+
+        const daemonLine = snap.daemonRunning
+          ? `● 后台进程      运行中${snap.daemonPid ? `（PID ${snap.daemonPid}）` : ""}${cfg.server.enabled ? ` · Web :${cfg.server.port}` : ""}${configChanged ? " [配置已改，待重启]" : ""}`
+          : "○ 后台进程      未运行";
+        const coreLine = `● 基础配置      ${modeShortLabel(cfg)} · 主力 ${cfg.roles.brain}${cfg.roles.reviewer ? ` · 审查 ${cfg.roles.reviewer}` : ""}`;
+        const larkLine = !probe.larkInstalled
+          ? "✕ 飞书开放平台  未安装 lark-cli"
+          : snap.larkLoggedIn
+            ? `${snap.initialized ? "●" : "▲"} 飞书开放平台  ${snap.larkAuth?.detail ?? "已登录"} · ${snap.initialized ? "看板与知识库就绪" : "看板/知识库尚未初始化"}`
+            : `✕ 飞书开放平台  未登录（${snap.larkAuth?.detail ?? "需授权"}）`;
+        const pwLine = !cfg.context.enabled
+          ? "○ 个人 Web 网关 未启用工作上下文"
+          : snap.personalWebEnabled
+            ? `${snap.personalWebHealthy ? "●" : "▲"} 个人 Web 网关 ${snap.personalWebDetail}`
+            : "○ 个人 Web 网关 未启用（可选增强）";
+
+        tuiNote(
+          io,
+          `当前状态总览（${cfgFile}）`,
+          [daemonLine, coreLine, larkLine, pwLine],
+          snap.issueCount > 0 ? "warn" : "info",
+        );
+
+        type ManageAction = "fix_boot" | "core" | "lark" | "personal_web" | "verify_console" | "exit";
+        const menuOpts: ChoiceOption<ManageAction>[] = [];
+        const needsBootOrFix = snap.issueCount > 0 || !snap.daemonRunning || configChanged;
+
+        if (!opts.noStart && needsBootOrFix) {
+          const label =
+            snap.issueCount > 0
+              ? `一键修复未就绪项并${snap.daemonRunning ? "重启" : "启动"}服务`
+              : configChanged && snap.daemonRunning
+                ? "应用配置变更并重启后台服务"
+                : "立即启动后台服务并获取控制台链接";
+          menuOpts.push({
+            value: "fix_boot",
+            label,
+            hint: snap.issueCount > 0 ? `检测到 ${snap.issueCount} 项待处理` : "完成后可发飞书联通测试卡",
+          });
         }
-      } else {
-        io.print("后续一键启动：bin/pa up");
+
+        menuOpts.push(
+          { value: "core", label: "修改工作模式 / AI 工具 / 飞书域名 / 控制台" },
+          { value: "lark", label: "飞书登录授权 / 查看 5 事件配置清单 / 初始化看板" },
+          { value: "personal_web", label: "配置或切换个人 Web 实时通道" },
+          { value: "verify_console", label: "发送飞书联通测试卡 / 获取控制台登录链接" },
+          { value: "exit", label: "退出向导" },
+        );
+
+        const defaultAct: ManageAction = menuOpts[0].value;
+        const action = await io.choose<ManageAction>("你想做什么？", menuOpts, defaultAct, {
+          summaryLabel: "操作",
+        });
+
+        if (action === "core") {
+          try {
+            const rawBefore = fs.readFileSync(cfgFile, "utf8");
+            const nextSel = await runCustomCoreForm(io, deps, probe, {
+              bins: cfg.bins,
+              lark_web: cfg.lark_web,
+              harnesses: cfg.harnesses,
+              roles: cfg.roles,
+              server: cfg.server,
+              context: { enabled: cfg.context.enabled, understand: cfg.context.understand },
+            });
+            const diffs = formatSelectionDiffLines(nextSel, cfg);
+            if (diffs.length) {
+              tuiNote(io, "即将保存以下配置变更", diffs, "info");
+              if (!(await io.confirm("确认写入 config.yaml 吗？", true))) continue;
+            }
+            const saved = saveCoreConfig(cfgFile, deps.rootDir, nextSel, rawBefore);
+            configChanged = configChanged || saved.changed;
+            cfg = loadConfig(cfgFile);
+            tuiStep(
+              io,
+              "ok",
+              saved.changed ? `已更新 ${cfgFile}` : `${cfgFile} 无变化`,
+              saved.changed ? "保留原有注释，原文件备份为 .bak" : undefined,
+            );
+          } catch (e) {
+            if (e instanceof SetupBackSignal) continue;
+            throw e;
+          }
+        } else if (action === "lark") {
+          const depRes = await ensureDependenciesFlow(io, deps, probe, cfg.bins, {
+            yes: false,
+            allowBlockingLoop: true,
+            checkWebDist: false,
+          });
+          probe = depRes.probe;
+          if (!depRes.skippedDeps) {
+            const r = await runLarkAuthAndInitFlow(io, deps, cfg, probe, { yes: false, forceShowGuide: true });
+            larkLoggedIn = r.larkLoggedIn;
+            initialized = r.initialized;
+          }
+        } else if (action === "personal_web") {
+          const pwRes = await runPersonalWebFlow(io, deps, cfgFile, cfg, childEnv, {
+            gatewayConfig: opts.gatewayConfig,
+            yes: false,
+          });
+          personalWebMode = pwRes.mode;
+          if (pwRes.configChanged) configChanged = true;
+          if (pwRes.gatewayStarted) gatewayStarted = true;
+          cfg = loadConfig(cfgFile);
+        } else if (action === "verify_console") {
+          if (snap.daemonRunning && snap.larkLoggedIn && snap.initialized) {
+            const verify = await runHandshakeAndFirstCycleFlow(io, deps, cfg, {
+              askConfirm: true,
+              offerFirstCycle: false,
+            });
+            handshakeSent = handshakeSent || verify.handshakeSent;
+            handshakeVerified = handshakeVerified || verify.handshakeVerified;
+            contextRefreshed = contextRefreshed || verify.contextRefreshed;
+          } else {
+            tuiStep(io, "warn", "当前无法发送握手测试卡", "请先确保飞书已登录、已完成初始化且后台服务运行中");
+          }
+          if (cfg.server.enabled) {
+            const app = deps.createApp(cfg);
+            try {
+              for (const line of formatConsoleLinkLines(app, { authMode: "ticket", now: deps.now() })) {
+                io.print(line);
+              }
+              io.print("");
+              consoleLinkPrinted = true;
+            } finally {
+              app.store.db.close();
+            }
+          }
+        } else if (action === "fix_boot") {
+          let repairedAnything = false;
+          const depRes = await ensureDependenciesFlow(io, deps, probe, cfg.bins, {
+            yes: false,
+            allowBlockingLoop: true,
+            checkWebDist: cfg.server.enabled,
+          });
+          probe = depRes.probe;
+          if (depRes.repaired) repairedAnything = true;
+
+          if (!depRes.skippedDeps && (!snap.larkLoggedIn || !snap.initialized)) {
+            const r = await runLarkAuthAndInitFlow(io, deps, cfg, probe, { yes: false });
+            larkLoggedIn = r.larkLoggedIn;
+            initialized = r.initialized;
+            if (r.larkLoggedIn || r.initialized) repairedAnything = true;
+          }
+          if (snap.personalWebEnabled && !snap.personalWebHealthy) {
+            const pwRes = await runPersonalWebFlow(io, deps, cfgFile, cfg, childEnv, {
+              gatewayConfig: opts.gatewayConfig,
+              yes: false,
+            });
+            personalWebMode = pwRes.mode;
+            if (pwRes.configChanged) configChanged = true;
+            if (pwRes.gatewayStarted) {
+              gatewayStarted = true;
+              repairedAnything = true;
+            }
+            cfg = loadConfig(cfgFile);
+          }
+          const boot = await finalizeBootAndOverview(io, deps, cfgFile, childEnv, {
+            configChanged,
+            recommendRestart: configChanged || repairedAnything,
+            larkLoggedIn,
+            initialized,
+            gatewayStarted,
+            noStart: opts.noStart,
+            yes: false,
+          });
+          doctorReady = boot.doctorReady;
+          paStarted = boot.paStarted;
+          paRestarted = boot.paRestarted;
+          paRunning = boot.paRunning;
+          consoleLinkPrinted = consoleLinkPrinted || boot.consoleLinkPrinted;
+          handshakeSent = handshakeSent || boot.handshakeSent;
+          handshakeVerified = handshakeVerified || boot.handshakeVerified;
+          contextRefreshed = contextRefreshed || boot.contextRefreshed;
+          finalized = true;
+          keepRunningMenu = false;
+        } else if (action === "exit") {
+          keepRunningMenu = false;
+        }
       }
+
+      if (!finalized) {
+        const daemonPaths = resolvePaDaemonPaths(cfg.dataDir, childEnv);
+        const alreadyHeld = deps.isPaLockHeld(daemonPaths.lockFile, childEnv);
+        const lockInfo = alreadyHeld ? deps.readPaLockInfo(daemonPaths.lockFile) : {};
+        paRunning = alreadyHeld;
+
+        if (configChanged) {
+          if (alreadyHeld) {
+            if (!opts.noStart && (!lockInfo.mode || lockInfo.mode === "supervisor")) {
+              const doRestart = await io.confirm("检测到 personal-agent 正在后台运行且配置已更新，现在重启使其生效吗？", true);
+              if (doRestart) {
+                await tuiWithSpinner(io, "正在优雅重启 personal-agent…", async (sp) => {
+                  await deps.stopPaDaemon({ dataDir: cfg.dataDir, cliFile: deps.cliFile, env: childEnv });
+                  const started = await deps.startPaDaemon({ dataDir: cfg.dataDir, cliFile: deps.cliFile, env: childEnv });
+                  paRestarted = true;
+                  paStarted = started.status === "started";
+                  sp.succeed(`personal-agent 已重启${started.pid ? `（PID ${started.pid}）` : ""}`);
+                });
+                assertNotCancelled(io);
+              }
+            } else {
+              tuiStep(
+                io,
+                "warn",
+                `检测到 personal-agent 正在运行${lockInfo.pid ? `（PID ${lockInfo.pid}）` : ""}且配置已变更`,
+                `需重启使新配置生效：${formatPaRestartHint(lockInfo.mode)}`,
+              );
+            }
+          } else {
+            tuiStep(io, "info", "配置已保存（后台服务尚未运行）", "运行 bin/pa up 即可按新配置启动");
+          }
+        }
+        tuiOutro(io, "已退出引导。后续随时可运行 `bin/pa setup` 管理配置与服务。");
+      }
+
       return {
         configFile: cfgFile,
         configCreated,
@@ -1965,95 +2918,192 @@ export async function runPaSetup(opts: PaSetupOptions = {}): Promise<PaSetupResu
         paRestarted,
         paRunning,
         consoleLinkPrinted,
+        entryFlow,
+        handshakeSent,
+        handshakeVerified,
+        contextRefreshed,
       };
     }
 
-    let shouldStartPa = doctorReady;
-    if (!doctorReady) {
-      if (opts.yes) {
-        io.print("\n⚠️  存在未通过的体检项，--yes 模式下暂不强制启动；修完上述问题后运行 `bin/pa up` 即可启动。");
-        shouldStartPa = false;
-      } else {
-        shouldStartPa = await io.confirm("\n体检仍有未通过项，是否仍尝试启动 personal-agent 后台进程？", false);
+    // ════════════════════════════════════════════════════════════════
+    // 路径 A（首次启动） & 路径 C（受损/旧版修复） & --yes 非交互模式
+    // ════════════════════════════════════════════════════════════════
+
+    // 步骤 1：依赖预检闭环
+    const depCheck = await ensureDependenciesFlow(io, deps, probe, bins, {
+      yes: opts.yes,
+      allowBlockingLoop: entryFlow === "first_run",
+      checkWebDist: cfgHint?.server?.enabled !== false,
+    });
+    probe = depCheck.probe;
+    assertNotCancelled(io);
+
+    // 步骤 2：基础配置（首次 Express/Custom、受损修复卡、或 --yes 沿用）
+    if (entryFlow === "repair") {
+      const diagLines: string[] = [];
+      const reason = brokenCfg.reason ?? existingCfgErr;
+      if (reason) diagLines.push(`校验问题：${reason.replace(/\s*\n\s*/g, " ")}`);
+      if (brokenCfg.legacySchedule !== undefined) {
+        diagLines.push(
+          `旧版升级：检测到旧版 cron 字符串 context.schedule（${JSON.stringify(brokenCfg.legacySchedule)}），`,
+          `          将自动升级为分时段默认调度（活跃 ${DEFAULT_CONTEXT_SCHEDULE.active_start}–${DEFAULT_CONTEXT_SCHEDULE.active_end} 每 ${DEFAULT_CONTEXT_SCHEDULE.active_interval_min} 分钟、非活跃每 ${DEFAULT_CONTEXT_SCHEDULE.idle_interval_min} 分钟）。`,
+        );
       }
-    }
+      diagLines.push("修复保护：所有合法的自定义域名、端口、执行者与注释都将保留。");
+      tuiNote(io, `检测到 ${cfgFile} 需要修复`, diagLines, "warn");
 
-    let daemonLogFile = "";
-    let daemonPid: number | undefined;
+      const recommended = buildRecommendedSelection(probe, cfgHint, {
+        isBinExecutable: deps.isBinExecutable,
+        isFirstRun: false,
+      });
 
-    if (shouldStartPa) {
-      const daemonPaths = resolvePaDaemonPaths(cfg.dataDir, childEnv);
-      const alreadyHeld = deps.isPaLockHeld(daemonPaths.lockFile, childEnv);
-      const lockInfo = alreadyHeld ? deps.readPaLockInfo(daemonPaths.lockFile) : {};
-
-      if (alreadyHeld) {
-        paRunning = true;
-        daemonPid = lockInfo.pid;
-        daemonLogFile = daemonPaths.logFile;
-        if (configChanged) {
-          if (!lockInfo.mode || lockInfo.mode === "supervisor") {
-            const doRestart = await io.confirm("检测到 personal-agent 已在后台运行且配置已更新，现在重启使其生效吗？", true);
-            if (doRestart) {
-              await deps.stopPaDaemon({ dataDir: cfg.dataDir, cliFile: deps.cliFile, env: childEnv });
-              const started = await deps.startPaDaemon({ dataDir: cfg.dataDir, cliFile: deps.cliFile, env: childEnv });
-              paRestarted = true;
-              paStarted = started.status === "started";
-              daemonPid = started.pid;
-              daemonLogFile = started.logFile;
-              io.print(`✅ personal-agent 已重启${started.pid ? `（PID ${started.pid}）` : ""}`);
-              if (started.status === "started" && started.timedOutReady) {
-                io.print("⚠️  守护进程已启动但等待就绪超时，请检查日志确认运行状态。");
-              }
-            }
-          } else {
-            io.print(`ℹ️  personal-agent 当前处于 ${lockInfo.mode} 模式，配置改动需按以下方式重启生效：`);
-            io.print(`   ${formatPaRunningModeHint(lockInfo.mode)}`);
+      let chosenSelection: CoreConfigSelection = recommended;
+      if (!opts.yes) {
+        while (true) {
+          tuiNote(io, "推荐修复方案预览", formatSelectionPreviewLines(recommended, cfgHint, remoteSsh), "info");
+          const repairChoice = await io.choose<"quick" | "custom">(
+            "如何修复核心配置？",
+            [
+              { value: "quick", label: "一键采用推荐方案修复并保留合法字段（最快）" },
+              { value: "custom", label: "逐项核对并自定义核心字段（支持 Esc 返回）" },
+            ],
+            "quick",
+            { summaryLabel: "修复方式" },
+          );
+          if (repairChoice === "quick") {
+            chosenSelection = recommended;
+            break;
           }
-        } else {
-          io.print(`✅ personal-agent 已在运行${daemonPid ? `（PID ${daemonPid}）` : ""}，无需重复启动。`);
-        }
-      } else {
-        const started = await deps.startPaDaemon({ dataDir: cfg.dataDir, cliFile: deps.cliFile, env: childEnv });
-        paRunning = true;
-        daemonPid = started.pid;
-        daemonLogFile = started.logFile;
-        if (started.status === "started") {
-          paStarted = true;
-          io.print(`✅ personal-agent 已在后台常驻启动（PID ${started.pid}）`);
-          if (started.timedOutReady) {
-            io.print("⚠️  守护进程已启动但等待就绪超时，请检查日志确认运行状态。");
+          try {
+            chosenSelection = await runCustomCoreForm(io, deps, probe, cfgHint);
+            break;
+          } catch (e) {
+            if (e instanceof SetupBackSignal) continue;
+            throw e;
           }
-        } else {
-          io.print(`✅ personal-agent 已在运行${started.pid ? `（PID ${started.pid}）` : ""}`);
         }
       }
+
+      const saved = saveCoreConfig(cfgFile, deps.rootDir, chosenSelection, existingCfgRaw);
+      configCreated = saved.created;
+      configChanged = configChanged || saved.changed;
+      tuiStep(io, "ok", `已修复并保存 ${cfgFile}`, "保留原有注释，原文件备份为 .bak");
+    } else if (entryFlow === "first_run") {
+      if (isEmptyExisting) {
+        tuiStep(io, "info", `检测到配置文件为空（${cfgFile}）`, "将按默认模板初始化");
+      }
+      const recommended = buildRecommendedSelection(probe, cfgHint, {
+        isBinExecutable: deps.isBinExecutable,
+        isFirstRun: true,
+      });
+
+      let chosenSelection: CoreConfigSelection = recommended;
+      if (!opts.yes) {
+        while (true) {
+          tuiNote(
+            io,
+            "推荐启动方案（已根据本机环境自动匹配）",
+            formatSelectionPreviewLines(recommended, cfgHint, remoteSsh),
+            "info",
+          );
+          const pick = await io.choose<"express" | "custom">(
+            "确认这套基础配置吗？",
+            [
+              { value: "express", label: "采用推荐配置并继续（最快，后续随时可在控制台「设置」页修改）" },
+              { value: "custom", label: "自定义调整（逐项修改模式、AI 工具、企业租户域名、端口监听范围）" },
+            ],
+            "express",
+            { summaryLabel: "基础配置" },
+          );
+          if (pick === "express") {
+            chosenSelection = recommended;
+            break;
+          }
+          try {
+            chosenSelection = await runCustomCoreForm(io, deps, probe, cfgHint);
+            break;
+          } catch (e) {
+            if (e instanceof SetupBackSignal) continue;
+            throw e;
+          }
+        }
+      }
+
+      const saved = saveCoreConfig(cfgFile, deps.rootDir, chosenSelection, existingCfgRaw);
+      configCreated = saved.created;
+      configChanged = configChanged || saved.changed;
+      tuiStep(
+        io,
+        "ok",
+        saved.created ? `已创建 ${cfgFile}（权限 0600）` : `已更新 ${cfgFile}`,
+        "进阶配置可在 Web 控制台「设置」页随时热调整",
+      );
+    } else if (existingCfgParsed) {
+      // --yes 模式下沿用已有合法配置
+      tuiStep(io, "ok", `沿用已有配置 ${cfgFile}`, `${modeShortLabel(existingCfgParsed)} · 主力 ${existingCfgParsed.roles.brain}`);
     }
 
-    io.print("\n================ 启动总览 ================");
-    if (cfg.context.enabled && cfg.context.personal_web.enabled) {
-      const pwEndpoint = cfg.context.personal_web.gateway_socket || cfg.context.personal_web.gateway_url;
-      const pwModeText = cfg.context.personal_web.send_replies ? "含回复" : "只读";
-      io.print(`个人 Web 网关：${pwEndpoint}（${pwModeText}）`);
-    } else if (gatewayStarted) {
-      io.print("个人 Web 网关：本机 feishu-gateway 已启动，但尚未接入 config.yaml（可运行 `bin/pa context web-setup` 接入）");
+    // 加载生效配置
+    let cfg = loadConfig(cfgFile);
+
+    // 若用户在依赖缺失阶段选择了「先跳过，仅生成 config.yaml（暂不登录与启动）」，直接清晰收尾退出
+    if (depCheck.skippedDeps) {
+      tuiOutro(io, "已生成基础配置（暂未执行登录与启动）。安装缺失依赖后重跑 `bin/pa setup` 即可继续完成启动。");
+      return {
+        configFile: cfgFile,
+        configCreated,
+        configChanged,
+        larkLoggedIn,
+        initialized,
+        personalWebMode,
+        gatewayStarted,
+        doctorReady,
+        paStarted,
+        paRestarted,
+        paRunning,
+        consoleLinkPrinted,
+        entryFlow,
+        handshakeSent,
+        handshakeVerified,
+        contextRefreshed,
+      };
     }
-    if (paRunning) {
-      io.print(`Avatar 守护进程：运行中${daemonPid ? `（PID ${daemonPid}）` : ""}`);
-      if (daemonLogFile) io.print(`运行日志：${daemonLogFile}`);
-      if (consoleLines.length) {
-        io.print("");
-        for (const line of consoleLines) io.print(line);
-        consoleLinkPrinted = true;
-      }
-    } else {
-      io.print("Avatar 守护进程：未启动（修完问题后执行 `bin/pa up` 启动，届时用 `bin/pa console` 获取控制台链接）");
-    }
-    io.print("\n常用命令：");
-    io.print("  bin/pa up       # 一键后台启动（若启用本机网关会一并拉起）");
-    io.print("  bin/pa down     # 一键优雅停止");
-    io.print("  bin/pa console  # 随时重新打印 Web 控制台登录链接");
-    io.print("  bin/pa setup    # 重新运行本引导（随时调整基础配置或网关）");
-    io.print("提示：仓库别名、交付平台、预算与免打扰等进阶项可直接在 Web 控制台「设置」页配置。");
+
+    // 步骤 3 & 4：飞书开放平台登录 + 显性 5 事件清单 + 自动初始化看板与知识库
+    assertNotCancelled(io);
+    const larkRes = await runLarkAuthAndInitFlow(io, deps, cfg, probe, { yes: opts.yes });
+    larkLoggedIn = larkRes.larkLoggedIn;
+    initialized = larkRes.initialized;
+
+    // 步骤 5：可选增强 — 个人 Web 实时通道（默认只读）
+    assertNotCancelled(io);
+    const pwRes = await runPersonalWebFlow(io, deps, cfgFile, cfg, childEnv, {
+      gatewayConfig: opts.gatewayConfig,
+      yes: opts.yes,
+    });
+    personalWebMode = pwRes.mode;
+    if (pwRes.configChanged) configChanged = true;
+    if (pwRes.gatewayStarted) gatewayStarted = true;
+    cfg = loadConfig(cfgFile);
+
+    // 步骤 6：精简体检、一键启动/重启、可选握手验证与总览
+    assertNotCancelled(io);
+    const boot = await finalizeBootAndOverview(io, deps, cfgFile, childEnv, {
+      configChanged,
+      larkLoggedIn,
+      initialized,
+      gatewayStarted,
+      noStart: opts.noStart,
+      yes: opts.yes,
+    });
+    doctorReady = boot.doctorReady;
+    paStarted = boot.paStarted;
+    paRestarted = boot.paRestarted;
+    paRunning = boot.paRunning;
+    consoleLinkPrinted = boot.consoleLinkPrinted;
+    handshakeSent = boot.handshakeSent;
+    handshakeVerified = boot.handshakeVerified;
+    contextRefreshed = boot.contextRefreshed;
 
     return {
       configFile: cfgFile,
@@ -2068,7 +3118,17 @@ export async function runPaSetup(opts: PaSetupOptions = {}): Promise<PaSetupResu
       paRestarted,
       paRunning,
       consoleLinkPrinted,
+      entryFlow,
+      handshakeSent,
+      handshakeVerified,
+      contextRefreshed,
     };
+  } catch (e) {
+    if (e instanceof SetupCancelledError) {
+      tuiOutro(io, "已取消引导。已保存的配置与登录态均已保留，随时重跑 `bin/pa setup` 可从断点继续。");
+      e.reported = true;
+    }
+    throw e;
   } finally {
     if (ownsIo) io.close();
   }

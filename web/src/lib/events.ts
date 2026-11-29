@@ -10,10 +10,11 @@ export function eventTags(e: ServerEvent): string[] | "all" {
         case "dispatch":
           return ["overview", "dispatches", `dispatch:${e.id}`, `card:${e.ref}`, "usage"];
         case "effect":
-          // 飞书写入：ref 是产生它的工作（派单 id 等；工作上下文的草稿是 ctx-draft:<id>）
+          // 飞书写入：ref 是产生它的工作（派单 id 等；工作上下文的草稿是 ctx-draft:<id>；引导测试卡是 card:setup:<nonce> / setup:<nonce>）
+          if (e.ref.startsWith("card:setup:") || e.ref.startsWith("setup:")) return ["setup", "health"];
           return e.ref.startsWith("ctx-") || e.ref.startsWith("context:") ? ["context", "health"] : ["health", "overview", `dispatch:${e.ref}`];
         case "context":
-          return ["context"];
+          return ["context", "setup"];
         case "delivery":
           return ["overview", "dispatches", `dispatch:${e.ref}`, "health"];
         case "job":
@@ -26,6 +27,7 @@ export function eventTags(e: ServerEvent): string[] | "all" {
     case "candidate":
       return ["candidates", "overview"];
     case "command":
+      if (e.name.startsWith("setup.")) return ["setup", "audit"];
       return e.target.startsWith("dispatch:") ? [`dispatch:${e.target}`, "audit"] : ["audit"];
     case "refresh":
       return "all";
