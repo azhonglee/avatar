@@ -1527,4 +1527,152 @@ describe("LLM Wiki 知识库集成", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("DM（p2p）来源的知识与动态绝不写入 LLM Wiki，混合来源知识严格剥离 DM 原文证据", async () => {
+    const dir = makeTmp("pa-llmwiki-dm-filter-");
+    const projDir = path.join(dir, "wiki-dm");
+    fs.mkdirSync(path.join(projDir, "raw", "sources"), { recursive: true });
+    const tokenFile = path.join(dir, "api-token");
+    fs.writeFileSync(tokenFile, "tok_dm_1\n", { mode: 0o600 });
+
+    const mock = await startMockLlmWikiServer({
+      token: "tok_dm_1",
+      projects: [{ id: "p-dm", name: "私密边界测试库", path: projDir, current: true }],
+    });
+    const { app } = makeWikiApp(dir, mock.url, tokenFile, { rescan_cooldown_min: 0 });
+    try {
+      const ctxStore = new ContextStore(app.store.db);
+      const now = Date.now();
+      const proj = ctxStore.upsertProject({ id: "prj_dm_filter", name: "边界项目", status: "active" }, now);
+
+      ctxStore.addObs([
+        {
+          id: "im:dm1",
+          source: "im",
+          kind: "p2p",
+          conv: "oc_p2p_secret",
+          conv_name: "私聊：张三",
+          actor_id: "ou_zs",
+          actor_name: "张三",
+          is_me: false,
+          time: now - 10_000,
+          text: "这是私聊才说的薪资调整与私人计划",
+          url: "",
+          meta: { chat_type: "p2p" },
+        },
+        {
+          id: "im:dm_me",
+          source: "im",
+          kind: "mine",
+          conv: "oc_p2p_secret",
+          conv_name: "私聊：张三",
+          actor_id: "ou_owner",
+          actor_name: "我",
+          is_me: true,
+          time: now - 8_000,
+          text: "我私聊答应周五前给你反馈",
+          url: "",
+          meta: { chat_type: "p2p" },
+        },
+        {
+          id: "im:grp1",
+          source: "im",
+          kind: "group",
+          conv: "oc_public_grp",
+          conv_name: "核心研发群",
+          actor_id: "ou_ls",
+          actor_name: "李四",
+          is_me: false,
+          time: now - 5_000,
+          text: "接口协议定在周三评审",
+          url: "",
+          meta: { chat_type: "group" },
+        },
+      ]);
+
+      // 1) 仅来源于 DM 的知识与动态：本地图谱保留，但绝不写入 LLM Wiki
+      const kDmOnly = ctxStore.upsertKnowledge({
+        project_id: proj.id,
+        kind: "fact",
+        title: "DM 私人约定",
+        content: "绝不能泄露的私聊决定",
+        confidence: 1,
+      });
+      ctxStore.addEvidence("knowledge", kDmOnly.id, "im:dm1", "这是私聊才说的薪资调整与私人计划", now - 10_000);
+      ctxStore.addEvidence("knowledge", kDmOnly.id, "im:dm_me", "我私聊答应周五前给你反馈", now - 8_000);
+
+      const uDmOnly = ctxStore.addUpdate({
+        project_id: proj.id,
+        time: now - 7_000,
+        summary: "张三在私聊询问私人事务",
+      })!;
+      ctxStore.addEvidence("update", uDmOnly.id, "im:dm1", "这是私聊才说的薪资调整与私人计划", now - 10_000);
+
+      // 2) 同时含 DM 与群聊证据的知识：同步到 LLM Wiki，但严格剥离 DM 来源证据引用
+      const kMixed = ctxStore.upsertKnowledge({
+        project_id: proj.id,
+        kind: "decision",
+        title: "接口协议评审排期",
+        content: "周三组织全员接口协议评审",
+        confidence: 1,
+      });
+      ctxStore.addEvidence("knowledge", kMixed.id, "im:dm1", "私聊里提前沟通过的敏感原话", now - 10_000);
+      ctxStore.addEvidence("knowledge", kMixed.id, "im:grp1", "接口协议定在周三评审", now - 5_000);
+
+      // 3) 手工录入知识 & 群聊动态：正常同步
+      ctxStore.upsertKnowledge({
+        project_id: proj.id,
+        kind: "howto",
+        title: "手工录入发布指南",
+        content: "先灰度 10% 再全量",
+        confidence: 1,
+      });
+      const uGroup = ctxStore.addUpdate({
+        project_id: proj.id,
+        time: now - 4_000,
+        summary: "核心研发群确认周三评审接口协议",
+      })!;
+      ctxStore.addEvidence("update", uGroup.id, "im:grp1", "接口协议定在周三评审", now - 5_000);
+
+      const rep = await syncContextKnowledgeToLlmWiki(app, ctxStore, { now });
+      assert.equal(rep.skipped, false);
+      assert.equal(rep.written.length, 2);
+
+      const projMd = fs.readFileSync(path.join(projDir, "raw", "sources", "avatar", "knowledge", "project-prj_dm_filter.md"), "utf8");
+      const updMd = fs.readFileSync(path.join(projDir, "raw", "sources", "avatar", "updates", `project-prj_dm_filter-${isoWeekKey(now, "Asia/Shanghai")}.md`), "utf8");
+
+      assert.doesNotMatch(projMd, /DM 私人约定|绝不能泄露的私聊决定|私聊：张三|私聊里提前沟通过的敏感原话/, "仅 DM 知识与 DM 原文证据绝不得写入 LLM Wiki");
+      assert.match(projMd, /接口协议评审排期/, "含非 DM 证据的混合知识应保留");
+      assert.match(projMd, /核心研发群 · 李四：接口协议定在周三评审/, "混合知识应保留群聊来源证据");
+      assert.match(projMd, /手工录入发布指南/, "无证据的手工录入知识应保留");
+
+      assert.doesNotMatch(updMd, /张三在私聊询问私人事务/, "仅 DM 动态绝不得写入 LLM Wiki");
+      assert.match(updMd, /核心研发群确认周三评审接口协议/, "群聊动态应保留");
+
+      // 4) 若既有证据指向已删除观测（deleteObs 导致 !o），fail-closed 剥离悬空 quote，仅无任何有效非 DM 观测的条目不写入 LLM Wiki
+      const kDeletedObs = ctxStore.upsertKnowledge({
+        project_id: proj.id,
+        kind: "fact",
+        title: "已撤回 DM 观测残留",
+        content: "只挂已删除观测的知识不得同步",
+        confidence: 1,
+      });
+      ctxStore.addEvidence("knowledge", kDeletedObs.id, "im:dm_me", "即将被删除的私聊原话", now - 8_000);
+      ctxStore.addEvidence("knowledge", kMixed.id, "im:dm_me", "已撤回 DM 证据原话", now - 8_000);
+      assert.equal(ctxStore.deleteObs("im:dm_me"), true);
+
+      const repAfterDel = await syncContextKnowledgeToLlmWiki(app, ctxStore, { forceRescan: true, now: now + 1000 });
+      assert.equal(repAfterDel.skipped, false);
+      const projMdAfterDel = fs.readFileSync(path.join(projDir, "raw", "sources", "avatar", "knowledge", "project-prj_dm_filter.md"), "utf8");
+      assert.doesNotMatch(projMdAfterDel, /已撤回 DM 观测残留|即将被删除的私聊原话|已撤回 DM 证据原话/, "仅挂已删观测的条目及悬空 quote 均应 fail-closed 过滤");
+
+      // 本地 SQLite 工作图谱本身保持完整不受影响
+      assert.equal(ctxStore.knowledge({ project_id: proj.id }).length, 4);
+      assert.equal(ctxStore.updates({ project_id: proj.id }).length, 2);
+    } finally {
+      app.store.db.close();
+      await mock.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -21,6 +21,7 @@ import {
   type GatewayStatus,
 } from "../gateway/protocol.ts";
 import { errMsg, expandHome, log, truncate } from "../util.ts";
+import { MAX_AGENT_TRIGGER_AGE_MS } from "../workflows/agent.ts";
 import { isRealConvName, realConvName, type ContextStore } from "./store.ts";
 
 /**
@@ -45,7 +46,7 @@ const WATCH_INTERVAL_MS = 3_000;
 const LAST_MSG_PERSIST_INTERVAL_MS = 30_000;
 const MAX_SEEN_TRIGGER_IDS = 1_000;
 /** 超过该时效的历史重放消息不再自动触发个人 Web Agent 回复，避免停机或重置游标时误回旧消息 */
-export const MAX_AGENT_TRIGGER_AGE_MS = 10 * 60_000;
+export { MAX_AGENT_TRIGGER_AGE_MS };
 
 export type PersonalWebAgentTriggerKind = "self_mention";
 

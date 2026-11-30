@@ -60,6 +60,7 @@ export function createApp(cfg: Config) {
   bus.on("work.changed", () => engine.kick());
   const ext: Extensions = {};
   bot.ext = ext;
+  bot.kb = kb;
   const effectHooks: EffectHooks = {};
   if (kb.isLlmWiki()) {
     effectHooks.createDoc = (a) => kb.createDoc(a.category ?? "weekly", a.title, a.markdown);

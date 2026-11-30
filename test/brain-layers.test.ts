@@ -459,7 +459,7 @@ describe("核心 Brain 两层能力与项目级滚动会话", () => {
       assert.equal(ctxSvc.store.session(BRAIN_GLOBAL_SCOPE)?.turns, 2);
 
       // 3) 主人自己在群聊里 @自己（提问未点名项目，但群归属 MA 项目）：
-      //    - 回复对群成员可见且背景含不可信消息：不注入 Layer 1 全局概览 / Layer 2 项目上下文包（防提示注入外泄私密内容）
+      //    - 个人 Web 群聊与 DM 同等严格隔离：禁用所有工具（tools=none / ask_always、lark=none）、不暴露 PA_CONFIG、不注入 Layer 1/2
       //    - 强制无状态执行（不得 --resume s_1，防止群聊外部消息污染全局大脑滚动会话）
       const fxSelf = await app.bot.onPersonalWebTrigger(
         {
@@ -481,10 +481,13 @@ describe("核心 Brain 两层能力与项目级滚动会话", () => {
       assert.equal(fxSelf.length, 1);
       const promptSelf = stub.readCalls().filter((c) => c.cmd === "prompt")[2];
       assert.equal(promptSelf.resumeId, "", "带群聊背景的 @自己 不得复用 brain:global 滚动会话");
-      assert.equal(promptSelf.paConfig, cfgPath);
+      assert.equal(promptSelf.paConfig, null, "群聊 @自己 不得暴露 PA_CONFIG");
+      assert.equal(promptSelf.guard, "none", "群聊 @自己 必须锁定 lark-cli none 守卫");
+      assert.ok(promptSelf.argv.includes("ask_always"), "群聊 @自己 必须强制 tools=none（ask_always）");
       assert.doesNotMatch(promptSelf.prompt!, /当前命中的项目级上下文/, "群聊 @自己 不得注入 Layer 2 项目上下文包");
       assert.doesNotMatch(promptSelf.prompt!, /全局工作图谱概览/, "群聊 @自己 不得注入 Layer 1 全局概览");
       assert.doesNotMatch(promptSelf.prompt!, /完成沙箱压测报告/, "群聊 @自己 不得把私有待办带进会公开发送的提示词");
+      assert.doesNotMatch(promptSelf.prompt!, /lark-cli|context\.knowledge_upsert/, "群聊 @自己 不得包含任何工具命令文档");
       assert.equal(ctxSvc.store.session(BRAIN_GLOBAL_SCOPE)?.turns, 2, "brain:global 轮数不受群聊无状态调用影响");
 
       // 4) 纵深防御：非本人消息即使进入 onPersonalWebTrigger 也直接拒绝（不调用 harness）；
@@ -544,7 +547,7 @@ describe("核心 Brain 两层能力与项目级滚动会话", () => {
       assert.equal(promptAsk.resumeId, "s_1");
       assert.equal(ctxSvc.store.session(BRAIN_GLOBAL_SCOPE)?.turns, 3);
 
-      // 6) 主人在私聊里 @自己：照常注入 Layer 2 项目上下文包（仍无状态执行）
+      // 6) 主人在个人 Web 私聊里 @自己（无法区分自聊与外部单聊，必须和群聊同等零工具隔离、不注入图谱/DM 私有待办，但允许只读知识库注入）
       const fxSelfDm = await app.bot.onPersonalWebTrigger(
         {
           trigger_kind: "self_mention",
@@ -560,13 +563,18 @@ describe("核心 Brain 两层能力与项目级滚动会话", () => {
           is_me: true,
         },
         { signal: new AbortController().signal, attempt: 1 },
-        {},
+        { loadKbContext: async () => "### [wiki/concepts/sandbox.md] 独立沙箱\n沙箱采用独立 VPC 强隔离。" },
       );
       assert.equal(fxSelfDm.length, 1);
       const promptSelfDm = stub.readCalls().filter((c) => c.cmd === "prompt")[5];
-      assert.equal(promptSelfDm.resumeId, "", "个人 Web 触发不得复用 brain:global 滚动会话");
-      assert.match(promptSelfDm.prompt!, /当前命中的项目级上下文（Layer 2：方舟 Managed Agents）/);
-      assert.match(promptSelfDm.prompt!, /完成沙箱压测报告/);
+      assert.equal(promptSelfDm.resumeId, "", "个人 Web DM 触发不得复用 brain:global 滚动会话");
+      assert.equal(promptSelfDm.paConfig, null, "个人 Web DM 触发不得暴露 PA_CONFIG");
+      assert.equal(promptSelfDm.guard, "none", "个人 Web DM 触发必须锁定 lark-cli none 守卫");
+      assert.ok(promptSelfDm.argv.includes("ask_always"), "个人 Web DM 触发必须强制 tools=none（ask_always）");
+      assert.doesNotMatch(promptSelfDm.prompt!, /当前命中的项目级上下文/, "个人 Web DM 触发不得注入 Layer 2 项目上下文包");
+      assert.doesNotMatch(promptSelfDm.prompt!, /全局工作图谱概览/, "个人 Web DM 触发不得注入 Layer 1 全局概览");
+      assert.doesNotMatch(promptSelfDm.prompt!, /完成沙箱压测报告/, "个人 Web DM 触发不得注入私有待办或 DM 对话");
+      assert.match(promptSelfDm.prompt!, /<knowledge_base>[\s\S]*沙箱采用独立 VPC 强隔离/, "个人 Web 允许注入只读知识库参考");
     } finally {
       app.store.db.close();
       fs.rmSync(dir, { recursive: true, force: true });

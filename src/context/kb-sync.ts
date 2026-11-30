@@ -5,7 +5,7 @@ import type { App } from "../app.ts";
 import { formatWikiSourceDoc, lstatOrUndefined, resolveSafeManagedDir } from "../llm-wiki.ts";
 import { errMsg, log, truncate } from "../util.ts";
 import { activeTopProjects, projectFamilyIds } from "./brain.ts";
-import type { ContextStore, KnowledgeRow, ProjectRow, UpdateRow } from "./store.ts";
+import type { ContextStore, KnowledgeRow, Obs, ProjectRow, UpdateRow } from "./store.ts";
 
 /**
  * 将 Avatar 工作图谱（Working Context）中沉淀的高置信度知识/决策与项目动态，
@@ -131,6 +131,27 @@ function likePrefix(prefix: string): string {
   return `${prefix.replace(/[\\%_]/g, "\\$&")}%`;
 }
 
+function isDmObs(o: Obs | undefined): boolean {
+  if (!o || o.source !== "im") return false;
+  const chatType = String(o.meta.chat_type ?? "");
+  return chatType === "p2p" || o.kind === "p2p" || o.conv_name === "私聊" || o.conv_name.startsWith("私聊：");
+}
+
+/** 实体是否仅来源于私人 DM（p2p）或已无有效非 DM 观测（手工无证据条目返回 false；若存在证据但全为 DM 或已删除观测则 fail-closed 返回 true） */
+function isDmOnlyEvidence(store: ContextStore, entity: "knowledge" | "update", id: string): boolean {
+  const evs = store.evidence(entity, id, 50);
+  if (!evs.length) return false;
+  let hasNonDm = false;
+  for (const e of evs) {
+    const o = store.obs(e.obs_id);
+    if (o && !isDmObs(o)) {
+      hasNonDm = true;
+      break;
+    }
+  }
+  return !hasNonDm;
+}
+
 function renderKnowledgeEntry(store: ContextStore, k: KnowledgeRow, tz: string, projectLabel?: string): string[] {
   const lines: string[] = [
     `### 【${KNW_LABEL[k.kind] ?? k.kind}】${k.title}`,
@@ -139,18 +160,21 @@ function renderKnowledgeEntry(store: ContextStore, k: KnowledgeRow, tz: string, 
   if (k.content.trim()) {
     lines.push("", k.content.trim());
   }
-  const evs = store.evidence("knowledge", k.id, 3);
-  if (evs.length) {
-    const quotes = evs
-      .map((e) => {
-        const o = store.obs(e.obs_id);
-        const who = o ? (o.is_me ? "我" : o.actor_name || o.actor_id) : "";
-        const where = o?.conv_name || "";
-        const q = truncate((e.quote || o?.text || "").replace(/\s+/g, " "), 100);
+  const rawEvs = store.evidence("knowledge", k.id, 20);
+  if (rawEvs.length) {
+    const safeEvs = rawEvs
+      .map((e) => ({ e, o: store.obs(e.obs_id) }))
+      .filter((entry): entry is { e: (typeof rawEvs)[number]; o: Obs } => entry.o !== undefined && !isDmObs(entry.o));
+    const quotes = safeEvs
+      .map(({ e, o }) => {
+        const who = o.is_me ? "我" : o.actor_name || o.actor_id;
+        const where = o.conv_name || "";
+        const q = truncate((e.quote || o.text || "").replace(/\s+/g, " "), 100);
         if (!q) return "";
         return `  - ${[where, who].filter(Boolean).join(" · ")}${where || who ? "：" : ""}${q}`;
       })
-      .filter(Boolean);
+      .filter(Boolean)
+      .slice(0, 3);
     if (quotes.length) lines.push("- 来源证据：", ...quotes);
   }
   lines.push("");
@@ -381,7 +405,7 @@ async function doSyncContextKnowledgeToLlmWiki(
 
   const allKnowledge = store
     .knowledge({ limit: 5000 })
-    .filter((k) => k.confidence >= minConf)
+    .filter((k) => k.confidence >= minConf && !isDmOnlyEvidence(store, "knowledge", k.id))
     .sort((a, b) => a.created - b.created || a.id.localeCompare(b.id));
 
   const tops = activeTopProjects(store);
@@ -441,9 +465,10 @@ async function doSyncContextKnowledgeToLlmWiki(
         else unchanged++;
       }
 
-      // 项目动态独立归档到 updates/project-<topSafeId>-<YYYY-Www>.md（仅维护近两周活跃周，过往历史周保持不可变）
+      // 项目动态独立归档到 updates/project-<topSafeId>-<YYYY-Www>.md（仅维护近两周活跃周，过往历史周保持不可变；排除仅来源于私人 DM 的动态）
       const recentUpdates = famIds
         .flatMap((pid) => store.updates({ project_id: pid, since: now - 16 * DAY, limit: 100 }))
+        .filter((u) => !isDmOnlyEvidence(store, "update", u.id))
         .sort((a, b) => a.time - b.time || a.id.localeCompare(b.id));
       const byWeek = new Map<string, UpdateRow[]>();
       for (const u of recentUpdates) {

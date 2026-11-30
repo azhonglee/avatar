@@ -9,7 +9,16 @@ import { KnowledgeBase } from "../src/board.ts";
 import { loadConfig, ROOT } from "../src/config.ts";
 import { parseEventStderr } from "../src/events.ts";
 import { decide } from "../src/guard.ts";
-import { deleteDoubaoSession, extractDoubaoSessionId, inspectCodexSandbox, renameDoubaoSession, resolveBin, resolveOptionalBin, runHarness } from "../src/harness.ts";
+import {
+  assertStrictNoToolsHarness,
+  deleteDoubaoSession,
+  extractDoubaoSessionId,
+  inspectCodexSandbox,
+  renameDoubaoSession,
+  resolveBin,
+  resolveOptionalBin,
+  runHarness,
+} from "../src/harness.ts";
 import { extractOwnerOpenId, Lark, LarkError } from "../src/lark.ts";
 import { Store } from "../src/store.ts";
 import { endOfLocalDay } from "../src/workflows/brief.ts";
@@ -1338,6 +1347,150 @@ test("dispatch 审查 worktree 快照与回滚边界：detached HEAD、删改原
     } finally {
       store.db.close();
     }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("assertStrictNoToolsHarness：严格拦截 codex-exec 与 doubao-cli/acpx 的越权、大小写/引号与会话续接参数，strictNoTools 不注入 bytedcli", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pa-strict-notools-"));
+  try {
+    const fakeByted = path.join(tmp, "fake-bytedcli");
+    const fakeDoubao = path.join(tmp, "fake-doubao-env");
+    fs.writeFileSync(fakeByted, "#!/usr/bin/env sh\necho ok\n", { mode: 0o755 });
+    fs.writeFileSync(
+      fakeDoubao,
+      `#!/usr/bin/env node
+import fs from "node:fs";
+fs.readFileSync(0, "utf8");
+process.stdout.write(JSON.stringify({
+  path: process.env.PATH ?? "",
+  byted: process.env.PA_BYTEDCLI_REAL ?? null,
+  guard: process.env.PA_GUARD_PROFILE ?? null,
+}));
+`,
+      { mode: 0o755 },
+    );
+
+    const cfgFile = path.join(tmp, "config.yaml");
+    fs.writeFileSync(
+      cfgFile,
+      JSON.stringify({
+        data_dir: tmp,
+        owner: { open_id: "ou_owner" },
+        bins: { bytedcli: fakeByted },
+        harnesses: {
+          codex: { type: "codex-exec", cmd: "codex" },
+          doubaoOk: { type: "doubao-cli", cmd: fakeDoubao, extraArgs: ["--model", "doubao-pro", "--permission-mode", "ask_always"] },
+          doubaoEqOk: { type: "doubao-cli", extraArgs: ["--permission-mode=ask_always"] },
+          doubaoAllow: { type: "doubao-cli", extraArgs: ["--permission-mode", "always_allow"] },
+          doubaoAllowEq: { type: "doubao-cli", extraArgs: ["--permission-mode=ask_risky"] },
+          doubaoMissingVal: { type: "doubao-cli", extraArgs: ["--permission-mode"] },
+          doubaoYolo: { type: "doubao-cli", extraArgs: ["--yolo"] },
+          doubaoYoloCase: { type: "doubao-cli", extraArgs: ["--YOLO"] },
+          doubaoBypass: { type: "doubao-cli", extraArgs: ["--dangerously-bypass-approvals-and-sandbox"] },
+          doubaoDangerPrefix: { type: "doubao-cli", extraArgs: ["--dangerously-allow-tools"] },
+          doubaoResume: { type: "doubao-cli", extraArgs: ["--resume", "sid_1"] },
+          doubaoCont: { type: "doubao-cli", extraArgs: ["-c"] },
+          doubaoContinue: { type: "doubao-cli", extraArgs: ["--continue"] },
+          doubaoDashDash: { type: "doubao-cli", extraArgs: ["--", "--yolo"] },
+          acpxOk: { type: "acpx", agent: "claude", extraArgs: ["--non-interactive-permissions", "deny"] },
+          acpxEqOk: { type: "acpx", agent: "claude", extraArgs: ["--non-interactive-permissions=deny"] },
+          acpxCmdOk: { type: "acpx", agentCommand: '"/usr/local/bin/claude acp" --model sonnet' },
+          acpxApproveAll: { type: "acpx", agent: "claude", extraArgs: ["--approve-all"] },
+          acpxApproveReads: { type: "acpx", agent: "claude", extraArgs: ["--approve-reads"] },
+          acpxTerminal: { type: "acpx", agent: "claude", extraArgs: ["--terminal"] },
+          acpxAgentFlag: { type: "acpx", agent: "claude", extraArgs: ["--agent", "claude --yolo"] },
+          acpxAgentEqFlag: { type: "acpx", agent: "claude", extraArgs: ["--agent=claude"] },
+          acpxYolo: { type: "acpx", agent: "claude", extraArgs: ["--yolo"] },
+          acpxDanger: { type: "acpx", agent: "claude", extraArgs: ["--dangerously-skip-permissions"] },
+          acpxDangerPrefix: { type: "acpx", agent: "claude", extraArgs: ["--Dangerously-Enable-Tools"] },
+          acpxPermOverride: { type: "acpx", agent: "claude", extraArgs: ["--non-interactive-permissions", "approve"] },
+          acpxPermMissing: { type: "acpx", agent: "claude", extraArgs: ["--non-interactive-permissions=always"] },
+          acpxAgentCmdDanger: { type: "acpx", agentCommand: "claude-acp --dangerously-skip-permissions" },
+          acpxAgentCmdYolo: { type: "acpx", agentCommand: 'claude-acp "--YOLO"' },
+          acpxAgentCmdApproveAll: { type: "acpx", agentCommand: "claude-acp --approve-all" },
+          acpxAgentCmdApproveReads: { type: "acpx", agentCommand: "claude-acp --approve-reads" },
+          acpxAgentCmdTerminal: { type: "acpx", agentCommand: "claude-acp --terminal" },
+          acpxAgentCmdPermMode: { type: "acpx", agentCommand: "claude-acp --permission-mode bypassPermissions" },
+          acpxAgentCmdPermModeEq: { type: "acpx", agentCommand: "claude-acp --permission-mode=always_allow" },
+          acpxAgentCmdAllowedTools: { type: "acpx", agentCommand: "claude-acp --allowedTools Bash" },
+          acpxAgentCmdAllowedToolsEq: { type: "acpx", agentCommand: "claude-acp --allowed-tools=Bash" },
+          acpxAgentCmdTools: { type: "acpx", agentCommand: "claude-acp --tools Read" },
+          acpxAgentCmdNonInt: { type: "acpx", agentCommand: "claude-acp --non-interactive-permissions approve" },
+          acpxDashDash: { type: "acpx", agent: "claude", extraArgs: ["--", "--approve-all"] },
+        },
+        roles: { brain: "doubaoOk", reviewer: "doubaoOk" },
+      }),
+    );
+    const cfg = loadConfig(cfgFile);
+
+    assertStrictNoToolsHarness(cfg, "doubaoOk");
+    assertStrictNoToolsHarness(cfg, "doubaoEqOk");
+    assertStrictNoToolsHarness(cfg, "doubaoDashDash");
+    assertStrictNoToolsHarness(cfg, "acpxOk");
+    assertStrictNoToolsHarness(cfg, "acpxEqOk");
+    assertStrictNoToolsHarness(cfg, "acpxCmdOk");
+    assertStrictNoToolsHarness(cfg, "acpxDashDash");
+
+    assert.throws(() => assertStrictNoToolsHarness(cfg, "nonexistent"), /未定义的 harness/);
+    assert.throws(() => assertStrictNoToolsHarness(cfg, "codex"), /codex-exec/);
+    for (const bad of [
+      "doubaoAllow",
+      "doubaoAllowEq",
+      "doubaoMissingVal",
+      "doubaoYolo",
+      "doubaoYoloCase",
+      "doubaoBypass",
+      "doubaoDangerPrefix",
+      "doubaoResume",
+      "doubaoCont",
+      "doubaoContinue",
+    ]) {
+      assert.throws(() => assertStrictNoToolsHarness(cfg, bad), Error, `应拒绝 ${bad}`);
+    }
+    for (const bad of [
+      "acpxApproveAll",
+      "acpxApproveReads",
+      "acpxTerminal",
+      "acpxAgentFlag",
+      "acpxAgentEqFlag",
+      "acpxYolo",
+      "acpxDanger",
+      "acpxDangerPrefix",
+      "acpxPermOverride",
+      "acpxPermMissing",
+      "acpxAgentCmdDanger",
+      "acpxAgentCmdYolo",
+      "acpxAgentCmdApproveAll",
+      "acpxAgentCmdApproveReads",
+      "acpxAgentCmdTerminal",
+      "acpxAgentCmdPermMode",
+      "acpxAgentCmdPermModeEq",
+      "acpxAgentCmdAllowedTools",
+      "acpxAgentCmdAllowedToolsEq",
+      "acpxAgentCmdTools",
+      "acpxAgentCmdNonInt",
+    ]) {
+      assert.throws(() => assertStrictNoToolsHarness(cfg, bad), Error, `应拒绝 ${bad}`);
+    }
+
+    // strictNoTools=true 且 bins.bytedcli 存在时，子进程不得注入 bin/tools 与 PA_BYTEDCLI_REAL
+    const resIsolated = await runHarness(cfg, {
+      harness: "doubaoOk",
+      prompt: "hi",
+      cwd: tmp,
+      tools: "none",
+      lark: "none",
+      strictNoTools: true,
+      timeoutSec: 30,
+      logFile: path.join(tmp, "iso.log"),
+    });
+    assert.equal(resIsolated.ok, true);
+    const isoEnv = JSON.parse(resIsolated.text) as { path: string; byted: string | null; guard: string | null };
+    assert.equal(isoEnv.guard, "none");
+    assert.equal(isoEnv.byted, null, "strictNoTools 不得注入 PA_BYTEDCLI_REAL");
+    assert.equal(isoEnv.path.includes(path.join(ROOT, "bin", "tools")), false, "strictNoTools 不得向 PATH 注入 bin/tools");
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

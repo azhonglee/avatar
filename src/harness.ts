@@ -35,6 +35,8 @@ export interface HarnessRun {
   keepSession?: boolean;
   /** 仅主人可信核心 Brain：在子进程环境中暴露当前实例的 PA_CONFIG（便于调用 bin/pa 查询/维护图谱）；缺省 false 且剥离宿主 PA_CONFIG */
   exposePaConfig?: boolean;
+  /** 严格零工具隔离（用于非可信请求与对外可见个人会话）：强制 tools="none"、lark="none"、exposePaConfig=false，并拒绝无法保证零工具的 harness/extraArgs */
+  strictNoTools?: boolean;
 }
 
 /**
@@ -218,17 +220,18 @@ function buildHarnessEnv(cfg: Config, run: HarnessRun, h: Config["harnesses"][st
   const resolveWithFallback = (bin: string): string | undefined =>
     (harnessPath !== undefined ? resolveOptionalBin(bin, harnessPath) : undefined) ?? resolveOptionalBin(bin, hostPath);
 
+  const allowExternalTools = run.tools !== "none" && !run.strictNoTools;
   const realLark = resolveWithFallback(cfg.bins.lark);
-  const realBytedcli = resolveWithFallback(cfg.bins.bytedcli);
+  const realBytedcli = allowExternalTools ? resolveWithFallback(cfg.bins.bytedcli) : undefined;
   if (!realLark && run.lark !== "none") {
     log("warn", "未找到真实 lark-cli，agent 调用飞书将被守卫拒绝", { harness: run.harness, bin: cfg.bins.lark });
   }
 
   const pathParts: string[] = [GUARD_DIR];
-  if (realBytedcli) pathParts.push(TOOLS_DIR);
+  if (allowExternalTools && realBytedcli) pathParts.push(TOOLS_DIR);
   if (basePath) pathParts.push(basePath);
   // 正常经 PA_BYTEDCLI_REAL 直接 exec；仅在子进程剥离 PA_* 时由末尾的 bytedDir 兜底，避免遮蔽 basePath 原有工具链
-  if (realBytedcli) {
+  if (allowExternalTools && realBytedcli) {
     const bytedDir = path.dirname(realBytedcli);
     const existingDirs = new Set(basePath.split(path.delimiter).filter(Boolean).map(canonicalDir));
     if (!existingDirs.has(canonicalDir(bytedDir))) pathParts.push(bytedDir);
@@ -243,17 +246,150 @@ function buildHarnessEnv(cfg: Config, run: HarnessRun, h: Config["harnesses"][st
   };
   if (realLark) env.PA_LARK_REAL = realLark;
   else delete env.PA_LARK_REAL;
-  if (realBytedcli) env.PA_BYTEDCLI_REAL = realBytedcli;
+  if (allowExternalTools && realBytedcli) env.PA_BYTEDCLI_REAL = realBytedcli;
   else delete env.PA_BYTEDCLI_REAL;
   if (run.exposePaConfig && cfg.file) env.PA_CONFIG = cfg.file;
   else delete env.PA_CONFIG;
   return env;
 }
 
+function splitShellTokens(cmd: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let quote: '"' | "'" | "" = "";
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i];
+    if (quote) {
+      if (ch === "\\" && quote === '"' && i + 1 < cmd.length) cur += cmd[++i];
+      else if (ch === quote) quote = "";
+      else cur += ch;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "\\" && i + 1 < cmd.length) {
+      cur += cmd[++i];
+    } else if (/\s/.test(ch)) {
+      if (cur) {
+        out.push(cur);
+        cur = "";
+      }
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+
+function isDangerousFlag(flag: string): boolean {
+  return flag === "--yolo" || flag.startsWith("--dangerously-");
+}
+
+/**
+ * 校验 harness 配置是否能够严格兑现零工具隔离（无本地文件读写、无 shell、无会话记忆续接）：
+ *   - codex-exec 即使传 read-only 沙箱仍可执行只读 shell/读取本机文件，一律拒绝；
+ *   - doubao-cli 禁止 --resume/-c/--continue、--yolo/--dangerously-* 与非 ask_always 的权限覆写参数；
+ *   - acpx 禁止 --approve-all/--approve-reads/--terminal/--agent/--yolo/--dangerously-* 及非 deny 权限覆写（含 agentCommand 内参数）。
+ */
+export function assertStrictNoToolsHarness(cfg: Config, harnessName: string): void {
+  const h = cfg.harnesses[harnessName];
+  if (!h) throw new Error(`未定义的 harness：${harnessName}`);
+  if (h.type === "codex-exec") {
+    throw new Error(`harness ${harnessName} 为 codex-exec，无法真正禁用工具，拒绝在隔离模式下执行`);
+  }
+  if (h.type === "doubao-cli") {
+    if (isDoubaoResumed(h.extraArgs)) {
+      throw new Error(`harness ${harnessName}（doubao-cli）包含会话续接参数（--resume / -c / --continue），禁止在零工具隔离模式下复用历史会话`);
+    }
+    for (let i = 0; i < h.extraArgs.length; i++) {
+      const a = h.extraArgs[i];
+      if (a === "--") break;
+      const low = a.toLowerCase();
+      if (isDangerousFlag(low) || isDangerousFlag(low.split("=", 1)[0])) {
+        throw new Error(`harness ${harnessName}（doubao-cli）extraArgs 包含越权参数 ${a}，拒绝在零工具隔离模式下执行`);
+      }
+      if (low === "--permission-mode") {
+        const val = h.extraArgs[++i];
+        if (val !== "ask_always") {
+          throw new Error(`harness ${harnessName}（doubao-cli）extraArgs 包含 --permission-mode=${val ?? ""}，零工具隔离仅允许 ask_always`);
+        }
+      } else if (low.startsWith("--permission-mode=")) {
+        const val = a.slice("--permission-mode=".length);
+        if (val !== "ask_always") {
+          throw new Error(`harness ${harnessName}（doubao-cli）extraArgs 包含 ${a}，零工具隔离仅允许 ask_always`);
+        }
+      }
+    }
+    return;
+  }
+  for (let i = 0; i < h.extraArgs.length; i++) {
+    const a = h.extraArgs[i];
+    if (a === "--") break;
+    const low = a.toLowerCase();
+    const flag = low.split("=", 1)[0];
+    if (
+      isDangerousFlag(flag) ||
+      flag === "--approve-all" ||
+      flag === "--approve-reads" ||
+      flag === "--terminal" ||
+      flag === "--agent"
+    ) {
+      throw new Error(`harness ${harnessName}（acpx）extraArgs 包含越权参数 ${a}，拒绝在零工具隔离模式下执行`);
+    }
+    if (low === "--non-interactive-permissions") {
+      const val = h.extraArgs[++i];
+      if (val !== "deny") {
+        throw new Error(`harness ${harnessName}（acpx）extraArgs 包含 --non-interactive-permissions=${val ?? ""}，零工具隔离仅允许 deny`);
+      }
+    } else if (low.startsWith("--non-interactive-permissions=")) {
+      const val = a.slice("--non-interactive-permissions=".length);
+      if (val !== "deny") {
+        throw new Error(`harness ${harnessName}（acpx）extraArgs 包含 ${a}，零工具隔离仅允许 deny`);
+      }
+    }
+  }
+  if (h.agentCommand) {
+    const tokens = splitShellTokens(h.agentCommand);
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      const low = tok.toLowerCase();
+      const eqIdx = low.indexOf("=");
+      const flag = eqIdx >= 0 ? low.slice(0, eqIdx) : low;
+      if (
+        isDangerousFlag(flag) ||
+        flag === "--approve-all" ||
+        flag === "--approve-reads" ||
+        flag === "--terminal" ||
+        flag === "--allowedtools" ||
+        flag === "--allowed-tools" ||
+        flag === "--tools"
+      ) {
+        throw new Error(`harness ${harnessName}（acpx）agentCommand 包含越权参数 ${tok}，拒绝在零工具隔离模式下执行`);
+      }
+      if (flag === "--permission-mode") {
+        const val = eqIdx >= 0 ? tok.slice(eqIdx + 1) : tokens[++i];
+        if (val !== "ask_always" && val !== "deny") {
+          throw new Error(`harness ${harnessName}（acpx）agentCommand 包含 --permission-mode=${val ?? ""}，拒绝在零工具隔离模式下执行`);
+        }
+      } else if (flag === "--non-interactive-permissions") {
+        const val = eqIdx >= 0 ? tok.slice(eqIdx + 1) : tokens[++i];
+        if (val !== "deny") {
+          throw new Error(`harness ${harnessName}（acpx）agentCommand 包含 --non-interactive-permissions=${val ?? ""}，拒绝在零工具隔离模式下执行`);
+        }
+      }
+    }
+  }
+}
+
 /** 通过 acpx（ACP）以无头方式调用任一 harness 跑一次性任务，返回最终回复文本。 */
 export async function runHarness(cfg: Config, run: HarnessRun): Promise<HarnessResult> {
   const h = cfg.harnesses[run.harness];
   if (!h) throw new Error(`未定义的 harness：${run.harness}`);
+  if (run.strictNoTools) {
+    if (run.tools !== "none" || run.lark !== "none" || run.exposePaConfig) {
+      throw new Error(`严格零工具隔离模式要求 tools="none"、lark="none" 且 exposePaConfig=false`);
+    }
+    assertStrictNoToolsHarness(cfg, run.harness);
+  }
   if (h.type === "codex-exec") return runCodexExec(cfg, run, h);
   if (h.type === "doubao-cli") return runDoubaoCli(cfg, run, h);
   const args = ["--cwd", run.cwd, "--format", "quiet", "--timeout", String(run.timeoutSec)];
@@ -503,10 +639,11 @@ export async function renameDoubaoSession(
 async function runDoubaoCli(cfg: Config, run: HarnessRun, h: Config["harnesses"][string]): Promise<HarnessResult> {
   const cmd = h.cmd || "doubao";
   fs.mkdirSync(run.cwd, { recursive: true });
-  const perm = run.tools === "write" ? "always_allow" : run.tools === "read" ? "ask_risky" : "ask_always";
+  const perm = run.strictNoTools ? "ask_always" : run.tools === "write" ? "always_allow" : run.tools === "read" ? "ask_risky" : "ask_always";
   const hasPermOverride = h.extraArgs.some((a) => a === "--permission-mode" || a.startsWith("--permission-mode=") || a === "--dangerously-bypass-approvals-and-sandbox");
   const extraResumed = isDoubaoResumed(h.extraArgs);
-  const resumeId = !extraResumed && run.resumeSessionId && DOUBAO_SESSION_ID_RE.test(run.resumeSessionId) ? run.resumeSessionId : "";
+  const resumeId = !run.strictNoTools && !extraResumed && run.resumeSessionId && DOUBAO_SESSION_ID_RE.test(run.resumeSessionId) ? run.resumeSessionId : "";
+  const keepSession = run.strictNoTools ? false : Boolean(run.keepSession);
   const args = ["-C", run.cwd];
   if (!hasPermOverride) args.push("--permission-mode", perm);
   if (h.model) args.push("--model", h.model);
@@ -546,7 +683,7 @@ async function runDoubaoCli(cfg: Config, run: HarnessRun, h: Config["harnesses"]
   }
   const sessionId = extractDoubaoSessionId(r.stderr) ?? (resumeId || undefined);
   let cleanupNote = "";
-  if (!run.keepSession && !resumeId && h.ephemeral !== false && !extraResumed && sessionId) {
+  if (!keepSession && !resumeId && h.ephemeral !== false && !extraResumed && sessionId) {
     // 必须使用 stdinFd: "ignore"（/dev/null）而非默认 pipe（Linux 上为 socketpair，doubao 会直接拒绝启动）；
     // 主调用已中止（如守护进程停机）时不透传已中止 signal 以尽力清理孤儿会话，同时将清理超时缩至 5s 避免拖慢停机。
     const del = await deleteDoubaoSession(cfg, run.harness, sessionId, {
