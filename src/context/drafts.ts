@@ -3,7 +3,7 @@ import type { App } from "../app.ts";
 import type { CtxDraftKind } from "../api/types.ts";
 import type { Effect } from "../ledger.ts";
 import { loadPrompt, runHarness } from "../harness.ts";
-import { render, truncate } from "../util.ts";
+import { errMsg, log, render, truncate } from "../util.ts";
 import type { ContextStore, DraftRow, ItemRow, Obs } from "./store.ts";
 
 /**
@@ -124,6 +124,27 @@ export class Drafter {
     return text;
   }
 
+  /** 起草前做一次有界只读的 LLM Wiki 检索（短超时、最佳努力，绝不阻断起草，也不向起草模型暴露写权限）。 */
+  async wikiBackground(query: string, maxHits = 3): Promise<string> {
+    if (!this.app.kb.isLlmWiki()) return "";
+    const q = query.trim();
+    if (!q) return "";
+    try {
+      const res = await this.app.kb.llmWiki.search(q, { topK: maxHits, includeContent: false, timeoutMs: 5_000 });
+      if (!res.results.length) return "";
+      const lines = res.results.slice(0, maxHits).map((h) => {
+        const safePath = truncate((h.path || "").replace(/\s+/g, " ").trim(), 120);
+        const safeTitle = truncate((h.title || "").replace(/\s+/g, " ").trim(), 80);
+        const snip = truncate((h.snippet || "").replace(/\s+/g, " ").trim(), 160);
+        return `- [${safePath}] ${safeTitle}${snip ? `：${snip}` : ""}`;
+      });
+      return `LLM Wiki 相关知识（只读参考）：\n${lines.join("\n")}`;
+    } catch (e) {
+      log("warn", "起草前检索 LLM Wiki 背景失败，仅使用工作图谱上下文", { err: errMsg(e) });
+      return "";
+    }
+  }
+
   async forItem(itemId: string, kind?: CtxDraftKind): Promise<DraftRow> {
     const it = this.store.item(itemId);
     if (!it) throw new Error(`没有这个事项：${itemId}`);
@@ -132,6 +153,7 @@ export class Drafter {
     const { target, label, conv } = this.target(it, k);
     const tz = this.cfg.owner.timezone;
     const p = this.store.project(it.project_id);
+    const parent = p?.parent_id ? this.store.project(p.parent_id) : undefined;
     const convText = conv
       ? this.store
           .convObs(conv.conv, Date.now() - 7 * DAY, 30)
@@ -143,12 +165,33 @@ export class Drafter {
       followup: `礼貌地跟进「${it.title}」，询问对方（${it.counterpart || "相关同事"}）的进展或预计时间。`,
       meego_comment: `为 Meego 工作项写一条进展评论：说明「${it.title}」当前的实际进展、下一步和预计时间。`,
     }[k];
+    const projParts: string[] = [];
+    if (p) {
+      const headerName = parent ? `${parent.name} / ${p.name}` : p.name;
+      const knw = [
+        ...this.store.knowledge({ project_id: p.id, limit: 5 }),
+        ...(parent ? this.store.knowledge({ project_id: parent.id, limit: 2 }) : []),
+      ];
+      projParts.push(
+        `${headerName}：${p.stage || p.description || ""}`,
+        ...knw.map((x) => `- ${x.title}：${truncate(x.content, 120)}`),
+      );
+    }
+    const wikiQuery = [p?.name, it.title]
+      .filter(Boolean)
+      .join(" ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 120);
+    const wikiBg = await this.wikiBackground(wikiQuery, 3);
+    if (wikiBg) projParts.push("", wikiBg);
+
     const prompt = render(loadPrompt("context-draft.md"), {
       owner_name: this.app.store.get("ctx.owner_name") ?? "主人",
       now: new Date().toLocaleString("zh-CN", { timeZone: tz }),
       task,
       item: `${it.title}（类型 ${it.kind}，对方 ${it.counterpart || "-"}，建议下一步：${it.next_step || "-"}）`,
-      project: p ? `${p.name}：${p.stage || p.description || ""}\n${this.store.knowledge({ project_id: p.id, limit: 5 }).map((x) => `- ${x.title}：${truncate(x.content, 120)}`).join("\n")}` : "（无）",
+      project: projParts.join("\n").trim() || "（无）",
       conversation: convText,
       format: k === "meego_comment" ? "3~6 行，可用「进展 / 下一步 / 风险」分行。" : "1~4 句话，不超过 200 字。",
     });

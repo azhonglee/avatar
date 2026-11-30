@@ -667,8 +667,8 @@ export class LlmWikiClient {
     };
   }
 
-  async projects(): Promise<LlmWikiProject[]> {
-    const r = await this.request<{ projects?: LlmWikiProject[] }>("GET", "/api/v1/projects");
+  async projects(opts: { timeoutMs?: number } = {}): Promise<LlmWikiProject[]> {
+    const r = await this.request<{ projects?: LlmWikiProject[] }>("GET", "/api/v1/projects", { timeoutMs: opts.timeoutMs });
     return Array.isArray(r.projects) ? r.projects : [];
   }
 
@@ -702,19 +702,30 @@ export class LlmWikiClient {
   /**
    * 按配置或参数解析目标项目（绝不静默伪造项目）。
    */
-  async resolveProject(spec?: string): Promise<LlmWikiProject> {
-    const list = await this.projects();
+  async resolveProject(spec?: string, opts: { timeoutMs?: number } = {}): Promise<LlmWikiProject> {
+    const list = await this.projects(opts);
     return this.selectProject(list, spec);
   }
 
-  async search(query: string, opts: { project?: string; topK?: number; includeContent?: boolean } = {}): Promise<LlmWikiSearchResult & { project: LlmWikiProject }> {
+  async search(
+    query: string,
+    opts: { project?: string; topK?: number; includeContent?: boolean; timeoutMs?: number } = {},
+  ): Promise<LlmWikiSearchResult & { project: LlmWikiProject }> {
     const q = query.trim();
     if (!q) throw new LlmWikiError("搜索关键词不能为空");
-    const project = await this.resolveProject(opts.project);
+    const deadline = opts.timeoutMs !== undefined ? Date.now() + Math.max(1, opts.timeoutMs) : undefined;
+    const remaining = (): number | undefined => {
+      if (deadline === undefined) return undefined;
+      const left = deadline - Date.now();
+      if (left <= 0) throw new LlmWikiError(`LLM Wiki API 请求超时（${opts.timeoutMs}ms）`);
+      return left;
+    };
+    const project = await this.resolveProject(opts.project, { timeoutMs: remaining() });
     const topK = Math.max(1, Math.min(50, Math.floor(opts.topK ?? 8)));
     const includeContent = Boolean(opts.includeContent);
     const r = await this.request<LlmWikiSearchResult>("POST", `/api/v1/projects/${encodeURIComponent(project.id)}/search`, {
       body: { query: q, topK, includeContent },
+      timeoutMs: remaining(),
     });
     const nativeResults: LlmWikiSearchHit[] = (Array.isArray(r.results) ? r.results : []).map((h) => ({
       ...h,
@@ -724,9 +735,9 @@ export class LlmWikiClient {
     if (nativeResults.length < topK && project.path) {
       try {
         const seen = new Set(nativeResults.map((h) => h.path));
-        fallback = searchManagedSources(project.path, this.wcfg.source_subdir, q, topK - nativeResults.length, includeContent).filter(
-          (h) => !seen.has(h.path),
-        );
+        fallback = searchManagedSources(project.path, this.wcfg.source_subdir, q, topK, includeContent)
+          .filter((h) => !seen.has(h.path))
+          .slice(0, topK - nativeResults.length);
       } catch (e) {
         log("warn", "LLM Wiki 源文档兜底检索失败（保留原生检索结果）", { err: errMsg(e) });
       }

@@ -383,6 +383,7 @@ describe("SettingsPage", () => {
         source_subdir: "avatar",
         sync_context: true,
         sync_min_confidence: 0.7,
+        rescan_cooldown_min: 120,
       },
     };
     const view = makeSettingsView({
@@ -393,7 +394,7 @@ describe("SettingsPage", () => {
       hot_reload: view.hot_reload,
       config: {
         ...view.config,
-        kb: { ...baseKb, llm_wiki: { ...baseKb.llm_wiki, sync_context: false } },
+        kb: { ...baseKb, llm_wiki: { ...baseKb.llm_wiki, sync_context: false, rescan_cooldown_min: 60 } },
       },
     });
     const okRes: SettingsUpdateResult = { ok: true, errors: [], restart_required: false };
@@ -406,12 +407,15 @@ describe("SettingsPage", () => {
     renderSettings();
     const toggle = await screen.findByLabelText(/工作图谱知识自动同步到 LLM Wiki/);
     await user.click(toggle);
+    const cooldownInput = screen.getByLabelText("自动编织冷却间隔（分钟）");
+    await user.clear(cooldownInput);
+    await user.type(cooldownInput, "60");
     await user.click(screen.getByRole("button", { name: "保存" }));
 
     await waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(3));
     const putInit = fetchSpy.mock.calls[1][1] as RequestInit;
     expect(JSON.parse(String(putInit.body))).toEqual({
-      kb: { llm_wiki: { sync_context: false } },
+      kb: { llm_wiki: { sync_context: false, rescan_cooldown_min: 60 } },
     });
     expect(screen.queryByText(/需要重启常驻进程/)).toBeNull();
   });

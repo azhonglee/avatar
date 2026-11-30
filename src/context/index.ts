@@ -28,7 +28,7 @@ import {
 import { Connectors, relinkMeegoItems } from "./connectors.ts";
 import { defaultDraftKind, Drafter } from "./drafts.ts";
 import { FocusManager } from "./focus.ts";
-import { bestEffortSyncKnowledgeToLlmWiki, hasPendingLlmWikiRescan, syncContextKnowledgeToLlmWiki } from "./kb-sync.ts";
+import { bestEffortSyncKnowledgeToLlmWiki, hasDueLlmWikiSync, syncContextKnowledgeToLlmWiki } from "./kb-sync.ts";
 import { legacyPersonalWebArtifacts, PersonalWebBridge, type FastAnchor } from "./personal-web.ts";
 import { ContextStore, norm, type ItemRow, type ProjectRow } from "./store.ts";
 import { splitProject, Understander, UnderstandParseError, type SplitResult } from "./understand.ts";
@@ -297,7 +297,11 @@ export class ContextService {
       this.syncDrafts();
       rep.nudged = this.nudge(created);
       this.autonomy(created);
-      if (rep.knowledge > 0 || rep.updates > 0 || hasPendingLlmWikiRescan(this.app.store)) {
+      if (
+        rep.knowledge > 0 ||
+        rep.updates > 0 ||
+        (this.app.kb.isLlmWiki() && this.cfg.kb.llm_wiki.sync_context && hasDueLlmWikiSync(this.app.store, this.cfg.kb.llm_wiki.rescan_cooldown_min))
+      ) {
         await bestEffortSyncKnowledgeToLlmWiki(this.app, this.store);
       }
       kv.set("ctx.last_cycle", String(Date.now()));
@@ -1232,7 +1236,7 @@ export function registerContext(app: App): ContextService | undefined {
     drafts: (status) => (svc.syncDrafts(), svc.store).drafts(status ? { status: status.split(",") as never } : {}).map((d) => svc.views.draftView(d)),
     sessions: () => svc.sessions.views(),
     status: () => svc.views.status(svc.running, svc.personalWeb.status()),
-    syncKb: (project) => syncContextKnowledgeToLlmWiki(app, svc.store, { project }),
+    syncKb: (project) => syncContextKnowledgeToLlmWiki(app, svc.store, { project, forceRescan: true }),
     query: (args) => svc.query(args),
     brainContext: (opts) => svc.brainContext(opts),
     runBrainSession: (opts) =>

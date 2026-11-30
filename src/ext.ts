@@ -109,7 +109,16 @@ export interface Extensions {
       canFallback?: (r: HarnessResult, err: string, elapsedMs: number) => boolean;
     }): Promise<{ value: T; result: HarnessResult; resumed: boolean; rotated: boolean }>;
     /** 同步工作图谱知识到 LLM Wiki（仅 kb.provider = llm_wiki 时生效） */
-    syncKb?(project?: string): Promise<{ skipped: boolean; reason?: string; project_name?: string; written: string[]; unchanged: number; removed: number; rescanned: boolean }>;
+    syncKb?(project?: string): Promise<{
+      skipped: boolean;
+      reason?: string;
+      project_name?: string;
+      written: string[];
+      unchanged: number;
+      removed: number;
+      rescanned: boolean;
+      rescan_deferred?: boolean;
+    }>;
     /** 常驻进程里启动定时采集、晨间 / 收尾卡、周报草稿 */
     start(): { stop(): void };
     /** 尽快跑一轮（例如收到文档评论 @我 事件后） */

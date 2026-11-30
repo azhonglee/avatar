@@ -1,17 +1,25 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { App } from "../app.ts";
-import { formatWikiSourceDoc, lstatOrUndefined, resolveSafeManagedDir, sanitizeWikiSegment } from "../llm-wiki.ts";
+import { formatWikiSourceDoc, lstatOrUndefined, resolveSafeManagedDir } from "../llm-wiki.ts";
 import { errMsg, log, truncate } from "../util.ts";
 import { activeTopProjects, projectFamilyIds } from "./brain.ts";
 import type { ContextStore, KnowledgeRow, ProjectRow, UpdateRow } from "./store.ts";
 
 /**
- * 将 Avatar 工作图谱（Working Context）中沉淀的高置信度知识/决策与关键项目动态，
- * 按「顶层活跃项目 + 全局」聚合为确定性 Markdown 源文档写入 LLM Wiki `raw/sources/<source_subdir>/knowledge/`，
- * 并在内容确有变化（或上次 rescan 失败待补发）时触发一次 `sources/rescan`。
+ * 将 Avatar 工作图谱（Working Context）中沉淀的高置信度知识/决策与项目动态，
+ * 按细粒度拆分为确定性 Markdown 源文档写入 LLM Wiki `raw/sources/<source_subdir>/`：
+ *   - `knowledge/project-<topSafeId>.md`：顶层项目概览 + 子项目索引 + 顶层直属知识；
+ *   - `knowledge/project-<topSafeId>_sub_<subSafeId>.md`：各活跃子项目独立知识文档（单文件小，改动只重编织该子项目）；
+ *   - `knowledge/global.md`：无项目归属与活跃系统项目保底知识；
+ *   - `updates/project-<topSafeId>-<YYYY-Www>.md`：按 ISO 周解耦的项目动态（过往历史周归档不变更，不惊动知识正文）。
  *
- * 并发控制：按 app.store 串行化并合并（coalesce）并发触发，避免早启动的旧快照反写覆盖新快照。
+ * 维护节奏：
+ *   - 文件落盘始终实时（配合 raw_source 兜底检索实现 0 延迟可搜可读）；
+ *   - 触发 LLM Wiki 大模型编织的 `sources/rescan` 支持按 `kb.llm_wiki.rescan_cooldown_min` 冷却攒批（手动 `kb.sync` 立即触发），
+ *     避免高频小改动导致整库反复编织与队列积压。
+ *   - 并发控制：按 app.store 串行化并合并（coalesce）并发触发，避免早启动的旧快照反写覆盖新快照。
  */
 
 export interface KbSyncReport {
@@ -22,7 +30,11 @@ export interface KbSyncReport {
   unchanged: number;
   removed: number;
   rescanned: boolean;
+  rescan_deferred?: boolean;
 }
+
+const DAY = 86_400_000;
+const CLEAN_FILE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 
 const KNW_LABEL: Record<KnowledgeRow["kind"], string> = {
   decision: "决策",
@@ -31,6 +43,9 @@ const KNW_LABEL: Record<KnowledgeRow["kind"], string> = {
   howto: "排障/指南",
   fact: "事实",
 };
+
+const fmtIsoDate = (ms: number, tz: string) =>
+  new Intl.DateTimeFormat("en-CA", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(ms));
 
 const fmtDate = (ms: number, tz: string) =>
   new Intl.DateTimeFormat("zh-CN", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(ms));
@@ -45,6 +60,64 @@ const fmtShort = (ms: number, tz: string) =>
     minute: "2-digit",
     hour12: false,
   }).format(new Date(ms));
+
+/**
+ * 将项目 / 子项目 ID 编码为确定性短文件名段（严格属于 `[A-Za-z0-9_-]`、长度 <= maxLen、无 `--` 且不含 `_sub_`）：
+ *   - 标准短 ID（如 `prj_30a80032-e7a`、`sys_meego_...`）保持原样；
+ *   - 超长 ID、含 `.`/中文/特殊字符、或含 `_sub_`/`--` 的 ID 截断前缀并拼接 8 位 sha256 哈希，
+ *     保证拼出 `project-<top>_sub_<sub>`（<= 65 <= 72）和 `project-<top>-<YYYY-Www>`（<= 45 <= 72）绝不触发二次截断、碰撞或漏清理。
+ */
+export function safeProjectFileId(id: string, fallback: string, maxLen = 28): string {
+  const trimmed = id.trim();
+  if (!trimmed) return fallback;
+  if (
+    trimmed.length <= maxLen &&
+    CLEAN_FILE_ID_RE.test(trimmed) &&
+    !trimmed.includes("_sub_") &&
+    !trimmed.includes("--") &&
+    !trimmed.endsWith("-")
+  ) {
+    return trimmed;
+  }
+  const hash = createHash("sha256").update(trimmed).digest("hex").slice(0, 8);
+  let prefixRaw = trimmed.replace(/[^A-Za-z0-9_-]+/g, "-");
+  while (prefixRaw.includes("_sub_")) prefixRaw = prefixRaw.replace(/_sub_/g, "_");
+  prefixRaw = prefixRaw.replace(/-+/g, "-").replace(/^[-_]+|[-_]+$/g, "");
+  const prefixMax = Math.max(1, maxLen - 9);
+  const prefix = (prefixRaw || fallback).slice(0, prefixMax).replace(/[-_]+$/g, "") || fallback.slice(0, prefixMax);
+  return `${prefix}_${hash}`;
+}
+
+function isoWeekKeyFromUtcDate(d: Date): string {
+  const copy = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
+  const day = copy.getUTCDay() || 7;
+  copy.setUTCDate(copy.getUTCDate() + 4 - day);
+  const yearStart = new Date(Date.UTC(copy.getUTCFullYear(), 0, 1));
+  const week = Math.ceil(((copy.getTime() - yearStart.getTime()) / DAY + 1) / 7);
+  return `${copy.getUTCFullYear()}-W${String(week).padStart(2, "0")}`;
+}
+
+/** 按 owner.timezone 计算 ISO-8601 周标识（例如 2026-W49，周一为一周第一天）。 */
+export function isoWeekKey(ms: number, tz: string): string {
+  const [y, m, d] = fmtIsoDate(ms, tz).split("-").map(Number);
+  return isoWeekKeyFromUtcDate(new Date(Date.UTC(y, m - 1, d)));
+}
+
+/** 返回当前周与上一周的 ISO 周键（基于本地日历 Y-M-D 转纯 UTC 减 7 天，避免夏令时拨快导致跳周误删历史归档）。 */
+export function activeIsoWeekKeys(nowMs: number, tz: string): Set<string> {
+  const [y, m, d] = fmtIsoDate(nowMs, tz).split("-").map(Number);
+  const cur = new Date(Date.UTC(y, m - 1, d));
+  const prev = new Date(Date.UTC(y, m - 1, d - 7));
+  return new Set([isoWeekKeyFromUtcDate(cur), isoWeekKeyFromUtcDate(prev)]);
+}
+
+function cooldownMsOf(cooldownMin: number): number {
+  return Number.isFinite(cooldownMin) ? Math.max(0, cooldownMin) * 60_000 : 0;
+}
+
+function isCooldownReady(lastRescanAt: number, now: number, cooldownMs: number): boolean {
+  return cooldownMs === 0 || !Number.isFinite(lastRescanAt) || lastRescanAt <= 0 || lastRescanAt > now || now - lastRescanAt >= cooldownMs;
+}
 
 function renderKnowledgeEntry(store: ContextStore, k: KnowledgeRow, tz: string, projectLabel?: string): string[] {
   const lines: string[] = [
@@ -72,20 +145,16 @@ function renderKnowledgeEntry(store: ContextStore, k: KnowledgeRow, tz: string, 
   return lines;
 }
 
-function renderProjectDigest(
+function renderProjectOverviewDigest(
   store: ContextStore,
   top: ProjectRow,
+  topSafeId: string,
   children: ProjectRow[],
-  entries: KnowledgeRow[],
-  updates: UpdateRow[],
+  directEntries: KnowledgeRow[],
   tz: string,
 ): { filename: string; content: string } {
-  const projName = (pid: string) => store.project(pid)?.name ?? top.name;
-  const maxUpdated = Math.max(
-    top.updated || 0,
-    ...entries.map((k) => k.updated || 0),
-    ...updates.map((u) => u.time || 0),
-  );
+  // 使用天级日期且以知识条目更新时间为主，避免理解周期仅触碰 project.updated 毫秒戳导致无意义重写
+  const latestMs = directEntries.length ? Math.max(...directEntries.map((k) => k.updated || 0)) : top.updated || 0;
   const body: string[] = [];
   const metaParts = [
     `项目 ID：\`${top.id}\``,
@@ -100,37 +169,106 @@ function renderProjectDigest(
     body.push("", "## 子项目", ...children.map((c) => `- **${c.name}**（\`${c.id}\`）${c.stage ? `：${c.stage}` : ""}`));
   }
 
-  if (entries.length) {
-    body.push("", `## 知识、决策与结论（${entries.length} 条）`, "");
-    for (const k of entries) {
-      const label = k.project_id && k.project_id !== top.id ? projName(k.project_id) : undefined;
-      body.push(...renderKnowledgeEntry(store, k, tz, label));
-    }
-  }
-
-  if (updates.length) {
-    body.push("", `## 近期项目动态（最新 ${updates.length} 条）`, "");
-    for (const u of updates) {
-      const label = u.project_id && u.project_id !== top.id ? `（${projName(u.project_id)}）` : "";
-      body.push(`- ${fmtShort(u.time, tz)}${label}：${u.summary}`);
+  if (directEntries.length) {
+    body.push("", `## 顶层知识、决策与结论（${directEntries.length} 条）`, "");
+    for (const k of directEntries) {
+      body.push(...renderKnowledgeEntry(store, k, tz));
     }
   }
 
   const content = formatWikiSourceDoc(
     {
-      title: `${top.name} · 工作图谱知识汇总`,
+      title: `${top.name} · 项目概览与直属知识`,
       category: "knowledge",
       project: top.name,
-      updated: maxUpdated ? new Date(maxUpdated).toISOString() : "1970-01-01T00:00:00.000Z",
+      updated: latestMs ? fmtIsoDate(latestMs, tz) : "1970-01-01",
       extra: { avatar_project_id: top.id },
     },
     body.join("\n"),
   );
-  return { filename: `project-${sanitizeWikiSegment(top.id, "prj")}`, content };
+  return { filename: `project-${topSafeId}`, content };
+}
+
+function renderSubprojectDigest(
+  store: ContextStore,
+  top: ProjectRow,
+  topSafeId: string,
+  sub: ProjectRow,
+  entries: KnowledgeRow[],
+  tz: string,
+): { filename: string; content: string } {
+  const subSafeId = safeProjectFileId(sub.id, "sub", 24);
+  const latestMs = entries.length ? Math.max(...entries.map((k) => k.updated || 0)) : sub.updated || 0;
+  const body: string[] = [];
+  const metaParts = [
+    `子项目 ID：\`${sub.id}\``,
+    `上级项目：${top.name}（\`${top.id}\`）`,
+    sub.my_role && `我的角色：${sub.my_role}`,
+    sub.stage && `当前阶段：${sub.stage}`,
+    sub.aliases.length && `别名：${sub.aliases.join("、")}`,
+  ].filter(Boolean);
+  body.push(metaParts.join(" ｜ "));
+  if (sub.description.trim()) body.push("", sub.description.trim());
+
+  body.push("", `## 知识、决策与结论（${entries.length} 条）`, "");
+  for (const k of entries) {
+    body.push(...renderKnowledgeEntry(store, k, tz));
+  }
+
+  const content = formatWikiSourceDoc(
+    {
+      title: `${top.name} · ${sub.name} · 知识与决策`,
+      category: "knowledge",
+      project: top.name,
+      updated: latestMs ? fmtIsoDate(latestMs, tz) : "1970-01-01",
+      extra: { avatar_project_id: top.id, avatar_subproject_id: sub.id, subproject: sub.name },
+    },
+    body.join("\n"),
+  );
+  return {
+    filename: `project-${topSafeId}_sub_${subSafeId}`,
+    content,
+  };
+}
+
+function renderWeeklyUpdatesDigest(
+  store: ContextStore,
+  top: ProjectRow,
+  topSafeId: string,
+  weekKey: string,
+  updates: UpdateRow[],
+  tz: string,
+): { filename: string; content: string } {
+  const projName = (pid: string) => store.project(pid)?.name ?? top.name;
+  const latestMs = Math.max(0, ...updates.map((u) => u.time || 0));
+  const body: string[] = [
+    `项目：${top.name}（\`${top.id}\`） ｜ 周期：${weekKey} ｜ 共 ${updates.length} 条动态`,
+    "",
+    "## 项目动态",
+    "",
+  ];
+  for (const u of updates) {
+    const label = u.project_id && u.project_id !== top.id ? `（${projName(u.project_id)}）` : "";
+    body.push(`- ${fmtShort(u.time, tz)}${label}：${u.summary}`);
+  }
+  const content = formatWikiSourceDoc(
+    {
+      title: `${top.name} · 项目动态（${weekKey}）`,
+      category: "updates",
+      project: top.name,
+      updated: latestMs ? fmtIsoDate(latestMs, tz) : "1970-01-01",
+      extra: { avatar_project_id: top.id, week: weekKey },
+    },
+    body.join("\n"),
+  );
+  return {
+    filename: `project-${topSafeId}-${weekKey}`,
+    content,
+  };
 }
 
 function renderGlobalDigest(store: ContextStore, entries: KnowledgeRow[], tz: string): { filename: string; content: string } {
-  const maxUpdated = Math.max(0, ...entries.map((k) => k.updated || 0));
+  const latestMs = Math.max(0, ...entries.map((k) => k.updated || 0));
   const body: string[] = [`共收录 ${entries.length} 条全局工作知识与决策。`, ""];
   for (const k of entries) {
     const label = k.project_id ? store.project(k.project_id)?.name : undefined;
@@ -140,7 +278,7 @@ function renderGlobalDigest(store: ContextStore, entries: KnowledgeRow[], tz: st
     {
       title: "全局工作知识与决策",
       category: "knowledge",
-      updated: maxUpdated ? new Date(maxUpdated).toISOString() : "1970-01-01T00:00:00.000Z",
+      updated: latestMs ? fmtIsoDate(latestMs, tz) : "1970-01-01",
     },
     body.join("\n"),
   );
@@ -175,14 +313,30 @@ async function withSyncLock<T>(key: object, fn: () => Promise<T>): Promise<T> {
 async function doSyncContextKnowledgeToLlmWiki(
   app: App,
   store: ContextStore,
-  opts: { project?: string } = {},
+  opts: { project?: string; forceRescan?: boolean; now?: number } = {},
 ): Promise<KbSyncReport> {
   if (!app.cfg.kb.enabled || app.cfg.kb.provider !== "llm_wiki") {
     return { skipped: true, reason: "知识库未配置为 llm_wiki", written: [], unchanged: 0, removed: 0, rescanned: false };
   }
+  const now = opts.now ?? Date.now();
   const tz = app.cfg.owner.timezone;
   const minConf = app.cfg.kb.llm_wiki.sync_min_confidence;
-  const targetProject = await app.kb.llmWiki.resolveProject(opts.project);
+  const allProjects = await app.kb.llmWiki.projects();
+  const targetProject = app.kb.llmWiki.selectProject(allProjects, opts.project);
+
+  // 清理已在 LLM Wiki 中删除的孤儿项目 pending / cooldown 键，并记录当前默认目标项目 ID 供周期唤醒精确匹配
+  const validProjectIds = new Set(allProjects.map((p) => p.id));
+  for (const prefix of ["kb.llm_wiki.rescan_pending.", "kb.llm_wiki.last_rescan_at."]) {
+    const rows = app.store.db.prepare("SELECT k FROM kv WHERE k LIKE ? AND v != ''").all(`${prefix}%`) as { k: string }[];
+    for (const r of rows) {
+      const pid = r.k.slice(prefix.length);
+      if (pid && !validProjectIds.has(pid)) app.store.set(r.k, "");
+    }
+  }
+  if (!opts.project) {
+    app.store.set("kb.llm_wiki.project_id", targetProject.id);
+    app.store.set("kb.llm_wiki.project_name", targetProject.name);
+  }
 
   const allKnowledge = store
     .knowledge({ limit: 5000 })
@@ -193,37 +347,83 @@ async function doSyncContextKnowledgeToLlmWiki(
   const written: string[] = [];
   let unchanged = 0;
   let removed = 0;
-  const expectedFiles = new Set<string>();
+  const expectedKnowledgeFiles = new Set<string>();
+  const expectedUpdateFiles = new Set<string>();
+  const activeTopSafeIds = new Set<string>();
+  const activeWeekKeys = activeIsoWeekKeys(now, tz);
 
   const coveredProjectIds = new Set<string>();
   for (const top of tops) {
+    const topSafeId = safeProjectFileId(top.id, "prj", 28);
+    activeTopSafeIds.add(topSafeId);
     const famIds = projectFamilyIds(store, top.id);
     for (const pid of famIds) coveredProjectIds.add(pid);
-    const famSet = new Set(famIds);
-    // 按 created / id 稳定排序，避免子项目仅 last_activity 变化就改写文件触发无意义 rescan
+
+    // 按 created / id 稳定排序，避免子项目仅 last_activity 变化就改写文件触发无意义重写
     const children = store
       .children(top.id)
       .filter((c) => c.status === "active" && !c.muted)
       .sort((a, b) => a.created - b.created || a.id.localeCompare(b.id));
-    const entries = allKnowledge.filter((k) => famSet.has(k.project_id));
-    // 取最近 15 条动态（不依赖滑动 now 窗口，保证未新增动态时文件内容完全确定）
-    const updates = famIds
-      .flatMap((pid) => store.updates({ project_id: pid, limit: 30 }))
-      .sort((a, b) => b.time - a.time || b.id.localeCompare(a.id))
-      .slice(0, 15);
-    if (!entries.length && !updates.length) continue;
 
-    const digest = renderProjectDigest(store, top, children, entries, updates, tz);
-    expectedFiles.add(`${digest.filename}.md`);
-    const r = await app.kb.llmWiki.writeSource({
-      category: "knowledge",
-      filename: digest.filename,
-      content: digest.content,
-      resolvedProject: targetProject,
-      rescan: false,
-    });
-    if (r.changed) written.push(r.relPath);
-    else unchanged++;
+    const directEntries = allKnowledge.filter((k) => k.project_id === top.id);
+    let anyChildKnowledge = false;
+
+    for (const sub of children) {
+      const subEntries = allKnowledge.filter((k) => k.project_id === sub.id);
+      if (!subEntries.length) continue;
+      anyChildKnowledge = true;
+      const subDigest = renderSubprojectDigest(store, top, topSafeId, sub, subEntries, tz);
+      const r = await app.kb.llmWiki.writeSource({
+        category: "knowledge",
+        filename: subDigest.filename,
+        content: subDigest.content,
+        resolvedProject: targetProject,
+        rescan: false,
+      });
+      expectedKnowledgeFiles.add(path.basename(r.relPath));
+      if (r.changed) written.push(r.relPath);
+      else unchanged++;
+    }
+
+    if (directEntries.length || anyChildKnowledge) {
+      const overviewDigest = renderProjectOverviewDigest(store, top, topSafeId, children, directEntries, tz);
+      const r = await app.kb.llmWiki.writeSource({
+        category: "knowledge",
+        filename: overviewDigest.filename,
+        content: overviewDigest.content,
+        resolvedProject: targetProject,
+        rescan: false,
+      });
+      expectedKnowledgeFiles.add(path.basename(r.relPath));
+      if (r.changed) written.push(r.relPath);
+      else unchanged++;
+    }
+
+    // 项目动态独立归档到 updates/project-<topSafeId>-<YYYY-Www>.md（仅维护近两周活跃周，过往历史周保持不可变）
+    const recentUpdates = famIds
+      .flatMap((pid) => store.updates({ project_id: pid, since: now - 16 * DAY, limit: 100 }))
+      .sort((a, b) => a.time - b.time || a.id.localeCompare(b.id));
+    const byWeek = new Map<string, UpdateRow[]>();
+    for (const u of recentUpdates) {
+      const wk = isoWeekKey(u.time, tz);
+      if (!activeWeekKeys.has(wk)) continue;
+      const arr = byWeek.get(wk);
+      if (arr) arr.push(u);
+      else byWeek.set(wk, [u]);
+    }
+    for (const [wk, list] of byWeek) {
+      const updDigest = renderWeeklyUpdatesDigest(store, top, topSafeId, wk, list, tz);
+      const r = await app.kb.llmWiki.writeSource({
+        category: "updates",
+        filename: updDigest.filename,
+        content: updDigest.content,
+        resolvedProject: targetProject,
+        rescan: false,
+      });
+      expectedUpdateFiles.add(path.basename(r.relPath));
+      if (r.changed) written.push(r.relPath);
+      else unchanged++;
+    }
   }
 
   const globalEntries = allKnowledge.filter((k) => {
@@ -236,7 +436,6 @@ async function doSyncContextKnowledgeToLlmWiki(
   });
   if (globalEntries.length) {
     const digest = renderGlobalDigest(store, globalEntries, tz);
-    expectedFiles.add(`${digest.filename}.md`);
     const r = await app.kb.llmWiki.writeSource({
       category: "knowledge",
       filename: digest.filename,
@@ -244,6 +443,7 @@ async function doSyncContextKnowledgeToLlmWiki(
       resolvedProject: targetProject,
       rescan: false,
     });
+    expectedKnowledgeFiles.add(path.basename(r.relPath));
     if (r.changed) written.push(r.relPath);
     else unchanged++;
   } else {
@@ -256,7 +456,7 @@ async function doSyncContextKnowledgeToLlmWiki(
     if (del) removed++;
   }
 
-  // 清理已归档/已静音项目的过期托管源文件（先逐段 lstat 校验目录在受管范围内且无软链，再列目录）
+  // 清理 knowledge/ 下已归档/静音/重挂/空子项目的过期托管源文件
   try {
     const { targetDir: knwDir, exists } = resolveSafeManagedDir(
       targetProject.path,
@@ -267,7 +467,7 @@ async function doSyncContextKnowledgeToLlmWiki(
     if (exists) {
       for (const name of fs.readdirSync(knwDir)) {
         if (!/^project-[A-Za-z0-9_-]+\.md$/.test(name)) continue;
-        if (expectedFiles.has(name)) continue;
+        if (expectedKnowledgeFiles.has(name)) continue;
         const abs = path.join(knwDir, name);
         const st = lstatOrUndefined(abs);
         if (!st || st.isSymbolicLink()) continue;
@@ -284,22 +484,65 @@ async function doSyncContextKnowledgeToLlmWiki(
     log("warn", "清理 LLM Wiki 过期项目知识源文件失败", { err: errMsg(e) });
   }
 
+  // 清理 updates/ 下已归档/静音项目的动态文件及活跃周内已被删空的动态文件（保留活跃项目的更早历史周归档）
+  try {
+    const { targetDir: updDir, exists } = resolveSafeManagedDir(
+      targetProject.path,
+      app.cfg.kb.llm_wiki.source_subdir,
+      "updates",
+      { create: false },
+    );
+    if (exists) {
+      for (const name of fs.readdirSync(updDir)) {
+        const m = name.match(/^project-([A-Za-z0-9_-]+)-(\d{4}-W\d{2})\.md$/);
+        if (!m) continue;
+        const [, topSafeId, wk] = m;
+        const shouldRemove = !activeTopSafeIds.has(topSafeId) || (activeWeekKeys.has(wk) && !expectedUpdateFiles.has(name));
+        if (!shouldRemove) continue;
+        const abs = path.join(updDir, name);
+        const st = lstatOrUndefined(abs);
+        if (!st || st.isSymbolicLink()) continue;
+        const del = await app.kb.llmWiki.removeManagedSource({
+          category: "updates",
+          filename: name,
+          resolvedProject: targetProject,
+          rescan: false,
+        });
+        if (del) removed++;
+      }
+    }
+  } catch (e) {
+    log("warn", "清理 LLM Wiki 过期项目动态源文件失败", { err: errMsg(e) });
+  }
+
   const pendingKey = `kb.llm_wiki.rescan_pending.${targetProject.id}`;
+  const lastRescanKey = `kb.llm_wiki.last_rescan_at.${targetProject.id}`;
   const hadPendingRescan = Boolean(app.store.get(pendingKey));
+  const needsRescan = written.length > 0 || removed > 0 || hadPendingRescan;
+  const cooldownMs = cooldownMsOf(app.cfg.kb.llm_wiki.rescan_cooldown_min);
+  const lastRescanAt = Number(app.store.get(lastRescanKey) || 0);
+  const ready = Boolean(opts.forceRescan) || isCooldownReady(lastRescanAt, now, cooldownMs);
+
   let rescanned = false;
-  if (written.length > 0 || removed > 0 || hadPendingRescan) {
+  let rescanDeferred = false;
+  if (needsRescan && ready) {
     try {
       await app.kb.llmWiki.rescan(targetProject);
       rescanned = true;
+      app.store.set(lastRescanKey, String(now));
       if (hadPendingRescan) app.store.set(pendingKey, "");
     } catch (e) {
-      // 文件已落盘但 rescan 临时失败：记下待补发标记，下次同步即使内容无变化也会自动补发 rescan
-      app.store.set(pendingKey, String(Date.now()));
+      // 文件已落盘但 rescan 临时失败：记下待补发标记，下次到期同步即使内容无变化也会自动补发 rescan
+      app.store.set(pendingKey, String(now));
       throw e;
     }
+  } else if (needsRescan && !ready) {
+    rescanDeferred = true;
+    if (!hadPendingRescan) app.store.set(pendingKey, String(now));
   }
 
-  if (app.store.get("kb.llm_wiki.sync_pending")) {
+  // 仅针对默认目标项目同步成功时清除全局 sync_pending，避免指定临时 --project 误清默认项目待补同步状态
+  if (!opts.project && app.store.get("kb.llm_wiki.sync_pending")) {
     app.store.set("kb.llm_wiki.sync_pending", "");
   }
 
@@ -310,24 +553,48 @@ async function doSyncContextKnowledgeToLlmWiki(
     unchanged,
     removed,
     rescanned,
+    ...(rescanDeferred ? { rescan_deferred: true } : {}),
   };
 }
 
-/** 是否存在上次同步失败或落盘后尚未成功补发的 LLM Wiki 同步/rescan 标记。 */
+/** 是否存在上次同步失败或落盘后尚未成功补发的 LLM Wiki 同步/rescan 标记（不考虑冷却期）。 */
 export function hasPendingLlmWikiSync(kv: App["store"]): boolean {
   if (kv.get("kb.llm_wiki.sync_pending")) return true;
   const row = kv.db.prepare("SELECT 1 AS ok FROM kv WHERE k LIKE 'kb.llm_wiki.rescan_pending.%' AND v != '' LIMIT 1").get();
   return Boolean(row);
 }
 
+/**
+ * 是否存在当前已到期、需要在本轮采集周期触发的 LLM Wiki 补同步或延后批量 rescan：
+ *   - 已记录当前默认目标项目（`kb.llm_wiki.project_id`）时仅检查该项目，避免切换项目或临时 `--project` 失败导致周期永久空转；
+ *   - 兼容系统时钟回拨（`last > now`）与 `NaN` 防护。
+ */
+export function hasDueLlmWikiSync(kv: App["store"], cooldownMin: number, now = Date.now()): boolean {
+  if (kv.get("kb.llm_wiki.sync_pending")) return true;
+  const cooldownMs = cooldownMsOf(cooldownMin);
+  const defaultPid = kv.get("kb.llm_wiki.project_id")?.trim() ?? "";
+  if (defaultPid) {
+    if (!kv.get(`kb.llm_wiki.rescan_pending.${defaultPid}`)) return false;
+    const last = Number(kv.get(`kb.llm_wiki.last_rescan_at.${defaultPid}`) || 0);
+    return isCooldownReady(last, now, cooldownMs);
+  }
+  const rows = kv.db.prepare("SELECT k FROM kv WHERE k LIKE 'kb.llm_wiki.rescan_pending.%' AND v != ''").all() as { k: string }[];
+  for (const r of rows) {
+    const pid = r.k.slice("kb.llm_wiki.rescan_pending.".length);
+    const last = Number(kv.get(`kb.llm_wiki.last_rescan_at.${pid}`) || 0);
+    if (isCooldownReady(last, now, cooldownMs)) return true;
+  }
+  return false;
+}
+
 /** 兼容旧名导出：是否存在待补发的 rescan / 同步标记。 */
 export const hasPendingLlmWikiRescan = hasPendingLlmWikiSync;
 
-/** 同步 Avatar 工作图谱知识到 LLM Wiki `raw/sources/<source_subdir>/knowledge/`（串行保护 + 变更 diff + rescan 失败自动补发）。 */
+/** 同步 Avatar 工作图谱知识到 LLM Wiki `raw/sources/<source_subdir>/`（串行保护 + 子项目拆分 + 冷却攒批 rescan）。 */
 export async function syncContextKnowledgeToLlmWiki(
   app: App,
   store: ContextStore,
-  opts: { project?: string } = {},
+  opts: { project?: string; forceRescan?: boolean; now?: number } = {},
 ): Promise<KbSyncReport> {
   return withSyncLock(app.store, () => doSyncContextKnowledgeToLlmWiki(app, store, opts));
 }
@@ -356,6 +623,7 @@ export async function bestEffortSyncKnowledgeToLlmWiki(app: App, store: ContextS
             written: rep.written.length,
             removed: rep.removed,
             rescanned: rep.rescanned,
+            rescan_deferred: Boolean(rep.rescan_deferred),
           });
         }
       } catch (e) {
