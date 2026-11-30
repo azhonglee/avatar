@@ -28,7 +28,7 @@ import { isRealConvName, realConvName, type ContextStore } from "./store.ts";
  *
  * 职责（与工作上下文 / 知识库解耦，不向 ctx_obs 落库）：
  *   1. 通过独立部署的 feishu-gateway（Unix Socket 或回环 HTTP）订阅 SSE 事件流，按持久化游标消费；
- *   2. 监听私聊 / 群聊中本人 `@自己` 与他人 `@我 + /pa`，经黑名单/静音核验与新鲜度校验后触发 Agent；
+ *   2. 监听私聊 / 群聊中本人消息开头 `@自己`，经黑名单/静音核验与新鲜度校验后触发 Agent；
  *   3. 触发 Agent 时按需通过网关只读接口在内存中拉取最近会话背景（不落库 ctx_obs）；
  *   4. 使用独立 reply_token 向网关提交带固定 cid 幂等键的受控回复请求。
  */
@@ -47,7 +47,7 @@ const MAX_SEEN_TRIGGER_IDS = 1_000;
 /** 超过该时效的历史重放消息不再自动触发个人 Web Agent 回复，避免停机或重置游标时误回旧消息 */
 export const MAX_AGENT_TRIGGER_AGE_MS = 10 * 60_000;
 
-export type PersonalWebAgentTriggerKind = "self_mention" | "other_pa";
+export type PersonalWebAgentTriggerKind = "self_mention";
 
 export interface PersonalWebAgentMatch {
   trigger_kind: PersonalWebAgentTriggerKind;
@@ -56,7 +56,7 @@ export interface PersonalWebAgentMatch {
 
 export interface PersonalWebAgentTrigger {
   trigger_kind: PersonalWebAgentTriggerKind;
-  /** 去掉 @本人（以及触发用 /pa 标记）后的指令或提问正文 */
+  /** 去掉 @本人（以及可选 /pa 前缀）后的指令或提问正文 */
   prompt: string;
   raw_text: string;
   conv: string;
@@ -134,8 +134,9 @@ function findNextFallbackSpan(text: string, token: string, claimed: readonly Tex
 
 /**
  * 解析个人 Web 会话消息是否命中 Agent 触发条件：
- *   - 本人发送（isMe=true）：消息中包含指向本人的真实 @mention 即触发（self_mention），并顺手剥离可选的 /pa 前缀；
- *   - 他人发送（isMe=false）：消息必须包含指向本人的真实 @mention，且在剥离 @本人 后的开头或紧跟 @本人 之后带独立 /pa 标记（other_pa）。
+ *   - 仅本人发送（isMe=true）且消息开头（允许前导空白）包含指向本人的真实 @mention 时触发（self_mention）；
+ *   - 顺手剥离可选的 /pa 前缀；若剥离后正文为空（如仅发送 `@自己` 或 `@自己 /pa`）则不触发；
+ *   - 他人发送（isMe=false）一律不触发。
  */
 export function matchPersonalWebAgentTrigger(
   text: string,
@@ -143,7 +144,7 @@ export function matchPersonalWebAgentTrigger(
   ownerId: string,
   isMe: boolean,
 ): PersonalWebAgentMatch | undefined {
-  if (!ownerId) return undefined;
+  if (!isMe || !ownerId) return undefined;
   const ownerMentions = mentions.filter((m) => m.id === ownerId);
   if (!ownerMentions.length) return undefined;
 
@@ -170,6 +171,9 @@ export function matchPersonalWebAgentTrigger(
     if (span) ownerSpans.push(span);
   }
   const mergedOwnerSpans = mergeSpans(ownerSpans);
+  if (mergedOwnerSpans.length === 0 || text.slice(0, mergedOwnerSpans[0].start).trim() !== "") {
+    return undefined;
+  }
   const withoutOwner = stripSpans(text, mergedOwnerSpans);
 
   let hasPa = false;
@@ -188,11 +192,9 @@ export function matchPersonalWebAgentTrigger(
     }
   }
 
-  if (isMe) {
-    return { trigger_kind: "self_mention", prompt: hasPa ? promptWithoutPa : withoutOwner };
-  }
-  if (!hasPa) return undefined;
-  return { trigger_kind: "other_pa", prompt: promptWithoutPa };
+  const prompt = (hasPa ? promptWithoutPa : withoutOwner).trim();
+  if (!prompt) return undefined;
+  return { trigger_kind: "self_mention", prompt };
 }
 
 interface PersistedState {
@@ -663,7 +665,7 @@ export async function inspectPersonalWebGateway(
       personalWeb: {
         status: "skip",
         detail: "未启用（当前仅走 lark-cli 定时采集）",
-        fix: `如需在个人会话通过 @自己 或他人 @我 + /pa 触发 Agent 并回复消息，请先以独立进程/用户部署 ${backtick("bin/feishu-gateway")}（${backtick("feishu-gateway init")} + ${backtick("login")} + ${backtick("run")}），再运行 ${backtick("bin/pa context web-setup")} 自动接入，或手动在 ${backtick("config.yaml")} 中配置 ${backtick("context.personal_web.gateway_socket")}（或 ${backtick("gateway_url")}）并将 ${backtick("enabled")} 设为 true`,
+        fix: `如需在个人会话通过开头 @自己 触发 Agent 并回复消息，请先以独立进程/用户部署 ${backtick("bin/feishu-gateway")}（${backtick("feishu-gateway init")} + ${backtick("login")} + ${backtick("run")}），再运行 ${backtick("bin/pa context web-setup")} 自动接入，或手动在 ${backtick("config.yaml")} 中配置 ${backtick("context.personal_web.gateway_socket")}（或 ${backtick("gateway_url")}）并将 ${backtick("enabled")} 设为 true`,
       },
       boundary: inspectPersonalWebBoundary(app, env),
     };
@@ -1430,8 +1432,13 @@ export class PersonalWebBridge {
         minute: "2-digit",
         hour12: false,
       });
-      const ordered = [...resp.messages].sort((a, b) => (a.createdAtMs || 0) - (b.createdAtMs || 0));
-      const lines: string[] = [];
+      const parentId = (opts.anchor?.parentId ?? "").trim();
+      const rootId = (opts.anchor?.rootId ?? "").trim();
+      const anchorId = (opts.anchor?.id ?? "").trim();
+      const ordered = [...resp.messages].sort(
+        (a, b) => (a.createdAtMs || 0) - (b.createdAtMs || 0) || (a.position || 0) - (b.position || 0),
+      );
+      const visibleMsgs: Array<{ id: string; line: string }> = [];
       for (const m of ordered) {
         const text = m.text.trim();
         if (!m.id || !text || m.id === excludeMsgId) continue;
@@ -1444,9 +1451,28 @@ export class PersonalWebBridge {
           : (m.conversationKind === "dm" && isRealConvName(displayName)
               ? displayName
               : this.store.pwAlias("actor", m.actorId) || m.actorId);
-        lines.push(`[${fmt.format(new Date(m.createdAtMs || Date.now()))}] ${isMe ? "【我】" : actorName}: ${truncate(text, 300)}`);
+        visibleMsgs.push({
+          id: m.id,
+          line: `[${fmt.format(new Date(m.createdAtMs || Date.now()))}] {{QUOTE_TAG}}${isMe ? "【我】" : actorName}: ${truncate(text, 300)}`,
+        });
       }
-      return lines.slice(-12).join("\n");
+      const primaryQuoted = parentId && parentId !== anchorId ? parentId : "";
+      const fallbackQuoted = rootId && rootId !== anchorId ? rootId : "";
+      const quotedId =
+        primaryQuoted && visibleMsgs.some((m) => m.id === primaryQuoted)
+          ? primaryQuoted
+          : fallbackQuoted;
+      const formatted = visibleMsgs.map((m) => {
+        const isQuoted = !!quotedId && m.id === quotedId;
+        return { isQuoted, line: m.line.replace("{{QUOTE_TAG}}", isQuoted ? "【被引用】" : "") };
+      });
+      const MAX_CONTEXT_LINES = 12;
+      if (formatted.length <= MAX_CONTEXT_LINES) return formatted.map((x) => x.line).join("\n");
+      const tail = formatted.slice(-MAX_CONTEXT_LINES);
+      if (tail.some((x) => x.isQuoted)) return tail.map((x) => x.line).join("\n");
+      const quotedEntry = formatted.find((x) => x.isQuoted);
+      if (!quotedEntry) return tail.map((x) => x.line).join("\n");
+      return [quotedEntry, ...formatted.slice(-(MAX_CONTEXT_LINES - 1))].map((x) => x.line).join("\n");
     } catch (e) {
       log("warn", "个人 Web 触发 Agent 经网关读取会话背景失败（继续执行 Agent）", { conv: opts.conv, err: errMsg(e) });
       return "";

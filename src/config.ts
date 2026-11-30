@@ -341,7 +341,7 @@ const Schema = z.object({
           reply_token_env: z.string().default("FEISHU_GW_REPLY_TOKEN"),
           /** 允许经独立网关向触发会话发送回复（需网关侧同时开启 allow_reply 并提供独立 reply_token） */
           send_replies: z.boolean().default(false),
-          /** 私聊或群聊中本人 @自己，或他人 @我 且带 /pa 时直接触发 Agent，并以本人身份回复原会话（需同时开启 send_replies 及网关 allow_reply） */
+          /** 仅限本人消息开头 @自己 时直接触发 Agent，并以本人身份回复原会话（需同时开启 send_replies 及网关 allow_reply） */
           agent_trigger: z.boolean().default(false),
         })
         .prefault({}),

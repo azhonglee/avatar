@@ -387,6 +387,68 @@ describe("feishu-web client end-to-end (mock Feishu HTTP + ws server)", () => {
       assert.equal(hist[0]?.id, "msg-bg-1");
       assert.ok(mock.getEmptyHistoryPages() >= 1, "mock must actually return a 0-byte CMD_HISTORY page to exercise allowEmptyPayload");
 
+      // readContext for quoted reply fetches BOTH the earlier quoted message and recent chat history, preserving the quoted message under limit
+      const nowSec = Math.floor(Date.now() / 1000);
+      mock.messages.set(
+        "msg-quoted-early",
+        buildMessageBytes({
+          id: "msg-quoted-early",
+          chatId: "chat-quote",
+          actorId: "8888",
+          text: "这是更早被引用的一条原始提问",
+          position: 2,
+          createdAtSec: nowSec - 600,
+        }),
+      );
+      mock.messages.set(
+        "msg-recent-1",
+        buildMessageBytes({ id: "msg-recent-1", chatId: "chat-quote", actorId: "8888", text: "近期消息1", position: 21, createdAtSec: nowSec - 30 }),
+      );
+      mock.messages.set(
+        "msg-recent-2",
+        buildMessageBytes({ id: "msg-recent-2", chatId: "chat-quote", actorId: "8888", text: "近期消息2", position: 22, createdAtSec: nowSec - 20 }),
+      );
+      mock.messages.set(
+        "msg-recent-3",
+        buildMessageBytes({ id: "msg-recent-3", chatId: "chat-quote", actorId: "8888", text: "近期消息3", position: 23, createdAtSec: nowSec - 10 }),
+      );
+      const quoteHist = await client.readContext(
+        {
+          id: "msg-quote-trigger",
+          conversationId: "chat-quote",
+          rootId: "msg-quoted-early",
+          parentId: "msg-quoted-early",
+          threadId: "",
+          position: 24,
+          createdAtMs: nowSec * 1000,
+        },
+        { limit: 3 },
+      );
+      assert.deepEqual(
+        quoteHist.map((m) => m.id),
+        ["msg-quoted-early", "msg-recent-2", "msg-recent-3"],
+        "引用回复拉取上下文应兼顾近期对话并保底保留被引用消息",
+      );
+
+      // rootId !== parentId（一条早于窗口、一条在窗口内）且 limit 较小时，两条引用消息均须被保留
+      const splitQuoteHist = await client.readContext(
+        {
+          id: "msg-quote-trigger-2",
+          conversationId: "chat-quote",
+          rootId: "msg-quoted-early",
+          parentId: "msg-recent-1",
+          threadId: "",
+          position: 24,
+          createdAtMs: nowSec * 1000,
+        },
+        { limit: 3 },
+      );
+      assert.deepEqual(
+        splitQuoteHist.map((m) => m.id),
+        ["msg-quoted-early", "msg-recent-1", "msg-recent-3"],
+        "rootId 与 parentId 分别落在窗口内外时，两条都必须保留不被挤掉",
+      );
+
       // sendVerifiedReply succeeds and passes independent readback
       const reply = await client.sendVerifiedReply({
         chatId: "chat-100",

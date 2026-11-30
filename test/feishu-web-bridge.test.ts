@@ -172,10 +172,10 @@ describe("feishu-web gateway client bridge, security guards, doctor, and env scr
           id: "m-dm-noname",
           conversationId: "dm-1",
           conversationKind: "dm",
-          actorId: "actor-dm-1",
+          actorId: "owner-1",
           chatName: "",
           chatNameResolved: true,
-          text: "@我 /pa 私聊查待办",
+          text: "@我 私聊查待办",
         }),
       );
       assert.deepEqual(triggers, ["m-dm-noname"], "resolved empty-name DM must be accepted even when name-based groups_deny exists");
@@ -210,7 +210,7 @@ describe("feishu-web gateway client bridge, security guards, doctor, and env scr
       );
       assert.deepEqual(triggers, ["m-dm-noname"], "本人在已屏蔽私聊的发言也必须被拦截");
 
-      // 6) Muted DM identified via actor alias is blocked
+      // 6) Muted DM identified via actor alias is blocked across owner turns
       svc.store.setPwAlias("actor", "actor-muted-dm", "王五");
       svc.store.muteConv("oc_dm_ww", "私聊：王五", true);
       bridge.handleGatewayMessage(
@@ -221,7 +221,19 @@ describe("feishu-web gateway client bridge, security guards, doctor, and env scr
           actorId: "actor-muted-dm",
           chatName: "",
           chatNameResolved: true,
-          text: "@我 /pa 私聊消息",
+          text: "在吗",
+          mentions: [],
+        }),
+      );
+      bridge.handleGatewayMessage(
+        makeGatewayMsg({
+          id: "m-dm-muted-owner",
+          conversationId: "dm-muted",
+          conversationKind: "dm",
+          actorId: "owner-1",
+          chatName: "",
+          chatNameResolved: true,
+          text: "@我 私聊消息",
         }),
       );
       assert.deepEqual(triggers, ["m-dm-noname"], "muted DM identified via actor alias must still be blocked");
@@ -250,8 +262,9 @@ describe("feishu-web gateway client bridge, security guards, doctor, and env scr
         makeGatewayMsg({
           id: "s-old-denied",
           conversationId: "native-old-denied",
+          actorId: "owner-1",
           chatName: "高管绝密群",
-          text: "@我 /pa 触发测试",
+          text: "@我 触发测试",
         }),
       );
       assert.deepEqual(triggers, ["m-dm-noname"], "oc_ 群历史名称命中 groups_deny 时必须拦截");

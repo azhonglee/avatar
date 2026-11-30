@@ -1354,7 +1354,7 @@ describe("LLM Wiki 知识库集成", () => {
     try {
       const proj = svc.store.upsertProject({ name: "统一架构项目", stage: "实施中" });
 
-      // 2) feishu-gateway 实时消息（普通消息、@我、@自己、他人 @我 /pa）与 readRecentContext 绝不写 ctx_obs，也不触发知识库同步
+      // 2) feishu-gateway 实时消息（普通消息、他人 @我 /pa、本人开头 @自己）与 readRecentContext 绝不写 ctx_obs，也不触发知识库同步
       const triggered: string[] = [];
       const hooks = (svc.personalWeb as unknown as { hooks: { onAgentTrigger?: (t: { message_id: string }) => void; gatewayClient?: unknown } }).hooks;
       hooks.onAgentTrigger = (t) => triggered.push(t.message_id);
@@ -1407,14 +1407,14 @@ describe("LLM Wiki 知识库集成", () => {
         ownerName: "Owner",
       });
       svc.personalWeb.handleGatewayMessage({
-        id: "pw-pa-1",
+        id: "pw-other-pa-1",
         conversationId: "c-pw",
         conversationKind: "group",
         chatName: "网关群",
         chatNameResolved: true,
         actorId: "u-peer",
         senderType: GATEWAY_USER_SENDER_TYPE,
-        text: "@Owner /pa 查一下今天进度",
+        text: "@Owner /pa 他人尝试触发",
         createdAtMs: nowMs,
         rootId: "",
         parentId: "",
@@ -1425,16 +1425,36 @@ describe("LLM Wiki 知识库集成", () => {
         ownerId: "owner-1",
         ownerName: "Owner",
       });
+      svc.personalWeb.handleGatewayMessage({
+        id: "pw-self-1",
+        conversationId: "c-pw",
+        conversationKind: "group",
+        chatName: "网关群",
+        chatNameResolved: true,
+        actorId: "owner-1",
+        senderType: GATEWAY_USER_SENDER_TYPE,
+        text: "@Owner 查一下今天进度",
+        createdAtMs: nowMs,
+        rootId: "",
+        parentId: "",
+        threadId: "",
+        position: 4,
+        mentions: [{ id: "owner-1", name: "Owner", start: 0, end: 6 }],
+        resources: [],
+        ownerId: "owner-1",
+        ownerName: "Owner",
+      });
       const recent = await svc.personalWebRecentContext({
         conv: "pw_chat:c-pw",
         conv_name: "网关群",
-        exclude_obs_id: "pw:pw-pa-1",
-        anchor: { id: "pw-pa-1", conversationId: "c-pw", rootId: "", parentId: "", threadId: "", position: 3, createdAtMs: nowMs },
+        exclude_obs_id: "pw:pw-self-1",
+        anchor: { id: "pw-self-1", conversationId: "c-pw", rootId: "", parentId: "", threadId: "", position: 4, createdAtMs: nowMs },
       });
       assert.match(recent, /网关实时背景讨论/);
-      assert.deepEqual(triggered, ["pw-pa-1"], "仅 @我 /pa 触发 Agent");
+      assert.deepEqual(triggered, ["pw-self-1"], "仅本人消息开头 @自己 触发 Agent");
       assert.equal(svc.store.obs("pw:pw-plain-1"), undefined);
-      assert.equal(svc.store.obs("pw:pw-pa-1"), undefined);
+      assert.equal(svc.store.obs("pw:pw-other-pa-1"), undefined);
+      assert.equal(svc.store.obs("pw:pw-self-1"), undefined);
       assert.equal(svc.store.obs("pw:pw-bg-1"), undefined);
       const obsCount = (svc.store.db.prepare("SELECT COUNT(*) AS n FROM ctx_obs").get() as { n: number }).n;
       assert.equal(obsCount, 0, "feishu-gateway 绝不得向 ctx_obs 写入任何记录");

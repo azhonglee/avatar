@@ -109,8 +109,8 @@ export class ContextService {
       onAgentTrigger: (t) => {
         if (
           this.app.ledger.enqueue({
-            id: `event:personal_web.agent_trigger:${t.message_id}`,
-            kind: "event",
+            id: `chat:pw:${t.message_id}`,
+            kind: "chat",
             ref: "personal_web.agent_trigger",
             payload: t as unknown as Record<string, unknown>,
           })

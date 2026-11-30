@@ -330,7 +330,9 @@ export function stepLog(app: App, stepId: number, offset: number): LogChunk | un
 function healthItem(w: WorkItem): HealthItem {
   const p = w.payload as Record<string, unknown>;
   const summary =
-    w.kind === "effect" ? effectSummary(w.payload as unknown as Effect) : String(p.summary ?? p.name ?? p.action ?? w.ref).slice(0, 120);
+    w.kind === "effect"
+      ? effectSummary(w.payload as unknown as Effect)
+      : String(p.summary ?? p.name ?? p.action ?? p.prompt ?? p.conv_name ?? w.ref).slice(0, 120);
   return {
     id: w.id,
     kind: w.kind as HealthItem["kind"],
@@ -348,7 +350,7 @@ function healthItem(w: WorkItem): HealthItem {
 
 export function health(app: App): Health {
   const { ledger, store, cfg } = app;
-  const kinds = ["event", "effect", "job", "delivery"] as const;
+  const kinds = ["event", "effect", "job", "delivery", "chat"] as const;
   const retrying = kinds.flatMap((k) => ledger.active(k)).filter((w) => w.attempts > 1 || !!w.error).map(healthItem);
   const failed = ledger
     .list({ kinds: [...kinds], states: ["dead", "errored"], limit: 200 })

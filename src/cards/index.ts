@@ -78,7 +78,7 @@ const CMD_TEXT: Partial<Record<CommandName, string>> = {
 
 const EVENT_TEXT: Record<string, string> = {
   "im.message.receive_v1": "私聊机器人的消息",
-  "personal_web.agent_trigger": "个人会话触发 Agent",
+  "personal_web.agent_trigger": "个人会话 @自己 触发",
   "drive.notice.comment_add_v1": "文档评论",
   "minutes.minute.generated_v1": "会议妙记",
   "task.task.update_user_access_v2": "任务变更通知",
@@ -216,7 +216,7 @@ export class CardService {
       const d = this.app.ledger.get(e.ref);
       if (d?.kind === "dispatch") this.queueDispatch(d.ref, e.terminal);
     }
-    if (e.kind === "event" || e.kind === "job" || e.kind === "delivery" || e.kind === "effect") this.onMaybeFailure(e);
+    if (e.kind === "event" || e.kind === "chat" || e.kind === "job" || e.kind === "delivery" || e.kind === "effect") this.onMaybeFailure(e);
   }
 
   private queueDispatch(guid: string, immediate: boolean): void {
@@ -300,6 +300,11 @@ export class CardService {
         title = "飞书事件处理失败";
         detail = EVENT_TEXT[w.ref] ?? w.ref;
         impact = "这条事件还没有被处理（例如私聊指令没有回复、评论没有识别成任务）";
+        break;
+      case "chat":
+        title = "对话处理失败";
+        detail = EVENT_TEXT[w.ref] ?? w.ref;
+        impact = "这条私聊或个人会话 @自己 触发的 Agent 请求未能完成";
         break;
       case "job":
         title = `作业「${String(p.name ?? w.ref)}」没有完成`;
@@ -555,7 +560,7 @@ export function failureWorthy(w: WorkItem): boolean {
     const op = (w.payload as unknown as Effect).op;
     return op !== "card.upsert" && op !== "notify";
   }
-  return w.kind === "event" || w.kind === "job" || w.kind === "delivery";
+  return w.kind === "event" || w.kind === "chat" || w.kind === "job" || w.kind === "delivery";
 }
 
 /** 模块注册：cards.enabled 时启用卡片服务。 */
