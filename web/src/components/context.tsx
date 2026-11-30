@@ -198,7 +198,14 @@ export function DraftEditor({ d }: { d: CtxDraftView }) {
             查看事项
           </Link>
         )}
-        {d.url && <ExternalLink href={d.url}>{d.status === "sent" && d.kind === "weekly_report" ? "打开文档" : "打开会话"}</ExternalLink>}
+        {d.url &&
+          (/^https?:\/\//i.test(d.url) ? (
+            <ExternalLink href={d.url}>{d.status === "sent" && d.kind === "weekly_report" ? "打开文档" : "打开会话"}</ExternalLink>
+          ) : (
+            <code className="small muted" title="已写入路径">
+              {d.url}
+            </code>
+          ))}
       </div>
       {d.error && <div className="inline-warn">{d.error}</div>}
       {editable ? (
@@ -236,7 +243,7 @@ export function DraftEditor({ d }: { d: CtxDraftView }) {
         }}
       >
         <p>
-          {d.kind === "weekly_report" ? "将在「我的文档库」新建：" : "将发到："}
+          {d.kind === "weekly_report" ? "将新建文档：" : "将发到："}
           <strong>{d.target_label}</strong>
         </p>
         <pre className="draft-sent wrap">{text}</pre>

@@ -288,6 +288,8 @@ export type CommandName =
   | "work.retry"
   | "work.acknowledge"
   | "job.run"
+  | "kb.write"
+  | "kb.sync"
   | "context.refresh"
   | "context.item_done"
   | "context.item_reopen"
@@ -327,6 +329,8 @@ export interface CommandArgs {
   "work.retry": { id: string };
   "work.acknowledge": { id: string };
   "job.run": { name: string };
+  "kb.write": { title: string; content: string; category?: string; filename?: string; project?: string; rescan?: boolean };
+  "kb.sync": { project?: string };
   "context.refresh": Record<string, never>;
   "context.item_done": { id: string; note?: string };
   "context.item_reopen": { id: string };

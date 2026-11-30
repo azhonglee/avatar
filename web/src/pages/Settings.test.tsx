@@ -365,4 +365,54 @@ describe("SettingsPage", () => {
     });
     expect(screen.queryByText(/需要重启常驻进程/)).toBeNull();
   });
+
+  it("hot-saves kb.llm_wiki.sync_context without restart banner", async () => {
+    const user = userEvent.setup();
+    const baseKb = {
+      enabled: true,
+      provider: "llm_wiki",
+      space_id: "",
+      space_name: "个人知识库",
+      nodes: ["00 Inbox"],
+      minutes_notes: true,
+      llm_wiki: {
+        url: "http://127.0.0.1:19828",
+        project: "current",
+        token_env: "LLM_WIKI_API_TOKEN",
+        token_file: "~/.config/llm-wiki/api-token",
+        source_subdir: "avatar",
+        sync_context: true,
+        sync_min_confidence: 0.7,
+      },
+    };
+    const view = makeSettingsView({
+      hot_reload: { ...makeSettingsView().hot_reload, kb: true },
+      config: { ...makeSettingsView().config, kb: baseKb },
+    });
+    const updatedView = makeSettingsView({
+      hot_reload: view.hot_reload,
+      config: {
+        ...view.config,
+        kb: { ...baseKb, llm_wiki: { ...baseKb.llm_wiki, sync_context: false } },
+      },
+    });
+    const okRes: SettingsUpdateResult = { ok: true, errors: [], restart_required: false };
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify(view), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(okRes), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(updatedView), { status: 200 }));
+
+    renderSettings();
+    const toggle = await screen.findByLabelText(/工作图谱知识自动同步到 LLM Wiki/);
+    await user.click(toggle);
+    await user.click(screen.getByRole("button", { name: "保存" }));
+
+    await waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(3));
+    const putInit = fetchSpy.mock.calls[1][1] as RequestInit;
+    expect(JSON.parse(String(putInit.body))).toEqual({
+      kb: { llm_wiki: { sync_context: false } },
+    });
+    expect(screen.queryByText(/需要重启常驻进程/)).toBeNull();
+  });
 });

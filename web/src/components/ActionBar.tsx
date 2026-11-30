@@ -20,6 +20,8 @@ export const ACTION_LABEL: Record<CommandName, string> = {
   "work.retry": "重试",
   "work.acknowledge": "忽略",
   "job.run": "立即运行",
+  "kb.write": "写入知识库",
+  "kb.sync": "同步知识库",
   "context.refresh": "立即刷新",
   "context.item_done": "完成",
   "context.item_reopen": "重新打开",

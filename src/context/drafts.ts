@@ -184,7 +184,8 @@ export class Drafter {
     });
     const content = await this.llm(prompt, "weekly");
     const date = new Intl.DateTimeFormat("en-CA", { timeZone: tz }).format(new Date());
-    return this.store.addDraft({ item_id: "", project_id: "", kind: "weekly_report", target: { title: `周报 ${date}` }, target_label: `我的文档库 · 周报 ${date}`, content });
+    const labelPrefix = this.cfg.kb.enabled && this.cfg.kb.provider === "llm_wiki" ? "LLM Wiki" : "我的文档库";
+    return this.store.addDraft({ item_id: "", project_id: "", kind: "weekly_report", target: { title: `周报 ${date}` }, target_label: `${labelPrefix} · 周报 ${date}`, content });
   }
 
   /** 确认草稿：变成对外动作（outbox） */

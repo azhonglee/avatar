@@ -47,6 +47,13 @@ const USAGE = `用法：pa <命令>
   context sessions [--json]   查看当前活跃的大脑与项目级滚动会话
   context session-reset [范围] 重置指定或全部滚动会话（同步清理云端旧会话）
   context digest [morning|evening]   发送晨间卡 / 收尾卡（--print 只打印不发送）
+  kb status [--json]          查看个人知识库状态（LLM Wiki 健康度与当前项目 / 飞书知识空间）
+  kb search <词> [选项]        在 LLM Wiki 中混合检索（--top N --content --project <项目> --json）
+  kb read <路径> [选项]        读取 LLM Wiki 页面全文（--project <项目> --json）
+  kb files [选项]              列出 LLM Wiki 文件树（--root wiki|sources|all --project <项目> --json）
+  kb graph [选项]              查询 LLM Wiki [[wikilinks]] 图谱（--q <词> --type <类型> --limit N --json）
+  kb rescan [--project <项目>] 触发 LLM Wiki 重新扫描源文件并入队索引
+  kb sync [--project <项目>]   将工作图谱知识同步到 LLM Wiki 源文件并触发索引
   context split <项目>        把一个大项目拆成子项目（模型归类，可重复执行）
   context web-setup [选项]           自动配置个人 Web 网关地址并同步只读令牌到 <data_dir>/gateway.env（0600）
   context web-status [--verify]      查询独立飞书个人 Web 网关的连接与缓存状态（登录/登出请使用 feishu-gateway）
@@ -57,7 +64,7 @@ const USAGE = `用法：pa <命令>
   command <名称> [JSON 参数]   执行一条命令（与控制台/卡片按钮相同），如 pa command dispatch.cancel '{"id":"…"}'
   job <名称>                  立即执行 config.yaml 里定义的 agent 作业
   ask <文字>                  让 superagent 处理一句话并打印回复
-  publish-doc <file.md>       把 Markdown 发布为飞书文档（--title 标题，--parent 知识库节点名，缺省放“我的文档库”）
+  publish-doc <file.md>       把 Markdown 发布到知识库（LLM Wiki 源文档或飞书文档；--title 标题，--parent 分类或节点名）
   guard-check <profile> -- <lark-cli 参数…>   查看守卫对一条命令的判定
 `;
 
@@ -264,8 +271,14 @@ async function main(): Promise<void> {
       await initApp(app);
       const kbSpace = app.store.get("kb.space");
       const kbRoot = app.store.get("kb.root");
-      const kbInfo = !cfg.kb.enabled ? "已关闭" : kbRoot ? `${kbSpace}（我的文档库 / 根节点 ${kbRoot}）` : (kbSpace ?? "未初始化");
-      console.log(`✅ 初始化完成\n主人 open_id：${cfg.owner.open_id}\n看板清单：${app.store.get("board.tasklist")}\n知识空间：${kbInfo}`);
+      const kbInfo = !cfg.kb.enabled
+        ? "已关闭"
+        : cfg.kb.provider === "llm_wiki"
+          ? `LLM Wiki（${cfg.kb.llm_wiki.url} · 项目 ${app.store.get("kb.llm_wiki.project_name") || cfg.kb.llm_wiki.project}）`
+          : kbRoot
+            ? `${kbSpace}（我的文档库 / 根节点 ${kbRoot}）`
+            : (kbSpace ?? "未初始化");
+      console.log(`✅ 初始化完成\n主人 open_id：${cfg.owner.open_id}\n看板清单：${app.store.get("board.tasklist")}\n知识库：${kbInfo}`);
       if (cfg.context.enabled && cfg.context.personal_web.enabled) {
         const icon: Record<string, string> = { ok: "✅", warn: "⚠️ ", fail: "❌", skip: "⏭️ " };
         try {
@@ -308,6 +321,8 @@ async function main(): Promise<void> {
     }
     case "context":
       return context(app, rest);
+    case "kb":
+      return kbCli(app, rest);
     case "status":
       return void console.log(statusText(app.ledger));
     case "console": {
@@ -346,10 +361,18 @@ async function main(): Promise<void> {
         allowPositionals: true,
       });
       const file = positionals[0];
-      if (!file) throw new Error("用法：pa publish-doc <file.md> [--title 标题] [--parent 知识库节点名]");
+      if (!file) throw new Error("用法：pa publish-doc <file.md> [--title 标题] [--parent 知识库分类或节点名]");
       const md = fs.readFileSync(file, "utf8");
       const title = values.title ?? md.match(/^#\s+(.+)$/m)?.[1] ?? file;
-      if (values.parent) return void console.log(await app.kb.createDoc(values.parent, title, md));
+      if (cfg.kb.provider === "llm_wiki" || values.parent) {
+        const r = await app.commands.exec(
+          "kb.write",
+          { title, content: md, ...(values.parent ? { category: values.parent } : {}) },
+          { source: "cli", actor: "owner" },
+        );
+        console.log(`${r.ok ? "✅" : "❌"} ${r.message}${r.url ? `\n${r.url}` : ""}`);
+        return;
+      }
       const out = await app.lark.run(
         ["docs", "+create", "--doc-format", "markdown", "--title", title, "--parent-position", "my_library", "--content", "-"],
         { as: "user", input: md },
@@ -627,6 +650,169 @@ async function context(app: ReturnType<typeof createApp>, rest: string[]): Promi
     return;
   }
   throw new Error("用法：pa context run | today | query <类型> | sessions | session-reset [范围] | split <项目> | digest [morning|evening] [--print] | web-setup [选项] | web-status [--verify] | web-unbind | web-logout（个人 Web 扫码登录/登出请使用独立网关命令 feishu-gateway login / logout）");
+}
+
+async function kbCli(app: ReturnType<typeof createApp>, rest: string[]): Promise<void> {
+  const [sub, ...more] = rest;
+  const cfg = app.cfg;
+  if (!cfg.kb.enabled) throw new Error("知识库未启用（config.yaml 里 kb.enabled = false）");
+
+  if (sub === "status") {
+    const asJson = more.includes("--json");
+    if (cfg.kb.provider !== "llm_wiki") {
+      const data = {
+        provider: cfg.kb.provider,
+        space: app.store.get("kb.space") ?? "",
+        root: app.store.get("kb.root") ?? "",
+        space_name: cfg.kb.space_name,
+      };
+      console.log(asJson ? JSON.stringify(data, null, 2) : `知识库后端：飞书个人知识库（${data.space || "未初始化"}）`);
+      return;
+    }
+    const health = await app.kb.llmWiki.health();
+    const projects = health.enabled && (health.authConfigured || health.allowUnauthenticated) ? await app.kb.llmWiki.projects() : [];
+    const data = {
+      provider: "llm_wiki",
+      url: cfg.kb.llm_wiki.url,
+      configured_project: cfg.kb.llm_wiki.project,
+      source_subdir: cfg.kb.llm_wiki.source_subdir,
+      sync_context: cfg.kb.llm_wiki.sync_context,
+      health,
+      projects,
+    };
+    if (asJson) return void console.log(JSON.stringify(data, null, 2));
+    console.log(`知识库后端：LLM Wiki（${cfg.kb.llm_wiki.url}，v${health.version || "未知"}，status=${health.status}）`);
+    console.log(`自动同步工作图谱：${cfg.kb.llm_wiki.sync_context ? "已开启" : "已关闭"}（目录 raw/sources/${cfg.kb.llm_wiki.source_subdir}/）`);
+    if (!projects.length) {
+      console.log("项目列表：（空 — 请先在 LLM Wiki 应用中打开或新建一个知识库项目）");
+    } else {
+      console.log("可用项目：");
+      for (const p of projects) console.log(`- [${p.id}] ${p.name}${p.current ? "（当前）" : ""}｜${p.path}`);
+    }
+    return;
+  }
+
+  if (cfg.kb.provider !== "llm_wiki") {
+    throw new Error(`命令 \`pa kb ${sub ?? ""}\` 仅在 kb.provider = llm_wiki 时可用（当前为 ${cfg.kb.provider}）`);
+  }
+
+  const parsePosInt = (raw: string | undefined, name: string, max: number): number | undefined => {
+    if (raw === undefined) return undefined;
+    const n = Number(raw);
+    if (!Number.isInteger(n) || n < 1 || n > max) throw new Error(`无效的 --${name}：${raw}（需要 1~${max} 的整数）`);
+    return n;
+  };
+
+  if (sub === "search") {
+    const { values, positionals } = parseArgs({
+      args: more,
+      options: { top: { type: "string" }, content: { type: "boolean" }, project: { type: "string" }, json: { type: "boolean" } },
+      allowPositionals: true,
+    });
+    const q = positionals.join(" ").trim();
+    if (!q) throw new Error("用法：pa kb search <查询词> [--top 8] [--content] [--project <项目>] [--json]");
+    const res = await app.kb.llmWiki.search(q, {
+      project: values.project,
+      topK: parsePosInt(values.top, "top", 50),
+      includeContent: values.content,
+    });
+    if (values.json) return void console.log(JSON.stringify(res, null, 2));
+    console.log(`项目：${res.project.name}｜检索模式：${res.mode}（命中 ${res.results.length} 条）`);
+    if (!res.results.length) return void console.log("（未命中相关页面）");
+    for (const h of res.results) {
+      const score = typeof h.score === "number" && Number.isFinite(h.score) ? h.score : null;
+      const vec = typeof h.vectorScore === "number" && Number.isFinite(h.vectorScore) ? h.vectorScore : null;
+      const scoreText =
+        score !== null
+          ? vec !== null
+            ? `score=${score.toFixed(4)}, vec=${vec.toFixed(2)}`
+            : `score=${score.toFixed(2)}`
+          : "";
+      console.log(`- [${h.path}] ${h.title}${scoreText ? `（${scoreText}）` : ""}`);
+      if (h.snippet) console.log(`  ${h.snippet.replace(/\s+/g, " ").trim()}`);
+      if (values.content && h.content) console.log(`\n${h.content.trim()}\n`);
+    }
+    return;
+  }
+
+  if (sub === "read") {
+    const { values, positionals } = parseArgs({
+      args: more,
+      options: { project: { type: "string" }, json: { type: "boolean" } },
+      allowPositionals: true,
+    });
+    const p = positionals[0]?.trim();
+    if (!p) throw new Error("用法：pa kb read <相对路径> [--project <项目>] [--json]");
+    const res = await app.kb.llmWiki.readFile(p, { project: values.project });
+    if (values.json) return void console.log(JSON.stringify(res, null, 2));
+    console.log(`# ${res.path}（项目：${res.project.name}）\n\n${res.content}`);
+    return;
+  }
+
+  if (sub === "files") {
+    const { values } = parseArgs({
+      args: more,
+      options: { root: { type: "string" }, project: { type: "string" }, limit: { type: "string" }, json: { type: "boolean" } },
+      allowPositionals: false,
+    });
+    const root = values.root ?? "wiki";
+    if (root !== "wiki" && root !== "sources" && root !== "all") {
+      throw new Error(`无效的 --root：${root}（可选 wiki|sources|all）`);
+    }
+    const res = await app.kb.llmWiki.files({
+      project: values.project,
+      root,
+      maxFiles: parsePosInt(values.limit, "limit", 10_000),
+    });
+    if (values.json) return void console.log(JSON.stringify(res, null, 2));
+    console.log(`项目：${res.project.name}｜目录范围：${res.root}${res.truncated ? "（已截断）" : ""}`);
+    const printTree = (nodes: typeof res.files, depth = 0) => {
+      for (const n of nodes) {
+        console.log(`${"  ".repeat(depth)}${n.isDir ? "📁" : "📄"} ${n.path}`);
+        if (n.children?.length) printTree(n.children, depth + 1);
+      }
+    };
+    if (!res.files.length) console.log("（暂无文件）");
+    else printTree(res.files);
+    return;
+  }
+
+  if (sub === "graph") {
+    const { values } = parseArgs({
+      args: more,
+      options: { q: { type: "string" }, type: { type: "string" }, limit: { type: "string" }, project: { type: "string" }, json: { type: "boolean" } },
+      allowPositionals: false,
+    });
+    const res = await app.kb.llmWiki.graph({
+      project: values.project,
+      q: values.q,
+      nodeType: values.type,
+      limit: parsePosInt(values.limit, "limit", 1000),
+    });
+    if (values.json) return void console.log(JSON.stringify(res, null, 2));
+    console.log(`项目：${res.project.name}｜节点 ${res.nodes.length} 个、关联边 ${res.edges.length} 条`);
+    for (const n of res.nodes.slice(0, 60)) {
+      console.log(`- [${n.id}] ${n.label}（${n.nodeType || "page"}，度 ${n.linkCount}）｜${n.path}`);
+    }
+    return;
+  }
+
+  if (sub === "rescan") {
+    const { values } = parseArgs({ args: more, options: { project: { type: "string" }, json: { type: "boolean" } }, allowPositionals: false });
+    const res = await app.kb.llmWiki.rescan(values.project);
+    if (values.json) return void console.log(JSON.stringify(res, null, 2));
+    console.log(`✅ 已触发 LLM Wiki「${res.project.name}」重新扫描：检测到 ${res.changedCount} 个变更文件已入队处理`);
+    return;
+  }
+
+  if (sub === "sync") {
+    const { values } = parseArgs({ args: more, options: { project: { type: "string" } }, allowPositionals: false });
+    const r = await app.commands.exec("kb.sync", values.project ? { project: values.project } : {}, { source: "cli", actor: "owner" });
+    console.log(`${r.ok ? "✅" : "❌"} ${r.message}`);
+    return;
+  }
+
+  throw new Error("用法：pa kb status | search <词> | read <路径> | files | graph | rescan | sync");
 }
 
 async function doctor(app: ReturnType<typeof createApp>): Promise<void> {

@@ -28,6 +28,7 @@ import {
 import { Connectors, relinkMeegoItems } from "./connectors.ts";
 import { defaultDraftKind, Drafter } from "./drafts.ts";
 import { FocusManager } from "./focus.ts";
+import { bestEffortSyncKnowledgeToLlmWiki, hasPendingLlmWikiRescan, syncContextKnowledgeToLlmWiki } from "./kb-sync.ts";
 import { legacyPersonalWebArtifacts, PersonalWebBridge, type FastAnchor } from "./personal-web.ts";
 import { ContextStore, norm, type ItemRow, type ProjectRow } from "./store.ts";
 import { splitProject, Understander, UnderstandParseError, type SplitResult } from "./understand.ts";
@@ -296,6 +297,9 @@ export class ContextService {
       this.syncDrafts();
       rep.nudged = this.nudge(created);
       this.autonomy(created);
+      if (rep.knowledge > 0 || rep.updates > 0 || hasPendingLlmWikiRescan(this.app.store)) {
+        await bestEffortSyncKnowledgeToLlmWiki(this.app, this.store);
+      }
       kv.set("ctx.last_cycle", String(Date.now()));
       kv.set("ctx.last_error", rep.errors.join("\n").slice(0, 1000));
       kv.set("ctx.last_report", JSON.stringify(rep));
@@ -332,6 +336,9 @@ export class ContextService {
     this.syncDrafts();
     const nudged = this.nudge(r.created);
     this.autonomy(r.created);
+    if (r.knowledge > 0 || r.updates > 0) {
+      await bestEffortSyncKnowledgeToLlmWiki(this.app, this.store);
+    }
 
     let preDrafted = 0;
     if (this.cfg.context.personal_web.pre_draft) {
@@ -577,6 +584,7 @@ export class ContextService {
         if (p.task === "split") {
           const r = await splitProject(this.understander, item.id, p.project_id, ctx.signal);
           this.app.ledger.transition(item, { state: "done", terminal: true, payload: { ...p, result: r } as never });
+          await bestEffortSyncKnowledgeToLlmWiki(this.app, this.store);
           return;
         }
         if (p.task === "weekly") {
@@ -854,12 +862,16 @@ export function registerContext(app: App): ContextService | undefined {
           if (a.verdict === "wrong") svc.store.setProject(p.id, { status: "archived", muted: true, pinned: true });
           if (a.verdict === "unimportant") svc.store.setProject(p.id, { muted: true, pinned: true });
           if (a.verdict !== "right" && !p.parent_id) await svc.sessions.reset(projectScope(p.id));
+          if (a.verdict !== "right") await bestEffortSyncKnowledgeToLlmWiki(app, svc.store);
           return ok("收到", p.id);
         }
         case "knowledge":
         case "update": {
           svc.store.addFeedback(a.entity, a.id, a.verdict, note, "");
-          if (a.verdict === "wrong") svc.store.deleteEntity(a.entity, a.id);
+          if (a.verdict === "wrong") {
+            svc.store.deleteEntity(a.entity, a.id);
+            await bestEffortSyncKnowledgeToLlmWiki(app, svc.store);
+          }
           return ok(a.verdict === "wrong" ? "已删除" : "收到", a.id);
         }
         case "person":
@@ -879,6 +891,7 @@ export function registerContext(app: App): ContextService | undefined {
       if (!p) throw new CommandError("not_found", "没有这个项目");
       svc.store.setProject(p.id, a.muted ? { muted: true, pinned: true } : { muted: false, status: "active", pinned: true });
       if (a.muted && !p.parent_id) await svc.sessions.reset(projectScope(p.id));
+      await bestEffortSyncKnowledgeToLlmWiki(app, svc.store);
       return ok(a.muted ? `已静音「${p.name}」，它的事项不再出现在今天` : `已恢复「${p.name}」`, p.id);
     },
   });
@@ -953,6 +966,7 @@ export function registerContext(app: App): ContextService | undefined {
       // 你的判断沉淀为一条决策知识
       const k = svc.store.upsertKnowledge({ project_id: c.project_id, kind: "decision", title: c.topic, content: resolution, confidence: 1 });
       if (chosen) svc.store.addEvidence("knowledge", k.id, chosen.obs_id, chosen.quote, chosen.time);
+      await bestEffortSyncKnowledgeToLlmWiki(app, svc.store);
       return ok(`已确认：${truncate(resolution, 60)}`, c.id);
     },
   });
@@ -1051,6 +1065,7 @@ export function registerContext(app: App): ContextService | undefined {
         content: a.content ?? prev?.content ?? "",
         confidence: 1,
       });
+      await bestEffortSyncKnowledgeToLlmWiki(app, svc.store);
       return ok(`已保存知识「${truncate(row.title, 50)}」`, row.id);
     },
   });
@@ -1064,6 +1079,7 @@ export function registerContext(app: App): ContextService | undefined {
       const prev = svc.store.knowledgeById(a.id);
       if (!prev) throw new CommandError("not_found", `未找到知识：${a.id}`);
       svc.store.deleteEntity("knowledge", prev.id);
+      await bestEffortSyncKnowledgeToLlmWiki(app, svc.store);
       return ok(`已删除知识「${truncate(prev.title, 50)}」`, prev.id);
     },
   });
@@ -1129,6 +1145,7 @@ export function registerContext(app: App): ContextService | undefined {
       } else if (a.status === "active" && existing && (existing.status !== "active" || existing.muted)) {
         svc.store.setProject(row.id, { status: "active", muted: false, pinned: true });
       }
+      await bestEffortSyncKnowledgeToLlmWiki(app, svc.store);
       return ok(`已更新项目「${row.name}」`, row.id);
     },
   });
@@ -1215,6 +1232,7 @@ export function registerContext(app: App): ContextService | undefined {
     drafts: (status) => (svc.syncDrafts(), svc.store).drafts(status ? { status: status.split(",") as never } : {}).map((d) => svc.views.draftView(d)),
     sessions: () => svc.sessions.views(),
     status: () => svc.views.status(svc.running, svc.personalWeb.status()),
+    syncKb: (project) => syncContextKnowledgeToLlmWiki(app, svc.store, { project }),
     query: (args) => svc.query(args),
     brainContext: (opts) => svc.brainContext(opts),
     runBrainSession: (opts) =>

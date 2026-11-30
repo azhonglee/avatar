@@ -322,6 +322,42 @@ export async function runDoctor(app: App, o: DoctorOptions = {}): Promise<Doctor
 
   add("kb", "个人知识库", async () => {
     if (!cfg.kb.enabled) return skip("知识库未启用（kb.enabled = false）");
+    if (cfg.kb.provider === "llm_wiki") {
+      try {
+        const health = await app.kb.llmWiki.health();
+        if (!health.enabled) {
+          return warn(`LLM Wiki 本地 API 未开启（${cfg.kb.llm_wiki.url}）`, "在 LLM Wiki 中打开 Settings → API Server 并启用本地 HTTP API");
+        }
+        if (health.authRequired && !health.authConfigured) {
+          return warn("LLM Wiki 本地 API 尚未配置令牌", "在 LLM Wiki 中打开 Settings → API Server → Generate new token");
+        }
+        const projects = await app.kb.llmWiki.projects();
+        if (!projects.length) {
+          return warn(
+            `LLM Wiki 已连接（v${health.version || "未知"}，${cfg.kb.llm_wiki.url}），但尚未打开任何知识库项目`,
+            "请在 LLM Wiki 应用中新建或打开一个知识库项目后重试",
+          );
+        }
+        const proj = app.kb.llmWiki.selectProject(projects);
+        if (!proj.path || !fs.existsSync(proj.path)) {
+          return warn(
+            `LLM Wiki 项目「${proj.name}」路径不存在：${proj.path || "（空）"}`,
+            "请确认 LLM Wiki 项目所在目录在本机存在且可访问",
+          );
+        }
+        try {
+          fs.accessSync(proj.path, fs.constants.W_OK);
+        } catch (e) {
+          return warn(
+            `LLM Wiki 项目「${proj.name}」路径不可写（${proj.path}）：${errMsg(e)}`,
+            "请检查该知识库目录的文件系统写权限",
+          );
+        }
+        return ok(`LLM Wiki「${proj.name}」（v${health.version || "未知"} · ${proj.path} · 同步目录 raw/sources/${cfg.kb.llm_wiki.source_subdir}/）`);
+      } catch (e) {
+        return warn(`LLM Wiki 暂不可用：${errMsg(e)}`, `请确认本机 LLM Wiki 正在运行并监听 ${code(cfg.kb.llm_wiki.url)}，令牌文件位于 ${code(cfg.kb.llm_wiki.token_file)}`);
+      }
+    }
     const space = store.get("kb.space");
     if (!space) return warn("知识空间尚未创建：会议纪要整理、知识库作业会失败", `运行 ${code("bin/pa init")}`);
     const missing = cfg.kb.nodes.filter((n) => !store.get(`kb.node.${n}`));

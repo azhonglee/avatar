@@ -1,0 +1,724 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { describe, it } from "node:test";
+import YAML from "yaml";
+import { createApp } from "../src/app.ts";
+import { loadConfig } from "../src/config.ts";
+import { draftCard } from "../src/context/cards.ts";
+import { bestEffortSyncKnowledgeToLlmWiki, hasPendingLlmWikiRescan, syncContextKnowledgeToLlmWiki } from "../src/context/kb-sync.ts";
+import { ContextStore } from "../src/context/store.ts";
+import { runDoctor } from "../src/doctor.ts";
+import {
+  formatWikiSourceDoc,
+  LlmWikiClient,
+  sanitizeWikiSegment,
+  validateLlmWikiSourceSubdir,
+  validateLlmWikiUrl,
+} from "../src/llm-wiki.ts";
+import { isHotPath, SettingsService } from "../src/settings.ts";
+import { scrubPersonalWebEnv } from "../src/util.ts";
+import { resolveJobPrompt, superagentContext } from "../src/workflows/agent.ts";
+
+function makeTmp(prefix: string): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+interface MockWikiProject {
+  id: string;
+  name: string;
+  path: string;
+  current: boolean;
+}
+
+async function startMockLlmWikiServer(opts: { token: string; projects: MockWikiProject[]; host?: string }) {
+  const rescans: string[] = [];
+  const authHeaders: string[] = [];
+  let enabled = true;
+  let projects = opts.projects;
+  let failRescan = false;
+  let returnHtml = false;
+  let rescanDelayMs = 0;
+
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    if (returnHtml) {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end("<html><body>not json</body></html>");
+      return;
+    }
+    const send = (code: number, body: unknown) => {
+      res.writeHead(code, { "Content-Type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify(body));
+    };
+
+    if (req.method === "GET" && url.pathname === "/api/v1/health") {
+      return send(200, {
+        ok: true,
+        status: "running",
+        version: "0.6.13",
+        enabled,
+        authRequired: true,
+        authConfigured: true,
+        allowUnauthenticated: false,
+        tokenSource: "env",
+      });
+    }
+
+    if (!enabled) return send(503, { ok: false, error: "API server is disabled" });
+    const auth = req.headers.authorization ?? "";
+    authHeaders.push(auth);
+    if (auth !== `Bearer ${opts.token}`) {
+      return send(401, { ok: false, error: "unauthorized" });
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/v1/projects") {
+      return send(200, {
+        ok: true,
+        currentProject: projects.find((p) => p.current)?.id ?? null,
+        projects,
+      });
+    }
+
+    const match = url.pathname.match(/^\/api\/v1\/projects\/([^/]+)\/(.+)$/);
+    if (!match) return send(404, { ok: false, error: "not found" });
+    const pid = decodeURIComponent(match[1]);
+    const sub = match[2];
+    const proj = pid === "current" ? projects.find((p) => p.current) : projects.find((p) => p.id === pid || p.path === pid);
+    if (!proj) return send(404, { ok: false, error: "project not found" });
+
+    if (req.method === "POST" && sub === "search") {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(c as Buffer);
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { query?: string; topK?: number; includeContent?: boolean };
+      return send(200, {
+        ok: true,
+        projectId: proj.id,
+        mode: "hybrid",
+        tokenHits: 1,
+        vectorHits: 1,
+        results: [
+          {
+            path: "wiki/concepts/sandbox.md",
+            title: "独立沙箱架构",
+            snippet: `命中关键词：${body.query}`,
+            titleMatch: true,
+            score: 0.032,
+            vectorScore: 0.91,
+            images: [],
+            ...(body.includeContent ? { content: "# 独立沙箱架构\n\n默认走独立集群。" } : {}),
+          },
+        ],
+      });
+    }
+
+    if (req.method === "GET" && sub === "files") {
+      return send(200, {
+        ok: true,
+        projectId: proj.id,
+        root: url.searchParams.get("root") ?? "wiki",
+        files: [{ name: "sandbox.md", path: "wiki/concepts/sandbox.md", isDir: false, size: 120, children: null }],
+        truncated: false,
+      });
+    }
+
+    if (req.method === "GET" && sub === "files/content") {
+      const rel = url.searchParams.get("path") ?? "";
+      return send(200, {
+        ok: true,
+        projectId: proj.id,
+        path: rel,
+        content: `# 内容\n\n来自 ${rel}`,
+      });
+    }
+
+    if (req.method === "GET" && sub === "graph") {
+      return send(200, {
+        ok: true,
+        projectId: proj.id,
+        nodes: [{ id: "sandbox", label: "独立沙箱", nodeType: "concept", path: "wiki/concepts/sandbox.md", linkCount: 2 }],
+        edges: [{ source: "sandbox", target: "vpc", weight: 1 }],
+      });
+    }
+
+    if (req.method === "POST" && sub === "sources/rescan") {
+      if (rescanDelayMs > 0) await new Promise((r) => setTimeout(r, rescanDelayMs));
+      if (failRescan) return send(500, { ok: false, error: "rescan busy" });
+      rescans.push(proj.id);
+      return send(200, {
+        ok: true,
+        projectId: proj.id,
+        result: {
+          queue: { version: 1, tasks: [] },
+          changedTasks: [{ id: "t1", path: "raw/sources/avatar/knowledge/global.md", kind: "modified" }],
+        },
+      });
+    }
+
+    return send(404, { ok: false, error: "unknown route" });
+  });
+
+  const bindHost = opts.host ?? "127.0.0.1";
+  await new Promise<void>((resolve) => server.listen(0, bindHost, () => resolve()));
+  const addr = server.address() as { port: number };
+  const hostForUrl = bindHost.includes(":") ? `[${bindHost}]` : bindHost;
+  return {
+    url: `http://${hostForUrl}:${addr.port}`,
+    rescans,
+    authHeaders,
+    setEnabled: (v: boolean) => {
+      enabled = v;
+    },
+    setProjects: (p: MockWikiProject[]) => {
+      projects = p;
+    },
+    setFailRescan: (v: boolean) => {
+      failRescan = v;
+    },
+    setReturnHtml: (v: boolean) => {
+      returnHtml = v;
+    },
+    setRescanDelayMs: (ms: number) => {
+      rescanDelayMs = ms;
+    },
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
+
+function makeWikiApp(dir: string, wikiUrl: string, tokenFile: string, overrides: Record<string, unknown> = {}) {
+  const cfgPath = path.join(dir, "config.yaml");
+  fs.writeFileSync(
+    cfgPath,
+    YAML.stringify({
+      data_dir: path.join(dir, "data"),
+      owner: { open_id: "ou_owner", timezone: "Asia/Shanghai" },
+      cards: { enabled: false },
+      bins: { lark: path.resolve("test/stubs/lark-cli"), acpx: path.resolve("test/stubs/acpx") },
+      harnesses: { brain: { type: "acpx", agent: "claude" } },
+      roles: { brain: "brain" },
+      context: { enabled: true, understand: false },
+      kb: {
+        enabled: true,
+        provider: "llm_wiki",
+        minutes_notes: true,
+        llm_wiki: {
+          url: wikiUrl,
+          project: "current",
+          token_env: "TEST_CUSTOM_WIKI_TOKEN",
+          token_file: tokenFile,
+          source_subdir: "avatar",
+          sync_context: true,
+          sync_min_confidence: 0.7,
+          ...overrides,
+        },
+      },
+    }),
+  );
+  const cfg = loadConfig(cfgPath);
+  const app = createApp(cfg);
+  return { app, cfg, cfgPath };
+}
+
+describe("LLM Wiki 知识库集成", () => {
+  it("配置校验、SSRF 防护、设置禁改敏感路径与子进程令牌剥离", async () => {
+    // 1) 回环地址与 source_subdir 校验
+    assert.ok(validateLlmWikiUrl("http://127.0.0.1:19828"));
+    assert.ok(validateLlmWikiUrl("http://localhost:19828"));
+    assert.throws(() => validateLlmWikiUrl("http://10.0.0.1:19828"), /回环地址/);
+    assert.throws(() => validateLlmWikiUrl("http://user:pass@127.0.0.1:19828"), /用户名或密码/);
+    assert.throws(() => validateLlmWikiUrl("http://127.0.0.1:19828?token=abc"), /查询参数/);
+
+    assert.equal(validateLlmWikiSourceSubdir("avatar/sub"), "avatar/sub");
+    assert.throws(() => validateLlmWikiSourceSubdir("../escape"), /不安全路径段/);
+    assert.throws(() => validateLlmWikiSourceSubdir("/etc/passwd"), /无效/);
+    assert.throws(() => validateLlmWikiSourceSubdir(".hidden"), /不安全路径段/);
+
+    // 2) Settings 禁改 url / token_env / token_file；合法字段支持热更新；provider 为冷字段
+    const dir = makeTmp("pa-llmwiki-sec-");
+    const tokenFile = path.join(dir, "api-token");
+    fs.writeFileSync(tokenFile, "secret-wiki-token-123\n", { mode: 0o600 });
+    const { app } = makeWikiApp(dir, "http://127.0.0.1:19828", tokenFile);
+    try {
+      assert.equal(isHotPath(["kb", "llm_wiki", "sync_context"]), true);
+      assert.equal(isHotPath(["kb", "llm_wiki", "project"]), true);
+      assert.equal(isHotPath(["kb", "provider"]), false);
+
+      // 令牌环境变量必须被子进程环境剥离
+      const scrubbed = scrubPersonalWebEnv({
+        PATH: "/usr/bin",
+        LLM_WIKI_API_TOKEN: "must-strip",
+        TEST_CUSTOM_WIKI_TOKEN: "must-strip-custom",
+      });
+      assert.equal(scrubbed.LLM_WIKI_API_TOKEN, undefined);
+      assert.equal(scrubbed.TEST_CUSTOM_WIKI_TOKEN, undefined);
+
+      const settings = new SettingsService(app);
+      const rUrl = await settings.put({ kb: { llm_wiki: { url: "http://127.0.0.1:19999" } } });
+      assert.equal(rUrl.ok, false);
+      assert.match(rUrl.errors[0].path, /kb\.llm_wiki\.url/);
+
+      const rTok = await settings.put({ kb: { llm_wiki: { token_file: "/etc/shadow" } } });
+      assert.equal(rTok.ok, false);
+      assert.match(rTok.errors[0].path, /kb\.llm_wiki\.token_file/);
+
+      const rHot = await settings.put({ kb: { llm_wiki: { sync_context: false } } });
+      assert.equal(rHot.ok, true);
+      assert.equal(rHot.restart_required, false);
+      assert.equal(app.cfg.kb.llm_wiki.sync_context, false);
+    } finally {
+      app.store.db.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("LlmWikiClient 检索/读页/图谱/写入防越界/幂等 rescan 与空项目提示", async () => {
+    const dir = makeTmp("pa-llmwiki-client-");
+    const projDir = path.join(dir, "wiki-proj");
+    fs.mkdirSync(path.join(projDir, "raw", "sources"), { recursive: true });
+    const tokenFile = path.join(dir, "api-token");
+    const secret = "tok_test_9f8e7d6c";
+    fs.writeFileSync(tokenFile, `${secret}\n`, { mode: 0o600 });
+
+    const mock = await startMockLlmWikiServer({
+      token: secret,
+      projects: [{ id: "proj-uuid-1", name: "工作知识库", path: projDir, current: true }],
+    });
+    const { app, cfg } = makeWikiApp(dir, mock.url, tokenFile);
+    try {
+      const client = new LlmWikiClient(cfg);
+      const health = await client.health();
+      assert.equal(health.ok, true);
+      assert.equal(health.version, "0.6.13");
+
+      const search = await client.search("独立沙箱", { includeContent: true });
+      assert.equal(search.mode, "hybrid");
+      assert.equal(search.results[0].path, "wiki/concepts/sandbox.md");
+      assert.match(search.results[0].content ?? "", /默认走独立集群/);
+
+      const files = await client.files({ root: "wiki" });
+      assert.equal(files.files.length, 1);
+
+      const page = await client.readFile("wiki/concepts/sandbox.md");
+      assert.match(page.content, /sandbox\.md/);
+
+      const graph = await client.graph({ q: "sandbox" });
+      assert.equal(graph.nodes.length, 1);
+      assert.equal(graph.edges.length, 1);
+
+      // 原子写入 + rescan + 第二次内容相同幂等跳过
+      const w1 = await client.writeSource({ category: "会议纪要", filename: "2026-11-30-周会", content: "# 周会\n\n结论A" });
+      assert.equal(w1.changed, true);
+      assert.equal(w1.rescanned, true);
+      assert.equal(w1.relPath, "raw/sources/avatar/minutes/2026-11-30-周会.md");
+      assert.equal(mock.rescans.length, 1);
+
+      const w2 = await client.writeSource({ category: "会议纪要", filename: "2026-11-30-周会", content: "# 周会\n\n结论A" });
+      assert.equal(w2.changed, false);
+      assert.equal(w2.rescanned, false);
+      assert.equal(mock.rescans.length, 1, "内容未变化时不得重复触发 rescan");
+
+      // 软链逃逸防护
+      const outside = path.join(dir, "outside");
+      fs.mkdirSync(outside, { recursive: true });
+      fs.mkdirSync(path.join(projDir, "raw", "sources", "avatar"), { recursive: true });
+      fs.symlinkSync(outside, path.join(projDir, "raw", "sources", "avatar", "evil"));
+      await assert.rejects(
+        () => client.writeSource({ category: "evil", filename: "pwn", content: "x" }),
+        /越界软链/,
+      );
+
+      // 401 错误不得泄露令牌原文
+      const badClient = new LlmWikiClient(cfg, { TEST_CUSTOM_WIKI_TOKEN: "wrong-token-value" });
+      await assert.rejects(
+        () => badClient.projects(),
+        (e: unknown) => e instanceof Error && /401/.test(e.message) && !e.message.includes("wrong-token-value") && !e.message.includes(secret),
+      );
+
+      // 空项目列表返回清晰中文提示，不伪造项目
+      mock.setProjects([]);
+      await assert.rejects(() => client.resolveProject(), /尚未创建或打开任何项目/);
+    } finally {
+      app.store.db.close();
+      await mock.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("工作图谱自动同步 LLM Wiki、kb.write / kb.sync / doc.create 闭环、Brain 提示词隔离与 doctor 检查", async () => {
+    const dir = makeTmp("pa-llmwiki-e2e-");
+    const projDir = path.join(dir, "my-wiki");
+    fs.mkdirSync(path.join(projDir, "raw", "sources"), { recursive: true });
+    const tokenFile = path.join(dir, "api-token");
+    fs.writeFileSync(tokenFile, "tok_e2e_secret\n", { mode: 0o600 });
+
+    const mock = await startMockLlmWikiServer({
+      token: "tok_e2e_secret",
+      projects: [],
+    });
+    const { app } = makeWikiApp(dir, mock.url, tokenFile);
+    try {
+      // 1) 空项目时 doctor 给出清晰提示（warn 而非崩溃）
+      const docEmpty = await runDoctor(app);
+      const kbEmpty = docEmpty.checks.find((c) => c.id === "kb");
+      assert.equal(kbEmpty?.status, "warn");
+      assert.match(kbEmpty?.detail ?? "", /尚未打开任何知识库项目/);
+
+      // 打开一个项目后 doctor 通过
+      mock.setProjects([{ id: "p-main", name: "个人工作知识库", path: projDir, current: true }]);
+      await app.kb.init();
+      assert.equal(app.store.get("kb.llm_wiki.project_name"), "个人工作知识库");
+      const docReady = await runDoctor(app);
+      const kbReady = docReady.checks.find((c) => c.id === "kb");
+      assert.equal(kbReady?.status, "ok");
+      assert.match(kbReady?.detail ?? "", /个人工作知识库/);
+
+      // 2) 新建项目 + 知识 -> 自动同步到 LLM Wiki 源文件并触发 rescan
+      const pRes = await app.commands.exec(
+        "context.project_upsert",
+        { name: "方舟 Managed Agents", stage: "灰度中", health: "ok" },
+        { source: "cli", actor: "owner" },
+      );
+      await app.commands.exec(
+        "context.knowledge_upsert",
+        { project: "方舟 Managed Agents", kind: "decision", title: "独立沙箱采用独立 VPC", content: "租户强隔离" },
+        { source: "cli", actor: "owner" },
+      );
+      await app.commands.exec(
+        "context.knowledge_upsert",
+        { kind: "fact", title: "全局发布窗口在周二和周四", content: "18:00 截止合入" },
+        { source: "cli", actor: "owner" },
+      );
+
+      const projMdPath = path.join(projDir, "raw", "sources", "avatar", "knowledge", `project-${pRes.target}.md`);
+      const globalMdPath = path.join(projDir, "raw", "sources", "avatar", "knowledge", "global.md");
+      assert.equal(fs.existsSync(projMdPath), true);
+      assert.equal(fs.existsSync(globalMdPath), true);
+      assert.match(fs.readFileSync(projMdPath, "utf8"), /独立沙箱采用独立 VPC/);
+      assert.match(fs.readFileSync(globalMdPath, "utf8"), /全局发布窗口在周二和周四/);
+
+      // 再次手动 kb.sync 内容无变化 -> 不触发新 rescan
+      const rescanCountBefore = mock.rescans.length;
+      const syncSame = await app.commands.exec("kb.sync", {}, { source: "cli", actor: "owner" });
+      assert.equal(syncSame.ok, true);
+      assert.match(syncSame.message, /更新 0 份、无变化 2 份/);
+      assert.equal(mock.rescans.length, rescanCountBefore);
+
+      // 静音项目 -> 自动清理过期项目知识源文件
+      await app.commands.exec("context.project_mute", { id: pRes.target!, muted: true }, { source: "cli", actor: "owner" });
+      assert.equal(fs.existsSync(projMdPath), false, "静音项目后应清理 LLM Wiki 中的对应项目源文档");
+
+      // 3) kb.write 命令写入文档
+      const writeRes = await app.commands.exec(
+        "kb.write",
+        { title: "故障复盘 2026-11-30", category: "notes", content: "根因：连接池打满。" },
+        { source: "cli", actor: "owner" },
+      );
+      assert.equal(writeRes.ok, true);
+      assert.match(writeRes.target ?? "", /^raw\/sources\/avatar\/notes\/.*故障复盘.*\.md$/);
+      assert.equal(fs.existsSync(path.join(projDir, writeRes.target!)), true);
+
+      // 4) doc.create outbox effect（如已确认的周报草稿）写入 LLM Wiki weekly 目录而非飞书文档
+      app.ledger.emit("weekly-test", [{ op: "doc.create", args: { title: "周报 2026-11-30", markdown: "## 本周进展\n- 接入 LLM Wiki" } }]);
+      await app.engine.drain(["effect"]);
+      const weeklyDir = path.join(projDir, "raw", "sources", "avatar", "weekly");
+      assert.equal(fs.existsSync(weeklyDir), true);
+      const weeklyFiles = fs.readdirSync(weeklyDir);
+      assert.equal(weeklyFiles.length, 1);
+      assert.match(fs.readFileSync(path.join(weeklyDir, weeklyFiles[0]), "utf8"), /接入 LLM Wiki/);
+
+      // 5) Brain 提示词与定时任务提示词适配 + 外部 /pa 隔离
+      const ownerPrompt = superagentContext(app.cfg, app.store, { trustedOwner: true });
+      assert.match(ownerPrompt, /LLM Wiki/);
+      assert.match(ownerPrompt, /kb search/);
+      assert.match(ownerPrompt, /command kb\.write/);
+      assert.doesNotMatch(ownerPrompt, /知识空间 space_id/);
+
+      const externalPrompt = superagentContext(app.cfg, app.store, { trustedOwner: false });
+      assert.doesNotMatch(externalPrompt, /kb search/);
+      assert.doesNotMatch(externalPrompt, /command kb\.write/);
+      assert.doesNotMatch(externalPrompt, /127\.0\.0\.1/);
+      assert.doesNotMatch(externalPrompt, /个人工作知识库/);
+
+      const weeklyPrompt = resolveJobPrompt(app.cfg, "prompts/kb-weekly.md");
+      assert.match(weeklyPrompt, /command kb\.sync/);
+      assert.match(weeklyPrompt, /kb graph/);
+      assert.doesNotMatch(weeklyPrompt, /\{\{pa_bin\}\}/);
+
+      const explicitWeeklyPrompt = resolveJobPrompt(app.cfg, "prompts/kb-weekly-llm-wiki.md");
+      assert.match(explicitWeeklyPrompt, /command kb\.sync/);
+      assert.doesNotMatch(explicitWeeklyPrompt, /\{\{pa_bin\}\}/);
+
+      // 6) 卡片渲染非 HTTP 的 LLM Wiki 路径（保留相对路径文本而非吞掉）
+      const card = draftCard(
+        {
+          id: "drf_1",
+          item_id: "",
+          project_id: "",
+          kind: "weekly_report",
+          status: "sent",
+          target_label: "LLM Wiki · 周报 2026-11-30",
+          content: "本周完成接入",
+          url: "raw/sources/avatar/weekly/2026-11-30.md",
+          error: "",
+          created: Date.now(),
+          updated: Date.now(),
+        },
+        { consoleBase: "", timezone: "Asia/Shanghai" },
+      );
+      assert.match(JSON.stringify(card), /raw\/sources\/avatar\/weekly\/2026-11-30\.md/);
+    } finally {
+      app.store.db.close();
+      await mock.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("回归：软链父目录项目路径（H1）、祖先/悬空/目标文件软链先检后建（H2）、IPv6 回环与非 JSON 响应拒收（M1/M5）", async () => {
+    // M1 & L1: URL 路径前缀拒绝 + IPv6 允许 + sanitizeWikiSegment 不产出点开头隐藏文件
+    assert.ok(validateLlmWikiUrl("http://[::1]:19828"));
+    assert.throws(() => validateLlmWikiUrl("http://127.0.0.1:19828/api"), /不应包含路径前缀/);
+    assert.equal(sanitizeWikiSegment("-..hidden\n\tfile.."), "hidden-file");
+    assert.equal(sanitizeWikiSegment("...---...", "doc"), "doc");
+
+    const dir = makeTmp("pa-llmwiki-reg-sec-");
+    const realParent = path.join(dir, "real-home");
+    const linkParent = path.join(dir, "link-home");
+    const realProj = path.join(realParent, "wiki-proj");
+    fs.mkdirSync(path.join(realProj, "raw", "sources"), { recursive: true });
+    fs.symlinkSync(realParent, linkParent);
+    const symlinkedProjPath = path.join(linkParent, "wiki-proj");
+
+    const tokenFile = path.join(dir, "api-token");
+    fs.writeFileSync(tokenFile, "tok_sec_1\n", { mode: 0o600 });
+
+    const mock = await startMockLlmWikiServer({
+      token: "tok_sec_1",
+      projects: [
+        { id: "p-exact", name: "工作", path: symlinkedProjPath, current: true },
+        { id: "p-sub", name: "工作-归档", path: path.join(dir, "missing-proj"), current: false },
+      ],
+    });
+    const { app, cfg } = makeWikiApp(dir, mock.url, tokenFile);
+    try {
+      const client = new LlmWikiClient(cfg);
+
+      // L5: 精确名称匹配优先于子串匹配
+      const picked = client.selectProject(
+        [
+          { id: "p-sub", name: "工作-归档", path: "/tmp/a", current: false },
+          { id: "p-exact", name: "工作", path: symlinkedProjPath, current: false },
+        ],
+        "工作",
+      );
+      assert.equal(picked.id, "p-exact");
+
+      // H1: 项目父目录包含符号链接时，写入与删除均应正常成功且返回规范相对路径
+      const w = await client.writeSource({ category: "notes", filename: "via-symlink-home", content: "# Hello\n" });
+      assert.equal(w.changed, true);
+      assert.equal(w.relPath, "raw/sources/avatar/notes/via-symlink-home.md");
+      assert.equal(fs.existsSync(path.join(realProj, "raw", "sources", "avatar", "notes", "via-symlink-home.md")), true);
+
+      const removed = await client.removeManagedSource({ category: "notes", filename: "via-symlink-home", rescan: false });
+      assert.equal(removed, true);
+
+      // H2a: 祖先目录 raw 为指向外部的软链 -> 必须在创建 sources/ 目录前拒绝，外部目录保持干净
+      const outside = path.join(dir, "outside");
+      fs.mkdirSync(outside, { recursive: true });
+      const evilProj = path.join(dir, "evil-proj");
+      fs.mkdirSync(evilProj, { recursive: true });
+      fs.symlinkSync(outside, path.join(evilProj, "raw"));
+      mock.setProjects([{ id: "p-evil", name: "Evil", path: evilProj, current: true }]);
+      await assert.rejects(() => client.writeSource({ category: "notes", filename: "escape", content: "bad" }), /越界软链/);
+      assert.equal(fs.existsSync(path.join(outside, "sources")), false, "拒绝前绝不可在软链指向的外部目录创建子目录");
+
+      // H2b: 悬空软链与目标文件软链都必须被拒绝
+      mock.setProjects([{ id: "p-exact", name: "工作", path: symlinkedProjPath, current: true }]);
+      const avatarDir = path.join(realProj, "raw", "sources", "avatar");
+      fs.symlinkSync(path.join(dir, "nonexistent-target"), path.join(avatarDir, "dangling"));
+      await assert.rejects(() => client.writeSource({ category: "dangling", filename: "a", content: "x" }), /越界软链/);
+
+      const notesDir = path.join(avatarDir, "notes");
+      fs.mkdirSync(notesDir, { recursive: true });
+      const victimFile = path.join(outside, "victim.md");
+      fs.writeFileSync(victimFile, "original");
+      fs.symlinkSync(victimFile, path.join(notesDir, "symfile.md"));
+      await assert.rejects(() => client.writeSource({ category: "notes", filename: "symfile", content: "overwrite" }), /软链/);
+      await assert.rejects(() => client.removeManagedSource({ category: "notes", filename: "symfile", rescan: false }), /软链/);
+      assert.equal(fs.readFileSync(victimFile, "utf8"), "original");
+
+      // M5: 200 非 JSON（HTML）响应必须抛错，不得静默当成功
+      mock.setReturnHtml(true);
+      await assert.rejects(() => client.health(), /非 JSON 响应/);
+      mock.setReturnHtml(false);
+
+      // L5: Settings 同步禁改 kb.llm_wiki.token_env；doctor 校验不存在的项目路径给出 warn
+      const settings = new SettingsService(app);
+      const rEnv = await settings.put({ kb: { llm_wiki: { token_env: "OTHER_TOKEN" } } });
+      assert.equal(rEnv.ok, false);
+      assert.match(rEnv.errors[0].path, /kb\.llm_wiki\.token_env/);
+
+      mock.setProjects([{ id: "p-missing", name: "缺失目录", path: path.join(dir, "does-not-exist"), current: true }]);
+      const docMissing = await runDoctor(app);
+      const kbCheck = docMissing.checks.find((c) => c.id === "kb");
+      assert.equal(kbCheck?.status, "warn");
+      assert.match(kbCheck?.detail ?? "", /路径不存在/);
+
+      // M1: IPv6 [::1] 实际 HTTP 请求不带方括号、可正常连通（若宿主支持 ::1）
+      let ipv6Mock: Awaited<ReturnType<typeof startMockLlmWikiServer>> | undefined;
+      try {
+        ipv6Mock = await startMockLlmWikiServer({ token: "tok_sec_1", projects: [], host: "::1" });
+      } catch {
+        ipv6Mock = undefined;
+      }
+      if (ipv6Mock) {
+        try {
+          const v6Cfg = structuredClone(cfg);
+          v6Cfg.kb.llm_wiki.url = ipv6Mock.url;
+          const v6Client = new LlmWikiClient(v6Cfg);
+          const h = await v6Client.health();
+          assert.equal(h.ok, true);
+        } finally {
+          await ipv6Mock.close();
+        }
+      }
+    } finally {
+      app.store.db.close();
+      await mock.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("回归：并发写盘/合并同步与 rescan 失败补发（M2）、去重 frontmatter/日期与禁写保护（M4）、全量图谱变更同步（M6）与提示词边界（L4）", async () => {
+    const dir = makeTmp("pa-llmwiki-reg-sync-");
+    const projDir = path.join(dir, "wiki-sync");
+    fs.mkdirSync(path.join(projDir, "raw", "sources"), { recursive: true });
+    const tokenFile = path.join(dir, "api-token");
+    fs.writeFileSync(tokenFile, "tok_sync_1\n", { mode: 0o600 });
+
+    const mock = await startMockLlmWikiServer({
+      token: "tok_sync_1",
+      projects: [{ id: "p-sync", name: "同步库", path: projDir, current: true }],
+    });
+    const { app } = makeWikiApp(dir, mock.url, tokenFile);
+    try {
+      // M4: formatWikiSourceDoc 不重复叠加 frontmatter 与 H1；createDoc 标题已含日期不双前缀且同日幂等
+      const alreadyFm = "---\ntitle: Demo\n---\n\n# Demo\n正文";
+      assert.equal(formatWikiSourceDoc({ title: "Demo", category: "notes" }, alreadyFm), `${alreadyFm}\n`);
+      const withH1 = formatWikiSourceDoc({ title: "复盘", category: "notes", updated: "2026-11-30" }, "# 复盘\n\n细节");
+      assert.equal((withH1.match(/^# 复盘$/gm) ?? []).length, 1);
+
+      const rel1 = await app.kb.createDoc("notes", "周报 2026-11-30", "内容A");
+      assert.equal(rel1, "raw/sources/avatar/notes/周报-2026-11-30.md");
+      const rescansAfterFirst = mock.rescans.length;
+      const rel2 = await app.kb.createDoc("notes", "周报 2026-11-30", "内容A");
+      assert.equal(rel2, rel1);
+      assert.equal(mock.rescans.length, rescansAfterFirst, "同日同内容 createDoc 应幂等跳过 rescan");
+
+      // M2a: 并发写入同一文件与不同文件，不发生临时文件冲突且无残留 .tmp
+      await Promise.all(
+        Array.from({ length: 8 }, (_, i) =>
+          app.kb.llmWiki.writeSource({ category: "notes", filename: "concurrent-same", content: `# 版本 ${i}\n`, rescan: false }),
+        ),
+      );
+      const notesFiles = fs.readdirSync(path.join(projDir, "raw", "sources", "avatar", "notes"));
+      assert.equal(notesFiles.some((f) => f.endsWith(".tmp")), false);
+
+      // M2b: rescan 失败写入 rescan_pending，下一次同步即使文件内容无变化仍自动补发 rescan 并清除标记
+      const ctxStore = new ContextStore(app.store.db);
+      const pTop = await app.commands.exec(
+        "context.project_upsert",
+        { name: "项目甲", stage: "规划", health: "ok" },
+        { source: "cli", actor: "owner" },
+      );
+      const pOther = await app.commands.exec(
+        "context.project_upsert",
+        { name: "项目乙", stage: "实施", health: "ok" },
+        { source: "cli", actor: "owner" },
+      );
+
+      mock.setFailRescan(true);
+      await app.commands.exec(
+        "context.knowledge_upsert",
+        { project: "项目甲", kind: "decision", title: "架构结论1", content: "用本地 SQLite" },
+        { source: "cli", actor: "owner" },
+      );
+      assert.equal(hasPendingLlmWikiRescan(app.store), true, "rescan 失败后应持久化 pending 标记");
+
+      mock.setFailRescan(false);
+      const rescanBeforeRetry = mock.rescans.length;
+      const retryRep = await syncContextKnowledgeToLlmWiki(app, ctxStore);
+      assert.equal(retryRep.written.length, 0);
+      assert.equal(retryRep.rescanned, true, "无内容变化但存在 pending 标记时应补发 rescan");
+      assert.equal(mock.rescans.length, rescanBeforeRetry + 1);
+      assert.equal(hasPendingLlmWikiRescan(app.store), false, "补发成功后应清空 pending 标记");
+
+      // M2c: 并发 bestEffortSyncKnowledgeToLlmWiki 触发会被合并并在结束后补跑一轮最新快照
+      mock.setRescanDelayMs(40);
+      const firstSync = bestEffortSyncKnowledgeToLlmWiki(app, ctxStore);
+      ctxStore.upsertKnowledge({ project_id: pTop.target!, kind: "fact", title: "并发新增事实", content: "最新值", confidence: 1 });
+      const secondSync = bestEffortSyncKnowledgeToLlmWiki(app, ctxStore);
+      await Promise.all([firstSync, secondSync]);
+      mock.setRescanDelayMs(0);
+      const projMdPath = path.join(projDir, "raw", "sources", "avatar", "knowledge", `project-${pTop.target}.md`);
+      assert.match(fs.readFileSync(projMdPath, "utf8"), /并发新增事实/);
+
+      // M6: project_upsert 改名/改阶段/重挂上级项目 + feedback 删除 update/project 均触发同步
+      await app.commands.exec(
+        "context.project_upsert",
+        { id: pTop.target!, name: "项目甲-改名", stage: "上线中" },
+        { source: "cli", actor: "owner" },
+      );
+      assert.match(fs.readFileSync(projMdPath, "utf8"), /项目甲-改名/);
+      assert.match(fs.readFileSync(projMdPath, "utf8"), /上线中/);
+
+      const upd = ctxStore.addUpdate({ project_id: pTop.target!, summary: "临时错误动态", time: Date.now() });
+      assert.ok(upd);
+      await syncContextKnowledgeToLlmWiki(app, ctxStore);
+      assert.match(fs.readFileSync(projMdPath, "utf8"), /临时错误动态/);
+      await app.commands.exec("context.feedback", { entity: "update", id: upd.id, verdict: "wrong" }, { source: "cli", actor: "owner" });
+      assert.doesNotMatch(fs.readFileSync(projMdPath, "utf8"), /临时错误动态/);
+
+      // 把顶层项目甲重挂为项目乙的子项目 -> 清理旧 project-<pTop>.md 并合入 project-<pOther>.md
+      await app.commands.exec(
+        "context.project_upsert",
+        { id: pTop.target!, name: "项目甲-改名", parent: "项目乙" },
+        { source: "cli", actor: "owner" },
+      );
+      assert.equal(fs.existsSync(projMdPath), false, "重挂为子项目后应删除旧顶层项目文件");
+      const otherMdPath = path.join(projDir, "raw", "sources", "avatar", "knowledge", `project-${pOther.target}.md`);
+      assert.equal(fs.existsSync(otherMdPath), true);
+      assert.match(fs.readFileSync(otherMdPath, "utf8"), /架构结论1/);
+
+      // 对项目乙反馈 wrong -> 归档并清理项目乙源文档
+      await app.commands.exec("context.feedback", { entity: "project", id: pOther.target!, verdict: "wrong" }, { source: "cli", actor: "owner" });
+      assert.equal(fs.existsSync(otherMdPath), false);
+
+      // L4: 无 Working Context 时不注入工作图谱/kb.sync 提示；kb.enabled = false 时屏蔽知识库与变更日志，且 createDoc 报错
+      const noCtxPrompt = superagentContext(app.cfg, app.store, { trustedOwner: true });
+      assert.match(noCtxPrompt, /kb search/);
+      assert.doesNotMatch(noCtxPrompt, /command kb\.sync/);
+      assert.doesNotMatch(noCtxPrompt, /核心 Brain 两层能力与执行策略/);
+
+      const withCtxPrompt = superagentContext(app.cfg, app.store, { trustedOwner: true, globalOverview: "概览内容" });
+      assert.match(withCtxPrompt, /command kb\.sync/);
+      assert.match(withCtxPrompt, /核心 Brain 两层能力与执行策略/);
+
+      app.cfg.kb.enabled = false;
+      const disabledPrompt = superagentContext(app.cfg, app.store, { trustedOwner: true });
+      assert.match(disabledPrompt, /kb\.enabled = false/);
+      assert.doesNotMatch(disabledPrompt, /变更日志/);
+      assert.doesNotMatch(disabledPrompt, /kb search/);
+      await assert.rejects(() => app.kb.createDoc("notes", "禁止写入", "正文"), /知识库未启用/);
+      await assert.rejects(
+        () => app.commands.exec("kb.write", { title: "禁止写入", content: "正文" }, { source: "cli", actor: "owner" }),
+        /知识库未启用/,
+      );
+    } finally {
+      app.store.db.close();
+      await mock.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

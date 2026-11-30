@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import YAML from "yaml";
 import { z } from "zod";
 import { ENV_NAME_RE, validateLoopbackGatewayUrl } from "./gateway/protocol.ts";
+import { validateLlmWikiSourceSubdir, validateLlmWikiUrl } from "./llm-wiki.ts";
 import { parseHHMM } from "./notify-prefs.ts";
 import { expandHome, registerScrubbedEnvKeys } from "./util.ts";
 
@@ -80,12 +81,33 @@ const Schema = z.object({
   kb: z
     .object({
       enabled: z.boolean().default(true),
-      /** 指定已有的知识空间 ID（可填 "my_library" 用我的文档库）；留空按 space_name 查找或新建，新建无权限时自动回退到我的文档库 */
+      /** 知识库后端：feishu（飞书个人知识库）| llm_wiki（本机 LLM Wiki 知识库，写入 raw/sources 并自动 rescan 建图谱与向量索引） */
+      provider: z.enum(["feishu", "llm_wiki"]).default("feishu"),
+      /** 仅 feishu：指定已有的知识空间 ID（可填 "my_library" 用我的文档库）；留空按 space_name 查找或新建，新建无权限时自动回退到我的文档库 */
       space_id: z.string().default(""),
       space_name: z.string().default("个人知识库"),
       nodes: z.array(z.string()).default(["00 Inbox", "会议纪要", "项目", "主题", "变更日志"]),
-      /** 妙记生成后，让 brain 把它整理成知识库里的会议纪要（agent 作业，见 prompts/kb-minutes.md） */
+      /** 妙记生成后，让 brain 把它整理成知识库里的会议纪要（agent 作业，见 prompts/kb-minutes*.md） */
       minutes_notes: z.boolean().default(true),
+      /** 仅 llm_wiki：本机 LLM Wiki 本地 HTTP API 与源文件同步配置 */
+      llm_wiki: z
+        .object({
+          /** 本机 LLM Wiki API 地址（仅允许 127.0.0.1 / localhost / [::1]） */
+          url: z.string().default("http://127.0.0.1:19828"),
+          /** 目标项目：current（当前打开项目）| UUID | 绝对路径 | 项目名 */
+          project: z.string().default("current"),
+          /** 令牌环境变量名（优先于 token_file；勿把明文令牌写进 config.yaml） */
+          token_env: z.string().default("LLM_WIKI_API_TOKEN"),
+          /** 令牌文件路径（默认 ~/.config/llm-wiki/api-token） */
+          token_file: z.string().default("~/.config/llm-wiki/api-token"),
+          /** Avatar 写入源文件的子目录（位于 <project.path>/raw/sources/<source_subdir>/） */
+          source_subdir: z.string().default("avatar"),
+          /** 是否把工作图谱（Working Context）抽取的知识/结论自动同步沉淀到 LLM Wiki 并触发 rescan */
+          sync_context: z.boolean().default(true),
+          /** 自动同步到 LLM Wiki 的最低知识置信度（默认 0.7；人工/命令写入的 confidence=1 始终同步） */
+          sync_min_confidence: z.number().min(0).max(1).default(0.7),
+        })
+        .prefault({}),
     })
     .prefault({}),
   harnesses: z.record(z.string(), Harness),
@@ -482,6 +504,31 @@ export function validatePersonalWebConfig(
   return issues;
 }
 
+/** 校验知识库（LLM Wiki）配置，供 loadConfig 与 settings.crossCheck 共用。 */
+export function validateKbConfig(
+  kb: z.infer<typeof ConfigSchema>["kb"],
+): Array<{ path: string; message: string }> {
+  const issues: Array<{ path: string; message: string }> = [];
+  const lw = kb.llm_wiki;
+  if (kb.provider === "llm_wiki" || lw.url.trim()) {
+    try {
+      validateLlmWikiUrl(lw.url);
+    } catch (e) {
+      issues.push({ path: "kb.llm_wiki.url", message: e instanceof Error ? e.message : String(e) });
+    }
+  }
+  const tokenEnv = lw.token_env.trim();
+  if (tokenEnv && !ENV_NAME_RE.test(tokenEnv)) {
+    issues.push({ path: "kb.llm_wiki.token_env", message: `无效的环境变量名：${tokenEnv}` });
+  }
+  try {
+    validateLlmWikiSourceSubdir(lw.source_subdir);
+  } catch (e) {
+    issues.push({ path: "kb.llm_wiki.source_subdir", message: e instanceof Error ? e.message : String(e) });
+  }
+  return issues;
+}
+
 export function defaultConfigPath(env: NodeJS.ProcessEnv = process.env): string {
   return env.PA_CONFIG?.trim() || path.join(ROOT, "config.yaml");
 }
@@ -502,11 +549,12 @@ export function loadConfig(file = defaultConfigPath()): Config {
   const extraIssues = [
     ...validateContextScheduleConfig(cfg.context.schedule),
     ...validatePersonalWebConfig(cfg.context.personal_web),
+    ...validateKbConfig(cfg.kb),
   ];
   if (extraIssues.length) {
     throw new Error(`配置文件 ${file} 有误：\n${extraIssues.map((i) => `- ${i.path}: ${i.message}`).join("\n")}`);
   }
-  registerScrubbedEnvKeys([cfg.context.personal_web.read_token_env, cfg.context.personal_web.reply_token_env]);
+  registerScrubbedEnvKeys([cfg.context.personal_web.read_token_env, cfg.context.personal_web.reply_token_env, cfg.kb.llm_wiki.token_env]);
   const dataDir = path.resolve(expandHome(cfg.data_dir));
   for (const sub of ["logs", "runs", "workspace", "worktrees"]) fs.mkdirSync(path.join(dataDir, sub), { recursive: true });
   return { ...cfg, dataDir, file };

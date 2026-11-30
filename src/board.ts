@@ -1,5 +1,6 @@
 import type { Config } from "./config.ts";
 import type { Lark } from "./lark.ts";
+import { formatWikiSourceDoc, LlmWikiClient, sanitizeWikiSegment } from "./llm-wiki.ts";
 import type { Store } from "./store.ts";
 import { deepFind, errMsg, findItems, log } from "./util.ts";
 
@@ -202,10 +203,20 @@ export class KnowledgeBase {
   cfg: Config;
   lark: Lark;
   store: Store;
+  llmWiki: LlmWikiClient;
   constructor(cfg: Config, lark: Lark, store: Store) {
     this.cfg = cfg;
     this.lark = lark;
     this.store = store;
+    this.llmWiki = new LlmWikiClient(cfg);
+  }
+
+  get provider(): "feishu" | "llm_wiki" {
+    return this.cfg.kb.provider;
+  }
+
+  isLlmWiki(): boolean {
+    return this.cfg.kb.enabled && this.cfg.kb.provider === "llm_wiki";
   }
 
   node(title: string): string {
@@ -236,6 +247,22 @@ export class KnowledgeBase {
    */
   async init(): Promise<void> {
     if (!this.cfg.kb.enabled) return;
+    if (this.cfg.kb.provider === "llm_wiki") {
+      try {
+        const h = await this.llmWiki.health();
+        if (!h.enabled) {
+          log("warn", "LLM Wiki 本地 API 未开启，跳过知识库初始化检查", { url: this.cfg.kb.llm_wiki.url });
+          return;
+        }
+        const p = await this.llmWiki.resolveProject();
+        this.store.set("kb.llm_wiki.project_id", p.id);
+        this.store.set("kb.llm_wiki.project_name", p.name);
+        log("info", "已连接 LLM Wiki 知识库项目", { project: p.name, id: p.id, path: p.path });
+      } catch (e) {
+        log("warn", "LLM Wiki 知识库尚未就绪（不影响启动；请在 LLM Wiki 中打开项目后自动生效）", { err: errMsg(e) });
+      }
+      return;
+    }
     const configured = this.cfg.kb.space_id.trim();
     let space = this.store.get("kb.space") ?? "";
     let root = this.store.get("kb.root") ?? "";
@@ -297,8 +324,31 @@ export class KnowledgeBase {
     }
   }
 
-  /** 在指定节点下新建一篇 Markdown 文档，返回文档链接。 */
-  async createDoc(parentTitle: string, title: string, markdown: string): Promise<string> {
+  /** 在指定节点/分类下新建一篇 Markdown 文档，返回飞书文档链接或 LLM Wiki 源相对路径。 */
+  async createDoc(
+    parentTitle: string,
+    title: string,
+    markdown: string,
+    opts: { filename?: string; project?: string; rescan?: boolean; updated?: string } = {},
+  ): Promise<string> {
+    if (!this.cfg.kb.enabled) {
+      throw new Error("知识库未启用（kb.enabled = false）");
+    }
+    if (this.cfg.kb.provider === "llm_wiki") {
+      const date = new Intl.DateTimeFormat("en-CA", { timeZone: this.cfg.owner.timezone }).format(new Date());
+      const hasDateInTitle = /\b\d{4}-\d{2}-\d{2}\b/.test(title);
+      const defaultName = hasDateInTitle ? sanitizeWikiSegment(title, "doc") : `${date}-${sanitizeWikiSegment(title, "doc")}`;
+      const filename = opts.filename ?? defaultName;
+      const doc = formatWikiSourceDoc({ title, category: parentTitle, project: opts.project, updated: opts.updated ?? date }, markdown);
+      const written = await this.llmWiki.writeSource({
+        category: parentTitle,
+        filename,
+        content: doc,
+        project: opts.project,
+        rescan: opts.rescan,
+      });
+      return written.relPath;
+    }
     const created = await this.lark.run(
       ["docs", "+create", "--doc-format", "markdown", "--title", title, "--parent-token", this.node(parentTitle), "--content", "-"],
       { as: "user", input: markdown },

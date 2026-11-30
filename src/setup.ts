@@ -1920,7 +1920,7 @@ async function runLarkAuthAndInitFlow(
   try {
     const hasOwner = Boolean(app.cfg.owner.open_id);
     const hasBoard = Boolean(app.store.get("board.tasklist")) && app.board.isInitialized();
-    const hasKb = !app.cfg.kb.enabled || Boolean(app.store.get("kb.space"));
+    const hasKb = !app.cfg.kb.enabled || app.cfg.kb.provider === "llm_wiki" || Boolean(app.store.get("kb.space"));
     if (hasOwner && hasBoard && hasKb) {
       initialized = true;
       tuiStep(io, "ok", "看板与知识库已就绪", `主人 ${app.cfg.owner.open_id} · 看板 ${app.store.get("board.tasklist")}`);
@@ -2513,7 +2513,7 @@ async function collectExistingStatusSnapshot(
   try {
     const hasOwner = Boolean(app.cfg.owner.open_id);
     const hasBoard = Boolean(app.store.get("board.tasklist")) && app.board.isInitialized();
-    const hasKb = !app.cfg.kb.enabled || Boolean(app.store.get("kb.space"));
+    const hasKb = !app.cfg.kb.enabled || app.cfg.kb.provider === "llm_wiki" || Boolean(app.store.get("kb.space"));
     initialized = hasOwner && hasBoard && hasKb;
 
     const [larkAuth, pwInspected] = await Promise.all([

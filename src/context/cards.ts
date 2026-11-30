@@ -205,7 +205,8 @@ export function draftCard(d: CtxDraftView, ctx: CtxRenderCtx, itemTitle = ""): C
       discarded: { text: "已丢弃", color: "grey" },
     } as const
   )[d.status];
-  const elements: El[] = [md(`**发到**　${esc(d.target_label)}${isUrl(d.url) ? ` [打开](${d.url})` : ""}${itemTitle ? `\n**事项**　${esc(truncate(itemTitle, 60))}` : ""}`)];
+  const loc = isUrl(d.url) ? ` [打开](${d.url})` : d.url ? `（\`${esc(d.url).replace(/`/g, "")}\`）` : "";
+  const elements: El[] = [md(`**发到**　${esc(d.target_label)}${loc}${itemTitle ? `\n**事项**　${esc(truncate(itemTitle, 60))}` : ""}`)];
   if (d.status === "proposed" || d.status === "failed") {
     if (d.error) elements.push(md(`⚠️ ${esc(truncate(d.error, 300))}`));
     elements.push(

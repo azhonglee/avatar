@@ -6,7 +6,7 @@ import YAML, { isMap, type Document } from "yaml";
 import { z } from "zod";
 import type { App } from "./app.ts";
 import type { SettingsUpdateResult, SettingsView } from "./api/types.ts";
-import { ConfigSchema, validateContextScheduleConfig, validatePersonalWebConfig } from "./config.ts";
+import { ConfigSchema, validateContextScheduleConfig, validateKbConfig, validatePersonalWebConfig } from "./config.ts";
 import { parseHHMM } from "./notify-prefs.ts";
 import { errMsg, log } from "./util.ts";
 
@@ -24,8 +24,8 @@ import { errMsg, log } from "./util.ts";
 
 export const MASK = "******";
 
-const HOT = new Set(["notify", "budget", "acceptance", "capture", "dispatch", "delivery", "cards", "lark_web", "applink_host", "context"]);
-/** 热加载分组里仍需重启的字段（引擎并发上限、定时任务、模块开关、常驻长连接开关在启动时确定） */
+const HOT = new Set(["notify", "budget", "acceptance", "capture", "dispatch", "delivery", "cards", "lark_web", "applink_host", "context", "kb"]);
+/** 热加载分组里仍需重启的字段（引擎并发上限、定时任务、模块开关、常驻长连接开关、知识库后端切换在启动时确定） */
 const COLD_PATHS = new Set([
   "dispatch.max_parallel",
   "context.enabled",
@@ -37,14 +37,22 @@ const COLD_PATHS = new Set([
   "context.personal_web.gateway_url",
   "context.personal_web.read_token_env",
   "context.personal_web.reply_token_env",
+  "kb.enabled",
+  "kb.provider",
+  "kb.llm_wiki.url",
+  "kb.llm_wiki.token_env",
+  "kb.llm_wiki.token_file",
 ]);
 const FORBIDDEN = ["data_dir", "bins"];
-/** 禁止通过控制台 API 修改的嵌套敏感路径（防止 SSRF 或环境变量外泄，仅允许手工编辑 config.yaml） */
+/** 禁止通过控制台 API 修改的嵌套敏感路径（防止 SSRF、任意文件读取或环境变量外泄，仅允许手工编辑 config.yaml） */
 const FORBIDDEN_NESTED: string[][] = [
   ["context", "personal_web", "gateway_socket"],
   ["context", "personal_web", "gateway_url"],
   ["context", "personal_web", "read_token_env"],
   ["context", "personal_web", "reply_token_env"],
+  ["kb", "llm_wiki", "url"],
+  ["kb", "llm_wiki", "token_env"],
+  ["kb", "llm_wiki", "token_file"],
 ];
 
 type Obj = Record<string, unknown>;
@@ -152,6 +160,7 @@ export function crossCheck(cfg: z.infer<typeof ConfigSchema>): Issue[] {
     issues.push({ path: "capture.auto_inbox_confidence", message: "直接进 Inbox 的置信度不能低于进“待确认”的置信度" });
   issues.push(...validateContextScheduleConfig(cfg.context.schedule));
   issues.push(...validatePersonalWebConfig(cfg.context.personal_web));
+  issues.push(...validateKbConfig(cfg.kb));
   return issues;
 }
 
@@ -402,11 +411,21 @@ export class SettingsService {
       return !b.success || JSON.stringify(a.data) !== JSON.stringify(b.data);
     });
     if (forbidden.length) return fail(forbidden.map((k) => ({ path: k, message: `出于安全考虑，${k} 不能在控制台修改，请直接编辑 ${this.file}` })));
-    const pwShape = ConfigSchema.shape.context.unwrap().shape.personal_web.unwrap().shape;
+    const leafSchemaOf = (segs: string[]): z.ZodType => {
+      let node: unknown = ConfigSchema;
+      for (const seg of segs) {
+        while (node && typeof (node as { unwrap?: () => unknown }).unwrap === "function") {
+          node = (node as { unwrap: () => unknown }).unwrap();
+        }
+        const shape = (node as { shape?: Record<string, unknown> } | undefined)?.shape;
+        if (!shape || !(seg in shape)) throw new Error(`内部配置错误：未知受保护路径 ${segs.join(".")}`);
+        node = shape[seg];
+      }
+      return node as z.ZodType;
+    };
     const forbiddenNested = FORBIDDEN_NESTED.filter((p) => {
-      const leaf = p[p.length - 1] as keyof typeof pwShape;
       const beforeVal = getIn(cur.data, p);
-      const parsedAfter = pwShape[leaf].safeParse(getIn(after, p));
+      const parsedAfter = leafSchemaOf(p).safeParse(getIn(after, p));
       return !parsedAfter.success || JSON.stringify(beforeVal) !== JSON.stringify(parsedAfter.data);
     });
     if (forbiddenNested.length) {

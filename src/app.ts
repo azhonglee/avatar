@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import path from "node:path";
 import { Cron } from "croner";
 import { Board, KnowledgeBase } from "./board.ts";
 import { Bus } from "./bus.ts";
@@ -7,7 +8,7 @@ import { registerCoreCommands } from "./core-commands.ts";
 import type { EffectHooks } from "./effects.ts";
 import type { Extensions } from "./ext.ts";
 import { registerModules } from "./modules.ts";
-import type { Config } from "./config.ts";
+import { ROOT, type Config } from "./config.ts";
 import { card, effectHandler, notify } from "./effects.ts";
 import { Engine, type Handler } from "./engine.ts";
 import { EventSupervisor, type Subscription } from "./events.ts";
@@ -18,7 +19,7 @@ import { startServer, type ConsoleServer } from "./server/index.ts";
 import { notifyPaDaemonReady, watchPaParentDeath } from "./daemon.ts";
 import { Store } from "./store.ts";
 import { errMsg, log, render, truncate } from "./util.ts";
-import { BotHandler, enqueueJob, jobHandler, type JobPayload } from "./workflows/agent.ts";
+import { BotHandler, enqueueJob, jobHandler, resolveJobPrompt, type JobPayload } from "./workflows/agent.ts";
 import { buildBrief } from "./workflows/brief.ts";
 import { Capture } from "./workflows/capture.ts";
 import { Dispatcher, type DispatchPayload } from "./workflows/dispatch.ts";
@@ -60,12 +61,15 @@ export function createApp(cfg: Config) {
   const ext: Extensions = {};
   bot.ext = ext;
   const effectHooks: EffectHooks = {};
+  if (kb.isLlmWiki()) {
+    effectHooks.createDoc = (a) => kb.createDoc(a.category ?? "weekly", a.title, a.markdown);
+  }
   const app = { cfg, store, ledger, lark, board, kb, capture, dispatcher, engine, bot, hooks, bus, commands, ext, effectHooks };
   engine.register(effectHandler(cfg, ledger, board, lark, store, effectHooks));
   engine.register(dispatcher.handler());
   engine.register(jobHandler(cfg, store, ledger, ext));
   engine.register(eventHandler(app));
-  registerCoreCommands(commands, { cfg, ledger, store, board, dispatcher, ext });
+  registerCoreCommands(commands, { cfg, ledger, store, board, kb, dispatcher, ext });
   registerModules(app);
   return app;
 }
@@ -108,7 +112,12 @@ function eventHandler(app: Pick<App, "cfg" | "ledger" | "capture" | "bot" | "eng
           if (await capture.onMinutes(ev)) hooks.onSignals();
           const token = String(ev.minute_token ?? "");
           if (cfg.kb.enabled && cfg.kb.minutes_notes && token) {
-            const task = render(loadPrompt("kb-minutes.md"), { minute_token: token, title: String(ev.title ?? "") });
+            const promptFile = cfg.kb.provider === "llm_wiki" ? "kb-minutes-llm-wiki.md" : "kb-minutes.md";
+            const task = render(loadPrompt(promptFile), {
+              minute_token: token,
+              title: String(ev.title ?? ""),
+              pa_bin: path.join(ROOT, "bin", "pa"),
+            });
             if (enqueueJob(ledger, `kb-minutes:${token}`, { name: "kb-minutes", task, notify: false })) engine.kick();
           }
           break;
@@ -158,7 +167,7 @@ export async function runConfiguredJob(app: App, name: string): Promise<string> 
   const job = app.cfg.jobs[name];
   if (!job) throw new Error(`未定义的作业：${name}`);
   const id = `${name}:manual-${Date.now()}`;
-  enqueueJob(app.ledger, id, { name, task: loadPrompt(job.prompt), harness: job.harness, notify: job.notify });
+  enqueueJob(app.ledger, id, { name, task: resolveJobPrompt(app.cfg, job.prompt), harness: job.harness, notify: job.notify });
   await app.engine.drain(["job", "effect"]);
   const w = app.ledger.get<JobPayload>(`job:${id}`);
   return w?.payload.result ?? `作业状态：${w?.state ?? "未知"}${w?.error ? `（${w.error}）` : ""}`;
@@ -249,7 +258,7 @@ export async function runDaemon(app: App, daemonOpts: { watchParentDeath?: boole
       ([name, j]) =>
         new Cron(j.cron, opts, (c: Cron) => {
           // 按“名称 + 计划时间”去重：同一时间槽只跑一次
-          if (enqueueJob(ledger, `${name}:${slot(c)}`, { name, task: loadPrompt(j.prompt), harness: j.harness, notify: j.notify })) engine.kick();
+          if (enqueueJob(ledger, `${name}:${slot(c)}`, { name, task: resolveJobPrompt(cfg, j.prompt), harness: j.harness, notify: j.notify })) engine.kick();
         }),
     ),
   ];

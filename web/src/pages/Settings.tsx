@@ -11,7 +11,7 @@ import { useToast } from "../lib/toast.tsx";
 type Obj = Record<string, any>;
 
 /** 可编辑的顶层配置段（只把改动过的段整段发回去）。 */
-const EDITABLE = ["context", "roles", "dispatch", "acceptance", "budget", "notify", "schedules", "delivery"] as const;
+const EDITABLE = ["context", "kb", "roles", "dispatch", "acceptance", "budget", "notify", "schedules", "delivery"] as const;
 
 export function getIn(o: unknown, path: string): any {
   return path.split(".").reduce<any>((v, k) => (v && typeof v === "object" ? v[k] : undefined), o);
@@ -392,6 +392,7 @@ const SCHEDULES: { key: string; label: string; hint: string }[] = [
 
 const PATH_LABEL: Record<string, string> = {
   context: "工作上下文",
+  kb: "个人知识库",
   roles: "执行者",
   dispatch: "派单",
   acceptance: "验收",
@@ -709,6 +710,42 @@ export function SettingsForm({ view, onSaved }: { view: SettingsView; onSaved: (
             </div>
             <div className="form-grid">
               <Num path="context.personal_web.debounce_ms" label="连续消息合并等待" min={0} step={500} suffix="毫秒" hint="同一会话短时间连发多条消息时合并成一次理解" />
+            </div>
+          </Section>
+        )}
+
+        {draft.kb && (
+          <Section
+            id="kb"
+            title="个人知识库"
+            keys={["kb"]}
+            hot={hot}
+            dirty={isDirty("kb")}
+            desc="选择飞书个人知识库或本机 LLM Wiki（回环地址与令牌路径仅允许在 config.yaml 中修改）。"
+          >
+            <div className="form-grid">
+              <Select
+                path="kb.provider"
+                label="知识库后端"
+                hint="切换后端需重启常驻进程"
+                options={[
+                  { value: "llm_wiki", label: "本机 LLM Wiki（混合检索 + 源文件自动索引）" },
+                  { value: "feishu", label: "飞书个人知识库" },
+                ]}
+              />
+              {getIn(draft, "kb.provider") === "llm_wiki" && (
+                <>
+                  <Text path="kb.llm_wiki.project" label="LLM Wiki 目标项目" hint="current（当前打开项目）或项目名 / UUID / 绝对路径" />
+                  <Text path="kb.llm_wiki.source_subdir" label="源文件子目录" hint="写入 <项目>/raw/sources/<子目录>/，默认 avatar" />
+                  <Num path="kb.llm_wiki.sync_min_confidence" label="自动同步最低置信度" min={0} max={1} step={0.05} hint="工作图谱知识置信度达到该值才自动同步到 LLM Wiki" />
+                </>
+              )}
+            </div>
+            <div className="toggles">
+              <Toggle path="kb.minutes_notes" label="妙记生成后自动整理进知识库" hint="自动提炼会议结论与待办" />
+              {getIn(draft, "kb.provider") === "llm_wiki" && (
+                <Toggle path="kb.llm_wiki.sync_context" label="工作图谱知识自动同步到 LLM Wiki" hint="每轮采集与手动维护知识后自动写入 raw/sources 并触发 rescan" />
+              )}
             </div>
           </Section>
         )}

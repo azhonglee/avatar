@@ -195,10 +195,19 @@ events:                      # 需在飞书开发者后台「事件与回调 →
 
 kb:
   enabled: true
-  space_id: ""                # 可填已有知识空间 ID 或 "my_library"；留空按 space_name 查找/新建，无新建权限时自动回退到我的文档库
+  provider: feishu            # feishu：飞书个人知识库；llm_wiki：本机 LLM Wiki（混合检索 + 写入 raw/sources 自动 rescan 建图谱与向量索引）
+  space_id: ""                # 仅 feishu：可填已有知识空间 ID 或 "my_library"；留空按 space_name 查找/新建，无新建权限时自动回退到我的文档库
   space_name: 个人知识库
   nodes: ["00 Inbox", "会议纪要", "项目", "主题", "变更日志"]
-  minutes_notes: true
+  minutes_notes: true         # 妙记生成后，自动让大脑把纪要整理进知识库
+  llm_wiki:                   # 仅 provider: llm_wiki 时使用
+    url: "http://127.0.0.1:19828"            # 本机 LLM Wiki 本地 HTTP API 地址（仅允许回环地址）
+    project: current                         # current（当前打开项目）| 项目 UUID | 绝对路径 | 项目名称
+    token_env: LLM_WIKI_API_TOKEN            # 令牌环境变量名（优先于 token_file，勿把明文写进本文件）
+    token_file: "~/.config/llm-wiki/api-token"
+    source_subdir: avatar                    # 源文件写入子目录（<project>/raw/sources/<source_subdir>/）
+    sync_context: true                       # 自动将工作图谱高置信度知识/项目结论同步为 LLM Wiki 源文件并触发 rescan
+    sync_min_confidence: 0.7                 # 自动同步的最低知识置信度（人工/命令写入的 1.0 始终同步）
 
 jobs:                        # 定时 agent 作业：brain 带受限的 lark-cli 执行一段提示词
   kb-weekly:

@@ -32,6 +32,10 @@ export interface EffectHooks {
    * 个人 Web 协议回复执行器（由工作上下文模块注册，用于确认后的草稿或显式开启 agent_trigger 后的会话回复，带发送前核验与独立回读确认）。
    */
   pwReply?: (args: { chat_id: string; message_id: string; root_id?: string; text: string; cid: string }) => Promise<void>;
+  /**
+   * 自定义文档写入器（当 kb.provider === "llm_wiki" 时由 createApp 注册，将周报等确认草稿落盘到 LLM Wiki 并触发 rescan）。
+   */
+  createDoc?: (args: { title: string; markdown: string; category?: string }) => Promise<string>;
 }
 
 export function effectHandler(cfg: Config, ledger: Ledger, board: Board, lark: Lark, store: Store, hooks: EffectHooks = {}): Handler<Effect> {
@@ -111,6 +115,11 @@ export function effectHandler(cfg: Config, ledger: Ledger, board: Board, lark: L
           break;
         }
         case "doc.create": {
+          if (hooks.createDoc) {
+            const loc = await hooks.createDoc({ title: e.args.title, markdown: e.args.markdown, category: "weekly" });
+            if (loc) store.set(`effect.result.${item.id}`, loc);
+            break;
+          }
           const out = await lark.run(["docs", "+create", "--doc-format", "markdown", "--title", e.args.title, "--parent-position", "my_library", "--content", "-"], {
             as: "user",
             input: e.args.markdown,
