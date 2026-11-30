@@ -617,7 +617,7 @@ roles: { brain: brain }
         app2.store.db.close();
       }
 
-      // 6) PersonalWebBridge 运行时纯靠 gateway.env（完全无环境变量）自动订阅 SSE 并落库观测
+      // 6) PersonalWebBridge 运行时纯靠 gateway.env（完全无环境变量）自动订阅 SSE 并触发 Agent（不落库 ctx_obs）
       const prevEnvRead = process.env.FEISHU_GW_READ_TOKEN;
       const prevEnvReply = process.env.FEISHU_GW_REPLY_TOKEN;
       const prevCred = process.env.CREDENTIALS_DIRECTORY;
@@ -629,16 +629,17 @@ roles: { brain: brain }
         personalWeb: { enabled: true, gateway_socket: gw.sockPath, send_replies: false },
       });
       const bridgeApp = createApp(loadConfig(bridgeCfgFile));
+      bridgeApp.cfg.context.personal_web.agent_trigger = true;
       try {
         writeGatewayEnvFile(bridgeApp.cfg.dataDir, { FEISHU_GW_READ_TOKEN: gw.tokens.readToken });
         const ctxStore = new ContextStore(bridgeApp.store.db);
+        const triggers: { message_id: string; prompt: string }[] = [];
         const bridge = new PersonalWebBridge(bridgeApp, ctxStore, {
-          onFastTrigger: () => undefined,
-          onReconnect: () => undefined,
+          onAgentTrigger: (t) => triggers.push({ message_id: t.message_id, prompt: t.prompt }),
           onNeedsLogin: () => undefined,
           watchIntervalMs: 50,
         });
-        // 预先在网关写入一条私聊消息事件
+        // 预先在网关写入一条私聊 @我 /pa 触发事件
         gw.gwStore.appendMessage({
           id: "99001",
           conversationId: "dm-env-file-test",
@@ -647,13 +648,13 @@ roles: { brain: brain }
           chatNameResolved: true,
           actorId: "actor-zs",
           senderType: GATEWAY_USER_SENDER_TYPE,
-          text: "验证纯 gateway.env 启动 SSE 消费",
+          text: "@测试主人 /pa 验证纯 gateway.env 启动 SSE 消费",
           createdAtMs: Date.now(),
           rootId: "",
           parentId: "",
           threadId: "",
           position: 1,
-          mentions: [],
+          mentions: [{ id: "1001", name: "测试主人", start: 0, end: 5 }],
           resources: [],
           ownerId: "1001",
           ownerName: "测试主人",
@@ -661,12 +662,13 @@ roles: { brain: brain }
         const handle = bridge.start();
         try {
           const deadline = Date.now() + 5_000;
-          while (Date.now() < deadline && !ctxStore.obs("pw:99001")) {
+          while (Date.now() < deadline && triggers.length === 0) {
             await new Promise((r) => setTimeout(r, 40));
           }
-          const obs = ctxStore.obs("pw:99001");
-          assert.ok(obs, "PersonalWebBridge 应仅凭 gateway.env 连通 SSE 并消费事件");
-          assert.match(obs.text, /纯 gateway\.env/);
+          assert.equal(triggers.length, 1, "PersonalWebBridge 应仅凭 gateway.env 连通 SSE 并消费事件");
+          assert.equal(triggers[0].message_id, "99001");
+          assert.match(triggers[0].prompt, /纯 gateway\.env/);
+          assert.equal(ctxStore.obs("pw:99001"), undefined, "PersonalWebBridge 不得将网关消息写入 ctx_obs");
         } finally {
           handle.stop();
         }

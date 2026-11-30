@@ -170,7 +170,7 @@ describe("SettingsPage", () => {
       evening: "30 18 * * 1-5",
       weekly: "0 17 * * 5",
       autonomy: { auto_close: true, mute_legacy: true, create_own_todo: false },
-      personal_web: { enabled: false, fast_lane: true, pre_draft: false, send_replies: false, agent_trigger: false, debounce_ms: 2500 },
+      personal_web: { enabled: false, send_replies: false, agent_trigger: false },
     };
     const view = makeSettingsView({
       hot_reload: { ...makeSettingsView().hot_reload, context: true },
@@ -230,7 +230,7 @@ describe("SettingsPage", () => {
       evening: "30 18 * * 1-5",
       weekly: "0 17 * * 5",
       autonomy: { auto_close: true, mute_legacy: true, create_own_todo: false },
-      personal_web: { enabled: false, fast_lane: true, pre_draft: false, send_replies: false, agent_trigger: false, debounce_ms: 2500 },
+      personal_web: { enabled: false, send_replies: false, agent_trigger: false },
     };
     const view = makeSettingsView({
       hot_reload: { ...makeSettingsView().hot_reload, context: true },
@@ -276,7 +276,7 @@ describe("SettingsPage", () => {
       evening: "30 18 * * 1-5",
       weekly: "0 17 * * 5",
       autonomy: { auto_close: true, mute_legacy: true, create_own_todo: false },
-      personal_web: { enabled: true, fast_lane: true, pre_draft: false, send_replies: true, agent_trigger: false, debounce_ms: 2500 },
+      personal_web: { enabled: true, send_replies: true, agent_trigger: false },
     };
     const view = makeSettingsView({
       hot_reload: { ...makeSettingsView().hot_reload, context: true },
@@ -330,7 +330,7 @@ describe("SettingsPage", () => {
       evening: "30 18 * * 1-5",
       weekly: "0 17 * * 5",
       autonomy: { auto_close: true, mute_legacy: true, create_own_todo: false },
-      personal_web: { enabled: false, fast_lane: true, pre_draft: false, send_replies: false, agent_trigger: false, debounce_ms: 2500 },
+      personal_web: { enabled: false, send_replies: false, agent_trigger: false },
     };
     const view = makeSettingsView({
       hot_reload: { ...makeSettingsView().hot_reload, context: true },

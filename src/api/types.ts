@@ -636,7 +636,7 @@ export interface CtxStatus {
 /** 一轮采集 + 理解的结果 */
 export interface CtxCycleReport {
   skipped: boolean;
-  sources: { source: string; count: number; error: string; dropped?: number; promoted_kb?: number }[];
+  sources: { source: string; count: number; error: string }[];
   convs: number;
   created: number;
   closed: number;

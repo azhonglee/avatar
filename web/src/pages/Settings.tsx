@@ -700,16 +700,11 @@ export function SettingsForm({ view, onSaved }: { view: SettingsView; onSaved: (
               <Toggle path="context.autonomy.mute_legacy" label="自动静音历史遗留项目" />
               <Toggle path="context.autonomy.create_own_todo" label="把你的承诺建成飞书任务" hint="只建给你自己" />
             </div>
-            <h3 className="group-title">个人 Web 独立网关（秒级接收任意群 @我 与私聊）</h3>
+            <h3 className="group-title">个人 Web 独立网关（仅用于 IM 触发 Agent 与回复消息，不写入工作上下文和知识库）</h3>
             <div className="toggles">
               <Toggle path="context.personal_web.enabled" label="启用独立个人 Web 网关客户端" hint="需先独立部署并启动 feishu-gateway，并在 config.yaml 配置 gateway_socket 或回环 gateway_url 与令牌环境变量；改后需重启常驻进程" />
-              <Toggle path="context.personal_web.fast_lane" label="@我 与私聊秒级快通道" hint="不等定时采集周期，立刻做单会话理解并推送提醒卡片" />
-              <Toggle path="context.personal_web.pre_draft" label="高优先级请求自动预起草" hint="只生成待确认草稿，永远不会自动在群里发言" />
-              <Toggle path="context.personal_web.send_replies" label="确认草稿后允许经网关发送回复" hint="仅对尚未拿到开放平台 ID 的实时消息生效，同时需网关侧开启 allow_reply 并提供独立 reply_token" />
+              <Toggle path="context.personal_web.send_replies" label="允许经网关发送回复消息" hint="用于个人会话触发 Agent 后以本人身份回复原会话，同时需网关侧开启 allow_reply 并提供独立 reply_token" />
               <Toggle path="context.personal_web.agent_trigger" label="个人会话 @自己 / 他人 @我 + /pa 触发 Agent" hint="私聊或群聊中本人 @自己，或他人 @我 且带 /pa 时直接触发 Agent 并以本人身份回复原会话（需开启上方网关回复权限；他人亦可触发完整 Agent，请注意安全风险）" />
-            </div>
-            <div className="form-grid">
-              <Num path="context.personal_web.debounce_ms" label="连续消息合并等待" min={0} step={500} suffix="毫秒" hint="同一会话短时间连发多条消息时合并成一次理解" />
             </div>
           </Section>
         )}

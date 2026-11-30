@@ -73,9 +73,6 @@ function makeApp(dir: string, overrides: { agent_trigger?: boolean; send_replies
           gateway_socket: defaultSock,
           read_token_env: "TEST_PW_AGENT_READ_TOKEN",
           reply_token_env: "TEST_PW_AGENT_REPLY_TOKEN",
-          fast_lane: true,
-          debounce_ms: 0,
-          pre_draft: false,
           send_replies: overrides.send_replies ?? true,
           agent_trigger: overrides.agent_trigger ?? true,
         },
@@ -261,24 +258,21 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
     assert.ok(cut.endsWith("（回复过长已截断）"));
   });
 
-  it("PersonalWebBridge enforces agent_trigger toggle, rules, fast_lane preservation, anti-loop, deny, and freshness", () => {
+  it("PersonalWebBridge enforces agent_trigger toggle, rules, zero ctx_obs writes, anti-loop, deny, and freshness", () => {
     const dir = makeTmp("pa-pw-trigger-bridge-");
     const app = makeApp(dir, { agent_trigger: false, send_replies: true });
     try {
       const now = 1_800_000_000_000;
-      const fastTriggers: string[] = [];
       const agentTriggers: PersonalWebAgentTrigger[] = [];
       const svc = new ContextService(app);
       const hooks = (
         svc.personalWeb as unknown as {
           hooks: {
-            onFastTrigger: (t: { trigger_obs_id: string }) => void;
             onAgentTrigger?: (t: PersonalWebAgentTrigger) => void;
             now?: () => number;
           };
         }
       ).hooks;
-      hooks.onFastTrigger = (t) => fastTriggers.push(t.trigger_obs_id);
       hooks.onAgentTrigger = (t) => agentTriggers.push(t);
       hooks.now = () => now;
 
@@ -299,7 +293,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
       assert.equal(isHotPath(["context", "personal_web", "agent_trigger"]), true);
       app.cfg.context.personal_web.agent_trigger = true;
 
-      // 本人私聊 @自己 -> 触发 Agent，不触发 fast_lane
+      // 本人私聊 @自己 -> 触发 Agent，且不写入 ctx_obs
       svc.personalWeb.handleGatewayMessage(
         makeGatewayMsg({
           id: "self-dm",
@@ -315,7 +309,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
       assert.equal(agentTriggers[0].trigger_kind, "self_mention");
       assert.equal(agentTriggers[0].prompt, "帮我看看今天待办");
       assert.equal(agentTriggers[0].conversation_kind, "dm");
-      assert.deepEqual(fastTriggers, []);
+      assert.equal(svc.store.obs("pw:self-dm"), undefined);
 
       // 本人群聊 @自己 -> 触发 Agent
       svc.personalWeb.handleGatewayMessage(
@@ -348,7 +342,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
       );
       assert.equal(agentTriggers.length, 2);
 
-      // 他人 @我 但不带 /pa -> 不触发 Agent，但仍照常触发 fast_lane
+      // 他人 @我 但不带 /pa -> 不触发 Agent，也不写入 ctx_obs
       svc.personalWeb.handleGatewayMessage(
         makeGatewayMsg({
           id: "other-normal-at",
@@ -361,7 +355,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
         }),
       );
       assert.equal(agentTriggers.length, 2);
-      assert.deepEqual(fastTriggers, ["pw:other-normal-at"]);
+      assert.equal(svc.store.obs("pw:other-normal-at"), undefined);
 
       // 他人私聊 @我 + /pa -> 触发 Agent（other_pa）
       svc.personalWeb.handleGatewayMessage(
@@ -467,7 +461,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
       );
       assert.equal(agentTriggers.length, 4);
 
-      // 定时采集 im:* 先一步入库导致 addObs 跨通道去重合并（inserted=0）时，首次个人 Web 消息仍必须触发 Agent，二次重放不重复触发
+      // 即使定时采集 im:* 已入库同文消息，个人 Web 触发互不耦合：首次正常触发，二次重放幂等不重触发，且不写 pw:* 观测
       svc.store.addObs([
         {
           id: "im:om_cross_1",
@@ -495,11 +489,12 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
           createdAtMs: now,
         }),
       );
-      assert.equal(agentTriggers.length, 5, "im:* 先到跨通道合并时仍应触发个人 Web Agent");
+      assert.equal(agentTriggers.length, 5);
       assert.equal(agentTriggers[4].message_id, "pw-cross-1");
       assert.equal(agentTriggers[4].prompt, "帮我查下今天排期");
+      assert.equal(svc.store.obs("pw:pw-cross-1"), undefined);
 
-      // 再次重放同一条 pw-cross-1 -> 已记录 pwAlias(msg) 不得重复触发
+      // 再次重放同一条 pw-cross-1 -> 幂等不得重复触发
       svc.personalWeb.handleGatewayMessage(
         makeGatewayMsg({
           id: "pw-cross-1",
@@ -511,7 +506,9 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
           createdAtMs: now,
         }),
       );
-      assert.equal(agentTriggers.length, 5, "跨通道合并后的重放消息不得重复触发");
+      assert.equal(agentTriggers.length, 5);
+      const pwObsRows = (svc.store.db.prepare("SELECT COUNT(*) AS n FROM ctx_obs WHERE id LIKE 'pw:%'").get() as { n: number }).n;
+      assert.equal(pwObsRows, 0, "handleGatewayMessage 不得向 ctx_obs 写入任何 pw:* 观测");
     } finally {
       app.store.db.close();
       fs.rmSync(dir, { recursive: true, force: true });
@@ -587,24 +584,30 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
       assert.equal(sentReplies[1].root_id, "root-10");
       assert.match(sentReplies[1].text, /用法：\/do/);
 
-      // 3) 自由对话 -> 注入会话最近消息背景并调 superagent，把输出经 pw.reply 发回原群
+      // 3) 自由对话 -> 经网关只读接口按需拉取最近会话消息背景（纯内存、不写 ctx_obs）并调 superagent，把输出经 pw.reply 发回原群
       const ctxSvc = new ContextService(app);
-      ctxSvc.store.addObs([
-        {
-          id: "pw:bg-1",
-          source: "im",
-          kind: "group",
-          conv: "pw_chat:grp-chat",
-          conv_name: "项目协作群",
-          actor_id: "actor-2",
-          actor_name: "张三",
-          is_me: false,
-          time: Date.now() - 60_000,
-          text: "今天发布窗口在 18:00，请大家提前确认",
-          url: "",
-          meta: { chat_type: "group", sender_type: "user" },
-        },
-      ]);
+      ctxSvc.store.setPwAlias("actor", "actor-2", "张三");
+      const freeNow = Date.now();
+      (ctxSvc.personalWeb as unknown as { hooks: { gatewayClient?: unknown } }).hooks.gatewayClient = {
+        readContext: async () => ({
+          owner_id: "owner-1",
+          owner_name: "李迎忠",
+          chat_name: "项目协作群",
+          messages: [
+            makeGatewayMsg({
+              id: "bg-1",
+              conversationId: "grp-chat",
+              conversationKind: "group",
+              chatName: "项目协作群",
+              actorId: "actor-2",
+              text: "今天发布窗口在 18:00，请大家提前确认",
+              createdAtMs: freeNow - 60_000,
+              mentions: [],
+            }),
+          ],
+        }),
+      };
+      app.ext.context!.personalWebRecentContext = (opts, sig) => ctxSvc.personalWeb.readRecentContext(opts, sig);
       app.ledger.enqueue({
         id: "event:personal_web.agent_trigger:msg-free",
         kind: "event",
@@ -622,6 +625,15 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
           actor_id: "actor-2",
           actor_name: "张三",
           is_me: false,
+          anchor: {
+            id: "msg-free",
+            conversationId: "grp-chat",
+            rootId: "msg-free",
+            parentId: "",
+            threadId: "",
+            position: 10,
+            createdAtMs: freeNow,
+          },
         },
       });
       await app.engine.drain(["event", "effect"]);
@@ -629,6 +641,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
       assert.equal(sentReplies[2].chat_id, "grp-chat");
       assert.equal(sentReplies[2].message_id, "msg-free");
       assert.equal(sentReplies[2].text, "今天有 2 件待办：评审设计文档、完成发布检查。");
+      assert.equal(ctxSvc.store.obs("pw:bg-1"), undefined, "按需拉取的会话背景不得写入 ctx_obs");
       const capturedPrompt = fs.readFileSync(promptFile, "utf8");
       assert.match(capturedPrompt, /项目协作群/);
       assert.match(capturedPrompt, /张三/);
@@ -754,7 +767,8 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
       assert.equal(fs.existsSync(promptFile), false, "占位名命中已学黑名单真名时不得执行 harness");
       assert.equal(sentReplies.length, 3);
 
-      // 8) 执行期间热关闭 agent_trigger=false（TOCTOU）-> 放弃发送 pw.reply；入口关闭则直接跳过
+      // 8) 执行期间热关闭 agent_trigger=false（TOCTOU）-> 中止执行、不跑 harness 也不入队 pw.reply；入口关闭则直接跳过
+      fs.rmSync(promptFile, { force: true });
       const midFlightEffects = await app.bot.onPersonalWebTrigger(
         {
           trigger_kind: "self_mention",
@@ -779,6 +793,8 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
         },
       );
       assert.deepEqual(midFlightEffects, [], "执行期间热关闭 agent_trigger 后不得入队 pw.reply");
+      assert.equal(fs.existsSync(promptFile), false, "loadRecentContext 后发现关闭触发时不得运行 harness");
+      assert.equal(app.store.get("op.pw.agent.reply.msg-hot-off"), undefined, "中止执行不得污染 store.once 缓存");
 
       fs.rmSync(promptFile, { force: true });
       const entryOffEffects = await app.bot.onPersonalWebTrigger(
@@ -801,6 +817,37 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
       assert.deepEqual(entryOffEffects, [], "agent_trigger 关闭时入口直接跳过");
       assert.equal(fs.existsSync(promptFile), false);
       app.cfg.context.personal_web.agent_trigger = true;
+
+      // 9) M5 回归：loadRecentContext 刚从网关学到被排除/静音的会话真名 -> 调用 Agent 前立即中止，不执行 harness 写副作用也不写 store.once
+      fs.rmSync(promptFile, { force: true });
+      const lateDeniedEffects = await app.bot.onPersonalWebTrigger(
+        {
+          trigger_kind: "self_mention",
+          prompt: "帮我改一下配置",
+          raw_text: "@李迎忠 帮我改一下配置",
+          conv: "pw_chat:chat-late-denied",
+          conv_name: "群聊(denied)",
+          conversation_kind: "group",
+          chat_id: "chat-late-denied",
+          message_id: "msg-late-denied",
+          root_id: "msg-late-denied",
+          actor_id: "owner-1",
+          actor_name: "李迎忠",
+          is_me: true,
+        },
+        { signal: new AbortController().signal, attempt: 1 },
+        {
+          isChatDenied: (cid, name) => app.ext.context?.isPersonalWebChatDenied?.(cid, name) ?? false,
+          loadRecentContext: async () => {
+            // 模拟 readRecentContext 从网关发现该会话实为被排除的「敏感群」并缓存了 chat_name
+            ctxSvc.store.setPwAlias("chat_name", "chat-late-denied", "敏感群");
+            return "";
+          },
+        },
+      );
+      assert.deepEqual(lateDeniedEffects, [], "loadRecentContext 学到黑名单会话后不得入队 pw.reply");
+      assert.equal(fs.existsSync(promptFile), false, "loadRecentContext 学到黑名单会话后不得调用 harness 产生副作用");
+      assert.equal(app.store.get("op.pw.agent.reply.msg-late-denied"), undefined, "黑名单拦截不得写入 store.once 缓存");
     } finally {
       app.store.db.close();
       fs.rmSync(dir, { recursive: true, force: true });

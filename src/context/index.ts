@@ -28,14 +28,9 @@ import {
 import { Connectors, relinkMeegoItems } from "./connectors.ts";
 import { defaultDraftKind, Drafter } from "./drafts.ts";
 import { FocusManager } from "./focus.ts";
-import {
-  bestEffortSyncKnowledgeToLlmWiki,
-  hasDueLlmWikiSync,
-  isKbSyncEligibleEntity,
-  isPersonalWebOnlyEvidence,
-  syncContextKnowledgeToLlmWiki,
-} from "./kb-sync.ts";
-import { legacyPersonalWebArtifacts, PersonalWebBridge, type FastAnchor } from "./personal-web.ts";
+import { bestEffortSyncKnowledgeToLlmWiki, hasDueLlmWikiSync, syncContextKnowledgeToLlmWiki } from "./kb-sync.ts";
+import type { GatewayAnchor } from "../gateway/protocol.ts";
+import { legacyPersonalWebArtifacts, PersonalWebBridge } from "./personal-web.ts";
 import { ContextStore, norm, type ItemRow, type ProjectRow } from "./store.ts";
 import { splitProject, Understander, UnderstandParseError, type SplitResult } from "./understand.ts";
 import { ContextViews, startOfDay } from "./views.ts";
@@ -85,7 +80,6 @@ export function shouldRunContextCycle(ts: number, schedule: ContextSchedule, tim
 
 type CtxPayload =
   | { task: "cycle" }
-  | { task: "fast"; conv: string; conv_name: string; trigger_obs_id: string; anchor?: FastAnchor }
   | { task: "draft"; item_id: string; kind?: CtxDraftKind }
   | { task: "weekly"; days: number }
   | { task: "split"; project_id: string };
@@ -101,8 +95,6 @@ export class ContextService {
   drafter: Drafter;
   personalWeb: PersonalWebBridge;
   running = false;
-  /** 正在执行理解的会话集合：防止 fastCycle 与 cycle / 连续 fastCycle 并行理解同一会话导致重复建事项与提醒 */
-  private readonly activeConvs = new Set<string>();
 
   constructor(app: App) {
     this.app = app;
@@ -113,46 +105,29 @@ export class ContextService {
     this.understander = new Understander(app, this.store, this.sessions);
     this.views = new ContextViews(app, this.store, this.focus, this.sessions);
     this.drafter = new Drafter(app, this.store);
-    this.personalWeb = new PersonalWebBridge(
-      app,
-      this.store,
-      {
-        onFastTrigger: (t) => {
-          this.enqueue(`fast:${t.conv}:${t.trigger_obs_id}`, {
-            task: "fast",
-            conv: t.conv,
-            conv_name: t.conv_name,
-            trigger_obs_id: t.trigger_obs_id,
-            anchor: t.anchor,
-          });
-        },
-        onAgentTrigger: (t) => {
-          if (
-            this.app.ledger.enqueue({
-              id: `event:personal_web.agent_trigger:${t.message_id}`,
-              kind: "event",
-              ref: "personal_web.agent_trigger",
-              payload: t as unknown as Record<string, unknown>,
-            })
-          ) {
-            this.app.engine.kick();
-          }
-        },
-        onReconnect: () => {
-          this.enqueue(`cycle:pw-reconnect-${Math.floor(Date.now() / 60_000)}`, { task: "cycle" });
-        },
-        onNeedsLogin: (reason) => {
-          const day = this.today();
-          this.app.ledger.emit(
-            "context:pw-needs-login",
-            [notify(`⚠️ 飞书个人 Web 独立网关不可用或登录已失效（${truncate(reason, 200)}）。请在网关侧运行 \`feishu-gateway login\` 或检查网关服务；期间定时飞书采集仍继续兜底。`, "failure")],
-            `pw-needs-login-${day}`,
-          );
+    this.personalWeb = new PersonalWebBridge(app, this.store, {
+      onAgentTrigger: (t) => {
+        if (
+          this.app.ledger.enqueue({
+            id: `event:personal_web.agent_trigger:${t.message_id}`,
+            kind: "event",
+            ref: "personal_web.agent_trigger",
+            payload: t as unknown as Record<string, unknown>,
+          })
+        ) {
           this.app.engine.kick();
-        },
+        }
       },
-      this.focus,
-    );
+      onNeedsLogin: (reason) => {
+        const day = this.today();
+        this.app.ledger.emit(
+          "context:pw-needs-login",
+          [notify(`⚠️ 飞书个人 Web 独立网关不可用或登录已失效（${truncate(reason, 200)}）。请在网关侧运行 \`feishu-gateway login\` 或检查网关服务；期间工作上下文与知识库定时采集不受影响。`, "failure")],
+          `pw-needs-login-${day}`,
+        );
+        this.app.engine.kick();
+      },
+    });
   }
 
   private get cfg() {
@@ -207,21 +182,18 @@ export class ContextService {
     const kv = this.app.store;
     try {
       this.store.wakeSnoozed();
-      const pulled = await this.connectors.pullAll();
-      rep.sources = pulled;
-      const promotedKb = pulled.some((s) => (s.promoted_kb ?? 0) > 0);
-      for (const s of pulled) if (s.error) rep.errors.push(`${s.source}: ${s.error}`);
+      rep.sources = await this.connectors.pullAll();
+      for (const s of rep.sources) if (s.error) rep.errors.push(`${s.source}: ${s.error}`);
       await this.ensureOwnerName();
       const created: ItemRow[] = [];
-      let kbEligibleChanges = 0;
       if (this.cfg.context.understand) {
         // 每轮最多理解 max_convs_per_cycle 个会话批次；按图谱关注分级（直接信号 / focus 优先，digest 到点再批处理，cold 跳过）
         let budget = this.cfg.context.max_convs_per_cycle;
         const par = this.cfg.context.understand_parallel;
         const failedInCycle = new Set<string>();
         while (budget > 0 && !signal?.aborted) {
-          const plan = this.focus.planPending(Date.now(), true, this.activeConvs);
-          const candidates = plan.ready.filter((c) => !this.activeConvs.has(c.conv) && !failedInCycle.has(c.conv));
+          const plan = this.focus.planPending(Date.now(), true);
+          const candidates = plan.ready.filter((c) => !failedInCycle.has(c.conv));
           if (!candidates.length) break;
           // 按顶层项目作用域归组：同项目跨群进入同一项目滚动会话（串行连贯），不同项目之间仍可并行
           const byScope = new Map<string, { target: ScopeTarget; convs: typeof candidates }>();
@@ -252,15 +224,8 @@ export class ContextService {
               }
             }
           }
-          const waveConvs = groups.flatMap((g) => g.convs);
-          if (!waveConvs.length) break;
-          for (const c of waveConvs) this.activeConvs.add(c.conv);
-          let results: PromiseSettledResult<Awaited<ReturnType<Understander["runBatch"]>>>[];
-          try {
-            results = await Promise.allSettled(groups.map((g) => this.understander.runBatch(workId, g.convs, signal, g.target)));
-          } finally {
-            for (const c of waveConvs) this.activeConvs.delete(c.conv);
-          }
+          if (!groups.length) break;
+          const results = await Promise.allSettled(groups.map((g) => this.understander.runBatch(workId, g.convs, signal, g.target)));
           if (signal?.aborted) throw new Error("aborted");
           let progress = 0;
           results.forEach((res, gi) => {
@@ -273,7 +238,6 @@ export class ContextService {
               rep.closed += r.closed.length;
               rep.knowledge += r.knowledge;
               rep.updates += r.updates;
-              kbEligibleChanges += r.kbEligibleKnowledge + r.kbEligibleUpdates;
               rep.conflicts += r.conflicts;
               rep.rejected += r.rejected;
               created.push(...r.created);
@@ -308,8 +272,8 @@ export class ContextService {
       rep.nudged = this.nudge(created);
       this.autonomy(created);
       if (
-        kbEligibleChanges > 0 ||
-        promotedKb ||
+        rep.knowledge > 0 ||
+        rep.updates > 0 ||
         (this.app.kb.isLlmWiki() && this.cfg.kb.llm_wiki.sync_context && hasDueLlmWikiSync(this.app.store, this.cfg.kb.llm_wiki.rescan_cooldown_min))
       ) {
         await bestEffortSyncKnowledgeToLlmWiki(this.app, this.store);
@@ -326,76 +290,12 @@ export class ContextService {
     }
   }
 
-  /**
-   * 快通道单会话理解：收到个人 Web 的「@我」或对方私聊时触发，
-   * 不等待定时采集周期与全量来源采集，直接理解当前会话并立刻推送提醒卡片（可选预起草，仍需你确认才发）。
-   */
-  async fastCycle(
-    workId: string,
-    p: { conv: string; conv_name: string; trigger_obs_id: string; anchor?: FastAnchor },
-    signal?: AbortSignal,
-  ): Promise<{ fresh: number; created: number; nudged: number; pre_drafted: number }> {
-    if (!this.cfg.context.understand) return { fresh: 0, created: 0, nudged: 0, pre_drafted: 0 };
-    await this.ensureOwnerName();
-    if (p.anchor) {
-      await this.personalWeb.hydrateContext(p.anchor, p.conv, p.conv_name, signal);
-    }
-    const window = this.store.convWindow(p.conv);
-    if (!window.length) return { fresh: 0, created: 0, nudged: 0, pre_drafted: 0 };
-    const scope = scopeForConv(this.store, this.focus, p.conv, p.conv_name);
-    const r = await this.understander.runBatch(workId, [{ conv: p.conv, conv_name: p.conv_name }], signal, scope);
-    relinkMeegoItems(this.store);
-    this.store.mergeConflicts();
-    this.markNotImportant();
-    this.syncDrafts();
-    const nudged = this.nudge(r.created);
-    this.autonomy(r.created);
-    // 仅当本次快通道理解的证据已被 lark-cli 确认（如防抖/LLM 期间被 pullIm 回填确认）时才同步外部知识库；
-    // 纯未确认的 feishu-gateway 消息两个计数均为 0，绝不触发同步或污染冷却延后标记。
-    if (r.kbEligibleKnowledge > 0 || r.kbEligibleUpdates > 0) {
-      await bestEffortSyncKnowledgeToLlmWiki(this.app, this.store);
-    }
-
-    let preDrafted = 0;
-    if (this.cfg.context.personal_web.pre_draft) {
-      for (const c of r.created) {
-        const it = this.store.item(c.id);
-        if (!it || it.status !== "open" || it.kind !== "ask_me" || it.priority !== "high") continue;
-        if (it.meta.needs_review || it.feedback === "unimportant" || !this.draftable(it)) continue;
-        if (this.enqueue(`draft:${it.id}:reply:fast`, { task: "draft", item_id: it.id, kind: "reply" })) preDrafted++;
-      }
-    }
-    return { fresh: r.fresh, created: r.created.length, nudged, pre_drafted: preDrafted };
-  }
-
-  /** 为个人 Web 触发的 Agent 补读并格式化最近会话消息背景（只读、最佳努力）。 */
+  /** 为个人 Web 触发的 Agent 按需经网关读取并格式化最近会话背景（纯内存读取，不落库 ctx_obs）。 */
   async personalWebRecentContext(
-    opts: { conv: string; conv_name: string; exclude_obs_id?: string; anchor?: FastAnchor },
+    opts: { conv: string; conv_name: string; exclude_obs_id?: string; anchor?: GatewayAnchor },
     signal?: AbortSignal,
   ): Promise<string> {
-    const nativeChatId = opts.anchor?.conversationId || (opts.conv.startsWith("pw_chat:") ? opts.conv.slice("pw_chat:".length) : "");
-    if (nativeChatId && this.personalWeb.isChatDeniedWithKnownName(nativeChatId, opts.conv_name)) return "";
-    if (opts.anchor) {
-      await this.personalWeb.hydrateContext(opts.anchor, opts.conv, opts.conv_name, signal);
-      // hydrateContext 可能刚学到真实群名/对端名，需再次核验排除/静音规则（fail-closed）
-      if (nativeChatId && this.personalWeb.isChatDeniedWithKnownName(nativeChatId, opts.conv_name)) return "";
-    }
-    const list = this.store
-      .convObs(opts.conv, Date.now() - DAY, 15)
-      .filter((o) => o.id !== opts.exclude_obs_id && o.text.trim().length > 0)
-      .slice(-12);
-    if (!list.length) return "";
-    const fmt = new Intl.DateTimeFormat("zh-CN", {
-      timeZone: this.cfg.owner.timezone,
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: false,
-    });
-    return list
-      .map((o) => `[${fmt.format(new Date(o.time))}] ${o.is_me ? "【我】" : o.actor_name || o.actor_id}: ${truncate(o.text, 300)}`)
-      .join("\n");
+    return this.personalWeb.readRecentContext(opts, signal);
   }
 
   private async ensureOwnerName(): Promise<void> {
@@ -577,20 +477,6 @@ export class ContextService {
           this.app.ledger.transition(item, { state: r.skipped ? "skipped" : "done", terminal: true, payload: { ...p, report: r } as never });
           return;
         }
-        if (p.task === "fast") {
-          if (this.activeConvs.has(p.conv)) {
-            this.app.ledger.release(item.id, { nextAt: Date.now() + 3_000, refund: true });
-            return;
-          }
-          this.activeConvs.add(p.conv);
-          try {
-            const r = await this.fastCycle(item.id, p, ctx.signal);
-            this.app.ledger.transition(item, { state: "done", terminal: true, payload: { ...p, report: r } as never });
-          } finally {
-            this.activeConvs.delete(p.conv);
-          }
-          return;
-        }
         if (p.task === "draft") {
           const d = await this.drafter.forItem(p.item_id, p.kind);
           this.app.ledger.transition(item, { state: "done", terminal: true, payload: { ...p, draft_id: d.id } as never });
@@ -613,7 +499,7 @@ export class ContextService {
       },
       onExhausted: (item, err) => {
         const p = item.payload;
-        if (p.task === "cycle" || p.task === "fast") return { patch: { state: "errored" } };
+        if (p.task === "cycle") return { patch: { state: "errored" } };
         const what = p.task === "draft" ? "起草" : p.task === "split" ? "拆分子项目" : "周报草稿";
         return { patch: { state: "errored" }, effects: [notify(`⚠️ ${what}没有成功：${truncate(err, 300)}`, "failure")] };
       },
@@ -885,9 +771,8 @@ export function registerContext(app: App): ContextService | undefined {
         case "update": {
           svc.store.addFeedback(a.entity, a.id, a.verdict, note, "");
           if (a.verdict === "wrong") {
-            const wasEligible = isKbSyncEligibleEntity(svc.store, a.entity, a.id);
             svc.store.deleteEntity(a.entity, a.id);
-            if (wasEligible) await bestEffortSyncKnowledgeToLlmWiki(app, svc.store);
+            await bestEffortSyncKnowledgeToLlmWiki(app, svc.store);
           }
           return ok(a.verdict === "wrong" ? "已删除" : "收到", a.id);
         }
@@ -981,21 +866,9 @@ export function registerContext(app: App): ContextService | undefined {
       const resolution = customResolution || chosen?.claim;
       if (!resolution) throw new CommandError("invalid", "请选择一个说法或写下结论");
       svc.store.resolveConflict(c.id, resolution);
-      // 你的判断沉淀为一条决策知识：自定义结论标记为手工知识并跳过附挂 pw:* 证据；选纯 feishu-gateway 选项时冻结已有知识快照且不触发同步
-      const isManual = Boolean(customResolution);
-      const chosenPwOnly = !isManual && Boolean(chosen?.obs_id) && isPersonalWebOnlyEvidence(svc.store, chosen!.obs_id);
-      const k = svc.store.upsertKnowledge(
-        { project_id: c.project_id, kind: "decision", title: c.topic, content: resolution, confidence: 1 },
-        isManual
-          ? { manual: true }
-          : chosenPwOnly
-            ? { pwOnly: true, pendingObsIds: [chosen!.obs_id] }
-            : { pwOnly: false },
-      );
-      if (!isManual && chosen && chosen.obs_id) svc.store.addEvidence("knowledge", k.id, chosen.obs_id, chosen.quote, chosen.time);
-      if (!chosenPwOnly && isKbSyncEligibleEntity(svc.store, "knowledge", k.id)) {
-        await bestEffortSyncKnowledgeToLlmWiki(app, svc.store);
-      }
+      const k = svc.store.upsertKnowledge({ project_id: c.project_id, kind: "decision", title: c.topic, content: resolution, confidence: 1 });
+      if (!customResolution && chosen && chosen.obs_id) svc.store.addEvidence("knowledge", k.id, chosen.obs_id, chosen.quote, chosen.time);
+      await bestEffortSyncKnowledgeToLlmWiki(app, svc.store);
       return ok(`已确认：${truncate(resolution, 60)}`, c.id);
     },
   });
@@ -1031,7 +904,12 @@ export function registerContext(app: App): ContextService | undefined {
       if (!d) throw new CommandError("not_found", "没有这份草稿");
       const content = a.content?.trim() || d.content;
       if (!content.trim()) throw new CommandError("invalid", "内容不能为空");
-      const effect = svc.drafter.effectFor(d, content);
+      let effect: Effect;
+      try {
+        effect = svc.drafter.effectFor(d, content);
+      } catch (e) {
+        throw new CommandError("invalid", errMsg(e));
+      }
       if (!svc.store.casDraft(d.id, ["proposed", "failed"], "approved", content)) {
         throw new CommandError("conflict", d.status === "sent" ? "已经发送过了" : d.status === "discarded" ? "草稿已丢弃" : "正在发送中");
       }
@@ -1086,17 +964,14 @@ export function registerContext(app: App): ContextService | undefined {
           projectId = p.id;
         }
       }
-      const row = svc.store.upsertKnowledge(
-        {
-          id: prev?.id,
-          project_id: projectId,
-          kind: a.kind ?? prev?.kind ?? "fact",
-          title: a.title,
-          content: a.content ?? prev?.content ?? "",
-          confidence: 1,
-        },
-        { manual: true },
-      );
+      const row = svc.store.upsertKnowledge({
+        id: prev?.id,
+        project_id: projectId,
+        kind: a.kind ?? prev?.kind ?? "fact",
+        title: a.title,
+        content: a.content ?? prev?.content ?? "",
+        confidence: 1,
+      });
       await bestEffortSyncKnowledgeToLlmWiki(app, svc.store);
       return ok(`已保存知识「${truncate(row.title, 50)}」`, row.id);
     },
@@ -1110,9 +985,8 @@ export function registerContext(app: App): ContextService | undefined {
     run: async (a) => {
       const prev = svc.store.knowledgeById(a.id);
       if (!prev) throw new CommandError("not_found", `未找到知识：${a.id}`);
-      const wasEligible = isKbSyncEligibleEntity(svc.store, "knowledge", prev.id);
       svc.store.deleteEntity("knowledge", prev.id);
-      if (wasEligible) await bestEffortSyncKnowledgeToLlmWiki(app, svc.store);
+      await bestEffortSyncKnowledgeToLlmWiki(app, svc.store);
       return ok(`已删除知识「${truncate(prev.title, 50)}」`, prev.id);
     },
   });

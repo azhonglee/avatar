@@ -718,8 +718,10 @@ export class FeishuGatewayService {
     }
     const owner = client.owner();
     let chatName = this.store.getChatName(anchor.conversationId);
+    let chatNameResolved = false;
     try {
       const meta = await client.readChat(anchor.conversationId, { signal });
+      chatNameResolved = true;
       if (meta.name.trim()) {
         chatName = meta.name.trim();
         this.store.upsertChat(anchor.conversationId, chatName, "", owner.id);
@@ -728,6 +730,9 @@ export class FeishuGatewayService {
       if (this.hasDenyRules()) {
         throw new GatewayHttpError(503, "chat_lookup_failed", `查询会话名称失败，无法核对网关排除规则：${errMsg(err)}`, false);
       }
+      // 查名失败时不可把过期缓存当作本次核验结果；向客户端透传 chatNameResolved=false 以便客户端按自身排除规则 fail-closed
+      chatName = "";
+      chatNameResolved = false;
     }
     const boundBeforeRead = (this.store.getKv(GATEWAY_BOUND_OWNER_KEY) ?? "").trim();
     if (boundBeforeRead && boundBeforeRead !== owner.id) {
@@ -752,6 +757,7 @@ export class FeishuGatewayService {
         conversationId: m.conversationId,
         conversationKind: m.conversationKind,
         chatName,
+        chatNameResolved,
         actorId: m.actorId,
         senderType: m.senderType,
         text: normalized.text,

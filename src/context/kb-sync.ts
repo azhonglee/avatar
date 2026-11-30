@@ -5,17 +5,7 @@ import type { App } from "../app.ts";
 import { formatWikiSourceDoc, lstatOrUndefined, resolveSafeManagedDir } from "../llm-wiki.ts";
 import { errMsg, log, truncate } from "../util.ts";
 import { activeTopProjects, projectFamilyIds } from "./brain.ts";
-import {
-  isKnowledgeSnapshotActive,
-  isPersonalWebOnlyEvidence,
-  type ContextStore,
-  type EvidenceRow,
-  type KnowledgeRow,
-  type ProjectRow,
-  type UpdateRow,
-} from "./store.ts";
-
-export { isPersonalWebOnlyEvidence };
+import type { ContextStore, KnowledgeRow, ProjectRow, UpdateRow } from "./store.ts";
 
 /**
  * 将 Avatar 工作图谱（Working Context）中沉淀的高置信度知识/决策与项目动态，
@@ -25,14 +15,14 @@ export { isPersonalWebOnlyEvidence };
  *   - `knowledge/global.md`：无项目归属与活跃系统项目保底知识；
  *   - `updates/project-<topSafeId>-<YYYY-Www>.md`：按 ISO 周解耦的项目动态（过往历史周归档不变更，不惊动知识正文）。
  *
- * 来源边界：
- *   - 仅来自 feishu-gateway（personal_web）实时通道且未被 lark-cli 定时采集确认的消息不用于更新知识库；
- *   - 手工/命令写入、会议妙记、文档、lark-cli 定时拉取的飞书 IM（含已跨通道回填 open_message_id 确认的消息）正常同步。
+ * 架构边界：
+ *   - 工作图谱与知识库保持单一数据源一致：仅定时采集源（lark-cli IM / 妙记 / 文档评论 / Meego / 飞书任务 / 日历）及手工命令写入图谱，
+ *     feishu-gateway 实时通道仅用于 IM 触发 Agent 与回复消息，不进入工作图谱与知识库。
  *
  * 维护节奏：
- *   - 自动后台同步按 `kb.llm_wiki.rescan_cooldown_min` 冷却攒批，冷却窗口内一并延后源文档落盘与 `sources/rescan`
+ *   - 自动后台同步按定时采集周期与 `kb.llm_wiki.rescan_cooldown_min` 冷却攒批，冷却窗口内一并延后源文档落盘与 `sources/rescan`
  *     （避免 LLM Wiki 开启 Source Watch 时因高频改写 `raw/sources/` 反复触发重编织与队列积压）；
- *   - 冷却期内 Avatar 本地 SQLite 工作图谱始终保持实时；手动 `kb.sync`（`forceRescan: true`）或冷却到期后统一批量落盘并触发一次 `rescan`。
+ *   - 手动 `kb.sync`（`forceRescan: true`）或冷却到期后统一批量落盘并触发一次 `rescan`。
  *   - 并发控制：按 app.store 串行化并合并（coalesce）并发触发，避免早启动的旧快照反写覆盖新快照。
  */
 
@@ -141,73 +131,7 @@ function likePrefix(prefix: string): string {
   return `${prefix.replace(/[\\%_]/g, "\\$&")}%`;
 }
 
-/**
- * 判定某条工作图谱实体（知识 / 动态 / 事项）是否允许写入外部知识库，并返回可渲染的非 feishu-gateway 独占证据：
- *   - 人工/命令显式写入的知识（`kb_manual = true`）：始终允许同步，但渲染时仍过滤掉纯 feishu-gateway 证据；
- *   - 0 条证据（手工/命令写入或无证据记录）：允许同步；
- *   - 存在至少 1 条非 feishu-gateway 独占证据（lark-cli IM / 已获 lark-cli 确认的 pw:* / 妙记 / 文档 / Meego / 飞书任务）：允许同步；
- *   - 全部证据均仅来自未确认的 feishu-gateway：不更新外部知识库。
- */
-export function kbSyncEvidence(
-  store: ContextStore,
-  entity: "item" | "knowledge" | "update",
-  entityId: string,
-): { eligible: boolean; evidence: EvidenceRow[] } {
-  const evs = store.allEvidence(entity, entityId);
-  const allowed = evs.filter((e) => !isPersonalWebOnlyEvidence(store, e.obs_id));
-  if (entity === "knowledge") {
-    const k = store.knowledgeById(entityId);
-    if (k?.kb_snapshot && isKnowledgeSnapshotActive(store, k.kb_snapshot) && k.kb_snapshot.eligible === false) {
-      return { eligible: false, evidence: [] };
-    }
-    if (k?.kb_manual) return { eligible: true, evidence: allowed };
-  }
-  if (!evs.length) return { eligible: true, evidence: [] };
-  return { eligible: allowed.length > 0, evidence: allowed };
-}
-
-export function isKbSyncEligibleEntity(store: ContextStore, entity: "item" | "knowledge" | "update", entityId: string): boolean {
-  return kbSyncEvidence(store, entity, entityId).eligible;
-}
-
-/**
- * 解析单条知识在外部知识库同步时的有效版本与可渲染证据：
- *   - 若存在尚未解冻的 `kb_snapshot`（被纯 feishu-gateway 观测覆写前冻结的已确认版本），则回退渲染快照内容与快照置信度；
- *   - 若冻结快照标记 `eligible === false`（覆写前原知识同样未获确认），在最新覆写观测获确认前整条跳过；
- *   - 当覆写观测随后获 lark-cli 确认时，快照自动解冻并同步最新正文。
- */
-export function resolveKnowledgeForKb(
-  store: ContextStore,
-  k: KnowledgeRow,
-  minConf: number,
-): { row: KnowledgeRow; evidence: EvidenceRow[] } | undefined {
-  const activeSnap = k.kb_snapshot && isKnowledgeSnapshotActive(store, k.kb_snapshot) ? k.kb_snapshot : null;
-  if (activeSnap?.eligible === false) return undefined;
-  const evs = store.allEvidence("knowledge", k.id);
-  const allowed = evs.filter((e) => !isPersonalWebOnlyEvidence(store, e.obs_id));
-  const eligible = k.kb_manual || evs.length === 0 || allowed.length > 0;
-  if (!eligible) return undefined;
-  const effective: KnowledgeRow = activeSnap
-    ? {
-        ...k,
-        kind: activeSnap.kind,
-        title: activeSnap.title,
-        content: activeSnap.content,
-        confidence: activeSnap.confidence,
-        updated: activeSnap.updated,
-      }
-    : k;
-  if (effective.confidence < minConf) return undefined;
-  return { row: effective, evidence: allowed };
-}
-
-function renderKnowledgeEntry(
-  store: ContextStore,
-  k: KnowledgeRow,
-  tz: string,
-  projectLabel?: string,
-  prefilteredEvs?: EvidenceRow[],
-): string[] {
+function renderKnowledgeEntry(store: ContextStore, k: KnowledgeRow, tz: string, projectLabel?: string): string[] {
   const lines: string[] = [
     `### 【${KNW_LABEL[k.kind] ?? k.kind}】${k.title}`,
     `- 更新日期：${fmtDate(k.updated, tz)}${projectLabel ? ` ｜ 归属：${projectLabel}` : ""} ｜ ID：\`${k.id}\``,
@@ -215,7 +139,7 @@ function renderKnowledgeEntry(
   if (k.content.trim()) {
     lines.push("", k.content.trim());
   }
-  const evs = (prefilteredEvs ?? kbSyncEvidence(store, "knowledge", k.id).evidence).slice(0, 3);
+  const evs = store.evidence("knowledge", k.id, 3);
   if (evs.length) {
     const quotes = evs
       .map((e) => {
@@ -239,7 +163,6 @@ function renderProjectOverviewDigest(
   topSafeId: string,
   children: ProjectRow[],
   directEntries: KnowledgeRow[],
-  evidenceByKnowledge: ReadonlyMap<string, EvidenceRow[]>,
   tz: string,
 ): { filename: string; content: string } {
   // 使用天级日期且以知识条目更新时间为主，避免理解周期仅触碰 project.updated 毫秒戳导致无意义重写
@@ -261,7 +184,7 @@ function renderProjectOverviewDigest(
   if (directEntries.length) {
     body.push("", `## 顶层知识、决策与结论（${directEntries.length} 条）`, "");
     for (const k of directEntries) {
-      body.push(...renderKnowledgeEntry(store, k, tz, undefined, evidenceByKnowledge.get(k.id)));
+      body.push(...renderKnowledgeEntry(store, k, tz));
     }
   }
 
@@ -284,7 +207,6 @@ function renderSubprojectDigest(
   topSafeId: string,
   sub: ProjectRow,
   entries: KnowledgeRow[],
-  evidenceByKnowledge: ReadonlyMap<string, EvidenceRow[]>,
   tz: string,
 ): { filename: string; content: string } {
   const subSafeId = safeProjectFileId(sub.id, "sub", 24);
@@ -302,7 +224,7 @@ function renderSubprojectDigest(
 
   body.push("", `## 知识、决策与结论（${entries.length} 条）`, "");
   for (const k of entries) {
-    body.push(...renderKnowledgeEntry(store, k, tz, undefined, evidenceByKnowledge.get(k.id)));
+    body.push(...renderKnowledgeEntry(store, k, tz));
   }
 
   const content = formatWikiSourceDoc(
@@ -357,17 +279,12 @@ function renderWeeklyUpdatesDigest(
   };
 }
 
-function renderGlobalDigest(
-  store: ContextStore,
-  entries: KnowledgeRow[],
-  evidenceByKnowledge: ReadonlyMap<string, EvidenceRow[]>,
-  tz: string,
-): { filename: string; content: string } {
+function renderGlobalDigest(store: ContextStore, entries: KnowledgeRow[], tz: string): { filename: string; content: string } {
   const latestMs = Math.max(0, ...entries.map((k) => k.updated || 0));
   const body: string[] = [`共收录 ${entries.length} 条全局工作知识与决策。`, ""];
   for (const k of entries) {
     const label = k.project_id ? store.project(k.project_id)?.name : undefined;
-    body.push(...renderKnowledgeEntry(store, k, tz, label, evidenceByKnowledge.get(k.id)));
+    body.push(...renderKnowledgeEntry(store, k, tz, label));
   }
   const content = formatWikiSourceDoc(
     {
@@ -462,15 +379,10 @@ async function doSyncContextKnowledgeToLlmWiki(
     };
   }
 
-  const evidenceByKnowledge = new Map<string, EvidenceRow[]>();
-  const allKnowledge: KnowledgeRow[] = [];
-  for (const k of store.knowledge({ limit: 5000 })) {
-    const resolved = resolveKnowledgeForKb(store, k, minConf);
-    if (!resolved) continue;
-    evidenceByKnowledge.set(k.id, resolved.evidence);
-    allKnowledge.push(resolved.row);
-  }
-  allKnowledge.sort((a, b) => a.created - b.created || a.id.localeCompare(b.id));
+  const allKnowledge = store
+    .knowledge({ limit: 5000 })
+    .filter((k) => k.confidence >= minConf)
+    .sort((a, b) => a.created - b.created || a.id.localeCompare(b.id));
 
   const tops = activeTopProjects(store);
   const written: string[] = [];
@@ -502,7 +414,7 @@ async function doSyncContextKnowledgeToLlmWiki(
         const subEntries = allKnowledge.filter((k) => k.project_id === sub.id);
         if (!subEntries.length) continue;
         anyChildKnowledge = true;
-        const subDigest = renderSubprojectDigest(store, top, topSafeId, sub, subEntries, evidenceByKnowledge, tz);
+        const subDigest = renderSubprojectDigest(store, top, topSafeId, sub, subEntries, tz);
         const r = await app.kb.llmWiki.writeSource({
           category: "knowledge",
           filename: subDigest.filename,
@@ -516,7 +428,7 @@ async function doSyncContextKnowledgeToLlmWiki(
       }
 
       if (directEntries.length || anyChildKnowledge) {
-        const overviewDigest = renderProjectOverviewDigest(store, top, topSafeId, children, directEntries, evidenceByKnowledge, tz);
+        const overviewDigest = renderProjectOverviewDigest(store, top, topSafeId, children, directEntries, tz);
         const r = await app.kb.llmWiki.writeSource({
           category: "knowledge",
           filename: overviewDigest.filename,
@@ -529,14 +441,9 @@ async function doSyncContextKnowledgeToLlmWiki(
         else unchanged++;
       }
 
-      // 项目动态独立归档到 updates/project-<topSafeId>-<YYYY-Www>.md（仅维护近两周活跃周，过往历史周保持不可变；排除仅来自 feishu-gateway 的动态）
+      // 项目动态独立归档到 updates/project-<topSafeId>-<YYYY-Www>.md（仅维护近两周活跃周，过往历史周保持不可变）
       const recentUpdates = famIds
-        .flatMap((pid) =>
-          store
-            .updates({ project_id: pid, since: now - 16 * DAY, limit: 500 })
-            .filter((u) => isKbSyncEligibleEntity(store, "update", u.id))
-            .slice(0, 100),
-        )
+        .flatMap((pid) => store.updates({ project_id: pid, since: now - 16 * DAY, limit: 100 }))
         .sort((a, b) => a.time - b.time || a.id.localeCompare(b.id));
       const byWeek = new Map<string, UpdateRow[]>();
       for (const u of recentUpdates) {
@@ -570,7 +477,7 @@ async function doSyncContextKnowledgeToLlmWiki(
       return true;
     });
     if (globalEntries.length) {
-      const digest = renderGlobalDigest(store, globalEntries, evidenceByKnowledge, tz);
+      const digest = renderGlobalDigest(store, globalEntries, tz);
       const r = await app.kb.llmWiki.writeSource({
         category: "knowledge",
         filename: digest.filename,

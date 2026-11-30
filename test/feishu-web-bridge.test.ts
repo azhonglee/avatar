@@ -7,7 +7,11 @@ import YAML from "yaml";
 import { createApp } from "../src/app.ts";
 import { loadConfig } from "../src/config.ts";
 import { ContextService } from "../src/context/index.ts";
-import { legacyPersonalWebArtifacts, unbindPersonalWebAccount, verifyGatewayOwnerForWorkspace } from "../src/context/personal-web.ts";
+import {
+  legacyPersonalWebArtifacts,
+  unbindPersonalWebAccount,
+  verifyGatewayOwnerForWorkspace,
+} from "../src/context/personal-web.ts";
 import { runDoctor } from "../src/doctor.ts";
 import { EventSupervisor } from "../src/events.ts";
 import { FeishuGatewayClient } from "../src/gateway/client.ts";
@@ -49,10 +53,8 @@ function makeApp(dir: string, overrides: Record<string, unknown> = {}) {
           gateway_socket: defaultSock,
           read_token_env: "TEST_GW_READ_TOKEN",
           reply_token_env: "TEST_GW_REPLY_TOKEN",
-          fast_lane: true,
-          debounce_ms: 0,
-          pre_draft: false,
           send_replies: true,
+          agent_trigger: true,
         },
         ...(overrides.context as Record<string, unknown> | undefined),
       },
@@ -67,9 +69,10 @@ function makeGatewayMsg(overrides: Partial<GatewayMessagePayload> = {}): Gateway
     conversationId: "chat-1",
     conversationKind: "group",
     chatName: "核心研发群",
+    chatNameResolved: true,
     actorId: "actor-2",
     senderType: GATEWAY_USER_SENDER_TYPE,
-    text: "请帮我确认下发布时间",
+    text: "@我 /pa 请帮我确认下发布时间",
     createdAtMs: Date.now(),
     rootId: "",
     parentId: "",
@@ -83,7 +86,7 @@ function makeGatewayMsg(overrides: Partial<GatewayMessagePayload> = {}): Gateway
   };
 }
 
-describe("feishu-web gateway client bridge, store dedup, drafts, and env scrub", () => {
+describe("feishu-web gateway client bridge, security guards, doctor, and env scrub", () => {
   it("scrubPersonalWebEnv strips gateway keys, tokens, and custom configured token envs", () => {
     const dir = makeTmp("pa-pw-scrub-");
     const app = makeApp(dir, {
@@ -125,61 +128,168 @@ describe("feishu-web gateway client bridge, store dedup, drafts, and env scrub",
     }
   });
 
-  it("enforces groups_deny, mutedConvs, group scope, delete tombstone, and Fast Lane triggers", async () => {
+  it("enforces groups_deny, mutedConvs, chatNameResolved fail-closed, DM alias blocking across owner turns, and never writes to ctx_obs", async () => {
     const dir = makeTmp("pa-pw-bridge-");
-    const app = makeApp(dir);
+    const app = makeApp(dir, {
+      context: {
+        groups_deny: ["敏感群", "chat-denied", "高管私聊屏蔽"],
+        personal_web: {
+          enabled: true,
+          gateway_socket: path.join(dir, "gw.sock"),
+          read_token_env: "TEST_GW_READ_TOKEN",
+          reply_token_env: "TEST_GW_REPLY_TOKEN",
+          send_replies: true,
+          agent_trigger: true,
+        },
+      },
+    });
     try {
       const svc = new ContextService(app);
       const triggers: string[] = [];
       const bridge = svc.personalWeb;
-      (bridge as unknown as { hooks: { onFastTrigger: (t: { trigger_obs_id: string }) => void } }).hooks.onFastTrigger = (t) =>
-        triggers.push(t.trigger_obs_id);
+      (bridge as unknown as { hooks: { onAgentTrigger?: (t: { message_id: string }) => void } }).hooks.onAgentTrigger = (t) =>
+        triggers.push(t.message_id);
 
       // 1) Denied chat ID dropped
       bridge.handleGatewayMessage(makeGatewayMsg({ id: "m-denied", conversationId: "chat-denied" }));
-      assert.equal(svc.store.obs("pw:m-denied"), undefined);
+      assert.equal(triggers.length, 0);
 
       // 2) Muted conv dropped
       svc.store.muteConv("pw_chat:chat-muted", "静音群", true);
       bridge.handleGatewayMessage(makeGatewayMsg({ id: "m-muted", conversationId: "chat-muted", chatName: "静音群" }));
-      assert.equal(svc.store.obs("pw:m-muted"), undefined);
+      assert.equal(triggers.length, 0);
 
-      // 3) Unspoken group without @me ignored; after I speak, group is tracked
-      bridge.handleGatewayMessage(makeGatewayMsg({ id: "m-unspoken", conversationId: "chat-2", mentions: [] }));
-      assert.equal(svc.store.obs("pw:m-unspoken"), undefined);
-      bridge.handleGatewayMessage(makeGatewayMsg({ id: "m-mine", conversationId: "chat-2", actorId: "owner-1", mentions: [], text: "我来跟进" }));
-      assert.ok(svc.store.obs("pw:m-mine"));
-      bridge.handleGatewayMessage(makeGatewayMsg({ id: "m-after-spoken", conversationId: "chat-2", mentions: [], text: "好的谢谢" }));
-      assert.ok(svc.store.obs("pw:m-after-spoken"));
-      assert.equal(triggers.length, 0, "regular non-@me group message does not trigger fast lane");
-
-      // 4) @me in group persists and triggers Fast Lane
-      bridge.handleGatewayMessage(makeGatewayMsg({ id: "m-atme", conversationId: "chat-1" }));
-      assert.ok(svc.store.obs("pw:m-atme"));
-      assert.deepEqual(triggers, ["pw:m-atme"]);
-
-      // 5) Gateway delete tombstone event deletes existing local obs
-      await bridge.handleGatewayEvent({ seq: 99, kind: "delete", message_id: "m-atme", chat_id: "chat-1", created_at: Date.now() });
-      assert.equal(svc.store.obs("pw:m-atme"), undefined, "recalled message must be deleted locally");
-
-      // 6) 网关未能核验会话名（chatNameResolved=false）且存在按名称排除规则：丢弃，不按“未命中”放行
-      bridge.handleGatewayMessage(makeGatewayMsg({ id: "m-noname-unresolved", conversationId: "chat-1", chatName: "", chatNameResolved: false }));
-      assert.equal(svc.store.obs("pw:m-noname-unresolved"), undefined, "unresolved missing chat name must not bypass name-based deny rules");
-
-      // 7) 网关成功核验但飞书会话本身无名（如真实私聊 chatName="", chatNameResolved=true）：不得因存在 groups_deny 而误丢私聊
+      // 3) Unresolved missing chatName (chatNameResolved=false) fails closed even if cached chat_name existed earlier
+      svc.store.setPwAlias("chat_name", "grp-renamed", "普通群");
       bridge.handleGatewayMessage(
-        makeGatewayMsg({ id: "m-dm-noname", conversationId: "dm-1", conversationKind: "dm", actorId: "actor-dm-1", chatName: "", chatNameResolved: true, mentions: [] }),
+        makeGatewayMsg({ id: "m-noname-unresolved", conversationId: "grp-renamed", chatName: "", chatNameResolved: false }),
       );
-      assert.ok(svc.store.obs("pw:m-dm-noname"), "resolved empty-name DM must be accepted even when name-based groups_deny exists");
-      assert.ok(triggers.includes("pw:m-dm-noname"));
+      assert.equal(triggers.length, 0, "unresolved missing chat name must not bypass name-based deny rules");
 
-      // 8) 私聊无名但本地 pwAlias 已知对方为已静音联系人：仍必须拦截
+      // 4) Resolved empty-name DM (chatName="", chatNameResolved=true) is allowed when not denied
+      bridge.handleGatewayMessage(
+        makeGatewayMsg({
+          id: "m-dm-noname",
+          conversationId: "dm-1",
+          conversationKind: "dm",
+          actorId: "actor-dm-1",
+          chatName: "",
+          chatNameResolved: true,
+          text: "@我 /pa 私聊查待办",
+        }),
+      );
+      assert.deepEqual(triggers, ["m-dm-noname"], "resolved empty-name DM must be accepted even when name-based groups_deny exists");
+
+      // 5) DM with empty chatName whose peer matches denied/muted actor alias is blocked and persists chat_name across owner turns
+      svc.store.setPwAlias("actor", "actor-blocked-dm", "高管私聊屏蔽");
+      bridge.handleGatewayMessage(
+        makeGatewayMsg({
+          id: "dm-blocked-peer",
+          conversationId: "dm-chat-blocked",
+          conversationKind: "dm",
+          chatName: "",
+          chatNameResolved: true,
+          actorId: "actor-blocked-dm",
+          text: "@我 /pa 对方私聊",
+        }),
+      );
+      assert.deepEqual(triggers, ["m-dm-noname"], "按名称屏蔽的私聊对端消息应被拦截");
+      assert.equal(svc.store.pwAlias("chat_name", "dm-chat-blocked"), "高管私聊屏蔽", "应持久化私聊对端会话名");
+
+      // Owner subsequently sends @self in that same denied DM -> still blocked via persisted chat_name
+      bridge.handleGatewayMessage(
+        makeGatewayMsg({
+          id: "dm-blocked-owner",
+          conversationId: "dm-chat-blocked",
+          conversationKind: "dm",
+          chatName: "",
+          chatNameResolved: true,
+          actorId: "owner-1",
+          text: "@我 本人在已屏蔽私聊发指令",
+        }),
+      );
+      assert.deepEqual(triggers, ["m-dm-noname"], "本人在已屏蔽私聊的发言也必须被拦截");
+
+      // 6) Muted DM identified via actor alias is blocked
       svc.store.setPwAlias("actor", "actor-muted-dm", "王五");
       svc.store.muteConv("oc_dm_ww", "私聊：王五", true);
       bridge.handleGatewayMessage(
-        makeGatewayMsg({ id: "m-dm-muted-alias", conversationId: "dm-muted", conversationKind: "dm", actorId: "actor-muted-dm", chatName: "", chatNameResolved: true, mentions: [] }),
+        makeGatewayMsg({
+          id: "m-dm-muted-alias",
+          conversationId: "dm-muted",
+          conversationKind: "dm",
+          actorId: "actor-muted-dm",
+          chatName: "",
+          chatNameResolved: true,
+          text: "@我 /pa 私聊消息",
+        }),
       );
-      assert.equal(svc.store.obs("pw:m-dm-muted-alias"), undefined, "muted DM identified via actor alias must still be blocked");
+      assert.deepEqual(triggers, ["m-dm-noname"], "muted DM identified via actor alias must still be blocked");
+
+      // 7) Historic oc_ group name recorded only in ctx_obs (>7d ago) still enforces groups_deny by name
+      const now = Date.now();
+      svc.store.addObs([
+        {
+          id: "im:old_denied_1",
+          source: "im",
+          kind: "group",
+          conv: "oc_old_denied",
+          conv_name: "高管绝密群",
+          actor_id: "ou_x",
+          actor_name: "同事",
+          is_me: false,
+          time: now - 10 * 86_400_000,
+          text: "历史消息",
+          url: "",
+          meta: { chat_type: "group", sender_type: "user" },
+        },
+      ]);
+      svc.store.markProcessed(["im:old_denied_1"]);
+      app.cfg.context.groups_deny = ["oc_old_denied"];
+      bridge.handleGatewayMessage(
+        makeGatewayMsg({
+          id: "s-old-denied",
+          conversationId: "native-old-denied",
+          chatName: "高管绝密群",
+          text: "@我 /pa 触发测试",
+        }),
+      );
+      assert.deepEqual(triggers, ["m-dm-noname"], "oc_ 群历史名称命中 groups_deny 时必须拦截");
+
+      // 8) Gateway delete event is a no-op and never writes or deletes ctx_obs
+      await bridge.handleGatewayEvent({ seq: 99, kind: "delete", message_id: "m-dm-noname", chat_id: "dm-1", created_at: now });
+      const pwObsCount = (svc.store.db.prepare("SELECT COUNT(*) AS n FROM ctx_obs WHERE id LIKE 'pw:%'").get() as { n: number }).n;
+      assert.equal(pwObsCount, 0, "PersonalWebBridge 不得向 ctx_obs 写入任何 pw:* 观测");
+
+      // 9) M3 回归：被排除群不得刷新 last_message_at；允许群短时间内重复消息不重复写 SQLite（防锁争用与缓存失效）
+      app.cfg.context.groups_deny = ["敏感群", "chat-denied", "高管私聊屏蔽"];
+      const tThrottle = now + 60_000;
+      let fakeNow = tThrottle;
+      (bridge as unknown as { hooks: { now?: () => number } }).hooks.now = () => fakeNow;
+      bridge.handleGatewayMessage(
+        makeGatewayMsg({ id: "m-allow-1", conversationId: "chat-throttle", chatName: "节流测试群", text: "普通消息1", mentions: [], createdAtMs: fakeNow }),
+      );
+      const firstLastMsg = bridge.status().last_message_at;
+      assert.equal(firstLastMsg, tThrottle);
+      const changesAfterFirst = (svc.store.db.prepare("SELECT total_changes() AS c").get() as { c: number }).c;
+      fakeNow = tThrottle + 1_000;
+      bridge.handleGatewayMessage(
+        makeGatewayMsg({ id: "m-allow-2", conversationId: "chat-throttle", chatName: "节流测试群", text: "普通消息2", mentions: [], createdAtMs: fakeNow }),
+      );
+      const changesAfterSecond = (svc.store.db.prepare("SELECT total_changes() AS c").get() as { c: number }).c;
+      assert.equal(changesAfterSecond, changesAfterFirst, "30 秒冷却内同名会话重复消息不得写 SQLite");
+      // 被排除群即使超过 30 秒也不得刷新 last_message_at 或写 SQLite
+      fakeNow = tThrottle + 60_000;
+      bridge.handleGatewayMessage(
+        makeGatewayMsg({ id: "m-denied-later", conversationId: "chat-denied", chatName: "敏感群", text: "被排除消息", mentions: [], createdAtMs: fakeNow }),
+      );
+      assert.equal(bridge.status().last_message_at, tThrottle, "被排除群消息不得刷新 last_message_at");
+      // 超过 30 秒后的允许群消息才会再次落盘 last_message_at
+      fakeNow = tThrottle + 61_000;
+      bridge.handleGatewayMessage(
+        makeGatewayMsg({ id: "m-allow-3", conversationId: "chat-throttle", chatName: "节流测试群", text: "普通消息3", mentions: [], createdAtMs: fakeNow }),
+      );
+      assert.equal(bridge.status().last_message_at, tThrottle + 61_000, "超过 30 秒后的允许群消息应正常刷新 last_message_at");
     } finally {
       app.store.db.close();
       fs.rmSync(dir, { recursive: true, force: true });
@@ -193,10 +303,9 @@ describe("feishu-web gateway client bridge, store dedup, drafts, and env scrub",
     const svc = new ContextService(app);
     const bridge = svc.personalWeb;
     try {
-      const hooks = (bridge as unknown as { hooks: { gatewayClient?: unknown; onReconnect: () => void } }).hooks;
+      const hooks = (bridge as unknown as { hooks: { gatewayClient?: unknown } }).hooks;
       let captured: Record<string, unknown> | undefined;
       let streams = 0;
-      hooks.onReconnect = () => undefined;
       hooks.gatewayClient = {
         sendReply: async (req: Record<string, unknown>) => {
           captured = req;
@@ -205,9 +314,19 @@ describe("feishu-web gateway client bridge, store dedup, drafts, and env scrub",
         streamEvents: async (o: { onStatus?: (st: unknown) => void }) => {
           streams++;
           o.onStatus?.({
-            state: "listening", logged_in: true, credential_status: "ok", owner_id: "owner-1", owner_name: "Owner",
-            since: Date.now(), last_message_at: null, last_error: "", allow_reply: true,
-            min_seq: 1, latest_seq: 100, cached_events: 100, db_epoch: streams === 1 ? "epoch-a" : "epoch-b",
+            state: "listening",
+            logged_in: true,
+            credential_status: "ok",
+            owner_id: "owner-1",
+            owner_name: "Owner",
+            since: Date.now(),
+            last_message_at: null,
+            last_error: "",
+            allow_reply: true,
+            min_seq: 1,
+            latest_seq: 100,
+            cached_events: 100,
+            db_epoch: streams === 1 ? "epoch-a" : "epoch-b",
           });
           if (streams >= 2) bridge.stop();
         },
@@ -247,11 +366,9 @@ describe("feishu-web gateway client bridge, store dedup, drafts, and env scrub",
       assert.deepEqual(legacy.externalFiles, [extCred], "外部 PA_FEISHU_WEB_CRED_FILE 必须单独列出而非混入可自动删除的 files");
       assert.deepEqual(legacy.envKeys, ["PA_FEISHU_WEB_KEY", "PA_FEISHU_WEB_CRED_FILE"]);
 
-      // PA_FEISHU_WEB_CRED_FILE 指向目录时不得收集为普通文件（防 rmSync 抛 EISDIR）
       const legacyDir = legacyPersonalWebArtifacts(app.cfg, { PA_FEISHU_WEB_CRED_FILE: extDir });
       assert.equal(legacyDir.externalFiles.length, 0);
 
-      // doctor 体检项 personal_web_legacy 报告具体残留环境变量名与外部文件提示
       const doc = await runDoctor(app, { env: { ...process.env, PA_FEISHU_WEB_CRED_FILE: extCred } });
       const legacyCheck = doc.checks.find((c) => c.id === "personal_web_legacy");
       assert.equal(legacyCheck?.status, "warn");
@@ -265,173 +382,66 @@ describe("feishu-web gateway client bridge, store dedup, drafts, and env scrub",
     }
   });
 
-  it("deduplicates cross-transport pw:* and im:* observations while respecting chat_type", () => {
-    const dir = makeTmp("pa-pw-dedup-");
+  it("verifies workspace owner binding, supports web-unbind, fast-fails permanent pw.reply errors on attempt 1, and isolates drafts from legacy pw:* obs", async () => {
+    const dir = makeTmp("pa-pw-bind-");
     const app = makeApp(dir);
     try {
+      // 1) Workspace owner binding & web-unbind
+      app.store.set("ctx.personal_web.bound_owner_id", "1001");
+      app.store.set("ctx.pw_gateway.cursor", "42");
+      app.store.set("ctx.pw_gateway.db_epoch", "epoch-old");
+      app.store.set("ctx.personal_web.state", JSON.stringify({ state: "listening", owner_id: "1001" }));
+      app.store.set("ctx.personal_web.spoken_groups", JSON.stringify(["c1"]));
+      assert.doesNotThrow(() => verifyGatewayOwnerForWorkspace(app, "1001"));
+      assert.throws(() => verifyGatewayOwnerForWorkspace(app, "2002"), /不一致|web-unbind/);
+
       const svc = new ContextService(app);
-      const now = Date.now();
-      const n1 = svc.store.addObs([
-        {
-          id: "pw:9001",
-          source: "im",
-          kind: "at_me",
-          conv: "pw_chat:c1",
-          conv_name: "群聊(c1)",
-          actor_id: "8888",
-          actor_name: "8888",
-          is_me: false,
-          time: now,
-          text: "明天评审一下方案",
-          url: "",
-          meta: { transport: "personal_web", native_message_id: "9001", native_chat_id: "c1", native_root_id: "9001", chat_type: "group" },
-        },
-      ]);
-      assert.equal(n1, 1);
+      svc.store.setPwAlias("chat_name", "c_test", "示例群");
+      const unbindRes = unbindPersonalWebAccount(app);
+      assert.equal(unbindRes.previousOwnerId, "1001");
+      assert.equal(app.store.get("ctx.personal_web.bound_owner_id"), undefined);
+      assert.equal(app.store.get("ctx.pw_gateway.cursor"), undefined);
+      assert.equal(app.store.get("ctx.pw_gateway.db_epoch"), undefined);
+      assert.equal(app.store.get("ctx.personal_web.state"), undefined);
+      assert.equal(app.store.get("ctx.personal_web.spoken_groups"), undefined);
+      assert.equal(svc.store.pwAlias("chat_name", "c_test"), "", "解绑应清空派生别名缓存");
+      assert.doesNotThrow(() => verifyGatewayOwnerForWorkspace(app, "2002"));
 
-      // Same text in p2p chat must NOT merge into group obs
-      const nDm = svc.store.addObs([
-        {
-          id: "im:om_dm",
-          source: "im",
-          kind: "p2p",
-          conv: "oc_dm",
-          conv_name: "私聊：张三",
-          actor_id: "ou_zs",
-          actor_name: "张三",
-          is_me: false,
-          time: now + 1000,
-          text: "明天评审一下方案",
-          url: "https://feishu.cn/dm",
-          meta: { message_id: "om_dm", chat_type: "p2p" },
-        },
-      ]);
-      assert.equal(nDm, 1, "DM and group messages with identical text must not collide");
+      // 2) Permanent pw.reply error (send_replies=false) fast-fails on attempt 1
+      app.cfg.context.personal_web.send_replies = false;
+      app.ledger.emit(
+        "pw-trigger-test",
+        [{ op: "pw.reply", args: { chat_id: "chat-1", message_id: "root-1", root_id: "root-1", text: "确认方案" } }],
+        "pw-perm-fail-1",
+      );
+      await app.engine.drain(["effect"]);
+      const fx = app.ledger.effectsOf("pw-trigger-test").at(-1)!;
+      assert.equal(fx.state, "dead");
+      assert.equal(fx.terminal, true);
+      assert.equal(fx.attempts, 1, "不可重试的 pw.reply 失败必须在第 1 次就落 dead 终态");
 
-      // Matching group message from lark-cli enriches pw:9001 without creating a duplicate
-      const n2 = svc.store.addObs([
-        {
-          id: "im:om_grp_9001",
-          source: "im",
-          kind: "at_me",
-          conv: "oc_grp_1",
-          conv_name: "核心架构群",
-          actor_id: "ou_zs",
-          actor_name: "张三",
-          is_me: false,
-          time: now + 2000,
-          text: "明天评审一下方案",
-          url: "https://feishu.cn/grp",
-          meta: { message_id: "om_grp_9001", chat_type: "group" },
-        },
-      ]);
-      assert.equal(n2, 0, "matching lark-cli message is deduplicated against the existing pw:* obs");
-      const weak = svc.store.obs("pw:9001")!;
-      assert.equal(weak.conv_name, "群聊(c1)");
-      assert.equal(weak.meta.open_message_id, undefined);
-
-      // Strong match enriches open IDs and aliases
-      svc.store.addObs([
-        {
-          id: "pw:9002",
-          source: "im",
-          kind: "group",
-          conv: "pw_chat:c2",
-          conv_name: "核心架构群",
-          actor_id: "8888",
-          actor_name: "8888",
-          is_me: false,
-          time: now + 3000,
-          text: "收到",
-          url: "",
-          meta: { transport: "personal_web", native_message_id: "9002", native_chat_id: "c2", native_root_id: "9002", chat_type: "group" },
-        },
-      ]);
-      const n3 = svc.store.addObs([
-        {
-          id: "im:om_grp_9002",
-          source: "im",
-          kind: "group",
-          conv: "oc_grp_1",
-          conv_name: "核心架构群",
-          actor_id: "ou_zs",
-          actor_name: "张三",
-          is_me: false,
-          time: now + 3500,
-          text: "收到",
-          url: "https://feishu.cn/grp",
-          meta: { message_id: "om_grp_9002", chat_type: "group" },
-        },
-      ]);
-      assert.equal(n3, 0);
-      const enriched = svc.store.obs("pw:9002")!;
-      assert.equal(enriched.actor_name, "张三");
-      assert.equal(enriched.meta.open_message_id, "om_grp_9002");
-      assert.equal(enriched.meta.open_chat_id, "oc_grp_1");
-      assert.equal(svc.store.pwAlias("chat", "c2"), "oc_grp_1");
-      assert.equal(svc.store.pwAlias("actor", "8888"), "张三");
-
-      const n4 = svc.store.addObs([
-        {
-          id: "im:om_other_grp",
-          source: "im",
-          kind: "group",
-          conv: "oc_grp_2",
-          conv_name: "运营周会群",
-          actor_id: "ou_ls",
-          actor_name: "李四",
-          is_me: false,
-          time: now + 4000,
-          text: "收到",
-          url: "",
-          meta: { message_id: "om_other_grp", chat_type: "group" },
-        },
-      ]);
-      assert.equal(n4, 1, "same short text from a different chat must be stored separately");
-      assert.equal(svc.store.obs("pw:9002")!.meta.open_message_id, "om_grp_9002");
-
-      app.cfg.context.groups_deny = ["oc_grp_1"];
-      assert.equal(svc.personalWeb.isDeniedChat("c2", ""), true);
-      app.cfg.context.groups_deny = [];
-      svc.store.muteConv("oc_grp_1", "核心架构群", true);
-      assert.equal(svc.personalWeb.isDeniedChat("c2", ""), true, "mute recorded under the oc_ ID applies to the native chat");
-    } finally {
-      app.store.db.close();
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("routes drafts to pw.reply when only native ID exists and prefers lark-cli once open_message_id is enriched", () => {
-    const dir = makeTmp("pa-pw-draft-");
-    const app = makeApp(dir);
-    try {
-      const svc = new ContextService(app);
+      // 3) Drafter.target ignores legacy pw:* obs and only drafts replies for open-platform im:* obs
       const now = Date.now();
       svc.store.addObs([
         {
-          id: "pw:5001",
+          id: "pw:legacy-5001",
           source: "im",
           kind: "at_me",
           conv: "pw_chat:c5",
-          conv_name: "项目群",
+          conv_name: "历史网关群",
           actor_id: "8888",
           actor_name: "王五",
           is_me: false,
           time: now,
           text: "请确认排期",
           url: "",
-          meta: { transport: "personal_web", native_message_id: "5001", native_chat_id: "c5", native_root_id: "5001", chat_type: "group" },
+          meta: { transport: "personal_web", native_message_id: "5001", native_chat_id: "c5", chat_type: "group" },
         },
       ]);
       const p = svc.store.upsertProject({ name: "测试项目" });
       const { item: it } = svc.store.upsertItem({ project_id: p.id, kind: "ask_me", title: "确认排期", priority: "high" });
-      svc.store.addEvidence("item", it.id, "pw:5001", "请确认排期", now);
-
-      const t1 = svc.drafter.target(it, "reply");
-      assert.equal(t1.target.transport, "personal_web");
-      const draft = svc.store.addDraft({ item_id: it.id, project_id: p.id, kind: "reply", target: t1.target, target_label: t1.label, content: "周四前完成" });
-      const fx = svc.drafter.effectFor(draft, "周四前完成");
-      assert.equal(fx.op, "pw.reply");
+      svc.store.addEvidence("item", it.id, "pw:legacy-5001", "请确认排期", now);
+      assert.throws(() => svc.drafter.target(it, "reply"), /找不到这个事项对应的飞书会话/);
 
       svc.store.addObs([
         {
@@ -439,7 +449,7 @@ describe("feishu-web gateway client bridge, store dedup, drafts, and env scrub",
           source: "im",
           kind: "at_me",
           conv: "oc_5",
-          conv_name: "项目群",
+          conv_name: "正式研发群",
           actor_id: "ou_ww",
           actor_name: "王五",
           is_me: false,
@@ -449,180 +459,48 @@ describe("feishu-web gateway client bridge, store dedup, drafts, and env scrub",
           meta: { message_id: "om_5001", chat_type: "group" },
         },
       ]);
+      svc.store.addEvidence("item", it.id, "im:om_5001", "请确认排期", now + 500);
       const t2 = svc.drafter.target(it, "reply");
-      assert.equal(t2.target.transport, undefined);
       assert.equal(t2.target.message_id, "om_5001");
-    } finally {
-      app.store.db.close();
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
-  });
+      assert.equal(t2.target.chat_id, "oc_5");
 
-  it("verifies workspace owner binding and fast-fails permanent pw.reply errors on attempt 1", async () => {
-    const dir = makeTmp("pa-pw-bind-");
-    const app = makeApp(dir);
-    try {
-      app.store.set("ctx.personal_web.bound_owner_id", "1001");
-      assert.doesNotThrow(() => verifyGatewayOwnerForWorkspace(app, "1001"));
-      assert.throws(() => verifyGatewayOwnerForWorkspace(app, "2002"), /不一致/);
-
-      const svc = new ContextService(app);
-      const p = svc.store.upsertProject({ name: "失败速报项目" });
-      const { item: it } = svc.store.upsertItem({ project_id: p.id, kind: "ask_me", title: "速报测试", priority: "high" });
-      const d = svc.store.addDraft({
+      // 4) M1 回归：旧库遗留的 transport="personal_web" 草稿确认发送必须直接报 invalid，不得 CAS 为 approved 或入队损坏的 im.send
+      const legacyReplyDraft = svc.store.addDraft({
         item_id: it.id,
         project_id: p.id,
         kind: "reply",
-        target: { transport: "personal_web", native_chat_id: "chat-1", native_message_id: "root-1", native_root_id: "root-1" },
-        target_label: "回复对方",
-        content: "确认方案",
+        target: { transport: "personal_web", native_chat_id: "c5", native_message_id: "5001", native_root_id: "5001" },
+        target_label: "旧个人 Web 回复草稿",
+        content: "旧草稿正文",
       });
-      app.cfg.context.personal_web.send_replies = false;
-      await app.commands.exec("context.draft_approve", { id: d.id }, { source: "cli", actor: "owner" });
-      await app.engine.drain(["effect"]);
-      const fx = app.ledger.effectsOf(`ctx-draft:${d.id}`).at(-1)!;
-      assert.equal(fx.state, "dead");
-      assert.equal(fx.terminal, true);
-      assert.equal(fx.attempts, 1, "不可重试的 pw.reply 失败必须在第 1 次就落 dead 终态");
-      assert.equal(svc.store.draft(d.id)?.status, "failed");
+      await assert.rejects(
+        () => app.commands.exec("context.draft_approve", { id: legacyReplyDraft.id }, { source: "cli", actor: "owner" }),
+        /旧版个人 Web 通道/,
+      );
+      assert.equal(svc.store.draft(legacyReplyDraft.id)?.status, "proposed", "校验失败不得修改草稿状态");
+      assert.equal(app.ledger.effectsOf(`ctx-draft:${legacyReplyDraft.id}`).length, 0, "校验失败不得入队 outbox effect");
+
+      const legacyFollowupDraft = svc.store.addDraft({
+        item_id: it.id,
+        project_id: p.id,
+        kind: "followup",
+        target: { transport: "personal_web", native_chat_id: "c5", native_message_id: "5001" },
+        target_label: "旧个人 Web 跟进草稿",
+        content: "旧跟进正文",
+      });
+      await assert.rejects(
+        () => app.commands.exec("context.draft_approve", { id: legacyFollowupDraft.id }, { source: "cli", actor: "owner" }),
+        /缺少有效的飞书开放平台会话 ID/,
+      );
+      assert.equal(svc.store.draft(legacyFollowupDraft.id)?.status, "proposed");
+      assert.equal(app.ledger.effectsOf(`ctx-draft:${legacyFollowupDraft.id}`).length, 0);
     } finally {
       app.store.db.close();
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  it("matches p2p DMs strongly across channels, respects muted DMs, and preserves distinct pw background messages", () => {
-    const dir = makeTmp("pa-pw-dm-strong-");
-    const app = makeApp(dir);
-    try {
-      const svc = new ContextService(app);
-      const now = Date.now();
-
-      assert.equal(
-        svc.store.addObs([
-          {
-            id: "pw:dm_1",
-            source: "im",
-            kind: "p2p",
-            conv: "pw_chat:native_dm_zs",
-            conv_name: "张三",
-            actor_id: "90001",
-            actor_name: "张三",
-            is_me: false,
-            time: now,
-            text: "好的",
-            url: "",
-            meta: { transport: "personal_web", native_message_id: "dm_1", native_chat_id: "native_dm_zs", native_root_id: "dm_1", chat_type: "p2p" },
-          },
-        ]),
-        1,
-      );
-      assert.equal(
-        svc.store.addObs([
-          {
-            id: "im:om_dm_1",
-            source: "im",
-            kind: "p2p",
-            conv: "oc_dm_zs",
-            conv_name: "私聊：张三",
-            actor_id: "ou_zs",
-            actor_name: "张三",
-            is_me: false,
-            time: now + 1000,
-            text: "好的",
-            url: "https://feishu.cn/dm/zs",
-            meta: { message_id: "om_dm_1", chat_type: "p2p" },
-          },
-        ]),
-        0,
-        "短私聊在真实姓名一致时应强匹配合并",
-      );
-      const enriched = svc.store.obs("pw:dm_1")!;
-      assert.equal(enriched.meta.open_message_id, "om_dm_1");
-      assert.equal(enriched.meta.open_chat_id, "oc_dm_zs");
-      assert.equal(svc.store.pwAlias("chat", "native_dm_zs"), "oc_dm_zs");
-
-      assert.equal(
-        svc.store.addObs([
-          {
-            id: "pw:dm_me_1",
-            source: "im",
-            kind: "mine",
-            conv: "pw_chat:native_dm_a",
-            conv_name: "张三",
-            actor_id: "owner-1",
-            actor_name: "我",
-            is_me: true,
-            time: now + 5000,
-            text: "这个需求明天上午确认排期",
-            url: "",
-            meta: { transport: "personal_web", native_message_id: "dm_me_1", native_chat_id: "native_dm_a", chat_type: "p2p" },
-          },
-        ]),
-        1,
-      );
-      assert.equal(
-        svc.store.addObs([
-          {
-            id: "im:om_me_b",
-            source: "im",
-            kind: "mine",
-            conv: "oc_dm_ls",
-            conv_name: "私聊：李四",
-            actor_id: "ou_owner",
-            actor_name: "我",
-            is_me: true,
-            time: now + 6000,
-            text: "这个需求明天上午确认排期",
-            url: "",
-            meta: { message_id: "om_me_b", chat_type: "p2p" },
-          },
-        ]),
-        1,
-        "不同私聊的本人同文本消息绝不能误合并",
-      );
-
-      svc.store.muteConv("oc_dm_ww", "私聊：王五", true);
-      assert.equal(svc.personalWeb.isDeniedChat("native_dm_ww", "王五"), true);
-
-      const bgAdded = svc.store.addBackgroundObs([
-        {
-          id: "pw:bg_1",
-          source: "im",
-          kind: "group",
-          conv: "pw_chat:c9",
-          conv_name: "发布群",
-          actor_id: "111",
-          actor_name: "111",
-          is_me: false,
-          time: now,
-          text: "收到",
-          url: "",
-          meta: { transport: "personal_web", native_chat_id: "c9", chat_type: "group" },
-        },
-        {
-          id: "pw:bg_2",
-          source: "im",
-          kind: "group",
-          conv: "pw_chat:c9",
-          conv_name: "发布群",
-          actor_id: "222",
-          actor_name: "222",
-          is_me: false,
-          time: now + 1000,
-          text: "收到",
-          url: "",
-          meta: { transport: "personal_web", native_chat_id: "c9", chat_type: "group" },
-        },
-      ]);
-      assert.equal(bgAdded, 2);
-    } finally {
-      app.store.db.close();
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("probes live gateway in doctor, defers concurrent fastCycle on same conv, and scrubs EventSupervisor env", async () => {
+  it("probes live gateway in doctor, scrubs EventSupervisor env, clears pre-send startedKey on ECONNREFUSED, and enforces readRecentContext fail-closed checks", async () => {
     const dir = makeTmp("pa-pw-conc-");
     const gwDir = path.join(dir, "gw");
     const sockPath = path.join(dir, "gw.sock");
@@ -654,12 +532,13 @@ describe("feishu-web gateway client bridge, store dedup, drafts, and env scrub",
           read_token_env: "TEST_GW_READ_TOKEN",
           reply_token_env: "TEST_GW_REPLY_TOKEN",
           send_replies: false,
+          agent_trigger: false,
         },
       },
     });
 
     try {
-      // 1) Missing read token -> doctor fails (fix mentions both tokens CLI and systemd secret path)
+      // 1) Missing read token -> doctor fails
       delete process.env.TEST_GW_READ_TOKEN;
       const docMissing = await runDoctor(app);
       const pwMissing = docMissing.checks.find((c) => c.id === "personal_web");
@@ -667,7 +546,7 @@ describe("feishu-web gateway client bridge, store dedup, drafts, and env scrub",
       assert.match(pwMissing?.detail ?? "", /缺少网关只读令牌/);
       assert.match(pwMissing?.fix ?? "", /\/etc\/feishu-gateway\/secrets\/read-token/);
 
-      // 2) Wrong read token -> doctor fails with 401 auth error (fix mentions systemd secret path)
+      // 2) Wrong read token -> doctor fails with 401 auth error
       process.env.TEST_GW_READ_TOKEN = "wrong-token-value-123456";
       const docAuthFail = await runDoctor(app);
       const pwAuthFail = docAuthFail.checks.find((c) => c.id === "personal_web");
@@ -685,8 +564,7 @@ describe("feishu-web gateway client bridge, store dedup, drafts, and env scrub",
       assert.equal(pwInvalid?.status, "fail");
       assert.match(pwInvalid?.detail ?? "", /invalid|解密失败/);
 
-      // 4) Valid key + valid read token -> doctor ok; boundary check ok when send_replies=false & no reply_token,
-      //    warn when send_replies=true OR when send_replies=false yet reply_token is still present in env
+      // 4) Valid key + valid read token -> doctor ok; boundary check ok/warn transitions
       delete process.env.TEST_GW_REPLY_TOKEN;
       process.env.FEISHU_GW_KEY = "key-original";
       const docOk = await runDoctor(app);
@@ -710,26 +588,7 @@ describe("feishu-web gateway client bridge, store dedup, drafts, and env scrub",
       assert.match(boundResidual?.detail ?? "", /仍存在 reply_token/);
       delete process.env.TEST_GW_REPLY_TOKEN;
 
-      // 5) Same conv concurrent fastCycle deferred with refunded attempt
-      const svc = new ContextService(app);
-      (svc as unknown as { activeConvs: Set<string> }).activeConvs.add("pw_chat:busy");
-      app.ledger.enqueue({
-        id: "context:fast:busy:2",
-        kind: "context",
-        ref: "fast",
-        payload: { task: "fast", conv: "pw_chat:busy", conv_name: "忙群", trigger_obs_id: "pw:2" },
-      });
-      const claimed = app.ledger.claim("context", 60_000)!;
-      const h = svc.handler();
-      const before = Date.now();
-      await h.run(claimed as never, { signal: new AbortController().signal, attempt: claimed.attempts });
-      const deferred = app.ledger.get(claimed.id)!;
-      assert.equal(deferred.terminal, false);
-      assert.equal(deferred.attempts, 0, "延后执行不应消耗尝试次数");
-      assert.ok(deferred.next_at >= before + 2500);
-      (svc as unknown as { activeConvs: Set<string> }).activeConvs.delete("pw_chat:busy");
-
-      // 6) EventSupervisor strips gateway tokens & CREDENTIALS_DIRECTORY
+      // 5) EventSupervisor strips gateway tokens & CREDENTIALS_DIRECTORY
       const probeBin = path.join(dir, "fake-lark");
       const envDump = path.join(dir, "event-env.txt");
       fs.writeFileSync(
@@ -749,7 +608,7 @@ describe("feishu-web gateway client bridge, store dedup, drafts, and env scrub",
       // Verify FeishuGatewayClient rejects non-loopback HTTP URLs
       assert.throws(() => new FeishuGatewayClient({ baseUrl: "http://192.168.1.10:7879", readToken: tokens.readToken }), /回环地址/);
 
-      // 7) sendVerifiedReply: pre-send ECONNREFUSED clears startedKey so toggling send_replies=false is NOT bypassed
+      // 6) sendVerifiedReply: pre-send ECONNREFUSED clears startedKey so toggling send_replies=false is NOT bypassed
       const deadSockApp = makeApp(dir, {
         context: {
           personal_web: {
@@ -758,6 +617,7 @@ describe("feishu-web gateway client bridge, store dedup, drafts, and env scrub",
             read_token_env: "TEST_GW_READ_TOKEN",
             reply_token_env: "TEST_GW_REPLY_TOKEN",
             send_replies: true,
+            agent_trigger: true,
           },
         },
       });
@@ -767,37 +627,144 @@ describe("feishu-web gateway client bridge, store dedup, drafts, and env scrub",
         await assert.rejects(
           deadSvc.personalWeb.sendVerifiedReply({ chat_id: "chat-1", message_id: "m1", text: "测试", cid: "cid-presend-001" }),
         );
-        // Now toggle send_replies off: must fail permanently rather than bypassing via stale startedKey
         deadSockApp.cfg.context.personal_web.send_replies = false;
         await assert.rejects(
           deadSvc.personalWeb.sendVerifiedReply({ chat_id: "chat-1", message_id: "m1", text: "测试", cid: "cid-presend-001" }),
           /未开启个人 Web 回复/,
         );
 
-        // 8) hydrateContext blocks denied chat before hitting gateway and rejects owner mismatch
+        // 7) readRecentContext fail-closed checks: denied chat, owner mismatch, muted DM peer whole-batch block, unresolved name
+        const t0 = Date.now();
         deadSvc.app.store.set("ctx.personal_web.bound_owner_id", "owner-expected");
-        const deniedRes = await deadSvc.personalWeb.hydrateContext(
-          { id: "m1", conversationId: "chat-denied", rootId: "", parentId: "", threadId: "", position: 5, createdAtMs: Date.now() },
-          "pw_chat:chat-denied",
-          "敏感群",
-        );
-        assert.equal(deniedRes, 0);
-        // Inject a fake gatewayClient returning a different owner_id -> hydrateContext must reject & ingest 0 messages
+        const deniedRes = await deadSvc.personalWeb.readRecentContext({
+          conv: "pw_chat:chat-denied",
+          conv_name: "敏感群",
+          anchor: { id: "m1", conversationId: "chat-denied", rootId: "", parentId: "", threadId: "", position: 5, createdAtMs: t0 },
+        });
+        assert.equal(deniedRes, "");
+
+        // Owner mismatch -> returns empty and writes 0 ctx_obs
         (deadSvc.personalWeb as unknown as { hooks: { gatewayClient?: unknown } }).hooks.gatewayClient = {
           readContext: async () => ({
             owner_id: "owner-other",
             owner_name: "Other",
             chat_name: "正常群",
-            messages: [makeGatewayMsg({ id: "m-foreign-bg", conversationId: "chat-1", ownerId: "owner-other", text: "不该入库" })],
+            messages: [makeGatewayMsg({ id: "m-foreign-bg", conversationId: "chat-1", ownerId: "owner-other", text: "不该读取" })],
           }),
         };
-        const mismatchRes = await deadSvc.personalWeb.hydrateContext(
-          { id: "m2", conversationId: "chat-1", rootId: "", parentId: "", threadId: "", position: 5, createdAtMs: Date.now() },
-          "pw_chat:chat-1",
-          "正常群",
-        );
-        assert.equal(mismatchRes, 0);
-        assert.equal(deadSvc.store.obs("pw:m-foreign-bg"), undefined, "跨账号网关返回的背景消息绝不得写入 ctx_obs");
+        const mismatchRes = await deadSvc.personalWeb.readRecentContext({
+          conv: "pw_chat:chat-1",
+          conv_name: "正常群",
+          anchor: { id: "m2", conversationId: "chat-1", rootId: "", parentId: "", threadId: "", position: 5, createdAtMs: t0 },
+        });
+        assert.equal(mismatchRes, "");
+
+        // Muted DM peer appearing after owner message -> whole batch blocked
+        deadSvc.store.setPwAlias("actor", "90077", "孙九");
+        deadSvc.store.muteConv("oc_dm_sj", "私聊：孙九", true);
+        (deadSvc.personalWeb as unknown as { hooks: { gatewayClient?: unknown } }).hooks.gatewayClient = {
+          readContext: async () => ({
+            owner_id: "owner-expected",
+            owner_name: "Owner",
+            chat_name: "",
+            messages: [
+              makeGatewayMsg({
+                id: "bg-owner-1",
+                conversationId: "dm-late-bg",
+                conversationKind: "dm",
+                chatName: "",
+                actorId: "owner-expected",
+                ownerId: "owner-expected",
+                text: "本人背景消息",
+              }),
+              makeGatewayMsg({
+                id: "bg-peer-1",
+                conversationId: "dm-late-bg",
+                conversationKind: "dm",
+                chatName: "",
+                actorId: "90077",
+                ownerId: "owner-expected",
+                text: "静音对端背景消息",
+              }),
+            ],
+          }),
+        };
+        const mutedBatchRes = await deadSvc.personalWeb.readRecentContext({
+          conv: "pw_chat:dm-late-bg",
+          conv_name: "私聊：90077",
+          anchor: { id: "m3", conversationId: "dm-late-bg", rootId: "", parentId: "", threadId: "", position: 5, createdAtMs: t0 },
+        });
+        assert.equal(mutedBatchRes, "", "readRecentContext 发现背景中有已静音对端时应整批拦截");
+
+        // Unresolved chat name when name-based deny rules exist -> fail-closed even when cached chat_name & opts.conv_name exist (M2)
+        deadSvc.store.setPwAlias("chat_name", "grp-renamed-ctx", "改名前普通群");
+        (deadSvc.personalWeb as unknown as { hooks: { gatewayClient?: unknown } }).hooks.gatewayClient = {
+          readContext: async () => ({
+            owner_id: "owner-expected",
+            owner_name: "Owner",
+            chat_name: "",
+            messages: [
+              makeGatewayMsg({
+                id: "bg-unresolved-1",
+                conversationId: "grp-renamed-ctx",
+                conversationKind: "group",
+                chatName: "",
+                chatNameResolved: false,
+                ownerId: "owner-expected",
+                text: "改名后敏感群的无法核验消息",
+              }),
+            ],
+          }),
+        };
+        const unresolvedRes = await deadSvc.personalWeb.readRecentContext({
+          conv: "pw_chat:grp-renamed-ctx",
+          conv_name: "改名前普通群",
+          anchor: { id: "m4", conversationId: "grp-renamed-ctx", rootId: "", parentId: "", threadId: "", position: 5, createdAtMs: t0 },
+        });
+        assert.equal(unresolvedRes, "", "网关查名失败时绝不得被旧缓存 chat_name 或 opts.conv_name 掩盖，必须 fail-closed");
+
+        // M2 网关侧回归：FeishuGatewayService.readContext 在 readChat 失败且网关无 deny_chats 时清空 chat_name 并下发 chatNameResolved: false
+        gwStore.upsertChat("chat-renamed-gw", "过期缓存群名", "group", "1001");
+        (gwService as unknown as { client?: unknown }).client = {
+          owner: () => ({ id: "1001", name: "Owner" }),
+          readChat: async () => {
+            throw new Error("upstream readChat timeout");
+          },
+          readContext: async () => [
+            {
+              id: "gw-ctx-1",
+              ownerId: "1001",
+              kind: 4,
+              messageType: "text",
+              conversationId: "chat-renamed-gw",
+              conversationKind: "group",
+              actorId: "u-2",
+              senderType: GATEWAY_USER_SENDER_TYPE,
+              text: "背景消息",
+              createdAtMs: t0,
+              rootId: "",
+              parentId: "",
+              threadId: "",
+              cid: "",
+              position: 1,
+              threadPosition: 0,
+              sendToChat: false,
+              mentions: [],
+              resources: [],
+              partial: false,
+              unsupported: false,
+            },
+          ],
+        };
+        const gwCtxResp = await gwService.readContext({
+          anchor: { id: "m5", conversationId: "chat-renamed-gw", rootId: "", parentId: "", threadId: "", position: 5, createdAtMs: t0 },
+        });
+        (gwService as unknown as { client?: unknown }).client = undefined;
+        assert.equal(gwCtxResp.chat_name, "", "网关 readChat 失败时不得把过期缓存伪装成实时群名");
+        assert.equal(gwCtxResp.messages[0]?.chatNameResolved, false, "网关 readChat 失败时必须下发 chatNameResolved: false");
+
+        const pwObsTotal = (deadSvc.store.db.prepare("SELECT COUNT(*) AS n FROM ctx_obs WHERE id LIKE 'pw:%'").get() as { n: number }).n;
+        assert.equal(pwObsTotal, 0, "readRecentContext 不得向 ctx_obs 写入任何观测");
       } finally {
         deadSockApp.store.db.close();
       }
@@ -814,503 +781,6 @@ describe("feishu-web gateway client bridge, store dedup, drafts, and env scrub",
       else process.env.FEISHU_GW_KEY = prevKey;
       if (prevCredDir === undefined) delete process.env.CREDENTIALS_DIRECTORY;
       else process.env.CREDENTIALS_DIRECTORY = prevCredDir;
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("deletes merged im:* observations on gateway recall across strong/weak/background dedup, persists DM chat_name across owner turns, supports web-unbind, and labels followup drafts as quoted replies", async () => {
-    const dir = makeTmp("pa-pw-regressions-");
-    const app = makeApp(dir, {
-      context: {
-        groups_deny: ["高管私聊屏蔽"],
-        personal_web: { enabled: true, gateway_socket: path.join(dir, "gw.sock"), send_replies: true, fast_lane: false, debounce_ms: 0 },
-      },
-    });
-    try {
-      const svc = new ContextService(app);
-      const bridge = svc.personalWeb;
-      const t0 = Date.now();
-
-      // 1) 跨通道撤回联动删除：覆盖强匹配、弱匹配、背景去重、以及旧库仅存 meta.native_message_id 四种路径
-      // 1a) 强匹配：im:* 先入库，pw:* 合并后收到 delete 墓碑
-      svc.store.addObs([
-        {
-          id: "im:om_strong_1",
-          source: "im",
-          kind: "group",
-          conv: "oc_grp_recall",
-          conv_name: "撤回联测群",
-          actor_id: "ou_peer",
-          actor_name: "张三",
-          is_me: false,
-          time: t0,
-          text: "这条强匹配消息待会儿撤回",
-          url: "",
-          meta: { message_id: "om_strong_1", chat_type: "group" },
-        },
-      ]);
-      svc.store.addObs([
-        {
-          id: "pw:7001",
-          source: "im",
-          kind: "group",
-          conv: "pw_chat:c_recall",
-          conv_name: "撤回联测群",
-          actor_id: "90001",
-          actor_name: "90001",
-          is_me: false,
-          time: t0 + 1000,
-          text: "这条强匹配消息待会儿撤回",
-          url: "",
-          meta: { transport: "personal_web", native_message_id: "7001", native_chat_id: "c_recall", chat_type: "group" },
-        },
-      ]);
-      assert.ok(svc.store.obs("im:om_strong_1"));
-      assert.equal(svc.store.obs("pw:7001"), undefined, "pw:7001 应强匹配合并到 im:om_strong_1");
-      assert.equal(svc.store.pwAlias("chat_name", "c_recall"), "撤回联测群");
-      await bridge.handleGatewayEvent({ seq: 1, kind: "delete", message_id: "7001", chat_id: "c_recall", created_at: t0 + 2000 });
-      assert.equal(svc.store.obs("im:om_strong_1"), undefined, "强匹配合并的 im:* 观测在撤回后必须一并删除");
-
-      // 1b) 弱匹配：会话名未知（占位名）且长文本 >= 8 字，pw:* 被弱匹配丢弃但仍记住 msg 映射
-      svc.store.addObs([
-        {
-          id: "im:om_weak_1",
-          source: "im",
-          kind: "p2p",
-          conv: "oc_dm_weak",
-          conv_name: "私聊：李四",
-          actor_id: "ou_ls",
-          actor_name: "李四",
-          is_me: false,
-          time: t0,
-          text: "这是一条足够长的弱匹配私聊撤回测试消息",
-          url: "",
-          meta: { message_id: "om_weak_1", chat_type: "p2p" },
-        },
-      ]);
-      svc.store.addObs([
-        {
-          id: "pw:7002",
-          source: "im",
-          kind: "p2p",
-          conv: "pw_chat:c_dm_weak",
-          conv_name: "私聊：90002",
-          actor_id: "90002",
-          actor_name: "90002",
-          is_me: false,
-          time: t0 + 1000,
-          text: "这是一条足够长的弱匹配私聊撤回测试消息",
-          url: "",
-          meta: { transport: "personal_web", native_message_id: "7002", native_chat_id: "c_dm_weak", chat_type: "p2p" },
-        },
-      ]);
-      assert.ok(svc.store.obs("im:om_weak_1"));
-      assert.equal(svc.store.obs("pw:7002"), undefined);
-      assert.equal(svc.store.pwAlias("chat", "c_dm_weak"), "", "弱匹配仍不得回填 chat 别名");
-      await bridge.handleGatewayEvent({ seq: 2, kind: "delete", message_id: "7002", chat_id: "c_dm_weak", created_at: t0 + 2000 });
-      assert.equal(svc.store.obs("im:om_weak_1"), undefined, "弱匹配吸收的 im:* 观测在撤回后必须一并删除");
-
-      // 1c) addBackgroundObs 去重吸收：pw:* 背景消息命中 im:*，撤回后同样删除 im:*
-      svc.store.addObs([
-        {
-          id: "im:om_bg_1",
-          source: "im",
-          kind: "group",
-          conv: "oc_grp_bg",
-          conv_name: "背景去重群",
-          actor_id: "ou_bg",
-          actor_name: "王五",
-          is_me: false,
-          time: t0,
-          text: "背景补读去重后也要能联动撤回",
-          url: "",
-          meta: { message_id: "om_bg_1", chat_type: "group" },
-        },
-      ]);
-      const bgInserted = svc.store.addBackgroundObs([
-        {
-          id: "pw:7003",
-          source: "im",
-          kind: "group",
-          conv: "pw_chat:c_bg",
-          conv_name: "背景去重群",
-          actor_id: "90003",
-          actor_name: "90003",
-          is_me: false,
-          time: t0 + 500,
-          text: "背景补读去重后也要能联动撤回",
-          url: "",
-          meta: { transport: "personal_web", native_message_id: "7003", native_chat_id: "c_bg", chat_type: "group" },
-        },
-      ]);
-      assert.equal(bgInserted, 0);
-      await bridge.handleGatewayEvent({ seq: 3, kind: "delete", message_id: "7003", chat_id: "c_bg", created_at: t0 + 2000 });
-      assert.equal(svc.store.obs("im:om_bg_1"), undefined, "背景去重吸收的 im:* 观测在撤回后必须一并删除");
-
-      // 1d) 升级前旧数据（无 ctx_pw_alias('msg')，仅 meta.native_message_id）也能联动删除
-      svc.store.addObs([
-        {
-          id: "im:om_legacy_meta",
-          source: "im",
-          kind: "group",
-          conv: "oc_legacy",
-          conv_name: "历史群",
-          actor_id: "ou_x",
-          actor_name: "赵六",
-          is_me: false,
-          time: t0,
-          text: "旧库强匹配留下的记录",
-          url: "",
-          meta: { native_message_id: "7004", chat_type: "group" },
-        },
-      ]);
-      await bridge.handleGatewayEvent({ seq: 4, kind: "delete", message_id: "7004", chat_id: "c_legacy", created_at: t0 + 2000 });
-      assert.equal(svc.store.obs("im:om_legacy_meta"), undefined, "仅含 meta.native_message_id 的历史 im:* 观测也必须删除");
-
-      // 2) 方案 A 私聊名持久化与 sendVerifiedReply 回溯（覆盖本人最后发言变成“私聊：本人”的场景）
-      svc.store.setPwAlias("actor", "actor-blocked-dm", "高管私聊屏蔽");
-      bridge.handleGatewayMessage(
-        makeGatewayMsg({
-          id: "dm-blocked-peer",
-          conversationId: "dm-chat-blocked",
-          conversationKind: "dm",
-          chatName: "",
-          chatNameResolved: true,
-          actorId: "actor-blocked-dm",
-          text: "对方私聊",
-        }),
-      );
-      assert.equal(svc.store.obs("pw:dm-blocked-peer"), undefined, "按名称屏蔽的私聊对端消息应被拦截");
-      assert.equal(svc.store.pwAlias("chat_name", "dm-chat-blocked"), "高管私聊屏蔽", "应持久化私聊对端会话名");
-      // 本人随后在该被屏蔽私聊发消息（chatName 为空且 actorId 是本人）-> 必须继续被拦截
-      bridge.handleGatewayMessage(
-        makeGatewayMsg({
-          id: "dm-blocked-owner",
-          conversationId: "dm-chat-blocked",
-          conversationKind: "dm",
-          chatName: "",
-          chatNameResolved: true,
-          actorId: "owner-1",
-          text: "本人回复被屏蔽私聊",
-        }),
-      );
-      assert.equal(svc.store.obs("pw:dm-blocked-owner"), undefined, "本人在已屏蔽私聊的发言也必须被拦截");
-
-      // 模拟旧库中私聊最后一条观测是“私聊：本人”（无 chat_name 别名），静音对端后 sendVerifiedReply 仍必须拦截
-      svc.store.addObs([
-        {
-          id: "pw:dm-hist-1",
-          source: "im",
-          kind: "p2p",
-          conv: "pw_chat:dm-chat-muted",
-          conv_name: "私聊：钱七",
-          actor_id: "actor-qq",
-          actor_name: "钱七",
-          is_me: false,
-          time: t0,
-          text: "帮我看下",
-          url: "",
-          meta: { transport: "personal_web", native_chat_id: "dm-chat-muted", native_message_id: "dm-hist-1", chat_type: "p2p" },
-        },
-        {
-          id: "pw:dm-hist-2",
-          source: "im",
-          kind: "mine",
-          conv: "pw_chat:dm-chat-muted",
-          conv_name: "私聊：本人",
-          actor_id: "owner-1",
-          actor_name: "Owner",
-          is_me: true,
-          time: t0 + 1000,
-          text: "好的",
-          url: "",
-          meta: { transport: "personal_web", native_chat_id: "dm-chat-muted", native_message_id: "dm-hist-2", chat_type: "p2p" },
-        },
-      ]);
-      svc.store.muteConv("oc_dm_qq", "私聊：钱七", true);
-      await assert.rejects(
-        bridge.sendVerifiedReply({ chat_id: "dm-chat-muted", message_id: "dm-hist-1", text: "再补一句", cid: "cid-dm-muted-01" }),
-        /已被排除或静音/,
-        "即使最新观测是私聊：本人，sendVerifiedReply 也必须回溯历史真实私聊名并拦截",
-      );
-
-      // 2b) 先有占位名私聊记录（私聊：90077，无 chat_name 别名），后经群聊学到 actor 别名“孙九”并静音：
-      //     sendVerifiedReply 与 hydrateContext 均必须回查历史私聊观测的 actor 别名并拦截
-      svc.store.addObs([
-        {
-          id: "pw:dm-late-1",
-          source: "im",
-          kind: "p2p",
-          conv: "pw_chat:dm-late-learn",
-          conv_name: "私聊：90077",
-          actor_id: "90077",
-          actor_name: "90077",
-          is_me: false,
-          time: t0,
-          text: "先发一条未学名的私聊",
-          url: "",
-          meta: { transport: "personal_web", native_chat_id: "dm-late-learn", native_message_id: "dm-late-1", chat_type: "p2p" },
-        },
-      ]);
-      svc.store.setPwAlias("actor", "90077", "孙九");
-      svc.store.muteConv("oc_dm_sj", "私聊：孙九", true);
-      await assert.rejects(
-        bridge.sendVerifiedReply({ chat_id: "dm-late-learn", message_id: "dm-late-1", text: "不应发出", cid: "cid-dm-late-01" }),
-        /已被排除或静音/,
-        "历史私聊仅存占位名时也必须回查对端 actor 别名并拦截回复",
-      );
-      // hydrateContext 补读背景里即使本人消息在前、静音对端消息在后，也必须整批拦截不入库
-      (bridge as unknown as { hooks: { gatewayClient?: unknown } }).hooks.gatewayClient = {
-        readContext: async () => ({
-          owner_id: "owner-1",
-          owner_name: "Owner",
-          chat_name: "",
-          messages: [
-            makeGatewayMsg({ id: "bg-owner-1", conversationId: "dm-late-bg", conversationKind: "dm", chatName: "", actorId: "owner-1", text: "本人背景消息" }),
-            makeGatewayMsg({ id: "bg-peer-1", conversationId: "dm-late-bg", conversationKind: "dm", chatName: "", actorId: "90077", text: "静音对端背景消息" }),
-          ],
-        }),
-      };
-      const bgLateCount = await bridge.hydrateContext(
-        { id: "dm-late-bg-trigger", conversationId: "dm-late-bg", rootId: "", parentId: "", threadId: "", position: 5, createdAtMs: t0 },
-        "pw_chat:dm-late-bg",
-        "私聊：90077",
-      );
-      assert.equal(bgLateCount, 0, "hydrateContext 发现背景中有已静音对端时应整批拦截");
-      assert.equal(svc.store.obs("pw:bg-owner-1"), undefined);
-      assert.equal(svc.store.obs("pw:bg-peer-1"), undefined);
-      (bridge as unknown as { hooks: { gatewayClient?: unknown } }).hooks.gatewayClient = undefined;
-
-      // fail-closed 保留：网关明确查名失败（chatNameResolved=false）时，不得轻信旧缓存 chat_name 绕过排除核对
-      svc.store.setPwAlias("chat_name", "grp-renamed", "普通群");
-      bridge.handleGatewayMessage(
-        makeGatewayMsg({
-          id: "grp-failclosed-1",
-          conversationId: "grp-renamed",
-          conversationKind: "group",
-          chatName: "",
-          chatNameResolved: false,
-          actorId: "u-peer",
-          text: "@Owner 紧急看下",
-        }),
-      );
-      assert.equal(svc.store.obs("pw:grp-failclosed-1"), undefined, "chatNameResolved=false 且存在按名称排除规则时必须丢弃");
-
-      // 3) pa context web-unbind 解绑工作区账号并重置游标/epoch/状态与派生别名，保留历史观测
-      app.store.set("ctx.personal_web.bound_owner_id", "10001");
-      app.store.set("ctx.pw_gateway.cursor", "42");
-      app.store.set("ctx.pw_gateway.db_epoch", "epoch-old");
-      app.store.set("ctx.personal_web.state", JSON.stringify({ state: "listening", owner_id: "10001" }));
-      app.store.set("ctx.personal_web.spoken_groups", JSON.stringify(["c1"]));
-      assert.throws(() => verifyGatewayOwnerForWorkspace(app, "20002"), /web-unbind/);
-      const unbindRes = unbindPersonalWebAccount(app);
-      assert.equal(unbindRes.previousOwnerId, "10001");
-      assert.equal(app.store.get("ctx.personal_web.bound_owner_id"), undefined);
-      assert.equal(app.store.get("ctx.pw_gateway.cursor"), undefined);
-      assert.equal(app.store.get("ctx.pw_gateway.db_epoch"), undefined);
-      assert.equal(app.store.get("ctx.personal_web.state"), undefined);
-      assert.equal(app.store.get("ctx.personal_web.spoken_groups"), undefined);
-      assert.equal(svc.store.pwAlias("chat_name", "dm-chat-blocked"), "", "解绑应清空派生别名缓存");
-      assert.ok(svc.store.obs("pw:dm-hist-1"), "解绑不删除历史观测");
-      assert.doesNotThrow(() => verifyGatewayOwnerForWorkspace(app, "20002"));
-
-      // 4) 个人 Web followup 草稿 target_label 明确提示为引用原消息回复
-      const proj = svc.store.upsertProject({ name: "跟进标签测试" });
-      svc.store.addObs([
-        {
-          id: "pw:8801",
-          source: "im",
-          kind: "group",
-          conv: "pw_chat:c_followup",
-          conv_name: "项目跟进群",
-          actor_id: "u_other",
-          actor_name: "周八",
-          is_me: false,
-          time: t0,
-          text: "我明天把接口文档发出来",
-          url: "",
-          meta: { transport: "personal_web", native_chat_id: "c_followup", native_message_id: "8801", native_root_id: "8801", chat_type: "group" },
-        },
-      ]);
-      const { item } = svc.store.upsertItem({
-        title: "等周八发接口文档",
-        kind: "waiting_on",
-        project_id: proj.id,
-        source: "im",
-      });
-      svc.store.addEvidence("item", item.id, "pw:8801", "我明天把接口文档发出来", t0);
-      const followupTarget = svc.drafter.target(item, "followup");
-      assert.equal(followupTarget.target.transport, "personal_web");
-      assert.match(followupTarget.label, /跟进回复 项目跟进群（引用原消息 · 个人 Web）/);
-    } finally {
-      app.store.db.close();
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("enforces smart group focus in PersonalWebBridge (watch window, open-item alias, cold rejection, @me override)", () => {
-    const dir = makeTmp("pa-pw-smart-");
-    const app = makeApp(dir);
-    try {
-      app.cfg.context.groups = "smart";
-      app.cfg.context.focus = { spoken_watch_hours: 24, digest_interval_min: 180 };
-      const svc = new ContextService(app);
-      const bridge = svc.personalWeb;
-      const now = Date.now();
-
-      // 1) 未关注且未 @我 的陌生群消息被忽略
-      bridge.handleGatewayMessage(
-        makeGatewayMsg({ id: "s-unseen", conversationId: "smart-chat-1", chatName: "随机群", mentions: [], createdAtMs: now }),
-      );
-      assert.equal(svc.store.obs("pw:s-unseen"), undefined);
-
-      // 2) 我在群里发言后，进入 24h 观察期 → 后续同事不带 @ 的回复被接收
-      bridge.handleGatewayMessage(
-        makeGatewayMsg({
-          id: "s-me",
-          conversationId: "smart-chat-1",
-          chatName: "随机群",
-          actorId: "owner-1",
-          text: "我跟进下这个排查",
-          mentions: [],
-          createdAtMs: now,
-        }),
-      );
-      assert.ok(svc.store.obs("pw:s-me"));
-      bridge.handleGatewayMessage(
-        makeGatewayMsg({
-          id: "s-reply",
-          conversationId: "smart-chat-1",
-          chatName: "随机群",
-          actorId: "20002",
-          text: "好的谢谢，日志已贴",
-          mentions: [],
-          createdAtMs: now + 1000,
-        }),
-      );
-      assert.ok(svc.store.obs("pw:s-reply"), "发言观察期内同事回复应入库");
-
-      // 3) 跨通道别名映射到挂有未关事项的 oc_ 群 → 即使近期未发言也自动放行
-      const proj = svc.store.upsertProject({ name: "线上排查" });
-      svc.store.addObs([
-        {
-          id: "im:alias-seed",
-          source: "im",
-          kind: "group",
-          conv: "oc_linked_focus",
-          conv_name: "核心故障群",
-          actor_id: "ou_x",
-          actor_name: "同事",
-          is_me: false,
-          time: now - 5 * 86_400_000,
-          text: "线上报警",
-          url: "",
-          meta: { chat_type: "group", sender_type: "user" },
-        },
-      ]);
-      svc.store.markProcessed(["im:alias-seed"]);
-      const { item } = svc.store.upsertItem({ title: "修复线上报警", kind: "risk", project_id: proj.id, status: "open" });
-      svc.store.addEvidence("item", item.id, "im:alias-seed", "线上报警", now - 5 * 86_400_000);
-      svc.store.setPwAlias("chat", "smart-chat-linked", "oc_linked_focus");
-
-      bridge.handleGatewayMessage(
-        makeGatewayMsg({
-          id: "s-linked",
-          conversationId: "smart-chat-linked",
-          chatName: "核心故障群",
-          mentions: [],
-          text: "已回滚待验证",
-          createdAtMs: now,
-        }),
-      );
-      assert.ok(svc.store.obs("pw:s-linked"), "跨通道关联未关事项的群应自动关注");
-
-      // 4) 冷群非 @我 消息被拒，但 @我 消息始终放行
-      svc.store.setConvPref("pw_chat:smart-chat-cold", "冷群", "cold");
-      bridge.handleGatewayMessage(
-        makeGatewayMsg({ id: "s-cold-noise", conversationId: "smart-chat-cold", chatName: "冷群", mentions: [], createdAtMs: now }),
-      );
-      assert.equal(svc.store.obs("pw:s-cold-noise"), undefined);
-      bridge.handleGatewayMessage(
-        makeGatewayMsg({
-          id: "s-cold-at",
-          conversationId: "smart-chat-cold",
-          chatName: "冷群",
-          mentions: [{ id: "owner-1", name: "我", start: 0, end: 2 }],
-          text: "@我 看下这个",
-          createdAtMs: now + 1000,
-        }),
-      );
-      assert.ok(svc.store.obs("pw:s-cold-at"), "冷群 @我 仍必须放行");
-
-      // 5) groups_allow 里的群若被手动降级为 cold，不再被 inAllow 短路放行
-      app.cfg.context.groups_allow = ["白名单但手动降级群"];
-      svc.store.setConvPref("pw_chat:smart-allow-cold", "白名单但手动降级群", "cold");
-      bridge.handleGatewayMessage(
-        makeGatewayMsg({ id: "s-allow-cold", conversationId: "smart-allow-cold", chatName: "白名单但手动降级群", mentions: [], createdAtMs: now }),
-      );
-      assert.equal(svc.store.obs("pw:s-allow-cold"), undefined, "手动覆盖 cold 必须优先于 groups_allow");
-      app.cfg.context.groups_allow = [];
-
-      // 6) 真人私聊被手动降级为 cold / digest 时，普通私聊不触发 fast_lane，但真正 @我 仍触发
-      const dmTriggers: string[] = [];
-      const dmBridge = new ContextService(app);
-      const dmHooks = (dmBridge.personalWeb as unknown as { hooks: { onFastTrigger: (t: { trigger_obs_id: string }) => void } }).hooks;
-      dmHooks.onFastTrigger = (t) => dmTriggers.push(t.trigger_obs_id);
-      dmBridge.store.setConvPref("pw_chat:dm-low-1", "私聊：小赵", "digest");
-      dmBridge.personalWeb.handleGatewayMessage(
-        makeGatewayMsg({
-          id: "dm-low-plain",
-          conversationId: "dm-low-1",
-          conversationKind: "dm",
-          chatName: "小赵",
-          actorId: "actor-zhao",
-          text: "随便聊聊",
-          mentions: [],
-          createdAtMs: now,
-        }),
-      );
-      assert.ok(dmBridge.store.obs("pw:dm-low-plain"), "私聊观测仍入库");
-      assert.deepEqual(dmTriggers, [], "手动设为 digest 的私聊不触发 fast_lane");
-      dmBridge.personalWeb.handleGatewayMessage(
-        makeGatewayMsg({
-          id: "dm-low-at",
-          conversationId: "dm-low-1",
-          conversationKind: "dm",
-          chatName: "小赵",
-          actorId: "actor-zhao",
-          text: "@我 急事",
-          mentions: [{ id: "owner-1", name: "我", start: 0, end: 2 }],
-          createdAtMs: now + 1000,
-        }),
-      );
-      assert.deepEqual(dmTriggers, ["pw:dm-low-at"], "真正 @我 仍触发 fast_lane");
-
-      // 7) 超 7 天已离开 spoken_groups 的 oc_ 群（仅存 ctx_obs）被配进 groups_deny 时，个人 Web 按群名仍 fail-closed 拦截
-      svc.store.addObs([
-        {
-          id: "im:old_denied_1",
-          source: "im",
-          kind: "group",
-          conv: "oc_old_denied",
-          conv_name: "高管绝密群",
-          actor_id: "ou_x",
-          actor_name: "同事",
-          is_me: false,
-          time: now - 10 * 86_400_000,
-          text: "历史消息",
-          url: "",
-          meta: { chat_type: "group", sender_type: "user" },
-        },
-      ]);
-      svc.store.markProcessed(["im:old_denied_1"]);
-      app.cfg.context.groups_deny = ["oc_old_denied"];
-      bridge.handleGatewayMessage(
-        makeGatewayMsg({ id: "s-old-denied", conversationId: "native-old-denied", chatName: "高管绝密群", mentions: [{ id: "owner-1", name: "我", start: 0, end: 2 }], createdAtMs: now }),
-      );
-      assert.equal(svc.store.obs("pw:s-old-denied"), undefined, "超 7 天离开 spoken_groups 的 oc_ deny 规则仍必须拦截");
-    } finally {
-      app.store.db.close();
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });

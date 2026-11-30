@@ -324,8 +324,8 @@ const Schema = z.object({
         })
         .prefault({}),
       /**
-       * 个人 Web 协议实时通道（独立常驻网关客户端）：
-       * Avatar 主进程不再接触个人 Web 加密密钥与 Cookie，仅作为独立 feishu-gateway 的最小权限客户端消费事件流与提交经确认的回复。
+       * 个人 Web 协议实时通道（独立常驻网关客户端，仅用于 IM 触发 Agent 与回复消息，不写入工作上下文与知识库）：
+       * Avatar 主进程不再接触个人 Web 加密密钥与 Cookie，仅作为独立 feishu-gateway 的最小权限客户端监听 Agent 触发并提交回复。
        */
       personal_web: z
         .object({
@@ -339,13 +339,7 @@ const Schema = z.object({
           read_token_env: z.string().default("FEISHU_GW_READ_TOKEN"),
           /** 存放网关回复令牌（reply_token）的环境变量名；仅 send_replies: true 时使用 */
           reply_token_env: z.string().default("FEISHU_GW_REPLY_TOKEN"),
-          /** 收到真实 @我 或对方私聊时，不等定时采集周期，立刻走单会话快通道理解与提醒 */
-          fast_lane: z.boolean().default(true),
-          /** 同一会话短时间连发多条消息时合并等待的毫秒数 */
-          debounce_ms: z.number().int().min(0).max(30_000).default(2500),
-          /** 快通道识别出高优先级「别人在等你」时是否自动起草回复草稿（仅起草，仍需你确认才发） */
-          pre_draft: z.boolean().default(false),
-          /** 当草稿目标来自个人 Web 原生数字 ID 且尚无开放平台 om_ ID 时，允许你确认后经独立网关发送回复（需网关同时开启 allow_reply 且配置独立 reply_token） */
+          /** 允许经独立网关向触发会话发送回复（需网关侧同时开启 allow_reply 并提供独立 reply_token） */
           send_replies: z.boolean().default(false),
           /** 私聊或群聊中本人 @自己，或他人 @我 且带 /pa 时直接触发 Agent，并以本人身份回复原会话（需同时开启 send_replies 及网关 allow_reply） */
           agent_trigger: z.boolean().default(false),

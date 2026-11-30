@@ -20,19 +20,17 @@ import {
   type GatewayReplyResult,
   type GatewayStatus,
 } from "../gateway/protocol.ts";
-import { errMsg, expandHome, log } from "../util.ts";
-import { FocusManager } from "./focus.ts";
-import { isRealConvName, realConvName, type ContextStore, type Obs } from "./store.ts";
+import { errMsg, expandHome, log, truncate } from "../util.ts";
+import { isRealConvName, realConvName, type ContextStore } from "./store.ts";
 
 /**
  * 个人 Web 协议网关客户端桥接层（纯客户端，零密钥 / 零 Cookie / 零飞书协议依赖）。
  *
- * 职责：
- *   1. 通过独立部署的 feishu-gateway（Unix Socket 或回环 HTTP）订阅 SSE 事件流，按持久化游标零丢失消费；
- *   2. 执行 Avatar 业务层过滤（groups_deny / mutedConvs / groups=smart|spoken|allowlist / bot_allow）后写入 ctx_obs；
- *   3. 收到 delete 墓碑事件时同步删除本地观测；
- *   4. 对「真实 @本人」与「对方私聊」按会话防抖后触发单会话快通道，必要时经只读接口补读有界上下文；
- *   5. 仅在用户显式确认草稿后，使用独立 reply_token 向网关提交带固定 cid 幂等键的受控回复请求。
+ * 职责（与工作上下文 / 知识库解耦，不向 ctx_obs 落库）：
+ *   1. 通过独立部署的 feishu-gateway（Unix Socket 或回环 HTTP）订阅 SSE 事件流，按持久化游标消费；
+ *   2. 监听私聊 / 群聊中本人 `@自己` 与他人 `@我 + /pa`，经黑名单/静音核验与新鲜度校验后触发 Agent；
+ *   3. 触发 Agent 时按需通过网关只读接口在内存中拉取最近会话背景（不落库 ctx_obs）；
+ *   4. 使用独立 reply_token 向网关提交带固定 cid 幂等键的受控回复请求。
  */
 
 export const BOUND_OWNER_KV_KEY = "ctx.personal_web.bound_owner_id";
@@ -40,20 +38,14 @@ export const CURSOR_KV_KEY = "ctx.pw_gateway.cursor";
 /** 与游标配套保存的网关事件库实例标识：变化说明网关库被重建，游标必须重置 */
 const EPOCH_KV_KEY = "ctx.pw_gateway.db_epoch";
 const STATE_KV_KEY = "ctx.personal_web.state";
-const SPOKEN_GROUPS_KV_KEY = "ctx.personal_web.spoken_groups";
+/** 旧版遗留的个人 Web 发言群 KV 键（仅在解绑账号时顺带清理） */
+const LEGACY_SPOKEN_GROUPS_KV_KEY = "ctx.personal_web.spoken_groups";
 const REPLY_STARTED_PREFIX = "ctx.pw_reply_started.";
 const WATCH_INTERVAL_MS = 3_000;
+const LAST_MSG_PERSIST_INTERVAL_MS = 30_000;
+const MAX_SEEN_TRIGGER_IDS = 1_000;
 /** 超过该时效的历史重放消息不再自动触发个人 Web Agent 回复，避免停机或重置游标时误回旧消息 */
 export const MAX_AGENT_TRIGGER_AGE_MS = 10 * 60_000;
-
-export type FastAnchor = GatewayAnchor;
-
-export interface FastTrigger {
-  conv: string;
-  conv_name: string;
-  trigger_obs_id: string;
-  anchor: FastAnchor;
-}
 
 export type PersonalWebAgentTriggerKind = "self_mention" | "other_pa";
 
@@ -76,7 +68,7 @@ export interface PersonalWebAgentTrigger {
   actor_id: string;
   actor_name: string;
   is_me: boolean;
-  anchor: FastAnchor;
+  anchor: GatewayAnchor;
 }
 
 interface TextSpan {
@@ -214,9 +206,7 @@ interface PersistedState {
 }
 
 export interface PersonalWebBridgeHooks {
-  onFastTrigger: (t: FastTrigger) => void;
   onAgentTrigger?: (t: PersonalWebAgentTrigger) => void;
-  onReconnect: () => void;
   onNeedsLogin: (reason: string) => void;
   /** 仅测试注入：替换默认按 config 构造的网关客户端 */
   gatewayClient?: FeishuGatewayClient;
@@ -566,10 +556,10 @@ export function verifyGatewayOwnerForWorkspace(app: App, ownerId: string): void 
   }
 }
 
-/** 解除当前 Avatar 工作区与个人 Web 账号的绑定，并清空本地网关游标、db_epoch、状态、发言群与跨通道别名缓存（保留历史观测）。 */
+/** 解除当前 Avatar 工作区与个人 Web 账号的绑定，并清空本地网关游标、db_epoch、状态与会话名别名缓存。 */
 export function unbindPersonalWebAccount(app: App): { previousOwnerId: string } {
   const previousOwnerId = (app.store.get(BOUND_OWNER_KV_KEY) ?? "").trim();
-  const keys = [BOUND_OWNER_KV_KEY, CURSOR_KV_KEY, EPOCH_KV_KEY, STATE_KV_KEY, SPOKEN_GROUPS_KV_KEY];
+  const keys = [BOUND_OWNER_KV_KEY, CURSOR_KV_KEY, EPOCH_KV_KEY, STATE_KV_KEY, LEGACY_SPOKEN_GROUPS_KV_KEY];
   app.store.db.exec("BEGIN IMMEDIATE");
   try {
     const del = app.store.db.prepare("DELETE FROM kv WHERE k = ?");
@@ -673,7 +663,7 @@ export async function inspectPersonalWebGateway(
       personalWeb: {
         status: "skip",
         detail: "未启用（当前仅走 lark-cli 定时采集）",
-        fix: `如需秒级响应任意群 @我 与私聊，请先以独立进程/用户部署 ${backtick("bin/feishu-gateway")}（${backtick("feishu-gateway init")} + ${backtick("login")} + ${backtick("run")}），再运行 ${backtick("bin/pa context web-setup")} 自动接入，或手动在 ${backtick("config.yaml")} 中配置 ${backtick("context.personal_web.gateway_socket")}（或 ${backtick("gateway_url")}）并将 ${backtick("enabled")} 设为 true`,
+        fix: `如需在个人会话通过 @自己 或他人 @我 + /pa 触发 Agent 并回复消息，请先以独立进程/用户部署 ${backtick("bin/feishu-gateway")}（${backtick("feishu-gateway init")} + ${backtick("login")} + ${backtick("run")}），再运行 ${backtick("bin/pa context web-setup")} 自动接入，或手动在 ${backtick("config.yaml")} 中配置 ${backtick("context.personal_web.gateway_socket")}（或 ${backtick("gateway_url")}）并将 ${backtick("enabled")} 设为 true`,
       },
       boundary: inspectPersonalWebBoundary(app, env),
     };
@@ -871,7 +861,7 @@ export async function inspectPersonalWebGateway(
     return {
       personalWeb: {
         status: "warn",
-        detail: `无法连接到个人 Web 网关 ${resolved.endpointLabel}（${tokenSourceDesc}）：${errMsg(e)}（期间由定时飞书轮询兜底）`,
+        detail: `无法连接到个人 Web 网关 ${resolved.endpointLabel}（${tokenSourceDesc}）：${errMsg(e)}（工作上下文与知识库定时采集不受影响）`,
         fix: `确认独立网关正在运行（${backtick("bin/feishu-gateway run")}）且当前用户对 socket 有访问权限`,
       },
       boundary,
@@ -884,16 +874,15 @@ export class PersonalWebBridge {
   private readonly app: App;
   private readonly store: ContextStore;
   private readonly hooks: PersonalWebBridgeHooks;
-  private readonly focus: FocusManager;
   private stopCtrl: AbortController | undefined;
-  private readonly debounceTimers = new Map<string, NodeJS.Timeout>();
+  private readonly seenTriggerMsgIds = new Set<string>();
+  private lastMsgPersistedAt = 0;
   private state: PersistedState;
 
-  constructor(app: App, store: ContextStore, hooks: PersonalWebBridgeHooks, focus?: FocusManager) {
+  constructor(app: App, store: ContextStore, hooks: PersonalWebBridgeHooks) {
     this.app = app;
     this.store = store;
     this.hooks = hooks;
-    this.focus = focus ?? new FocusManager(app, store);
     const saved = this.loadSavedState();
     this.state = saved ?? {
       state: "idle",
@@ -989,14 +978,11 @@ export class PersonalWebBridge {
   stop(): void {
     this.stopCtrl?.abort();
     this.stopCtrl = undefined;
-    for (const timer of this.debounceTimers.values()) clearTimeout(timer);
-    this.debounceTimers.clear();
   }
 
   private async runSupervisor(signal: AbortSignal): Promise<void> {
     const watchMs = this.hooks.watchIntervalMs ?? WATCH_INTERVAL_MS;
     let reconnectDelayMs = 1_000;
-    let wasDegraded = false;
     let everConnected = false;
     let notifiedNeedsLogin = false;
 
@@ -1010,13 +996,8 @@ export class PersonalWebBridge {
       if (st.owner_name && !this.app.store.get("ctx.owner_name")) {
         this.app.store.set("ctx.owner_name", st.owner_name);
       }
-      if (st.state === "reconnecting" || st.state === "reverifying") wasDegraded = true;
       if (st.state === "listening") {
         notifiedNeedsLogin = false;
-        if (wasDegraded && everConnected) {
-          wasDegraded = false;
-          this.hooks.onReconnect();
-        }
         everConnected = true;
       }
       const ownerChanged = !!st.owner_id && !!this.state.owner_id && st.owner_id !== this.state.owner_id;
@@ -1092,7 +1073,6 @@ export class PersonalWebBridge {
                 });
                 this.resetCursor(0);
                 this.app.store.set(EPOCH_KV_KEY, st.db_epoch);
-                this.hooks.onReconnect();
                 cursorResetReconnect = true;
                 streamCtrl.abort();
                 return;
@@ -1104,7 +1084,6 @@ export class PersonalWebBridge {
                   gateway_latest_seq: st.latest_seq,
                 });
                 this.resetCursor(0);
-                this.hooks.onReconnect();
                 cursorResetReconnect = true;
                 streamCtrl.abort();
               }
@@ -1120,7 +1099,7 @@ export class PersonalWebBridge {
             }
           },
           onGap: (gap) => {
-            log("warn", "个人 Web 网关缓存已滚动淘汰或重置，将触发一次飞书常规采集补齐", {
+            log("warn", "个人 Web 网关缓存已滚动淘汰或重置", {
               after: gap.after,
               min_seq: gap.min_seq,
               latest_seq: gap.latest_seq,
@@ -1128,7 +1107,6 @@ export class PersonalWebBridge {
             if (gap.after > gap.latest_seq) {
               this.resetCursor(0);
             }
-            this.hooks.onReconnect();
           },
           onEvent: async (ev) => {
             if (ev.kind === "message" && ev.message.ownerId) {
@@ -1167,7 +1145,6 @@ export class PersonalWebBridge {
           }
           await waitAbortable(Math.max(watchMs, 5_000), signal);
         } else {
-          wasDegraded = true;
           this.persistState({
             state: "reconnecting",
             since: Date.now(),
@@ -1190,17 +1167,7 @@ export class PersonalWebBridge {
     this.persistState({ state: "stopped", since: Date.now(), last_error: "" });
   }
 
-  private botAllowed(text: string): boolean {
-    return this.cfg.context.bot_allow.some((p) => {
-      try {
-        return new RegExp(p, "i").test(text.slice(0, 300));
-      } catch {
-        return text.includes(p);
-      }
-    });
-  }
-
-  /** 同一会话在两个通道下的 ID：原生 ID、pw_chat: 前缀形式，以及跨通道匹配记下的开放平台 oc_ ID */
+  /** 同一会话在两个通道下的 ID：原生 ID、pw_chat: 前缀形式，以及已缓存的开放平台 oc_ ID */
   private chatIds(chatId: string): Set<string> {
     const open = this.store.pwAlias("chat", chatId);
     return new Set([chatId, `pw_chat:${chatId}`, ...(open ? [open] : [])]);
@@ -1296,107 +1263,56 @@ export class PersonalWebBridge {
     };
   }
 
-  private loadSpokenGroups(): Set<string> {
-    const raw = this.app.store.get(SPOKEN_GROUPS_KV_KEY);
-    if (!raw) return new Set();
-    try {
-      const arr = JSON.parse(raw) as unknown;
-      return new Set(Array.isArray(arr) ? arr.filter((x): x is string => typeof x === "string") : []);
-    } catch {
-      return new Set();
-    }
-  }
-
-  private markSpokenGroup(chatId: string): void {
-    const set = this.loadSpokenGroups();
-    if (set.has(chatId)) return;
-    set.add(chatId);
-    const trimmed = [...set].slice(-500);
-    this.app.store.set(SPOKEN_GROUPS_KV_KEY, JSON.stringify(trimmed));
-  }
-
-  private isGroupInScope(chatId: string, chatName: string, isAtMe: boolean): boolean {
-    if (isAtMe) return true;
-    if (this.cfg.context.groups === "smart") {
-      return this.focus.isPersonalWebGroupInScope(chatId, chatName);
-    }
-    const ids = this.chatIds(chatId);
-    const inAllow = this.cfg.context.groups_allow.some((a) => this.ruleMatches(a, ids, chatName));
-    if (this.cfg.context.groups === "allowlist") return inAllow;
-    return inAllow || this.loadSpokenGroups().has(chatId);
-  }
-
   /**
    * 解析个人 Web 会话的已知真实名称（按优先级）：
    *   1. 网关本次返回的实时会话名（群改名时以最新名称为准）；
-   *   2. `ctx_pw_alias('chat_name', chatId)` 已持久化的真实会话/私聊对端名；
-   *   3. 私聊对端发言时查 `ctx_pw_alias('actor', peerActorId)`；
-   *   4. 回扫 `pw_chat:<chatId>`（及已映射 `oc_` 会话）最近 20 条观测中第一条真实会话名（跳过“私聊：本人”等占位名）。
+   *   2. `ctx_pw_alias('chat_name', chatId)` 已持久化的真实会话/私聊对端名。
    */
-  private knownChatName(
-    chatId: string,
-    kind: GatewayMessagePayload["conversationKind"] = "",
-    peerActorId = "",
-    liveName = "",
-  ): string {
+  private knownChatName(chatId: string, liveName = ""): string {
     const live = liveName.trim();
     if (live) return live;
-    const aliased = this.store.pwAlias("chat_name", chatId);
-    if (aliased) return aliased;
-    if (kind === "dm" && peerActorId) {
-      const peer = this.store.pwAlias("actor", peerActorId);
-      if (peer) return peer;
-    }
-    const convs = [`pw_chat:${chatId}`];
-    const openChat = this.store.pwAlias("chat", chatId);
-    if (openChat) convs.push(openChat);
-    for (const conv of convs) {
-      const recent = this.store.convObs(conv, 0, 20);
-      for (let i = recent.length - 1; i >= 0; i--) {
-        const name = realConvName(recent[i].conv_name);
-        if (name) return name;
-        if (!recent[i].is_me && recent[i].meta.chat_type === "p2p" && recent[i].actor_id) {
-          const peer = this.store.pwAlias("actor", recent[i].actor_id);
-          if (peer) return peer;
-        }
-      }
-    }
-    return "";
+    return this.store.pwAlias("chat_name", chatId);
   }
 
-  /** 处理单条来自独立网关的事件（消息写入或撤回删除）。 */
-  async handleGatewayEvent(ev: GatewayEvent): Promise<void> {
-    if (ev.kind === "delete") {
-      this.store.deleteByNativeMessageId(ev.message_id);
-      return;
+  private recordTriggeredMsgId(id: string): void {
+    this.seenTriggerMsgIds.add(id);
+    if (this.seenTriggerMsgIds.size > MAX_SEEN_TRIGGER_IDS) {
+      const oldest = this.seenTriggerMsgIds.values().next().value;
+      if (oldest !== undefined) this.seenTriggerMsgIds.delete(oldest);
     }
+  }
+
+  private cacheChatName(chatId: string, name: string): void {
+    const normalized = realConvName(name);
+    if (!normalized) return;
+    if (this.store.pwAlias("chat_name", chatId) === normalized) return;
+    this.store.setPwAlias("chat_name", chatId, normalized);
+  }
+
+  /** 处理单条来自独立网关的事件（仅用于 IM 实时 Agent 触发，绝不写入 ctx_obs / 工作图谱）。 */
+  async handleGatewayEvent(ev: GatewayEvent): Promise<void> {
+    if (ev.kind === "delete") return;
     this.handleGatewayMessage(ev.message);
   }
 
-  /** 将来自独立网关的归一化消息按 Avatar 业务层规则过滤并落库 `ctx_obs`。 */
+  /** 校验单条来自独立网关的消息是否满足 Agent 触发条件；不落库 ctx_obs。 */
   handleGatewayMessage(msg: GatewayMessagePayload): void {
-    const obsId = `pw:${msg.id}`;
     const text = msg.text.trim();
-    if (!text && msg.resources.length === 0) {
-      this.store.deleteByNativeMessageId(msg.id);
-      return;
-    }
+    if (!text) return;
 
     const ownerId = msg.ownerId || this.state.owner_id;
-    const ownerName = this.app.store.get("ctx.owner_name") || msg.ownerName || this.state.owner_name || "我";
     const isMe = !!ownerId && msg.actorId === ownerId;
-    const isHuman = msg.senderType === GATEWAY_USER_SENDER_TYPE;
-
-    if (!isHuman && !this.botAllowed(text)) return;
-
-    const chatName =
+    const rawChatName =
       msg.chatNameResolved === false && !msg.chatName.trim()
         ? ""
-        : this.knownChatName(msg.conversationId, msg.conversationKind, isMe ? "" : msg.actorId, msg.chatName);
-    const normalizedChatName = realConvName(chatName);
-    if (normalizedChatName) {
-      this.store.setPwAlias("chat_name", msg.conversationId, normalizedChatName);
-    }
+        : this.knownChatName(msg.conversationId, msg.chatName);
+    const dmPeerName =
+      !rawChatName && msg.chatNameResolved !== false && msg.conversationKind === "dm" && !isMe
+        ? this.store.pwAlias("actor", msg.actorId)
+        : "";
+    const chatName = rawChatName || dmPeerName;
+    if (chatName) this.cacheChatName(msg.conversationId, chatName);
+
     if (this.isDeniedChat(msg.conversationId, chatName)) return;
     // 仅当网关明确未能核验会话名（chatNameResolved === false）且本地存在按名称排除规则时丢弃；
     // 飞书私聊或未命名群在 readChat 成功返回空名（chatNameResolved === true）时正常放行，避免误丢真实私聊
@@ -1405,210 +1321,140 @@ export class PersonalWebBridge {
       return;
     }
 
-    const isAtMe = !isMe && !!ownerId && msg.mentions.some((m) => m.id === ownerId);
-    if (msg.conversationKind === "group") {
-      if (isMe) this.markSpokenGroup(msg.conversationId);
-      else if (!this.isGroupInScope(msg.conversationId, chatName, isAtMe)) return;
+    const nowMs = (this.hooks.now ?? Date.now)();
+    this.state = { ...this.state, last_message_at: nowMs };
+    if (nowMs < this.lastMsgPersistedAt || nowMs - this.lastMsgPersistedAt >= LAST_MSG_PERSIST_INTERVAL_MS) {
+      this.lastMsgPersistedAt = nowMs;
+      this.persistState({ last_message_at: nowMs });
     }
 
+    const pwCfg = this.cfg.context.personal_web;
+    const isHuman = msg.senderType === GATEWAY_USER_SENDER_TYPE;
+    if (!pwCfg.agent_trigger || !isHuman) return;
+    if (msg.conversationKind !== "dm" && msg.conversationKind !== "group") return;
+    if (this.seenTriggerMsgIds.has(msg.id)) return;
+
+    const freshEnough = Number.isFinite(msg.createdAtMs) && msg.createdAtMs > 0 && nowMs - msg.createdAtMs <= MAX_AGENT_TRIGGER_AGE_MS;
+    if (!freshEnough) return;
+
+    const ownerName = this.app.store.get("ctx.owner_name") || msg.ownerName || this.state.owner_name || "我";
+    const matched = matchPersonalWebAgentTrigger(msg.text, msg.mentions, ownerId, isMe);
+    if (!matched) return;
+
     const conv = `pw_chat:${msg.conversationId}`;
-    const actorName = isMe ? ownerName : this.actorDisplayName(msg.actorId, msg.conversationKind, chatName);
+    const actorName = isMe ? ownerName : (msg.conversationKind === "dm" && isRealConvName(chatName) ? chatName : this.store.pwAlias("actor", msg.actorId) || msg.actorId);
     const convName =
       chatName || (msg.conversationKind === "dm" ? `私聊：${isMe ? "本人" : actorName}` : `群聊(${msg.conversationId.slice(-6)})`);
-    const kind = !isHuman ? "bot" : isMe ? "mine" : isAtMe ? "at_me" : msg.conversationKind === "dm" ? "p2p" : "group";
 
-    const obs: Obs = {
-      id: obsId,
-      source: "im",
-      kind,
+    this.recordTriggeredMsgId(msg.id);
+    this.hooks.onAgentTrigger?.({
+      trigger_kind: matched.trigger_kind,
+      prompt: matched.prompt,
+      raw_text: text.slice(0, 4000),
       conv,
       conv_name: convName,
+      conversation_kind: msg.conversationKind,
+      chat_id: msg.conversationId,
+      message_id: msg.id,
+      root_id: msg.rootId || msg.id,
       actor_id: msg.actorId,
       actor_name: actorName,
       is_me: isMe,
-      time: msg.createdAtMs || Date.now(),
-      text: text.slice(0, 2000),
-      url: "",
-      meta: {
-        transport: "personal_web",
-        native_message_id: msg.id,
-        native_chat_id: msg.conversationId,
-        native_root_id: msg.rootId || msg.id,
-        native_parent_id: msg.parentId,
-        thread_id: msg.threadId,
+      anchor: {
+        id: msg.id,
+        conversationId: msg.conversationId,
+        rootId: msg.rootId,
+        parentId: msg.parentId,
+        threadId: msg.threadId,
         position: msg.position,
-        chat_type: msg.conversationKind === "dm" ? "p2p" : "group",
-        sender_type: isHuman ? "user" : "app",
-        at_me: isAtMe,
-        mentions: msg.mentions,
-        resources: msg.resources,
+        createdAtMs: msg.createdAtMs,
       },
-    };
-
-    const seenNativeBefore = Boolean(this.store.obs(obsId) || this.store.pwAlias("msg", msg.id));
-    const inserted = this.store.addObs([obs]);
-    this.persistState({ last_message_at: Date.now() });
-
-    const pwCfg = this.cfg.context.personal_web;
-    const baseFastLane =
-      inserted > 0 &&
-      pwCfg.fast_lane &&
-      this.cfg.context.understand &&
-      !isMe &&
-      isHuman &&
-      (isAtMe || msg.conversationKind === "dm");
-    // 若用户将某真人私聊手动降级为 cold / digest（或命中 muted），普通私聊不触发快通道（真正 @我 仍触发）
-    const shouldFastLane =
-      baseFastLane &&
-      (isAtMe ||
-        msg.conversationKind !== "dm" ||
-        !["cold", "digest", "muted"].includes(this.focus.personalWebConvTier(msg.conversationId, chatName) ?? ""));
-
-    const anchor: FastAnchor = {
-      id: msg.id,
-      conversationId: msg.conversationId,
-      rootId: msg.rootId,
-      parentId: msg.parentId,
-      threadId: msg.threadId,
-      position: msg.position,
-      createdAtMs: msg.createdAtMs,
-    };
-
-    if (shouldFastLane) {
-      this.scheduleFastLane({
-        conv,
-        conv_name: convName,
-        trigger_obs_id: obs.id,
-        anchor,
-      });
-    }
-
-    if (
-      (inserted > 0 || !seenNativeBefore) &&
-      pwCfg.agent_trigger &&
-      isHuman &&
-      (msg.conversationKind === "dm" || msg.conversationKind === "group")
-    ) {
-      const nowMs = (this.hooks.now ?? Date.now)();
-      const freshEnough = Number.isFinite(msg.createdAtMs) && msg.createdAtMs > 0 && nowMs - msg.createdAtMs <= MAX_AGENT_TRIGGER_AGE_MS;
-      if (freshEnough) {
-        const matched = matchPersonalWebAgentTrigger(msg.text, msg.mentions, ownerId, isMe);
-        if (matched) {
-          this.hooks.onAgentTrigger?.({
-            trigger_kind: matched.trigger_kind,
-            prompt: matched.prompt,
-            raw_text: text.slice(0, 4000),
-            conv,
-            conv_name: convName,
-            conversation_kind: msg.conversationKind,
-            chat_id: msg.conversationId,
-            message_id: msg.id,
-            root_id: msg.rootId || msg.id,
-            actor_id: msg.actorId,
-            actor_name: actorName,
-            is_me: isMe,
-            anchor,
-          });
-        }
-      }
-    }
+    });
   }
 
-  /** 对方姓名：跨通道匹配记下的姓名；私聊里对方发的消息用会话名（即对方姓名）；都没有才退回原生 ID */
-  private actorDisplayName(actorId: string, kind: GatewayMessagePayload["conversationKind"], chatName: string): string {
-    return this.store.pwAlias("actor", actorId) || (kind === "dm" && isRealConvName(chatName) ? chatName : actorId);
-  }
+  /** 为个人 Web 触发的 Agent 按需经网关只读接口拉取并格式化最近会话背景（纯内存读取，不写入 ctx_obs）。 */
+  async readRecentContext(
+    opts: { conv: string; conv_name: string; exclude_obs_id?: string; anchor?: GatewayAnchor },
+    signal?: AbortSignal,
+  ): Promise<string> {
+    const nativeChatId = opts.anchor?.conversationId || (opts.conv.startsWith("pw_chat:") ? opts.conv.slice("pw_chat:".length) : "");
+    const effectiveConvName = isRealConvName(opts.conv_name) ? opts.conv_name : (nativeChatId ? this.knownChatName(nativeChatId) : "") || opts.conv_name;
+    if (nativeChatId && this.isChatDeniedWithKnownName(nativeChatId, effectiveConvName)) return "";
+    if (!opts.anchor) return "";
 
-  private scheduleFastLane(trigger: FastTrigger): void {
-    const prev = this.debounceTimers.get(trigger.conv);
-    if (prev) clearTimeout(prev);
-    const delay = this.cfg.context.personal_web.debounce_ms;
-    if (delay <= 0) {
-      this.hooks.onFastTrigger(trigger);
-      return;
-    }
-    const timer = setTimeout(() => {
-      this.debounceTimers.delete(trigger.conv);
-      this.hooks.onFastTrigger(trigger);
-    }, delay);
-    timer.unref?.();
-    this.debounceTimers.set(trigger.conv, timer);
-  }
-
-  /** 快通道理解前经网关只读接口补读该会话的历史背景消息（最多 15 条，标记为已处理背景）。 */
-  async hydrateContext(anchor: FastAnchor, conv: string, convName: string, signal?: AbortSignal): Promise<number> {
-    const effectiveConvName = isRealConvName(convName) ? convName : this.knownChatName(anchor.conversationId) || convName;
-    if (this.isDeniedChat(anchor.conversationId, effectiveConvName)) return 0;
-    const existing = this.store.convObs(conv, Date.now() - 24 * 3_600_000, 6);
-    if (existing.length >= 5) return 0;
     let client: FeishuGatewayClient;
     try {
       client = this.getClient();
     } catch {
-      return 0;
+      return "";
     }
     try {
-      const resp = await client.readContext({ anchor, limit: 15 }, signal);
+      const resp = await client.readContext({ anchor: opts.anchor, limit: 15 }, signal);
       if (resp.owner_id) {
         verifyGatewayOwnerForWorkspace(this.app, resp.owner_id);
       }
-      if (!resp.messages.length) return 0;
+      if (!resp.messages.length) return "";
       const ownerId = resp.owner_id || this.state.owner_id;
       const ownerName = this.app.store.get("ctx.owner_name") || resp.owner_name || this.state.owner_name || "我";
-      let resolvedConvName = effectiveConvName;
+      const liveRespChatName = realConvName(resp.chat_name);
+      let resolvedConvName = liveRespChatName ? resp.chat_name.trim() : effectiveConvName;
+      if (nativeChatId && liveRespChatName) {
+        this.cacheChatName(nativeChatId, liveRespChatName);
+      }
+      let anyUnresolvedName = false;
       for (const m of resp.messages) {
-        const isMe = !!ownerId && m.actorId === ownerId;
-        const candidate = this.knownChatName(m.conversationId, m.conversationKind, isMe ? "" : m.actorId, m.chatName);
+        const msgUnresolved = m.chatNameResolved === false && !m.chatName.trim();
+        if (msgUnresolved) anyUnresolvedName = true;
+        const isPeerDm = m.conversationKind === "dm" && (!ownerId || m.actorId !== ownerId);
+        const peerAlias = isPeerDm ? this.store.pwAlias("actor", m.actorId) : "";
+        // 网关明确查名失败（msgUnresolved）时不得回退到旧缓存 knownChatName，避免被改名前旧群名掩盖
+        const candidate = msgUnresolved ? peerAlias : this.knownChatName(m.conversationId, m.chatName) || peerAlias;
         const real = realConvName(candidate);
         if (real) {
-          resolvedConvName = candidate;
-          this.store.setPwAlias("chat_name", m.conversationId, real);
-          break;
+          if (!realConvName(resolvedConvName)) resolvedConvName = candidate;
+          this.cacheChatName(m.conversationId, real);
         }
+        // 背景中任意一条消息揭示该会话或私聊对端被排除/静音时，整批 fail-closed 拦截
+        if (this.isDeniedChat(m.conversationId, candidate || (msgUnresolved ? "" : resolvedConvName))) return "";
       }
-      if (this.isDeniedChat(anchor.conversationId, resolvedConvName)) return 0;
-      const bg: Obs[] = [];
-      for (const m of resp.messages) {
-        if (!m.id || !m.text.trim()) continue;
-        const isMe = !!ownerId && m.actorId === ownerId;
-        const msgChatName = this.knownChatName(m.conversationId, m.conversationKind, isMe ? "" : m.actorId, m.chatName || resolvedConvName);
+      // 刚学到真实群名/对端名时再次核验排除/静音规则；
+      // 网关明确查名失败且未返回本次实时 resp.chat_name 时，存在按名称排除规则必须整批 fail-closed（不被旧缓存或 opts.conv_name 掩盖）
+      if (nativeChatId && this.isChatDeniedWithKnownName(nativeChatId, resolvedConvName)) return "";
+      if (anyUnresolvedName && !liveRespChatName && this.hasNameBasedExclusions()) return "";
+      const excludeMsgId = opts.exclude_obs_id?.startsWith("pw:") ? opts.exclude_obs_id.slice("pw:".length) : (opts.exclude_obs_id ?? "");
+      const fmt = new Intl.DateTimeFormat("zh-CN", {
+        timeZone: this.cfg.owner.timezone,
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false,
+      });
+      const ordered = [...resp.messages].sort((a, b) => (a.createdAtMs || 0) - (b.createdAtMs || 0));
+      const lines: string[] = [];
+      for (const m of ordered) {
+        const text = m.text.trim();
+        if (!m.id || !text || m.id === excludeMsgId) continue;
+        const msgChatName = this.knownChatName(m.conversationId, m.chatName || resolvedConvName);
         if (this.isDeniedChat(m.conversationId, msgChatName)) continue;
-        const displayConvName = msgChatName || resolvedConvName;
-        bg.push({
-          id: `pw:${m.id}`,
-          source: "im",
-          kind: m.senderType !== GATEWAY_USER_SENDER_TYPE ? "bot" : isMe ? "mine" : m.conversationKind === "dm" ? "p2p" : "group",
-          conv,
-          conv_name: displayConvName,
-          actor_id: m.actorId,
-          actor_name: isMe ? ownerName : this.actorDisplayName(m.actorId, m.conversationKind, displayConvName),
-          is_me: isMe,
-          time: m.createdAtMs || Date.now(),
-          text: m.text.trim().slice(0, 2000),
-          url: "",
-          meta: {
-            transport: "personal_web",
-            native_message_id: m.id,
-            native_chat_id: m.conversationId,
-            native_root_id: m.rootId || m.id,
-            native_parent_id: m.parentId,
-            thread_id: m.threadId,
-            position: m.position,
-            chat_type: m.conversationKind === "dm" ? "p2p" : "group",
-            sender_type: m.senderType === GATEWAY_USER_SENDER_TYPE ? "user" : "app",
-            background: true,
-          },
-        });
+        const isMe = !!ownerId && m.actorId === ownerId;
+        const displayName = msgChatName || resolvedConvName;
+        const actorName = isMe
+          ? ownerName
+          : (m.conversationKind === "dm" && isRealConvName(displayName)
+              ? displayName
+              : this.store.pwAlias("actor", m.actorId) || m.actorId);
+        lines.push(`[${fmt.format(new Date(m.createdAtMs || Date.now()))}] ${isMe ? "【我】" : actorName}: ${truncate(text, 300)}`);
       }
-      return bg.length ? this.store.addBackgroundObs(bg) : 0;
+      return lines.slice(-12).join("\n");
     } catch (e) {
-      log("warn", "快通道经网关补读会话背景失败（继续理解当前消息）", { conv, err: errMsg(e) });
-      return 0;
+      log("warn", "个人 Web 触发 Agent 经网关读取会话背景失败（继续执行 Agent）", { conv: opts.conv, err: errMsg(e) });
+      return "";
     }
   }
 
   /**
-   * 确认草稿后经独立网关发送个人 Web 回复：
+   * 个人 Web 触发 Agent 后经独立网关发送受控回复：
    *   - 先在 Avatar 侧执行本地黑名单/静音与 send_replies 开关检查；
    *   - 委托给网关 POST /v1/replies（必须持有独立 reply_token），由网关侧持久化 sending / created / verified 状态机防跨进程重发；
    *   - 网关返回的永久性错误（permanent=true）直接映射为 PermanentEffectError，避免 10 次无谓重试。

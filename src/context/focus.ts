@@ -126,15 +126,6 @@ export class FocusManager {
     }
   }
 
-  private loadPwSpokenSet(): Set<string> {
-    try {
-      const arr = JSON.parse(this.app.store.get("ctx.personal_web.spoken_groups") ?? "[]");
-      return new Set(Array.isArray(arr) ? arr.map((x) => String(x)) : []);
-    } catch {
-      return new Set();
-    }
-  }
-
   private ruleMatches(rule: string, ids: Set<string>, chatName: string, openNames: Map<string, string>): boolean {
     const r = rule.trim();
     if (!r) return false;
@@ -301,7 +292,6 @@ export class FocusManager {
 
     // 4. 汇总所有来源（ctx_obs、spoken_groups、ctx_pw_alias(chat_name)、groups_allow ID、ctx_mute_conv、ctx_conv_pref、extraDirectAt）
     const spoken = { ...this.loadSpokenMap(), ...(opts.extraSpoken ?? {}) };
-    const pwSpoken = this.loadPwSpokenSet();
     const mutedList = this.store.mutedConvs();
     const prefList = this.store.convPrefs();
     const pwChatNames = this.store.allPwChatNames();
@@ -406,10 +396,6 @@ export class FocusManager {
       b.last_me = Math.max(b.last_me, Number(v.at ?? 0));
       if (Number(v.at ?? 0) >= lookbackCut) b.in_spoken = true;
       b.group_msgs = Math.max(b.group_msgs, 1);
-    }
-    for (const nativeId of pwSpoken) {
-      const b = ensure(`pw_chat:${nativeId}`);
-      b.in_spoken = true;
     }
     for (const rawAllow of this.cfg.context.groups_allow) {
       const a = rawAllow.trim();
@@ -695,31 +681,6 @@ export class FocusManager {
   }
 
   /**
-   * 个人 Web 通道查询指定原生会话的当前生效关注等级（结合 pw_chat: 与已映射 oc_ 别名）。
-   */
-  personalWebConvTier(chatId: string, chatName: string): CtxConvTier | undefined {
-    const { byConv, openNames } = this.evaluateAll();
-    const pwConv = chatId.startsWith("pw_chat:") ? chatId : `pw_chat:${chatId}`;
-    const open = this.store.pwAlias("chat", chatId);
-    const ev = byConv.get(pwConv) ?? (open ? byConv.get(open) : undefined);
-    if (ev) return ev.tier;
-    const ids = new Set([chatId, pwConv, ...(open ? [open] : [])]);
-    if (this.cfg.context.groups_deny.some((d) => this.ruleMatches(d, ids, chatName, openNames))) return "muted";
-    if (this.cfg.context.groups_allow.some((a) => this.ruleMatches(a, ids, chatName, openNames))) return "focus";
-    return undefined;
-  }
-
-  /**
-   * 个人 Web 实时通道判断一条非 @我、非本人发送的群消息是否应落入 ctx_obs（仅 groups === "smart" 时调用）。
-   * 尊重手动覆盖（例如 groups_allow 里的群若被手动设为 cold，这里返回 false）。
-   */
-  isPersonalWebGroupInScope(chatId: string, chatName: string): boolean {
-    const tier = this.personalWebConvTier(chatId, chatName);
-    const allowDigest = this.cfg.context.focus.digest_interval_min > 0;
-    return tier === "focus" || (tier === "digest" && allowDigest);
-  }
-
-  /**
    * 规划本轮待理解的会话队列：
    *   - 按等价别名（oc_ ↔ pw_chat:）聚合 min_t / direct_n，保证双通道一致判定与 deferred_convs 不重复计数；
    *   - 非 IM（妙记 / 文档评论）与含直接信号（@我 / 我发言）的会话始终立即执行；
@@ -727,7 +688,7 @@ export class FocusManager {
    *   - digest 会话在最早待处理消息达到 digest_interval_min 后批量执行，未到时间则暂缓；digest_interval_min = 0 时标为背景跳过；
    *   - cold 会话的非直接消息标为已处理背景，不触发模型；
    *   - muted / 命中 groups_deny 的会话直接跳过；
-   *   - 正在运行中的会话（activeConvs）绝不执行背景写操作，避免与 fastCycle 竞态。
+   *   - 正在运行中的会话（activeConvs）绝不执行背景写操作。
    */
   planPending(now = Date.now(), applyBackgroundSkip = true, activeConvs?: ReadonlySet<string>): PendingPlan {
     const rows = this.store.db

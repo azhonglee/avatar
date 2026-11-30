@@ -231,14 +231,41 @@ test("需要重启的改动：不改内存，restart_required；改回去后清�
   assert.equal(back.restart_required, false);
   assert.equal(settings().get().restart_required, false);
 
-  // 3 层冷配置（context.personal_web.enabled）不得原地改写内存，同组热配置（debounce_ms）照常热生效
-  const r3 = await settings().put({ context: { personal_web: { enabled: true, debounce_ms: 4000 } } });
+  // 3 层冷配置（context.personal_web.enabled）不得原地改写内存，同组热配置（send_replies）照常热生效
+  const r3 = await settings().put({ context: { personal_web: { enabled: true, send_replies: true } } });
   assert.equal(r3.ok, true);
   assert.equal(r3.restart_required, true);
   assert.equal(app.cfg.context.personal_web.enabled, false, "3 层冷配置未重启前不能修改内存");
-  assert.equal(app.cfg.context.personal_web.debounce_ms, 4000, "同对象下热配置字段应立即生效");
-  const back3 = await settings().put({ context: { personal_web: { enabled: false, debounce_ms: 2500 } } });
+  assert.equal(app.cfg.context.personal_web.send_replies, true, "同对象下热配置字段应立即生效");
+  const back3 = await settings().put({ context: { personal_web: { enabled: false, send_replies: false } } });
   assert.equal(back3.restart_required, false);
+});
+
+test("旧 config.yaml 残留已移除的 personal_web 键（fast_lane / debounce_ms / pre_draft）时读写与局部保存均平滑兼容", async () => {
+  const before = read();
+  const doc = YAML.parseDocument(before);
+  const fastNode = doc.createNode(true);
+  fastNode.comment = " 旧快通道键";
+  doc.setIn(["context", "personal_web", "enabled"], false);
+  doc.setIn(["context", "personal_web", "fast_lane"], fastNode);
+  doc.setIn(["context", "personal_web", "debounce_ms"], 2500);
+  doc.setIn(["context", "personal_web", "pre_draft"], false);
+  fs.writeFileSync(file, doc.toString());
+  try {
+    const loaded = loadConfig(file);
+    assert.equal(loaded.context.personal_web.enabled, false);
+    const v = settings().get();
+    assert.equal((v.config as any).context.personal_web.fast_lane, undefined);
+    const r = await settings().put({ context: { personal_web: { agent_trigger: true } } });
+    assert.equal(r.ok, true);
+    assert.deepEqual(r.errors, []);
+    assert.equal(r.restart_required, false);
+    assert.equal(app.cfg.context.personal_web.agent_trigger, true);
+    assert.match(read(), /旧快通道键/, "局部更新保留原 YAML 注释");
+  } finally {
+    fs.writeFileSync(file, before);
+    app.cfg.context.personal_web.agent_trigger = false;
+  }
 });
 
 test("并发保存按顺序串行执行，互不覆盖", async () => {

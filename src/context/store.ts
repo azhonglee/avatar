@@ -78,18 +78,6 @@ export interface EvidenceRow {
   time: number;
 }
 
-export interface KnowledgeKbSnapshot {
-  kind: KnowledgeRow["kind"];
-  title: string;
-  content: string;
-  confidence: number;
-  updated: number;
-  /** 触发最新待确认纯 feishu-gateway 覆写的观测 ID；任一观测获 lark-cli 确认后即解冻 */
-  pending_obs_ids: string[];
-  /** 覆写前目标知识是否具备 KB 同步资格；为 false 表示在 pending_obs_ids 获确认前整条知识均不可同步（防仅确认旧 pw:* 泄露新 pw:* 正文） */
-  eligible?: boolean;
-}
-
 export interface KnowledgeRow {
   id: string;
   project_id: string;
@@ -99,19 +87,6 @@ export interface KnowledgeRow {
   confidence: number;
   created: number;
   updated: number;
-  /** 是否曾由人工/命令显式写入或确认（后续即使命中纯 feishu-gateway 合并，仍保持外部知识库同步资格） */
-  kb_manual: boolean;
-  /** 当已有可同步知识被纯 feishu-gateway 观测覆写时，冻结覆写前的已确认快照，避免未确认网关正文泄露到外部知识库 */
-  kb_snapshot: KnowledgeKbSnapshot | null;
-}
-
-export interface UpsertKnowledgeOpts {
-  /** 人工/命令显式写入（context.knowledge_upsert / 自定义 conflict_resolve）：置 kb_manual=1 并清空冻结快照 */
-  manual?: boolean;
-  /** 本次写入证据是否全部仅来自未确认的 feishu-gateway（personal_web）：仅更新本地图谱，若命中已有可同步条目则冻结旧快照 */
-  pwOnly?: boolean;
-  /** 与 pwOnly=true 配套：触发本次纯 feishu-gateway 覆写的观测 ID 列表 */
-  pendingObsIds?: string[];
 }
 
 export interface UpdateRow {
@@ -183,9 +158,6 @@ export function norm(s: string): string {
     .trim();
 }
 
-/** 会话名未知时（只有占位名），正文至少这么长才认为是同一条消息 */
-const WEAK_MERGE_MIN_CHARS = 8;
-
 /** 提取真实会话名：剥离 "私聊：" 前缀后排除占位名（空 / "私聊" / "本人" / 纯数字）；群聊排除 "群聊" / "群聊(...)" */
 export function realConvName(s: string): string {
   const t = s.trim();
@@ -207,47 +179,6 @@ export function isRealConvName(s: string): boolean {
 /** 个人 Web 拿不到姓名时 actor_name 是原生数字 ID，不能用来比对 */
 export function isRealActorName(s: string): boolean {
   return !!s && !/^\d+$/.test(s);
-}
-
-/**
- * 判断一条观测是否仅来自 feishu-gateway（personal_web）实时通道且尚未被 lark-cli 定时采集确认。
- * 当 lark-cli 定时采集随后拉到同一条消息时：
- *   - 强匹配合并会回填 open_message_id；
- *   - 弱匹配（会话名未知）在严格不回填 open_chat_id/open_message_id 的前提下会打上 lark_confirmed=true；
- * 两者均视为已被 lark-cli 确认。
- */
-export function isPersonalWebOnlyObs(o: Pick<Obs, "id" | "meta">): boolean {
-  const isPw = o.id.startsWith("pw:") || o.meta?.transport === "personal_web";
-  if (!isPw) return false;
-  const openMsgId = typeof o.meta?.open_message_id === "string" ? o.meta.open_message_id.trim() : "";
-  if (openMsgId || o.meta?.lark_confirmed === true) return false;
-  return true;
-}
-
-/** 判断单条证据是否仅来自 feishu-gateway（personal_web）且未被 lark-cli 确认；原观测缺失时对 pw:* 按 fail-closed 视为仅网关来源。 */
-export function isPersonalWebOnlyEvidence(store: Pick<ContextStore, "obs">, obsId: string): boolean {
-  const o = store.obs(obsId);
-  if (!o) return obsId.startsWith("pw:");
-  return isPersonalWebOnlyObs(o);
-}
-
-/** 冻结快照是否仍然有效（即触发覆写的纯 feishu-gateway 观测尚未获得 lark-cli 确认）。 */
-export function isKnowledgeSnapshotActive(store: Pick<ContextStore, "obs">, snap: KnowledgeKbSnapshot | null): boolean {
-  if (!snap) return false;
-  if (!snap.pending_obs_ids.length) return true;
-  return !snap.pending_obs_ids.some((id) => !isPersonalWebOnlyEvidence(store, id));
-}
-
-/** 跨通道判断两条观测是否同一条消息：会话名或发送人明确不同 → none；已确认同一会话（别名命中或真实会话名一致）→ strong；否则 weak。 */
-function crossMatch(a: Row, b: Pick<Obs, "conv_name" | "actor_name">, sameChatAlias = false): "strong" | "weak" | "none" {
-  const aActor = String(a.actor_name ?? "");
-  if (isRealActorName(aActor) && isRealActorName(b.actor_name) && aActor !== b.actor_name) return "none";
-  if (sameChatAlias) return "strong";
-  const aConv = realConvName(String(a.conv_name ?? ""));
-  const bConv = realConvName(b.conv_name);
-  const convKnown = !!aConv && !!bConv;
-  if (convKnown && aConv !== bConv) return "none";
-  return convKnown ? "strong" : "weak";
 }
 
 function grams(s: string): Set<string> {
@@ -328,8 +259,7 @@ export class ContextStore {
       CREATE INDEX IF NOT EXISTS ctx_evidence_obs ON ctx_evidence (obs_id);
       CREATE TABLE IF NOT EXISTS ctx_knowledge (
         id TEXT PRIMARY KEY, project_id TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL, title TEXT NOT NULL, content TEXT NOT NULL,
-        confidence REAL NOT NULL DEFAULT 0.7, created INTEGER NOT NULL, updated INTEGER NOT NULL,
-        kb_manual INTEGER NOT NULL DEFAULT 0, kb_snapshot TEXT NOT NULL DEFAULT '');
+        confidence REAL NOT NULL DEFAULT 0.7, created INTEGER NOT NULL, updated INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS ctx_update (
         id TEXT PRIMARY KEY, project_id TEXT NOT NULL DEFAULT '', time INTEGER NOT NULL, summary TEXT NOT NULL, created INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS ctx_update_time ON ctx_update (time);
@@ -355,17 +285,8 @@ export class ContextStore {
     // 迁移：子项目
     const cols = new Set((db.prepare("PRAGMA table_info(ctx_project)").all() as { name: string }[]).map((c) => c.name));
     if (!cols.has("parent_id")) db.exec("ALTER TABLE ctx_project ADD COLUMN parent_id TEXT NOT NULL DEFAULT ''");
-    // 迁移：知识库来源保护（手工标记 + 纯 feishu-gateway 覆写冻结快照）
-    const knwCols = new Set((db.prepare("PRAGMA table_info(ctx_knowledge)").all() as { name: string }[]).map((c) => c.name));
-    if (!knwCols.has("kb_manual")) {
-      db.exec("ALTER TABLE ctx_knowledge ADD COLUMN kb_manual INTEGER NOT NULL DEFAULT 0");
-      db.exec(
-        "UPDATE ctx_knowledge SET kb_manual = 1 WHERE NOT EXISTS (SELECT 1 FROM ctx_evidence e WHERE e.entity = 'knowledge' AND e.entity_id = ctx_knowledge.id)",
-      );
-    }
-    if (!knwCols.has("kb_snapshot")) {
-      db.exec("ALTER TABLE ctx_knowledge ADD COLUMN kb_snapshot TEXT NOT NULL DEFAULT ''");
-    }
+    // 迁移：个人 Web 实时通道不再进入工作上下文，将升级前遗留的未处理 pw:* / pw_chat:* 观测标为已处理背景，避免与定时 lark-cli 采集重复理解
+    db.exec("UPDATE ctx_obs SET processed = 1 WHERE processed = 0 AND (id LIKE 'pw:%' OR conv LIKE 'pw_chat:%')");
   }
 
   private txDepth = 0;
@@ -393,137 +314,31 @@ export class ContextStore {
   // ───────── 观测 ─────────
 
   /**
-   * 幂等写入观测；同 ID 已存在且内容变化（消息被编辑）时更新并重新标为待处理。
-   * 当飞书定时采集（im:*）与个人 Web 实时推送（pw:*）先后收到同一条消息时，按「同说话人 + 同会话类型 + 15 秒内 + 正文规范化一致」
-   * 自动合并，并把开放平台 message_id / chat_id / 群名 / 姓名回填到既有观测，避免重复理解。
+   * 幂等写入观测；同 ID 已存在且内容变化（消息被编辑）或后经 --is-at-me 补齐 @我 标记时更新并重新标为待处理。
    * 返回新增或变化的数量。
-   * 注意：当本方法嵌套在外层 `store.tx()` 内执行时，`opts.onLarkConfirm` 会在外层事务提交前触发，
-   * 调用方应仅收集 ID，并在外层事务提交后再执行外部副作用。
    */
-  addObs(list: Obs[], opts?: { onLarkConfirm?: (obsId: string) => void }): number {
+  addObs(list: Obs[]): number {
     const now = Date.now();
     const get = this.db.prepare("SELECT text, kind, meta FROM ctx_obs WHERE id = ?");
-    const nearIm = this.db.prepare(
-      `SELECT id, conv, conv_name, actor_id, actor_name, text, url, meta FROM ctx_obs
-       WHERE source = 'im' AND is_me = ? AND time BETWEEN ? AND ? AND id LIKE ? LIMIT 30`,
-    );
-    const enrich = this.db.prepare("UPDATE ctx_obs SET conv_name = ?, actor_name = ?, url = ?, meta = ? WHERE id = ?");
-    const enrichMetaOnly = this.db.prepare("UPDATE ctx_obs SET meta = ? WHERE id = ?");
     const ins = this.db.prepare(
       `INSERT INTO ctx_obs (id, source, kind, conv, conv_name, actor_id, actor_name, is_me, time, text, url, meta, ingested, processed)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
     );
     const upd = this.db.prepare("UPDATE ctx_obs SET text = ?, meta = ?, processed = 0 WHERE id = ?");
     let n = 0;
-    const larkConfirmedIds: string[] = [];
     this.tx(() => {
       for (const o of list) {
         if (!o.id || !o.time) continue;
         const cur = get.get(o.id) as { text: string; kind: string; meta: string } | undefined;
         const incomingAtMe = o.kind === "at_me" || o.meta?.at_me === true;
         if (!cur) {
-          if (o.source === "im" && (o.id.startsWith("im:") || o.id.startsWith("pw:"))) {
-            const nt = norm(o.text);
-            if (nt.length >= 2) {
-              const otherPrefix = o.id.startsWith("im:") ? "pw:%" : "im:%";
-              const inChatType = String(o.meta.chat_type ?? "");
-              const cands = nearIm.all(o.is_me ? 1 : 0, o.time - 15_000, o.time + 15_000, otherPrefix) as Row[];
-              let strong = false;
-              const hit = cands.find((c) => {
-                if (norm(String(c.text ?? "")) !== nt) return false;
-                const cMeta = j<Record<string, unknown>>(c.meta, {});
-                const cChatType = String(cMeta.chat_type ?? "");
-                if (inChatType && cChatType && inChatType !== cChatType) return false;
-                const isIncomingLark = o.id.startsWith("im:");
-                const nativeChat = String(isIncomingLark ? (cMeta.native_chat_id ?? "") : (o.meta.native_chat_id ?? ""));
-                const openChat = isIncomingLark ? o.conv : String(c.conv ?? "");
-                const mappedOpen = nativeChat ? this.pwAlias("chat", nativeChat) : undefined;
-                if (mappedOpen && openChat.startsWith("oc_") && mappedOpen !== openChat) return false;
-                const sameChatAlias = !!mappedOpen && mappedOpen === openChat;
-                const m = crossMatch(c, o, sameChatAlias);
-                if (m === "none" || (m === "weak" && nt.length < WEAK_MERGE_MIN_CHARS)) return false;
-                strong = m === "strong";
-                return true;
-              });
-              // 弱匹配（会话名未知）只丢弃重复观测、记录原生消息 ID → 既有观测 ID 以支持撤回联动删除；
-              // 不回填 chat/actor 别名或 open_chat_id/open_message_id，防止回复路由跨会话串线；
-              // 若入库方是 lark-cli（im:*），仅在 hit.meta 打上独立的 lark_confirmed 标记用于知识库来源判定。
-              if (hit && !strong) {
-                if (o.id.startsWith("pw:")) {
-                  const nativeMsg = String(o.meta.native_message_id ?? o.id.slice(3));
-                  if (nativeMsg) this.setPwAlias("msg", nativeMsg, String(hit.id));
-                } else if (o.id.startsWith("im:")) {
-                  const hitMeta = j<Record<string, unknown>>(hit.meta, {});
-                  if (isPersonalWebOnlyObs({ id: String(hit.id), meta: hitMeta })) {
-                    enrichMetaOnly.run(JSON.stringify({ ...hitMeta, lark_confirmed: true }), String(hit.id));
-                    larkConfirmedIds.push(String(hit.id));
-                  }
-                }
-                continue;
-              }
-              if (hit) {
-                const hitMeta = j<Record<string, unknown>>(hit.meta, {});
-                const isIncomingLark = o.id.startsWith("im:");
-                const wasPwOnly = isPersonalWebOnlyObs({ id: String(hit.id), meta: hitMeta });
-                const nativeChat = String(isIncomingLark ? (hitMeta.native_chat_id ?? "") : (o.meta.native_chat_id ?? ""));
-                const openChat = isIncomingLark ? o.conv : String(hit.conv ?? "");
-                if (nativeChat && openChat.startsWith("oc_")) this.setPwAlias("chat", nativeChat, openChat);
-                const learnedChatName =
-                  realConvName(isIncomingLark ? o.conv_name : String(hit.conv_name ?? "")) ||
-                  realConvName(isIncomingLark ? String(hit.conv_name ?? "") : o.conv_name);
-                if (nativeChat && learnedChatName) this.setPwAlias("chat_name", nativeChat, learnedChatName);
-                const nativeActor = isIncomingLark ? String(hit.actor_id ?? "") : o.actor_id;
-                const larkActorName = isIncomingLark ? o.actor_name : String(hit.actor_name ?? "");
-                if (!o.is_me && nativeActor && isRealActorName(larkActorName)) this.setPwAlias("actor", nativeActor, larkActorName);
-                const nativeMsg = isIncomingLark ? "" : String(o.meta.native_message_id ?? o.id.slice(3));
-                if (nativeMsg) this.setPwAlias("msg", nativeMsg, String(hit.id));
-                const openMessageId = isIncomingLark ? String(o.meta.message_id || o.id.slice(3)).trim() : "";
-                const mergedMeta = isIncomingLark
-                  ? {
-                      ...hitMeta,
-                      open_message_id: openMessageId,
-                      open_chat_id: o.conv,
-                      open_actor_id: o.actor_id,
-                      ...(incomingAtMe ? { at_me: true } : {}),
-                    }
-                  : {
-                      ...hitMeta,
-                      native_message_id: nativeMsg,
-                      native_chat_id: String(o.meta.native_chat_id ?? ""),
-                      native_root_id: String(o.meta.native_root_id ?? ""),
-                      ...(incomingAtMe ? { at_me: true } : {}),
-                    };
-                const curConvName = String(hit.conv_name ?? "");
-                const betterConv = isIncomingLark && isRealConvName(o.conv_name) && !isRealConvName(curConvName) ? o.conv_name : curConvName;
-                const curActorName = String(hit.actor_name ?? "");
-                const betterActor =
-                  isIncomingLark && o.actor_name && (!curActorName || /^\d+$/.test(curActorName)) ? o.actor_name : curActorName;
-                const betterUrl = String(hit.url ?? "") || o.url;
-                enrich.run(betterConv, betterActor, betterUrl, JSON.stringify(mergedMeta), String(hit.id));
-                if (isIncomingLark && wasPwOnly && openMessageId) larkConfirmedIds.push(String(hit.id));
-                continue;
-              }
-            }
-          }
           ins.run(o.id, o.source, o.kind, o.conv, o.conv_name, o.actor_id, o.actor_name, o.is_me ? 1 : 0, o.time, o.text, o.url, JSON.stringify(o.meta ?? {}), now);
           n++;
         } else {
           const curMeta = j<Record<string, unknown>>(cur.meta, {});
           const curAtMe = cur.kind === "at_me" || curMeta.at_me === true;
           if (cur.text !== o.text) {
-            // 编辑更新时保留已学到的 open_chat_id / open_actor_id，但对 pw:* 清除 open_message_id / lark_confirmed（fail-closed：新正文未经 lark-cli 确认）
-            const preservedOpen: Record<string, unknown> = {};
-            if (typeof curMeta.open_chat_id === "string" && curMeta.open_chat_id) preservedOpen.open_chat_id = curMeta.open_chat_id;
-            if (typeof curMeta.open_actor_id === "string" && curMeta.open_actor_id) preservedOpen.open_actor_id = curMeta.open_actor_id;
-            const nextMeta: Record<string, unknown> = {
-              ...preservedOpen,
-              ...(o.meta ?? {}),
-              ...(curAtMe || incomingAtMe ? { at_me: true } : {}),
-            };
-            if (o.id.startsWith("pw:") || nextMeta.transport === "personal_web") {
-              delete nextMeta.open_message_id;
-              delete nextMeta.lark_confirmed;
-            }
+            const nextMeta = curAtMe || incomingAtMe ? { ...o.meta, at_me: true } : (o.meta ?? {});
             upd.run(o.text, JSON.stringify(nextMeta), o.id);
             n++;
           } else if (incomingAtMe && !curAtMe) {
@@ -534,58 +349,6 @@ export class ContextStore {
         }
       }
     });
-    if (opts?.onLarkConfirm && larkConfirmedIds.length) {
-      for (const id of larkConfirmedIds) opts.onLarkConfirm(id);
-    }
-    return n;
-  }
-
-  /** 写入背景历史观测（只插未出现过且未跨通道命中的记录，直接标为已处理，供 convWindow 作为上下文背景） */
-  addBackgroundObs(list: Obs[]): number {
-    const now = Date.now();
-    const get = this.db.prepare("SELECT 1 FROM ctx_obs WHERE id = ?");
-    const nearIm = this.db.prepare(
-      `SELECT id, conv, text, conv_name, actor_name, meta FROM ctx_obs
-       WHERE source = 'im' AND is_me = ? AND time BETWEEN ? AND ? AND id LIKE ? LIMIT 30`,
-    );
-    const ins = this.db.prepare(
-      `INSERT INTO ctx_obs (id, source, kind, conv, conv_name, actor_id, actor_name, is_me, time, text, url, meta, ingested, processed)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
-    );
-    let n = 0;
-    this.tx(() => {
-      for (const o of list) {
-        if (!o.id || !o.time) continue;
-        if (get.get(o.id)) continue;
-        const nt = norm(o.text);
-        if (o.source === "im" && (o.id.startsWith("im:") || o.id.startsWith("pw:")) && nt.length >= 2) {
-          const otherPrefix = o.id.startsWith("im:") ? "pw:%" : "im:%";
-          const inChatType = String(o.meta.chat_type ?? "");
-          const cands = nearIm.all(o.is_me ? 1 : 0, o.time - 15_000, o.time + 15_000, otherPrefix) as Row[];
-          const dup = cands.find((c) => {
-            if (norm(String(c.text ?? "")) !== nt) return false;
-            const cMeta = j<Record<string, unknown>>(c.meta, {});
-            const cChatType = String(cMeta.chat_type ?? "");
-            if (inChatType && cChatType && inChatType !== cChatType) return false;
-            const isIncomingLark = o.id.startsWith("im:");
-            const nativeChat = String(isIncomingLark ? (cMeta.native_chat_id ?? "") : (o.meta.native_chat_id ?? ""));
-            const openChat = isIncomingLark ? o.conv : String(c.conv ?? "");
-            const mappedOpen = nativeChat ? this.pwAlias("chat", nativeChat) : undefined;
-            if (mappedOpen && openChat.startsWith("oc_") && mappedOpen !== openChat) return false;
-            const sameChatAlias = !!mappedOpen && mappedOpen === openChat;
-            const m = crossMatch(c, o, sameChatAlias);
-            return m === "strong" || (m === "weak" && nt.length >= WEAK_MERGE_MIN_CHARS);
-          });
-          if (dup) {
-            const nativeMsg = o.id.startsWith("pw:") ? String(o.meta.native_message_id ?? o.id.slice(3)) : "";
-            if (nativeMsg) this.setPwAlias("msg", nativeMsg, String(dup.id));
-            continue;
-          }
-        }
-        ins.run(o.id, o.source, o.kind, o.conv, o.conv_name, o.actor_id, o.actor_name, o.is_me ? 1 : 0, o.time, o.text, o.url, JSON.stringify(o.meta ?? {}), now);
-        n++;
-      }
-    });
     return n;
   }
 
@@ -593,32 +356,6 @@ export class ContextStore {
   deleteObs(id: string): boolean {
     const r = this.db.prepare("DELETE FROM ctx_obs WHERE id = ?").run(id);
     return Number(r.changes ?? 0) > 0;
-  }
-
-  /**
-   * 按个人 Web 原生消息 ID 删掉所有对应本地观测（用于撤回/编辑清空联动删除）：
-   * 同时覆盖直接入库的 `pw:<id>`、跨通道强匹配回填 `meta.native_message_id` 的 `im:*`，
-   * 以及弱匹配/背景去重时记在 `ctx_pw_alias('msg', id)` 的 `im:*`。
-   */
-  deleteByNativeMessageId(nativeId: string): number {
-    const id = nativeId.trim();
-    if (!id) return 0;
-    let deleted = 0;
-    this.tx(() => {
-      const r1 = this.db.prepare("DELETE FROM ctx_obs WHERE id = ?").run(`pw:${id}`);
-      deleted += Number(r1.changes ?? 0);
-      const mapped = this.pwAlias("msg", id);
-      if (mapped && mapped !== `pw:${id}`) {
-        const r2 = this.db.prepare("DELETE FROM ctx_obs WHERE id = ?").run(mapped);
-        deleted += Number(r2.changes ?? 0);
-      }
-      const r3 = this.db
-        .prepare("DELETE FROM ctx_obs WHERE source = 'im' AND json_extract(meta, '$.native_message_id') = ?")
-        .run(id);
-      deleted += Number(r3.changes ?? 0);
-      this.db.prepare("DELETE FROM ctx_pw_alias WHERE kind = 'msg' AND native_id = ?").run(id);
-    });
-    return deleted;
   }
 
   obs(id: string): Obs | undefined {
@@ -765,11 +502,9 @@ export class ContextStore {
   }
 
   /**
-   * 个人 Web 原生 ID 与本地/开放平台的对应：
-   *   - `chat`：原生会话 ID → 开放平台 `oc_` ID（跨通道强匹配）
-   *   - `actor`：原生用户 ID → 真实姓名（跨通道强匹配）
-   *   - `chat_name`：原生会话 ID → 已学到的真实会话/私聊对端名（供私聊本人发言与发送前排除核对）
-   *   - `msg`：原生消息 ID → 已合并的 `ctx_obs.id`（供撤回墓碑联动删除 `im:*` 观测）
+   * 个人 Web 原生 ID 与名称/开放平台 ID 缓存（含兼容读取旧库遗留的 chat / actor 别名）：
+   *   - `chat_name`：原生会话 ID → 已学到的真实会话/私聊对端名（用于排除/静音核对与背景展示）
+   *   - `chat` / `actor` / `msg`：保留表结构兼容历史库记录
    */
   setPwAlias(kind: "chat" | "actor" | "chat_name" | "msg", nativeId: string, value: string): void {
     this.db.prepare("INSERT OR REPLACE INTO ctx_pw_alias (kind, native_id, value, at) VALUES (?, ?, ?, ?)").run(kind, nativeId, value, Date.now());
@@ -1039,27 +774,6 @@ export class ContextStore {
     return this.db.prepare("SELECT * FROM ctx_evidence WHERE entity = ? AND entity_id = ? ORDER BY time DESC LIMIT ?").all(entity, entityId, limit) as unknown as EvidenceRow[];
   }
 
-  /** 读取实体的全量证据（不截断条数，用于知识库同步来源判定） */
-  allEvidence(entity: string, entityId: string): EvidenceRow[] {
-    return this.db.prepare("SELECT * FROM ctx_evidence WHERE entity = ? AND entity_id = ? ORDER BY time DESC").all(entity, entityId) as unknown as EvidenceRow[];
-  }
-
-  /** 统计给定观测 ID 中有多少条已被知识或动态引用为证据（用于 lark-cli 补齐确认 pw:* 观测后触发知识库同步） */
-  countKbEvidenceObs(obsIds: string[]): number {
-    const uniq = [...new Set(obsIds.filter(Boolean))];
-    if (!uniq.length) return 0;
-    let total = 0;
-    for (let i = 0; i < uniq.length; i += 200) {
-      const chunk = uniq.slice(i, i + 200);
-      const ph = chunk.map(() => "?").join(",");
-      const row = this.db
-        .prepare(`SELECT COUNT(DISTINCT obs_id) AS n FROM ctx_evidence WHERE entity IN ('knowledge', 'update') AND obs_id IN (${ph})`)
-        .get(...chunk) as { n: number };
-      total += Number(row?.n ?? 0);
-    }
-    return total;
-  }
-
   /** 事项最近一次证据所在的会话（起草回复时用） */
   lastEvidenceObs(entity: string, entityId: string, filter?: (o: Obs) => boolean): Obs | undefined {
     for (const e of this.evidence(entity, entityId, 50)) {
@@ -1071,168 +785,53 @@ export class ContextStore {
 
   // ───────── 知识 / 动态 / 人 ─────────
 
-  private toKnowledge(r: Row): KnowledgeRow {
-    let snap: KnowledgeKbSnapshot | null = null;
-    if (typeof r.kb_snapshot === "string" && r.kb_snapshot.trim()) {
-      try {
-        const parsed = JSON.parse(r.kb_snapshot) as Partial<KnowledgeKbSnapshot>;
-        if (parsed && typeof parsed === "object" && typeof parsed.title === "string" && typeof parsed.content === "string") {
-          snap = {
-            kind: (parsed.kind as KnowledgeRow["kind"]) || (String(r.kind) as KnowledgeRow["kind"]),
-            title: parsed.title,
-            content: parsed.content,
-            confidence: Number.isFinite(Number(parsed.confidence)) ? Number(parsed.confidence) : Number(r.confidence ?? 0.7),
-            updated: Number.isFinite(Number(parsed.updated)) ? Number(parsed.updated) : Number(r.updated ?? 0),
-            pending_obs_ids: Array.isArray(parsed.pending_obs_ids) ? parsed.pending_obs_ids.filter((x): x is string => typeof x === "string" && !!x) : [],
-            ...(parsed.eligible === false ? { eligible: false } : {}),
-          };
-        }
-      } catch {
-        snap = null;
-      }
-    }
-    return {
-      id: String(r.id),
-      project_id: String(r.project_id ?? ""),
-      kind: String(r.kind) as KnowledgeRow["kind"],
-      title: String(r.title ?? ""),
-      content: String(r.content ?? ""),
-      confidence: Number(r.confidence ?? 0.7),
-      created: Number(r.created ?? 0),
-      updated: Number(r.updated ?? 0),
-      kb_manual: Boolean(r.kb_manual),
-      kb_snapshot: snap,
-    };
-  }
+  private static readonly KNOWLEDGE_COLS = "id, project_id, kind, title, content, confidence, created, updated";
 
-  private nextKnowledgeKbMeta(
-    target: KnowledgeRow,
-    incomingContent: string,
-    opts: UpsertKnowledgeOpts,
-  ): { nextManual: boolean; nextSnapshot: KnowledgeKbSnapshot | null } {
-    if (opts.manual) return { nextManual: true, nextSnapshot: null };
-    if (!opts.pwOnly) return { nextManual: target.kb_manual, nextSnapshot: null };
-    // 纯 feishu-gateway 覆写：
-    //   - 目标条目原先具备外部知识库同步资格：冻结覆写前已确认快照；
-    //   - 目标条目原先未获确认（如由另一条未确认 pw:* 新建）：冻结 eligible=false 快照跟踪最新 pending_obs_ids，
-    //     避免后续仅确认旧 pw:* 观测时将新 pw:* 的未确认正文泄露进外部知识库。
-    const prevEvs = this.allEvidence("knowledge", target.id);
-    const wasManual = target.kb_manual || prevEvs.length === 0;
-    const activePrevSnap = target.kb_snapshot && isKnowledgeSnapshotActive(this, target.kb_snapshot) ? target.kb_snapshot : null;
-    const wasEligible =
-      !(activePrevSnap?.eligible === false) &&
-      (wasManual || prevEvs.some((e) => !isPersonalWebOnlyEvidence(this, e.obs_id)));
-    const pending = [...new Set((opts.pendingObsIds ?? []).filter(Boolean))];
-    if (activePrevSnap) {
-      const nextPending = incomingContent.trim() ? pending : activePrevSnap.pending_obs_ids;
-      return {
-        nextManual: wasManual,
-        nextSnapshot: { ...activePrevSnap, pending_obs_ids: nextPending },
-      };
-    }
-    if (!wasEligible && !pending.length) return { nextManual: false, nextSnapshot: null };
-    return {
-      nextManual: wasManual,
-      nextSnapshot: {
-        kind: target.kind,
-        title: target.title,
-        content: target.content,
-        confidence: target.confidence,
-        updated: target.updated,
-        pending_obs_ids: pending,
-        ...(wasEligible ? {} : { eligible: false }),
-      },
-    };
-  }
-
-  upsertKnowledge(
-    k: Omit<KnowledgeRow, "id" | "created" | "updated" | "kb_manual" | "kb_snapshot"> & { id?: string },
-    opts: UpsertKnowledgeOpts = {},
-  ): KnowledgeRow {
+  upsertKnowledge(k: Omit<KnowledgeRow, "id" | "created" | "updated"> & { id?: string }): KnowledgeRow {
     const now = Date.now();
     const byId = k.id ? this.knowledgeById(k.id) : undefined;
     if (byId) {
       const nextTitle = k.title.trim() || byId.title;
       const nextContent = k.content.trim() ? k.content : byId.content;
-      const nextConf = Math.max(byId.confidence, k.confidence);
-      const { nextManual, nextSnapshot } = this.nextKnowledgeKbMeta(byId, k.content, opts);
       this.db
-        .prepare("UPDATE ctx_knowledge SET project_id = ?, kind = ?, title = ?, content = ?, confidence = ?, updated = ?, kb_manual = ?, kb_snapshot = ? WHERE id = ?")
-        .run(k.project_id, k.kind, nextTitle, nextContent, nextConf, now, nextManual ? 1 : 0, nextSnapshot ? JSON.stringify(nextSnapshot) : "", byId.id);
-      return {
-        ...byId,
-        project_id: k.project_id,
-        kind: k.kind,
-        title: nextTitle,
-        content: nextContent,
-        confidence: nextConf,
-        updated: now,
-        kb_manual: nextManual,
-        kb_snapshot: nextSnapshot,
-      };
+        .prepare("UPDATE ctx_knowledge SET project_id = ?, kind = ?, title = ?, content = ?, confidence = ?, updated = ? WHERE id = ?")
+        .run(k.project_id, k.kind, nextTitle, nextContent, Math.max(byId.confidence, k.confidence), now, byId.id);
+      return { ...byId, project_id: k.project_id, kind: k.kind, title: nextTitle, content: nextContent, confidence: Math.max(byId.confidence, k.confidence), updated: now };
     }
-    const same = (this.db.prepare("SELECT * FROM ctx_knowledge WHERE project_id = ?").all(k.project_id) as Row[])
-      .map((r) => this.toKnowledge(r))
-      .find((x) => similarity(x.title, k.title) >= 0.6);
+    const same = (
+      this.db.prepare(`SELECT ${ContextStore.KNOWLEDGE_COLS} FROM ctx_knowledge WHERE project_id = ?`).all(k.project_id) as unknown as KnowledgeRow[]
+    ).find((x) => similarity(x.title, k.title) >= 0.6);
     if (same) {
       const nextContent = k.content.trim() ? k.content : same.content;
-      const nextConf = Math.max(same.confidence, k.confidence);
-      const { nextManual, nextSnapshot } = this.nextKnowledgeKbMeta(same, k.content, opts);
-      this.db
-        .prepare("UPDATE ctx_knowledge SET content = ?, kind = ?, confidence = ?, updated = ?, kb_manual = ?, kb_snapshot = ? WHERE id = ?")
-        .run(nextContent, k.kind, nextConf, now, nextManual ? 1 : 0, nextSnapshot ? JSON.stringify(nextSnapshot) : "", same.id);
-      return {
-        ...same,
-        content: nextContent,
-        kind: k.kind,
-        confidence: nextConf,
-        updated: now,
-        kb_manual: nextManual,
-        kb_snapshot: nextSnapshot,
-      };
+      this.db.prepare("UPDATE ctx_knowledge SET content = ?, kind = ?, confidence = ?, updated = ? WHERE id = ?").run(nextContent, k.kind, Math.max(same.confidence, k.confidence), now, same.id);
+      return { ...same, content: nextContent, kind: k.kind, confidence: Math.max(same.confidence, k.confidence), updated: now };
     }
     const id = k.id || newId("knw");
-    const kbManual = Boolean(opts.manual);
-    this.db
-      .prepare("INSERT INTO ctx_knowledge (id, project_id, kind, title, content, confidence, created, updated, kb_manual, kb_snapshot) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '')")
-      .run(id, k.project_id, k.kind, k.title, k.content, k.confidence, now, now, kbManual ? 1 : 0);
-    return { ...k, id, created: now, updated: now, kb_manual: kbManual, kb_snapshot: null };
+    this.db.prepare("INSERT INTO ctx_knowledge (id, project_id, kind, title, content, confidence, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?)").run(id, k.project_id, k.kind, k.title, k.content, k.confidence, now, now);
+    return { ...k, id, created: now, updated: now };
   }
 
   knowledgeById(id: string): KnowledgeRow | undefined {
-    const r = this.db.prepare("SELECT * FROM ctx_knowledge WHERE id = ?").get(id) as Row | undefined;
-    return r ? this.toKnowledge(r) : undefined;
+    return this.db.prepare(`SELECT ${ContextStore.KNOWLEDGE_COLS} FROM ctx_knowledge WHERE id = ?`).get(id) as unknown as KnowledgeRow | undefined;
   }
 
   knowledge(f: { project_id?: string; q?: string; limit?: number } = {}): KnowledgeRow[] {
-    let rows = (
-      f.project_id
-        ? this.db.prepare("SELECT * FROM ctx_knowledge WHERE project_id = ? ORDER BY updated DESC").all(f.project_id)
-        : this.db.prepare("SELECT * FROM ctx_knowledge ORDER BY updated DESC").all()
-    ) as Row[];
-    let out = rows.map((r) => this.toKnowledge(r));
+    let rows = (f.project_id
+      ? this.db.prepare(`SELECT ${ContextStore.KNOWLEDGE_COLS} FROM ctx_knowledge WHERE project_id = ? ORDER BY updated DESC`).all(f.project_id)
+      : this.db.prepare(`SELECT ${ContextStore.KNOWLEDGE_COLS} FROM ctx_knowledge ORDER BY updated DESC`).all()) as unknown as KnowledgeRow[];
     if (f.q) {
       const q = f.q.toLowerCase();
-      out = out.filter((k) => `${k.title} ${k.content}`.toLowerCase().includes(q));
+      rows = rows.filter((k) => `${k.title} ${k.content}`.toLowerCase().includes(q));
     }
-    return out.slice(0, f.limit ?? 500);
+    return rows.slice(0, f.limit ?? 500);
   }
 
-  addUpdate(u: { project_id: string; time: number; summary: string }, opts?: { onDuplicate?: (existing: UpdateRow) => void }): UpdateRow | undefined {
+  addUpdate(u: { project_id: string; time: number; summary: string }): UpdateRow | undefined {
     const recent = this.db.prepare("SELECT * FROM ctx_update WHERE project_id = ? AND time >= ?").all(u.project_id, u.time - 2 * 86_400_000) as unknown as UpdateRow[];
-    const dup = recent.find((x) => similarity(x.summary, u.summary) >= 0.6);
-    if (dup) {
-      opts?.onDuplicate?.(dup);
-      return undefined;
-    }
+    if (recent.some((x) => similarity(x.summary, u.summary) >= 0.6)) return undefined;
     const id = newId("upd");
     this.db.prepare("INSERT INTO ctx_update (id, project_id, time, summary, created) VALUES (?, ?, ?, ?, ?)").run(id, u.project_id, u.time, u.summary, Date.now());
     return { id, ...u, created: Date.now() };
-  }
-
-  /** 更新已有动态摘要（用于纯 feishu-gateway 动态首次获得非网关证据晋升时替换为非网关文案） */
-  setUpdateSummary(id: string, summary: string): void {
-    this.db.prepare("UPDATE ctx_update SET summary = ? WHERE id = ?").run(summary, id);
   }
 
   updates(f: { since?: number; project_id?: string; limit?: number } = {}): UpdateRow[] {

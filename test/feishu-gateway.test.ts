@@ -488,9 +488,8 @@ describe("independent feishu-gateway daemon (Unix socket, scope isolation, SSE c
           personal_web: {
             enabled: true,
             gateway_socket: sockPath,
-            fast_lane: true,
-            debounce_ms: 0,
             send_replies: false,
+            agent_trigger: true,
           },
         },
       }),
@@ -505,38 +504,37 @@ describe("independent feishu-gateway daemon (Unix socket, scope isolation, SSE c
     const app = createApp(loadConfig(appCfgPath));
     const svc = new ContextService(app);
     const gwClient = new FeishuGatewayClient({ socketPath: sockPath, readToken: tokens.readToken, replyToken: tokens.replyToken });
-    const fastTriggers: string[] = [];
-    const reconnects: number[] = [];
+    const agentTriggers: { message_id: string; prompt: string }[] = [];
 
     const bridge = new PersonalWebBridge(app, svc.store, {
       gatewayClient: gwClient,
       watchIntervalMs: 100,
-      onFastTrigger: (t) => fastTriggers.push(t.trigger_obs_id),
-      onReconnect: () => reconnects.push(Date.now()),
+      onAgentTrigger: (t) => agentTriggers.push({ message_id: t.message_id, prompt: t.prompt }),
       onNeedsLogin: () => undefined,
     });
 
     try {
       // 1) Gateway-side deny_chats drops denied message before SQLite ingest
-      const dropped = await gwService.handleMessage(makeWebMsg({ id: "m-secret", conversationId: "chat-secret", text: "高管机密" }));
+      const dropped = await gwService.handleMessage(makeWebMsg({ id: "m-secret", conversationId: "chat-secret", text: "@我 /pa 高管机密" }));
       assert.equal(dropped, null);
       assert.equal(gwStore.listEvents(0, 50).events.length, 0);
 
-      // 2) Start Avatar bridge -> receive live message 1 over SSE
+      // 2) Start Avatar bridge -> receive live Agent trigger message 1 over SSE without writing to ctx_obs
       bridge.start();
-      await gwService.handleMessage(makeWebMsg({ id: "m-live-1", conversationId: "chat-alpha", text: "第一条实时消息" }));
+      await gwService.handleMessage(makeWebMsg({ id: "m-live-1", conversationId: "chat-alpha", text: "@我 /pa 第一条实时消息" }));
       const waitUntil = async (cond: () => boolean, ms = 3_000) => {
         const deadline = Date.now() + ms;
         while (!cond() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
         assert.ok(cond(), "condition timed out");
       };
-      await waitUntil(() => !!svc.store.obs("pw:m-live-1") && bridge.cursor() >= 1);
-      assert.deepEqual(fastTriggers, ["pw:m-live-1"]);
+      await waitUntil(() => agentTriggers.some((t) => t.message_id === "m-live-1") && bridge.cursor() >= 1);
+      assert.equal(agentTriggers[0].prompt, "第一条实时消息");
+      assert.equal(svc.store.obs("pw:m-live-1"), undefined, "实时网关消息不得写入 ctx_obs");
       const cursorBeforeRestart = bridge.cursor();
 
       // 3) Simulate Avatar restart: stop bridge while gateway stays up and ingests m-missed-2 + recalls m-live-1
       bridge.stop();
-      await gwService.handleMessage(makeWebMsg({ id: "m-missed-2", conversationId: "chat-alpha", text: "主进程重启期间到达的消息" }));
+      await gwService.handleMessage(makeWebMsg({ id: "m-missed-2", conversationId: "chat-alpha", text: "@我 /pa 主进程重启期间到达的消息" }));
       await gwService.handleMessage(makeWebMsg({ id: "m-live-1", conversationId: "chat-alpha", text: "", unsupported: true }));
 
       // Verify gateway scrubbed historical payload of recalled m-live-1 from SQLite
@@ -551,20 +549,19 @@ describe("independent feishu-gateway daemon (Unix socket, scope isolation, SSE c
         true,
       );
 
-      // 4) Restart Avatar bridge -> catches up seamlessly from persisted cursor without losing m-missed-2 or recall
+      // 4) Restart Avatar bridge -> catches up seamlessly from persisted cursor without losing m-missed-2
       const bridge2 = new PersonalWebBridge(app, svc.store, {
         gatewayClient: gwClient,
         watchIntervalMs: 100,
-        onFastTrigger: (t) => fastTriggers.push(t.trigger_obs_id),
-        onReconnect: () => reconnects.push(Date.now()),
+        onAgentTrigger: (t) => agentTriggers.push({ message_id: t.message_id, prompt: t.prompt }),
         onNeedsLogin: () => undefined,
       });
       bridge2.start();
       try {
-        await waitUntil(() => !!svc.store.obs("pw:m-missed-2") && !svc.store.obs("pw:m-live-1") && bridge2.cursor() > cursorBeforeRestart);
-        assert.equal(svc.store.obs("pw:m-missed-2")?.text, "主进程重启期间到达的消息");
-        assert.equal(svc.store.obs("pw:m-live-1"), undefined, "重启补拉期间收到的 delete 事件应删除本地观测");
-        assert.deepEqual(fastTriggers, ["pw:m-live-1", "pw:m-missed-2"]);
+        await waitUntil(() => agentTriggers.some((t) => t.message_id === "m-missed-2") && bridge2.cursor() > cursorBeforeRestart);
+        assert.deepEqual(agentTriggers.map((t) => t.message_id), ["m-live-1", "m-missed-2"]);
+        assert.equal(agentTriggers[1].prompt, "主进程重启期间到达的消息");
+        assert.equal(svc.store.obs("pw:m-missed-2"), undefined);
       } finally {
         bridge2.stop();
       }
@@ -585,7 +582,7 @@ describe("independent feishu-gateway daemon (Unix socket, scope isolation, SSE c
         "新增 deny_chats 重启后必须擦除已缓存的敏感消息",
       );
 
-      // 7) Gateway DB reset (local cursor > latest_seq): SSE emits gap, bridge resets cursor, triggers onReconnect, and ingests new seq=1 message
+      // 7) Gateway DB reset (local cursor > latest_seq): SSE emits gap, bridge resets cursor, and receives new seq=1 trigger
       const freshDir = path.join(dir, "gw-reset");
       const resetSock = path.join(dir, "gw-reset.sock");
       const resetCfgPath = path.join(dir, "gw-reset.yaml");
@@ -597,20 +594,20 @@ describe("independent feishu-gateway daemon (Unix socket, scope isolation, SSE c
       const resetServer = await startGatewayServer(resetCfg, resetSvc, resetTokens, { heartbeatMs: 1_000 });
       const resetClient = new FeishuGatewayClient({ socketPath: resetSock, readToken: resetTokens.readToken });
       app.store.set("ctx.pw_gateway.cursor", "9999");
-      const resetReconnects: number[] = [];
+      const resetTriggers: string[] = [];
       const bridge3 = new PersonalWebBridge(app, svc.store, {
         gatewayClient: resetClient,
         watchIntervalMs: 50,
-        onFastTrigger: () => undefined,
-        onReconnect: () => resetReconnects.push(Date.now()),
+        onAgentTrigger: (t) => resetTriggers.push(t.message_id),
         onNeedsLogin: () => undefined,
       });
       try {
         bridge3.start();
-        await waitUntil(() => resetReconnects.length >= 1 && bridge3.cursor() === 0);
-        await resetSvc.handleMessage(makeWebMsg({ id: "m-new-db-1", conversationId: "chat-alpha", text: "新库第一条消息" }));
-        await waitUntil(() => !!svc.store.obs("pw:m-new-db-1") && bridge3.cursor() === 1);
-        assert.equal(svc.store.obs("pw:m-new-db-1")?.text, "新库第一条消息");
+        await waitUntil(() => bridge3.cursor() === 0);
+        await resetSvc.handleMessage(makeWebMsg({ id: "m-new-db-1", conversationId: "chat-alpha", text: "@我 /pa 新库第一条消息" }));
+        await waitUntil(() => resetTriggers.includes("m-new-db-1") && bridge3.cursor() === 1);
+        assert.deepEqual(resetTriggers, ["m-new-db-1"]);
+        assert.equal(svc.store.obs("pw:m-new-db-1"), undefined);
       } finally {
         bridge3.stop();
         await resetSvc.stop();

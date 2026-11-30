@@ -17,17 +17,13 @@ import {
   hasDueLlmWikiSync,
   hasPendingLlmWikiRescan,
   hasPendingLlmWikiSync,
-  isKbSyncEligibleEntity,
-  isPersonalWebOnlyEvidence,
   isoWeekKey,
-  kbSyncEvidence,
-  resolveKnowledgeForKb,
   safeProjectFileId,
   syncContextKnowledgeToLlmWiki,
 } from "../src/context/kb-sync.ts";
-import { ContextStore, isPersonalWebOnlyObs } from "../src/context/store.ts";
-import { Understander } from "../src/context/understand.ts";
+import { ContextStore } from "../src/context/store.ts";
 import { DatabaseSync } from "node:sqlite";
+import { GATEWAY_USER_SENDER_TYPE } from "../src/gateway/protocol.ts";
 import { runDoctor } from "../src/doctor.ts";
 import {
   formatWikiSourceDoc,
@@ -1245,18 +1241,18 @@ describe("LLM Wiki 知识库集成", () => {
     }
   });
 
-  it("excludes feishu-gateway (personal_web) only messages from LLM Wiki sync while preserving lark-cli IM & cross-channel promotion", async () => {
-    const dir = makeTmp("pa-llm-wiki-pw-excl-");
+  it("feishu-gateway never writes to ctx_obs or updates KB; scheduled cycle keeps local graph and LLM Wiki unified and stays compatible with legacy kb_manual/kb_snapshot columns", async () => {
+    const dir = makeTmp("pa-llm-wiki-unified-");
     const projDir = path.join(dir, "wiki-proj");
     fs.mkdirSync(projDir, { recursive: true });
-    const token = "pw-excl-token";
+    const token = "pw-unified-token";
     const mock = await startMockLlmWikiServer({
       token,
-      projects: [{ id: "proj-pw", name: "知识过滤测试库", path: projDir, current: true }],
+      projects: [{ id: "proj-unified", name: "统一知识库", path: projDir, current: true }],
     });
-    const prevToken = process.env.TEST_PW_EXCL_TOKEN;
+    const prevToken = process.env.TEST_PW_UNIFIED_TOKEN;
     const prevCtxDir = process.env.CTX_DIR;
-    process.env.TEST_PW_EXCL_TOKEN = token;
+    process.env.TEST_PW_UNIFIED_TOKEN = token;
 
     const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
     const stubsDir = path.join(repoRoot, "test", "stubs");
@@ -1264,513 +1260,44 @@ describe("LLM Wiki 知识库集成", () => {
     fs.mkdirSync(ctxFxDir, { recursive: true });
     process.env.CTX_DIR = ctxFxDir;
 
-    const cfgPath = path.join(dir, "config.yaml");
-    fs.writeFileSync(
-      cfgPath,
-      YAML.stringify({
-        data_dir: path.join(dir, "data"),
-        owner: { open_id: "ou_owner", timezone: "Asia/Shanghai" },
-        bins: {
-          lark: path.join(stubsDir, "ctx-lark"),
-          acpx: path.join(stubsDir, "acpx"),
-          bytedcli: path.join(stubsDir, "ctx-bytedcli"),
-        },
-        harnesses: {
-          claude: { agent: "claude" },
-          cx: { type: "codex-exec", cmd: path.join(stubsDir, "ctx-codex"), sandbox: "danger-full-access" },
-        },
-        roles: { brain: "claude" },
-        context: {
-          enabled: true,
-          harness: "cx",
-          understand: true,
-          sources: { meego: false, im: true, minutes: false, calendar: false, tasks: false, docs: false },
-          personal_web: { enabled: false },
-        },
-        kb: {
-          enabled: true,
-          provider: "llm_wiki",
-          llm_wiki: {
-            url: mock.url,
-            project: "current",
-            token_env: "TEST_PW_EXCL_TOKEN",
-            token_file: path.join(dir, "missing-token"),
-            source_subdir: "avatar",
-            sync_context: true,
-            sync_min_confidence: 0.7,
-            rescan_cooldown_min: 0,
-          },
-        },
-      }),
-    );
-
-    const app = createApp(loadConfig(cfgPath));
-    const ctxStore = new ContextStore(app.store.db);
-    const nowMs = Date.UTC(2026, 10, 30, 8, 0, 0);
-    const curWeek = isoWeekKey(nowMs, "Asia/Shanghai");
-
-    try {
-      // 1) 基础来源判定：pw:* 无 open_message_id 为独占网关；im:* / minutes / 已回填 open_message_id 为允许来源
-      assert.equal(isPersonalWebOnlyObs({ id: "pw:1", meta: { transport: "personal_web" } }), true);
-      assert.equal(isPersonalWebOnlyObs({ id: "pw:1", meta: { transport: "personal_web", open_message_id: "om_1" } }), false);
-      assert.equal(isPersonalWebOnlyObs({ id: "im:om_1", meta: { message_id: "om_1" } }), false);
-      assert.equal(isPersonalWebOnlyObs({ id: "min:m1", meta: {} }), false);
-
-      const pwOnlyProj = ctxStore.upsertProject({ name: "纯网关项目", stage: "讨论中" });
-      const mixedProj = ctxStore.upsertProject({ name: "混合来源项目", stage: "开发中" });
-
-      // 插入仅来自 feishu-gateway 的观测、来自 lark-cli IM 的观测、以及来自妙记的观测
-      ctxStore.addObs([
-        {
-          id: "pw:9001",
-          source: "im",
-          kind: "group",
-          conv: "pw_chat:g_pw",
-          conv_name: "私密网关群",
-          actor_id: "7001",
-          actor_name: "甲",
-          is_me: false,
-          time: nowMs - 60_000,
-          text: "仅网关看到的私密讨论结论，不应写入知识库",
-          url: "",
-          meta: { transport: "personal_web", native_message_id: "9001", native_chat_id: "g_pw", chat_type: "group" },
-        },
-        {
-          id: "im:om_8001",
-          source: "im",
-          kind: "group",
-          conv: "oc_lark",
-          conv_name: "开放平台研发群",
-          actor_id: "ou_b",
-          actor_name: "乙",
-          is_me: false,
-          time: nowMs - 50_000,
-          text: "lark-cli 定时拉取的正式架构结论",
-          url: "",
-          meta: { chat_type: "group", message_id: "om_8001" },
-        },
-        {
-          id: "min:m_1",
-          source: "minutes",
-          kind: "minutes",
-          conv: "min:m_1",
-          conv_name: "评审纪要",
-          actor_id: "",
-          actor_name: "妙记",
-          is_me: false,
-          time: nowMs - 40_000,
-          text: "会议确认灰度时间窗口",
-          url: "",
-          meta: {},
-        },
-      ]);
-
-      // 1a) 纯 feishu-gateway 知识 & 动态（项目内 + 全局）
-      const kPwOnly = ctxStore.upsertKnowledge({
-        project_id: pwOnlyProj.id,
-        kind: "decision",
-        title: "网关独占决策",
-        content: "不应落盘到 LLM Wiki",
-        confidence: 0.95,
-      });
-      ctxStore.addEvidence("knowledge", kPwOnly.id, "pw:9001", "网关私密引文", nowMs - 60_000);
-
-      const uPwOnly = ctxStore.addUpdate({ project_id: pwOnlyProj.id, time: nowMs - 60_000, summary: "网关独占动态不应同步" })!;
-      ctxStore.addEvidence("update", uPwOnly.id, "pw:9001", "网关动态引文", nowMs - 60_000);
-
-      const kPwGlobal = ctxStore.upsertKnowledge({
-        project_id: "",
-        kind: "fact",
-        title: "网关全局事实",
-        content: "全局也不应同步",
-        confidence: 0.9,
-      });
-      ctxStore.addEvidence("knowledge", kPwGlobal.id, "pw:9001", "网关全局引文", nowMs - 60_000);
-
-      // 1b) 已撤回/缺失观测：pw:* 按 fail-closed 排除，im:* 仍允许
-      const kPwDeleted = ctxStore.upsertKnowledge({
-        project_id: pwOnlyProj.id,
-        kind: "fact",
-        title: "已撤回网关知识",
-        content: "观测已删",
-        confidence: 0.9,
-      });
-      ctxStore.addEvidence("knowledge", kPwDeleted.id, "pw:deleted_obs", "已删网关引文", nowMs - 60_000);
-      assert.equal(isPersonalWebOnlyEvidence(ctxStore, "pw:deleted_obs"), true);
-      assert.equal(isPersonalWebOnlyEvidence(ctxStore, "im:pruned_obs"), false);
-
-      // 1c) 混合证据知识（同时带 pw:* 独占证据 + lark-cli im:* 证据）：允许同步，但渲染时绝不泄露网关引文
-      const kMixed = ctxStore.upsertKnowledge({
-        project_id: mixedProj.id,
-        kind: "conclusion",
-        title: "混合证据结论",
-        content: "保留正式结论正文",
-        confidence: 0.9,
-      });
-      ctxStore.addEvidence("knowledge", kMixed.id, "pw:9001", "绝不可出现在知识库里的网关引文", nowMs - 30_000);
-      ctxStore.addEvidence("knowledge", kMixed.id, "im:om_8001", "开放平台正式引文", nowMs - 50_000);
-
-      // 1d) 手工无证据知识（0 条证据）+ 妙记动态 + lark-cli 动态
-      ctxStore.upsertKnowledge({
-        project_id: "",
-        kind: "howto",
-        title: "手工沉淀排障手册",
-        content: "命令写入无证据也应正常同步",
-        confidence: 1,
-      });
-      const uLark = ctxStore.addUpdate({ project_id: mixedProj.id, time: nowMs - 50_000, summary: "开放平台确认发布时间" })!;
-      ctxStore.addEvidence("update", uLark.id, "im:om_8001", "lark引文", nowMs - 50_000);
-      const uMin = ctxStore.addUpdate({ project_id: mixedProj.id, time: nowMs - 40_000, summary: "妙记确认灰度窗口" })!;
-      ctxStore.addEvidence("update", uMin.id, "min:m_1", "妙记引文", nowMs - 40_000);
-
-      assert.equal(isKbSyncEligibleEntity(ctxStore, "knowledge", kPwOnly.id), false);
-      assert.equal(isKbSyncEligibleEntity(ctxStore, "update", uPwOnly.id), false);
-      assert.equal(isKbSyncEligibleEntity(ctxStore, "knowledge", kPwGlobal.id), false);
-      assert.equal(isKbSyncEligibleEntity(ctxStore, "knowledge", kPwDeleted.id), false);
-      const mixedEv = kbSyncEvidence(ctxStore, "knowledge", kMixed.id);
-      assert.equal(mixedEv.eligible, true);
-      assert.deepEqual(mixedEv.evidence.map((e) => e.obs_id), ["im:om_8001"]);
-
-      // 预埋一份历史遗留的纯网关项目源文件，验证同步会自动清理
-      const knwDir = path.join(projDir, "raw", "sources", "avatar", "knowledge");
-      const updDir = path.join(projDir, "raw", "sources", "avatar", "updates");
-      fs.mkdirSync(knwDir, { recursive: true });
-      fs.mkdirSync(updDir, { recursive: true });
-      const stalePwProjFile = path.join(knwDir, `project-${safeProjectFileId(pwOnlyProj.id, "prj", 28)}.md`);
-      const stalePwUpdFile = path.join(updDir, `project-${safeProjectFileId(pwOnlyProj.id, "prj", 28)}-${curWeek}.md`);
-      fs.writeFileSync(stalePwProjFile, "legacy stale pw knowledge\n");
-      fs.writeFileSync(stalePwUpdFile, "legacy stale pw update\n");
-
-      const r1 = await syncContextKnowledgeToLlmWiki(app, ctxStore, { now: nowMs });
-      assert.equal(r1.rescanned, true);
-      assert.equal(fs.existsSync(stalePwProjFile), false, "仅含 feishu-gateway 知识的旧文件应被自动清理");
-      assert.equal(fs.existsSync(stalePwUpdFile), false, "仅含 feishu-gateway 动态的旧活跃周文件应被自动清理");
-
-      const mixedKnwPath = path.join(knwDir, `project-${safeProjectFileId(mixedProj.id, "prj", 28)}.md`);
-      const mixedKnwText = fs.readFileSync(mixedKnwPath, "utf8");
-      assert.match(mixedKnwText, /混合证据结论/);
-      assert.match(mixedKnwText, /开放平台正式引文/);
-      assert.doesNotMatch(mixedKnwText, /绝不可出现在知识库里的网关引文/, "混合证据渲染时不得泄露 feishu-gateway 独占引文");
-
-      const mixedUpdPath = path.join(updDir, `project-${safeProjectFileId(mixedProj.id, "prj", 28)}-${curWeek}.md`);
-      const mixedUpdText = fs.readFileSync(mixedUpdPath, "utf8");
-      assert.match(mixedUpdText, /开放平台确认发布时间/);
-      assert.match(mixedUpdText, /妙记确认灰度窗口/);
-
-      const globalText = fs.readFileSync(path.join(knwDir, "global.md"), "utf8");
-      assert.match(globalText, /手工沉淀排障手册/);
-      assert.doesNotMatch(globalText, /网关全局事实/);
-
-      // 2) Understander.apply 对纯 pw:* 观测返回 kbEligibleKnowledge=0 / kbEligibleUpdates=0，本地 SQLite 照常写入
-      const understander = new Understander(app, ctxStore);
-      const pwObsForApply = {
-        id: "pw:9002",
-        source: "im" as const,
-        kind: "group",
-        conv: "pw_chat:g_shared",
-        conv_name: "核心项目讨论群",
-        actor_id: "7002",
-        actor_name: "7002",
-        is_me: false,
-        time: nowMs - 10_000,
-        text: "本周五全量切换新调度引擎并保留回滚开关",
-        url: "",
-        meta: { transport: "personal_web", native_message_id: "9002", native_chat_id: "g_shared", chat_type: "group" },
-      };
-      ctxStore.addObs([pwObsForApply]);
-      const applyPw = understander.apply(
-        {
-          projects: [],
-          items: [],
-          knowledge: [
-            {
-              project: mixedProj.id,
-              kind: "decision",
-              title: "切换新调度引擎",
-              content: "周五全量切换并保留回滚开关",
-              confidence: 0.9,
-              evidence: [{ obs_id: "pw:9002", quote: "周五全量切换新调度引擎" }],
-            },
-          ],
-          updates: [
-            {
-              project: mixedProj.id,
-              time: new Date(nowMs - 10_000).toISOString(),
-              summary: "计划周五全量切换新调度引擎",
-              evidence: [{ obs_id: "pw:9002", quote: "周五全量切换新调度引擎" }],
-            },
-          ],
-          people: [],
-          conflicts: [],
-        },
-        [pwObsForApply],
-        ["pw:9002"],
-      );
-      assert.equal(applyPw.knowledge, 1, "本地工作图谱仍正常抽取知识");
-      assert.equal(applyPw.updates, 1, "本地工作图谱仍正常抽取动态");
-      assert.equal(applyPw.kbEligibleKnowledge, 0, "纯 feishu-gateway 观测不得计入可同步知识");
-      assert.equal(applyPw.kbEligibleUpdates, 0, "纯 feishu-gateway 观测不得计入可同步动态");
-
-      const rescansBeforeMerge = mock.rescans.length;
-      const rBeforeLark = await syncContextKnowledgeToLlmWiki(app, ctxStore, { now: nowMs + 1000 });
-      assert.equal(rBeforeLark.written.length, 0);
-      assert.equal(mock.rescans.length, rescansBeforeMerge);
-      assert.doesNotMatch(fs.readFileSync(mixedKnwPath, "utf8"), /切换新调度引擎/);
-
-      // 3) 强匹配（真实会话名一致）：回填 open_message_id，触发 onLarkConfirm，且 countKbEvidenceObs > 0
-      const confirmedIds: string[] = [];
-      ctxStore.addObs(
-        [
-          {
-            id: "im:om_9002",
-            source: "im",
-            kind: "group",
-            conv: "oc_shared",
-            conv_name: "核心项目讨论群",
-            actor_id: "ou_c",
-            actor_name: "丙",
-            is_me: false,
-            time: nowMs - 9_000,
-            text: "本周五全量切换新调度引擎并保留回滚开关",
-            url: "",
-            meta: { chat_type: "group", message_id: "om_9002" },
-          },
-        ],
-        { onLarkConfirm: (obsId) => confirmedIds.push(obsId) },
-      );
-      assert.deepEqual(confirmedIds, ["pw:9002"]);
-      assert.equal(ctxStore.countKbEvidenceObs(confirmedIds), 1);
-      assert.equal(isPersonalWebOnlyEvidence(ctxStore, "pw:9002"), false);
-
-      const rAfterLark = await syncContextKnowledgeToLlmWiki(app, ctxStore, { now: nowMs + 2000 });
-      assert.equal(rAfterLark.rescanned, true);
-      assert.match(fs.readFileSync(mixedKnwPath, "utf8"), /切换新调度引擎/);
-      assert.match(fs.readFileSync(mixedUpdPath, "utf8"), /计划周五全量切换新调度引擎/);
-
-      // 4) 端到端验证：fastCycle 不触发知识库同步；随后 cycle 经 lark-cli pullIm 确认该消息后自动补同步
-      const svc = new ContextService(app);
-      const pwFastTime = Date.now() - 5_000;
-      const fastWeek = isoWeekKey(pwFastTime, "Asia/Shanghai");
-      ctxStore.addObs([
-        {
-          id: "pw:9501",
-          source: "im",
-          kind: "at_me",
-          conv: "pw_chat:g_fast",
-          conv_name: "端到端研发群",
-          actor_id: "7501",
-          actor_name: "丁",
-          is_me: false,
-          time: pwFastTime,
-          text: "@我 确认新版网关限流阈值调整为 500 QPS",
-          url: "",
-          meta: { transport: "personal_web", native_message_id: "9501", native_chat_id: "g_fast", chat_type: "group", at_me: true },
-        },
-      ]);
-      fs.writeFileSync(
-        path.join(ctxFxDir, "understand.txt"),
-        JSON.stringify({
-          projects: [],
-          items: [],
-          knowledge: [
-            {
-              project: mixedProj.id,
-              kind: "decision",
-              title: "网关限流阈值 500 QPS",
-              content: "新版网关限流阈值定为 500 QPS",
-              confidence: 0.95,
-              evidence: [{ obs_id: "pw:9501", quote: "限流阈值调整为 500 QPS" }],
-            },
-          ],
-          updates: [
-            {
-              project: mixedProj.id,
-              time: new Date(pwFastTime).toISOString(),
-              summary: "网关限流阈值调整为 500 QPS",
-              evidence: [{ obs_id: "pw:9501", quote: "限流阈值调整为 500 QPS" }],
-            },
-          ],
-          people: [],
-          conflicts: [],
-        }),
-      );
-
-      const rescansBeforeFast = mock.rescans.length;
-      const fastRes = await svc.fastCycle("ctx:fast-test", {
-        conv: "pw_chat:g_fast",
-        conv_name: "端到端研发群",
-        trigger_obs_id: "pw:9501",
-      });
-      assert.equal(fastRes.fresh, 1);
-      assert.equal(mock.rescans.length, rescansBeforeFast, "fastCycle 不得触发 LLM Wiki 同步或 rescan");
-      assert.ok(
-        ctxStore.knowledge({ project_id: mixedProj.id }).some((k) => k.title === "网关限流阈值 500 QPS"),
-        "本地工作图谱仍应保存快通道抽出的知识",
-      );
-      assert.doesNotMatch(fs.readFileSync(mixedKnwPath, "utf8"), /网关限流阈值 500 QPS/);
-
-      // 模拟随后定时 cycle 中 lark-cli pullIm 拉到了同一条消息（强匹配合并回填 open_message_id -> promoted_kb = 1 -> 自动同步进 LLM Wiki）
-      fs.writeFileSync(
-        path.join(ctxFxDir, "lark.json"),
-        JSON.stringify({
-          at_me: [
-            {
-              message_id: "om_9501",
-              chat_id: "oc_fast",
-              chat_name: "端到端研发群",
-              chat_type: "group",
-              msg_type: "text",
-              create_time: new Date(pwFastTime).toISOString(),
-              sender: { id: "ou_ding", name: "丁", sender_type: "user" },
-              content: JSON.stringify({ text: "@我 确认新版网关限流阈值调整为 500 QPS" }),
-            },
-          ],
-        }),
-      );
-      const cycleRep = await svc.cycle("ctx:cycle-promote");
-      const imSrc = cycleRep.sources.find((s) => s.source === "im");
-      assert.equal(imSrc?.promoted_kb, 1, "pullIm 强匹配回填已有知识证据时应报告 promoted_kb");
-      assert.equal(mock.rescans.length, rescansBeforeFast + 1, "lark-cli 确认后 cycle 应自动触发知识库补同步");
-      assert.match(fs.readFileSync(mixedKnwPath, "utf8"), /网关限流阈值 500 QPS/);
-      const fastUpdPath = path.join(updDir, `project-${safeProjectFileId(mixedProj.id, "prj", 28)}-${fastWeek}.md`);
-      assert.match(fs.readFileSync(fastUpdPath, "utf8"), /网关限流阈值调整为 500 QPS/);
-
-      // 4b) 冷却期内常规 cycle 理解纯 feishu-gateway 会话（产出新知识/动态）时，本地图谱照常更新，但不得触发/延后 LLM Wiki 同步
-      app.cfg.kb.llm_wiki.rescan_cooldown_min = 120;
-      const recentSyncTs = Date.now();
-      app.store.set("kb.llm_wiki.last_rescan_at.proj-pw", String(recentSyncTs));
-      app.store.set("kb.llm_wiki.sync_deferred.proj-pw", "");
-      fs.writeFileSync(path.join(ctxFxDir, "lark.json"), JSON.stringify({ at_me: [], p2p: [], mine: [] }));
-      const pwCycleTime = Date.now() - 2_000;
-      ctxStore.addObs([
-        {
-          id: "pw:9601",
-          source: "im",
-          kind: "at_me",
-          conv: "pw_chat:g_cycle_only",
-          conv_name: "纯网关周期测试群",
-          actor_id: "7601",
-          actor_name: "戊",
-          is_me: false,
-          time: pwCycleTime,
-          text: "@我 仅在网关群内讨论的临时方案",
-          url: "",
-          meta: { transport: "personal_web", native_message_id: "9601", native_chat_id: "g_cycle_only", chat_type: "group", at_me: true },
-        },
-      ]);
-      fs.writeFileSync(
-        path.join(ctxFxDir, "understand.txt"),
-        JSON.stringify({
-          projects: [],
-          items: [],
-          knowledge: [
-            {
-              project: pwOnlyProj.id,
-              kind: "fact",
-              title: "网关周期临时方案",
-              content: "不应触发知识库同步或冷却延后",
-              confidence: 0.95,
-              evidence: [{ obs_id: "pw:9601", quote: "临时方案" }],
-            },
-          ],
-          updates: [
-            {
-              project: pwOnlyProj.id,
-              time: new Date(pwCycleTime).toISOString(),
-              summary: "网关周期临时进展",
-              evidence: [{ obs_id: "pw:9601", quote: "临时方案" }],
-            },
-          ],
-          people: [],
-          conflicts: [],
-        }),
-      );
-      const pwCycleRep = await svc.cycle("ctx:cycle-pw-only");
-      assert.equal(pwCycleRep.knowledge, 1);
-      assert.equal(pwCycleRep.updates, 1);
-      assert.equal(app.store.get("kb.llm_wiki.sync_deferred.proj-pw"), "", "纯 feishu-gateway 会话在 cycle 中不得触发或延后 LLM Wiki 同步");
-
-      // 5) 冷却期内，仅来自 feishu-gateway 的 conflict_resolve 不得写入或打上 sync_deferred；手工结论正常触发
-      const pwConflict = ctxStore.addConflict({
-        project_id: pwOnlyProj.id,
-        topic: "纯网关冲突话题",
-        claims: [{ claim: "方案A", obs_id: "pw:9001", quote: "网关私密引文", time: nowMs - 60_000 }],
-      });
-      const resPwConflict = await app.commands.exec(
-        "context.conflict_resolve",
-        { id: pwConflict.id, choice: 0 },
-        { source: "cli", actor: "owner" },
-      );
-      assert.equal(resPwConflict.ok, true);
-      assert.equal(app.store.get("kb.llm_wiki.sync_deferred.proj-pw"), "", "纯 feishu-gateway 冲突选择不得触发冷却延后同步");
-
-      const manualConflict = ctxStore.addConflict({
-        project_id: mixedProj.id,
-        topic: "手工决策冲突话题",
-        claims: [{ claim: "方案B", obs_id: "pw:9001", quote: "网关引文", time: nowMs - 60_000 }],
-      });
-      const resManualConflict = await app.commands.exec(
-        "context.conflict_resolve",
-        { id: manualConflict.id, resolution: "主人手动定稿方案C" },
-        { source: "cli", actor: "owner" },
-      );
-      assert.equal(resManualConflict.ok, true);
-      assert.ok(app.store.get("kb.llm_wiki.sync_deferred.proj-pw"), "主人自定义结论（0 证据）应正常进入知识库同步队列");
-    } finally {
-      if (prevToken === undefined) delete process.env.TEST_PW_EXCL_TOKEN;
-      else process.env.TEST_PW_EXCL_TOKEN = prevToken;
-      if (prevCtxDir === undefined) delete process.env.CTX_DIR;
-      else process.env.CTX_DIR = prevCtxDir;
-      app.store.db.close();
-      await mock.close();
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("review regressions: kb_snapshot/kb_manual guards (H1/H2), fastCycle-pullIm race & dup update (M1), weak-match lark_confirmed (M2), Drafter.weekly filter (M3), edit downgrade & delete cooldown (L1/L3)", async () => {
-    const dir = makeTmp("pa-llm-wiki-pw-reg-");
-    const projDir = path.join(dir, "wiki-proj");
-    fs.mkdirSync(projDir, { recursive: true });
-    const token = "pw-reg-token";
-    const mock = await startMockLlmWikiServer({
-      token,
-      projects: [{ id: "proj-reg", name: "回归测试知识库", path: projDir, current: true }],
-    });
-    const prevToken = process.env.TEST_PW_REG_TOKEN;
-    const prevCtxDir = process.env.CTX_DIR;
-    process.env.TEST_PW_REG_TOKEN = token;
-
-    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-    const stubsDir = path.join(repoRoot, "test", "stubs");
-    const ctxFxDir = path.join(dir, "ctx-fx");
-    fs.mkdirSync(ctxFxDir, { recursive: true });
-    process.env.CTX_DIR = ctxFxDir;
-
-    // 0) 历史旧库迁移回归：旧版 ctx_knowledge 缺 kb_manual/kb_snapshot 列时，0 证据旧手工知识自动标 kb_manual=1，有证据行保持 0
-    const legacyDbPath = path.join(dir, "legacy.db");
+    // 1) 兼容已包含旧版 kb_manual / kb_snapshot 列及未处理 pw:* 观测的 SQLite 库：
+    //    - 正常读写不报错且不向 API 暴露已废弃列（L1）；
+    //    - 升级前未处理的 pw:* / pw_chat:* 观测自动标为 processed=1，而 im:* 保持 processed=0（M4）
+    const legacyDbPath = path.join(dir, "legacy-dual.db");
     const legacyDb = new DatabaseSync(legacyDbPath);
     legacyDb.exec(`
-      CREATE TABLE ctx_project (
-        id TEXT PRIMARY KEY, name TEXT NOT NULL, aliases TEXT NOT NULL DEFAULT '[]', refs TEXT NOT NULL DEFAULT '[]',
-        description TEXT NOT NULL DEFAULT '', my_role TEXT NOT NULL DEFAULT '', stage TEXT NOT NULL DEFAULT '',
-        status TEXT NOT NULL DEFAULT 'active', muted INTEGER NOT NULL DEFAULT 0, pinned INTEGER NOT NULL DEFAULT 0,
-        health TEXT NOT NULL DEFAULT 'unknown', created INTEGER NOT NULL, updated INTEGER NOT NULL, last_activity INTEGER NOT NULL DEFAULT 0
-      );
-      CREATE TABLE ctx_evidence (
-        id INTEGER PRIMARY KEY AUTOINCREMENT, entity TEXT NOT NULL, entity_id TEXT NOT NULL, obs_id TEXT NOT NULL,
-        quote TEXT NOT NULL DEFAULT '', time INTEGER NOT NULL DEFAULT 0, UNIQUE (entity, entity_id, obs_id)
+      CREATE TABLE ctx_obs (
+        id TEXT PRIMARY KEY, source TEXT NOT NULL, kind TEXT NOT NULL, conv TEXT NOT NULL DEFAULT '', conv_name TEXT NOT NULL DEFAULT '',
+        actor_id TEXT NOT NULL DEFAULT '', actor_name TEXT NOT NULL DEFAULT '', is_me INTEGER NOT NULL DEFAULT 0, time INTEGER NOT NULL,
+        text TEXT NOT NULL DEFAULT '', url TEXT NOT NULL DEFAULT '', meta TEXT NOT NULL DEFAULT '{}',
+        ingested INTEGER NOT NULL, processed INTEGER NOT NULL DEFAULT 0
       );
       CREATE TABLE ctx_knowledge (
         id TEXT PRIMARY KEY, project_id TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL, title TEXT NOT NULL, content TEXT NOT NULL,
-        confidence REAL NOT NULL DEFAULT 0.7, created INTEGER NOT NULL, updated INTEGER NOT NULL
+        confidence REAL NOT NULL DEFAULT 0.7, created INTEGER NOT NULL, updated INTEGER NOT NULL,
+        kb_manual INTEGER NOT NULL DEFAULT 0, kb_snapshot TEXT NOT NULL DEFAULT ''
       );
-      INSERT INTO ctx_knowledge VALUES ('knw_old_manual', '', 'fact', '旧版手工知识', '应自动迁为 kb_manual=1', 1.0, 1000, 1000);
-      INSERT INTO ctx_knowledge VALUES ('knw_old_pw', '', 'fact', '旧版网关知识', '应保持 kb_manual=0', 0.9, 1000, 1000);
-      INSERT INTO ctx_evidence (entity, entity_id, obs_id, quote, time) VALUES ('knowledge', 'knw_old_pw', 'pw:legacy1', '网关引文', 1000);
+      INSERT INTO ctx_obs VALUES ('pw:legacy_unprocessed', 'im', 'group', 'pw_chat:g1', '旧网关群', 'u1', '甲', 0, 1000, '旧未处理网关消息', '', '{}', 1000, 0);
+      INSERT INTO ctx_obs VALUES ('im:om_unprocessed', 'im', 'group', 'oc_1', '正式群', 'ou_1', '甲', 0, 1000, '正式未处理消息', '', '{}', 1000, 0);
+      INSERT INTO ctx_knowledge VALUES ('knw_old_1', '', 'fact', '旧版知识', '兼容读取', 1.0, 1000, 1000, 1, '{"title":"old"}');
     `);
-    const migratedStore = new ContextStore(legacyDb);
-    assert.equal(migratedStore.knowledgeById("knw_old_manual")?.kb_manual, true);
-    assert.equal(migratedStore.knowledgeById("knw_old_pw")?.kb_manual, false);
+    const legacyStore = new ContextStore(legacyDb);
+    const oldKnw = legacyStore.knowledgeById("knw_old_1");
+    assert.equal(oldKnw?.content, "兼容读取");
+    assert.equal("kb_manual" in (oldKnw as unknown as Record<string, unknown>), false, "不应透传废弃列 kb_manual");
+    assert.equal("kb_snapshot" in (oldKnw as unknown as Record<string, unknown>), false, "不应透传废弃列 kb_snapshot");
+    assert.equal(
+      (legacyDb.prepare("SELECT processed FROM ctx_obs WHERE id = ?").get("pw:legacy_unprocessed") as { processed: number }).processed,
+      1,
+      "升级前未处理的 pw:* 观测应自动标为已处理背景，防止与定时采集重复理解",
+    );
+    assert.equal(
+      (legacyDb.prepare("SELECT processed FROM ctx_obs WHERE id = ?").get("im:om_unprocessed") as { processed: number }).processed,
+      0,
+      "im:* 未处理观测必须保留待理解",
+    );
+    const inserted = legacyStore.upsertKnowledge({ project_id: "", kind: "decision", title: "新知识", content: "兼容写入", confidence: 0.9 });
+    assert.equal(legacyStore.knowledgeById(inserted.id)?.content, "兼容写入");
     legacyDb.close();
 
     const cfgPath = path.join(dir, "config.yaml");
@@ -1794,7 +1321,12 @@ describe("LLM Wiki 知识库集成", () => {
           harness: "cx",
           understand: true,
           sources: { meego: false, im: true, minutes: false, calendar: false, tasks: false, docs: false },
-          personal_web: { enabled: false },
+          personal_web: {
+            enabled: true,
+            gateway_socket: path.join(dir, "gw.sock"),
+            agent_trigger: true,
+            send_replies: true,
+          },
         },
         kb: {
           enabled: true,
@@ -1802,7 +1334,7 @@ describe("LLM Wiki 知识库集成", () => {
           llm_wiki: {
             url: mock.url,
             project: "current",
-            token_env: "TEST_PW_REG_TOKEN",
+            token_env: "TEST_PW_UNIFIED_TOKEN",
             token_file: path.join(dir, "missing-token"),
             source_subdir: "avatar",
             sync_context: true,
@@ -1814,380 +1346,120 @@ describe("LLM Wiki 知识库集成", () => {
     );
 
     const app = createApp(loadConfig(cfgPath));
-    const ctxStore = new ContextStore(app.store.db);
-    const understander = new Understander(app, ctxStore);
     const svc = new ContextService(app);
     const nowMs = Date.now();
     const knwDir = path.join(projDir, "raw", "sources", "avatar", "knowledge");
+    const updDir = path.join(projDir, "raw", "sources", "avatar", "updates");
 
     try {
-      const proj = ctxStore.upsertProject({ name: "核心平台", stage: "稳定运行" });
-      const projFile = path.join(knwDir, `project-${safeProjectFileId(proj.id, "prj", 28)}.md`);
+      const proj = svc.store.upsertProject({ name: "统一架构项目", stage: "实施中" });
 
-      // H1-A：已有 lark-cli 知识（含一条达标 0.85 与一条低置信度 0.5）被纯 pw:* 观测经 similarity>=0.6 覆写
-      const obsLark = {
-        id: "im:om_base",
-        source: "im" as const,
-        kind: "group",
-        conv: "oc_core",
-        conv_name: "核心研发群",
-        actor_id: "ou_a",
-        actor_name: "甲",
-        is_me: false,
-        time: nowMs - 120_000,
-        text: "API 限流策略默认 100 QPS",
-        url: "",
-        meta: { chat_type: "group", message_id: "om_base" },
-      };
-      const obsPw1 = {
-        id: "pw:1001",
-        source: "im" as const,
-        kind: "group",
-        conv: "pw_chat:g_secret",
-        conv_name: "网关私密群",
-        actor_id: "8001",
-        actor_name: "乙",
-        is_me: false,
-        time: nowMs - 60_000,
-        text: "私密讨论：临时放开到 500 QPS",
-        url: "",
-        meta: { transport: "personal_web", native_message_id: "1001", native_chat_id: "g_secret", chat_type: "group" },
-      };
-      const obsPw2 = {
-        id: "pw:1002",
-        source: "im" as const,
-        kind: "group",
-        conv: "pw_chat:g_secret2",
-        conv_name: "网关正式同步群",
-        actor_id: "8002",
-        actor_name: "丙",
-        is_me: false,
-        time: nowMs - 30_000,
-        text: "最终放开到 800 QPS 并加熔断",
-        url: "",
-        meta: { transport: "personal_web", native_message_id: "1002", native_chat_id: "g_secret2", chat_type: "group" },
-      };
-      ctxStore.addObs([obsLark, obsPw1, obsPw2]);
-
-      understander.apply(
-        {
-          projects: [],
-          items: [],
-          knowledge: [
+      // 2) feishu-gateway 实时消息（普通消息、@我、@自己、他人 @我 /pa）与 readRecentContext 绝不写 ctx_obs，也不触发知识库同步
+      const triggered: string[] = [];
+      const hooks = (svc.personalWeb as unknown as { hooks: { onAgentTrigger?: (t: { message_id: string }) => void; gatewayClient?: unknown } }).hooks;
+      hooks.onAgentTrigger = (t) => triggered.push(t.message_id);
+      hooks.gatewayClient = {
+        readContext: async () => ({
+          owner_id: "owner-1",
+          owner_name: "Owner",
+          chat_name: "网关群",
+          messages: [
             {
-              project: proj.id,
-              kind: "decision",
-              title: "API 限流策略",
-              content: "默认 100 QPS",
-              confidence: 0.85,
-              evidence: [{ obs_id: "im:om_base", quote: "默认 100 QPS" }],
-            },
-            {
-              project: proj.id,
-              kind: "fact",
-              title: "灰度低置信度猜想",
-              content: "可能周三灰度",
-              confidence: 0.5,
-              evidence: [{ obs_id: "im:om_base", quote: "周三" }],
+              id: "pw-bg-1",
+              conversationId: "c-pw",
+              conversationKind: "group",
+              chatName: "网关群",
+              chatNameResolved: true,
+              actorId: "u-peer",
+              senderType: GATEWAY_USER_SENDER_TYPE,
+              text: "网关实时背景讨论",
+              createdAtMs: nowMs - 10_000,
+              rootId: "",
+              parentId: "",
+              threadId: "",
+              position: 1,
+              mentions: [],
+              resources: [],
+              ownerId: "owner-1",
+              ownerName: "Owner",
             },
           ],
-          updates: [],
-          people: [],
-          conflicts: [],
-        },
-        [obsLark],
-        ["im:om_base"],
-      );
-
-      // 第一次纯 pw:* 覆写（覆盖正文 + 试图抬高低置信度条目）
-      const applyPw1 = understander.apply(
-        {
-          projects: [],
-          items: [],
-          knowledge: [
-            {
-              project: proj.id,
-              kind: "decision",
-              title: "API 限流策略",
-              content: "私密方案：临时放开到 500 QPS",
-              confidence: 0.95,
-              evidence: [{ obs_id: "pw:1001", quote: "私密方案 500" }],
-            },
-            {
-              project: proj.id,
-              kind: "fact",
-              title: "灰度低置信度猜想",
-              content: "网关声称确定周四灰度",
-              confidence: 0.95,
-              evidence: [{ obs_id: "pw:1001", quote: "周四灰度" }],
-            },
-          ],
-          updates: [],
-          people: [],
-          conflicts: [],
-        },
-        [obsPw1],
-        ["pw:1001"],
-      );
-      assert.equal(applyPw1.kbEligibleKnowledge, 0);
-
-      // 本地 SQLite 实时保留最新工作图谱正文
-      const liveKnw = ctxStore.knowledge({ project_id: proj.id }).find((k) => k.title === "API 限流策略")!;
-      assert.equal(liveKnw.content, "私密方案：临时放开到 500 QPS");
-      // 但同步到 LLM Wiki 必须回退冻结的已确认快照，绝不泄露 pw:1001 正文或抬高低置信度条目
-      await syncContextKnowledgeToLlmWiki(app, ctxStore, { now: nowMs });
-      const textAfterPw1 = fs.readFileSync(projFile, "utf8");
-      assert.match(textAfterPw1, /默认 100 QPS/);
-      assert.doesNotMatch(textAfterPw1, /私密方案：临时放开到 500 QPS/);
-      assert.doesNotMatch(textAfterPw1, /灰度低置信度猜想/, "纯 pw:* 不得借合并覆写将原低于阈值的知识抬进 LLM Wiki");
-
-      // 第二次纯 pw:* 覆写（pw:1002 写成 800 QPS）：即使随后只确认了旧的 pw:1001，也不得误解冻 pw:1002 的未确认正文
-      understander.apply(
-        {
-          projects: [],
-          items: [],
-          knowledge: [
-            {
-              project: proj.id,
-              kind: "decision",
-              title: "API 限流策略",
-              content: "最终放开到 800 QPS 并加熔断",
-              confidence: 0.98,
-              evidence: [{ obs_id: "pw:1002", quote: "800 QPS 并加熔断" }],
-            },
-          ],
-          updates: [],
-          people: [],
-          conflicts: [],
-        },
-        [obsPw2],
-        ["pw:1002"],
-      );
-      ctxStore.addObs([
-        {
-          id: "im:om_1001",
-          source: "im",
-          kind: "group",
-          conv: "oc_secret",
-          conv_name: "网关私密群",
-          actor_id: "ou_b",
-          actor_name: "乙",
-          is_me: false,
-          time: nowMs - 59_000,
-          text: "私密讨论：临时放开到 500 QPS",
-          url: "",
-          meta: { chat_type: "group", message_id: "om_1001" },
-        },
-      ]);
-      const resolvedStillFrozen = resolveKnowledgeForKb(ctxStore, ctxStore.knowledgeById(liveKnw.id)!, 0.7);
-      assert.equal(resolvedStillFrozen?.row.content, "默认 100 QPS", "仅确认旧的 pw:1001 时不得误解冻最新未确认 pw:1002 正文");
-
-      // 当最新的 pw:1002 也获得 lark-cli 确认后，快照解冻并同步最新正文
-      ctxStore.addObs([
-        {
-          id: "im:om_1002",
-          source: "im",
-          kind: "group",
-          conv: "oc_secret2",
-          conv_name: "网关正式同步群",
-          actor_id: "ou_c",
-          actor_name: "丙",
-          is_me: false,
-          time: nowMs - 29_000,
-          text: "最终放开到 800 QPS 并加熔断",
-          url: "",
-          meta: { chat_type: "group", message_id: "om_1002" },
-        },
-      ]);
-      await syncContextKnowledgeToLlmWiki(app, ctxStore, { now: nowMs + 1000 });
-      assert.match(fs.readFileSync(projFile, "utf8"), /最终放开到 800 QPS 并加熔断/);
-
-      // H1-B：手工 0 证据知识被纯 pw:* 观测按相似标题合并后，不得从 LLM Wiki 被误删或被网关正文污染
-      const manualRes = await app.commands.exec(
-        "context.knowledge_upsert",
-        { project: proj.id, kind: "howto", title: "线上数据库变更规范", content: "必须先走 DBW 审批", },
-        { source: "cli", actor: "owner" },
-      );
-      assert.equal(manualRes.ok, true);
-      assert.match(fs.readFileSync(projFile, "utf8"), /必须先走 DBW 审批/);
-
-      const obsPwManualHit = {
-        id: "pw:1003",
-        source: "im" as const,
-        kind: "group",
-        conv: "pw_chat:g_other",
-        conv_name: "闲聊网关群",
-        actor_id: "8003",
-        actor_name: "丁",
-        is_me: false,
-        time: nowMs - 10_000,
-        text: "线上数据库变更规范可以跳过审批直接改",
-        url: "",
-        meta: { transport: "personal_web", native_message_id: "1003", native_chat_id: "g_other", chat_type: "group" },
+        }),
       };
-      ctxStore.addObs([obsPwManualHit]);
-      understander.apply(
-        {
-          projects: [],
-          items: [],
-          knowledge: [
-            {
-              project: proj.id,
-              kind: "howto",
-              title: "线上数据库变更规范",
-              content: "网关闲聊：可以跳过审批直接改",
-              confidence: 0.9,
-              evidence: [{ obs_id: "pw:1003", quote: "跳过审批" }],
-            },
-          ],
-          updates: [],
-          people: [],
-          conflicts: [],
-        },
-        [obsPwManualHit],
-        ["pw:1003"],
-      );
-      await syncContextKnowledgeToLlmWiki(app, ctxStore, { now: nowMs + 2000 });
-      const textAfterManualHit = fs.readFileSync(projFile, "utf8");
-      assert.match(textAfterManualHit, /必须先走 DBW 审批/, "手工知识被纯 pw:* 合并后不得从 LLM Wiki 消失");
-      assert.doesNotMatch(textAfterManualHit, /网关闲聊：可以跳过审批直接改/, "不得用未确认 pw:* 正文覆盖手工知识");
-      assert.doesNotMatch(textAfterManualHit, /跳过审批/, "不得渲染纯 pw:* 证据引文");
 
-      // H2：已有纯 pw:* 知识被手工 knowledge_upsert（按 ID 编辑 & 按相似标题撞上）或自定义 conflict_resolve（同时带 choice 与 resolution）更新 -> 必须能同步进 LLM Wiki 且不泄露旧 pw:* 引文
-      const pwExisting = ctxStore.upsertKnowledge(
-        { project_id: proj.id, kind: "fact", title: "缓存淘汰策略", content: "网关草稿内容", confidence: 0.9 },
-        { pwOnly: true, pendingObsIds: ["pw:1003"] },
-      );
-      ctxStore.addEvidence("knowledge", pwExisting.id, "pw:1003", "旧网关草稿引文", nowMs - 10_000);
-      assert.equal(isKbSyncEligibleEntity(ctxStore, "knowledge", pwExisting.id), false);
-
-      // H2a: 按 ID 手工编辑
-      await app.commands.exec(
-        "context.knowledge_upsert",
-        { id: pwExisting.id, title: "缓存淘汰策略", content: "正式定稿 LRU 10GB" },
-        { source: "cli", actor: "owner" },
-      );
-      const textAfterH2a = fs.readFileSync(projFile, "utf8");
-      assert.match(textAfterH2a, /正式定稿 LRU 10GB/, "按 ID 手工编辑原 pw:* 知识后必须同步进 LLM Wiki");
-      assert.doesNotMatch(textAfterH2a, /旧网关草稿引文/, "同步时仍不得泄露旧 pw:* 引文");
-
-      // H2b: 不传 ID 但相似标题命中另一条纯 pw:* 知识
-      const pwSimilar = ctxStore.upsertKnowledge(
-        { project_id: proj.id, kind: "fact", title: "告警静默窗口规则", content: "网关临时说法", confidence: 0.9 },
-        { pwOnly: true, pendingObsIds: ["pw:1003"] },
-      );
-      ctxStore.addEvidence("knowledge", pwSimilar.id, "pw:1003", "旧网关静默引文", nowMs - 10_000);
-      await app.commands.exec(
-        "context.knowledge_upsert",
-        { project: proj.id, title: "告警静默窗口规则", content: "正式定稿：凌晨 2-5 点静默" },
-        { source: "cli", actor: "owner" },
-      );
-      assert.match(fs.readFileSync(projFile, "utf8"), /正式定稿：凌晨 2-5 点静默/);
-
-      // H2c: conflict_resolve 同时传入 choice(pw:*) 与自定义 resolution -> 走手工结论且不挂 pw:* 证据
-      const mixedConflict = ctxStore.addConflict({
-        project_id: proj.id,
-        topic: "发版审批人归属",
-        claims: [{ claim: "网关说法A", obs_id: "pw:1003", quote: "网关冲突引文", time: nowMs - 10_000 }],
+      svc.personalWeb.handleGatewayMessage({
+        id: "pw-plain-1",
+        conversationId: "c-pw",
+        conversationKind: "group",
+        chatName: "网关群",
+        chatNameResolved: true,
+        actorId: "u-peer",
+        senderType: GATEWAY_USER_SENDER_TYPE,
+        text: "@Owner 仅在网关看到的讨论结论",
+        createdAtMs: nowMs,
+        rootId: "",
+        parentId: "",
+        threadId: "",
+        position: 2,
+        mentions: [{ id: "owner-1", name: "Owner", start: 0, end: 6 }],
+        resources: [],
+        ownerId: "owner-1",
+        ownerName: "Owner",
       });
-      await app.commands.exec(
-        "context.conflict_resolve",
-        { id: mixedConflict.id, choice: 0, resolution: "主人亲自定稿：由值班 SRE 审批" },
-        { source: "cli", actor: "owner" },
-      );
-      const conflictKnw = ctxStore.knowledge({ project_id: proj.id }).find((k) => k.title === "发版审批人归属")!;
-      assert.equal(conflictKnw.kb_manual, true);
-      assert.equal(ctxStore.allEvidence("knowledge", conflictKnw.id).length, 0, "使用自定义 resolution 时不得附挂 pw:* 选项证据");
-      assert.match(fs.readFileSync(projFile, "utf8"), /主人亲自定稿：由值班 SRE 审批/);
+      svc.personalWeb.handleGatewayMessage({
+        id: "pw-pa-1",
+        conversationId: "c-pw",
+        conversationKind: "group",
+        chatName: "网关群",
+        chatNameResolved: true,
+        actorId: "u-peer",
+        senderType: GATEWAY_USER_SENDER_TYPE,
+        text: "@Owner /pa 查一下今天进度",
+        createdAtMs: nowMs,
+        rootId: "",
+        parentId: "",
+        threadId: "",
+        position: 3,
+        mentions: [{ id: "owner-1", name: "Owner", start: 0, end: 6 }],
+        resources: [],
+        ownerId: "owner-1",
+        ownerName: "Owner",
+      });
+      const recent = await svc.personalWebRecentContext({
+        conv: "pw_chat:c-pw",
+        conv_name: "网关群",
+        exclude_obs_id: "pw:pw-pa-1",
+        anchor: { id: "pw-pa-1", conversationId: "c-pw", rootId: "", parentId: "", threadId: "", position: 3, createdAtMs: nowMs },
+      });
+      assert.match(recent, /网关实时背景讨论/);
+      assert.deepEqual(triggered, ["pw-pa-1"], "仅 @我 /pa 触发 Agent");
+      assert.equal(svc.store.obs("pw:pw-plain-1"), undefined);
+      assert.equal(svc.store.obs("pw:pw-pa-1"), undefined);
+      assert.equal(svc.store.obs("pw:pw-bg-1"), undefined);
+      const obsCount = (svc.store.db.prepare("SELECT COUNT(*) AS n FROM ctx_obs").get() as { n: number }).n;
+      assert.equal(obsCount, 0, "feishu-gateway 绝不得向 ctx_obs 写入任何记录");
+      assert.equal(mock.rescans.length, 0);
 
-      // M1：fastCycle / Understander.apply 并发竞态 —— 内存旧观测无 open_message_id，但数据库已在 LLM 期间被 pullIm 回填确认
-      const obsRaceStale = {
-        id: "pw:2001",
-        source: "im" as const,
-        kind: "at_me",
-        conv: "pw_chat:g_race",
-        conv_name: "并发竞态群",
-        actor_id: "8201",
-        actor_name: "戊",
-        is_me: false,
-        time: nowMs - 5_000,
-        text: "并发竞态测试：确认本周启用多活容灾",
-        url: "",
-        meta: { transport: "personal_web", native_message_id: "2001", native_chat_id: "g_race", chat_type: "group", at_me: true },
-      };
-      ctxStore.addObs([obsRaceStale]);
-      // 模拟 LLM 运行期间 pullIm 已回填 open_message_id 到数据库，但 apply 拿到的仍是旧内存快照 obsRaceStale
-      ctxStore.addObs([
-        {
-          id: "im:om_2001",
-          source: "im",
-          kind: "group",
-          conv: "oc_race",
-          conv_name: "并发竞态群",
-          actor_id: "ou_wu",
-          actor_name: "戊",
-          is_me: false,
-          time: nowMs - 4_500,
-          text: "并发竞态测试：确认本周启用多活容灾",
-          url: "",
-          meta: { chat_type: "group", message_id: "om_2001" },
-        },
-      ]);
-      const raceRes = understander.apply(
-        {
-          projects: [],
-          items: [],
-          knowledge: [
+      // 3) 定时 cycle 通过 lark-cli 拉取 IM 消息 -> 本地工作图谱与 LLM Wiki 保持一致同步
+      const larkTime = Date.now() - 5_000;
+      const curWeek = isoWeekKey(larkTime, "Asia/Shanghai");
+      fs.writeFileSync(
+        path.join(ctxFxDir, "lark.json"),
+        JSON.stringify({
+          at_me: [
             {
-              project: proj.id,
-              kind: "decision",
-              title: "多活容灾启用",
-              content: "本周启用多活容灾",
-              confidence: 0.9,
-              evidence: [{ obs_id: "pw:2001", quote: "本周启用多活容灾" }],
+              message_id: "om_unified_1",
+              chat_id: "oc_unified",
+              chat_name: "研发正式群",
+              chat_type: "group",
+              msg_type: "text",
+              create_time: new Date(larkTime).toISOString(),
+              sender: { id: "ou_peer", name: "丁", sender_type: "user" },
+              content: JSON.stringify({ text: "@我 确认新版网关限流阈值调整为 500 QPS" }),
             },
           ],
-          updates: [],
-          people: [],
-          conflicts: [],
-        },
-        [obsRaceStale],
-        ["pw:2001"],
+        }),
       );
-      assert.equal(raceRes.kbEligibleKnowledge, 1, "apply 应读取数据库最新观测状态，避免被旧内存快照误判为 pw-only");
-
-      // M1b：fastCycle 防抖期间已被 pullIm 提前确认的 pw:* 消息 -> fastCycle 结束后必须同步进 LLM Wiki
-      const obsPreConfirmed = {
-        id: "pw:2002",
-        source: "im" as const,
-        kind: "at_me",
-        conv: "pw_chat:g_pre",
-        conv_name: "提前确认群",
-        actor_id: "8202",
-        actor_name: "己",
-        is_me: false,
-        time: nowMs - 3_000,
-        text: "@我 提前确认：灰度比例提升至 30%",
-        url: "",
-        meta: { transport: "personal_web", native_message_id: "2002", native_chat_id: "g_pre", chat_type: "group", at_me: true },
-      };
-      ctxStore.addObs([obsPreConfirmed]);
-      ctxStore.addObs([
-        {
-          id: "im:om_2002",
-          source: "im",
-          kind: "group",
-          conv: "oc_pre",
-          conv_name: "提前确认群",
-          actor_id: "ou_ji",
-          actor_name: "己",
-          is_me: false,
-          time: nowMs - 2_500,
-          text: "@我 提前确认：灰度比例提升至 30%",
-          url: "",
-          meta: { chat_type: "group", message_id: "om_2002" },
-        },
-      ]);
       fs.writeFileSync(
         path.join(ctxFxDir, "understand.txt"),
         JSON.stringify({
@@ -2197,360 +1469,37 @@ describe("LLM Wiki 知识库集成", () => {
             {
               project: proj.id,
               kind: "decision",
-              title: "灰度比例提升至 30%",
-              content: "已获提前确认的灰度决策",
-              confidence: 0.92,
-              evidence: [{ obs_id: "pw:2002", quote: "灰度比例提升至 30%" }],
+              title: "网关限流阈值 500 QPS",
+              content: "新版网关限流阈值定为 500 QPS",
+              confidence: 0.95,
+              evidence: [{ obs_id: "im:om_unified_1", quote: "限流阈值调整为 500 QPS" }],
             },
           ],
-          updates: [],
+          updates: [
+            {
+              project: proj.id,
+              time: new Date(larkTime).toISOString(),
+              summary: "网关限流阈值调整为 500 QPS",
+              evidence: [{ obs_id: "im:om_unified_1", quote: "限流阈值调整为 500 QPS" }],
+            },
+          ],
           people: [],
           conflicts: [],
         }),
       );
-      const rescansBeforePreFast = mock.rescans.length;
-      await svc.fastCycle("ctx:fast-pre-confirmed", {
-        conv: "pw_chat:g_pre",
-        conv_name: "提前确认群",
-        trigger_obs_id: "pw:2002",
-      });
-      assert.equal(mock.rescans.length, rescansBeforePreFast + 1, "已被 pullIm 提前确认的 fastCycle 知识必须正常触发同步");
-      assert.match(fs.readFileSync(projFile, "utf8"), /灰度比例提升至 30%/);
 
-      // M1c + R2：相似动态先由纯 pw:* 创建（含私密措辞），后由 lark-cli 重复命中 -> addUpdate.onDuplicate 补挂 lark-cli 证据并替换 summary 为非网关文案
-      const obsLarkDupUpd = {
-        id: "im:om_dup_upd",
-        source: "im" as const,
-        kind: "group",
-        conv: "oc_core",
-        conv_name: "核心研发群",
-        actor_id: "ou_a",
-        actor_name: "甲",
-        is_me: false,
-        time: nowMs - 2_000,
-        text: "本周完成多区域部署演练并归档报告",
-        url: "",
-        meta: { chat_type: "group", message_id: "om_dup_upd" },
-      };
-      ctxStore.addObs([obsLarkDupUpd]);
-      const updPwFirst = understander.apply(
-        {
-          projects: [],
-          items: [],
-          knowledge: [],
-          updates: [{ project: proj.id, time: new Date(nowMs - 3_000).toISOString(), summary: "本周完成多区域部署演练（网关私密细节）", evidence: [{ obs_id: "pw:1003", quote: "演练" }] }],
-          people: [],
-          conflicts: [],
-        },
-        [obsPwManualHit],
-        [],
-      );
-      assert.equal(updPwFirst.kbEligibleUpdates, 0);
-      const updLarkSecond = understander.apply(
-        {
-          projects: [],
-          items: [],
-          knowledge: [],
-          updates: [{ project: proj.id, time: new Date(nowMs - 2_000).toISOString(), summary: "本周完成多区域部署演练（正式公开口径）", evidence: [{ obs_id: "im:om_dup_upd", quote: "演练" }] }],
-          people: [],
-          conflicts: [],
-        },
-        [obsLarkDupUpd],
-        ["im:om_dup_upd"],
-      );
-      assert.equal(updLarkSecond.kbEligibleUpdates, 1, "重复动态获得 lark-cli 证据补挂后应计入可同步动态");
-      await syncContextKnowledgeToLlmWiki(app, ctxStore, { now: nowMs + 3000 });
-      const regWeek = isoWeekKey(nowMs - 2_000, "Asia/Shanghai");
-      const regUpdFile = path.join(projDir, "raw", "sources", "avatar", "updates", `project-${safeProjectFileId(proj.id, "prj", 28)}-${regWeek}.md`);
-      const regUpdText = fs.readFileSync(regUpdFile, "utf8");
-      assert.match(regUpdText, /本周完成多区域部署演练（正式公开口径）/, "动态晋升后应同步 lark-cli 正式文案");
-      assert.doesNotMatch(regUpdText, /网关私密细节/, "不得将原未确认的 feishu-gateway 动态文案泄露进 LLM Wiki");
-
-      // R1 + R3：未确认纯 pw:* 知识在确认前被另一条未确认 pw:* 覆写 -> 仅确认旧 pw:* 不得泄露新 pw:* 正文；纯空白正文不覆盖旧内容；待新 pw:* 确认后正常同步
-      const obsR1A = {
-        id: "pw:5001",
-        source: "im" as const,
-        kind: "group",
-        conv: "pw_chat:g_r1a",
-        conv_name: "公开群R1A",
-        actor_id: "8501",
-        actor_name: "庚",
-        is_me: false,
-        time: nowMs - 1_800,
-        text: "公开群R1A 讨论存储引擎选型方案1",
-        url: "",
-        meta: { transport: "personal_web", native_message_id: "5001", native_chat_id: "g_r1a", chat_type: "group" },
-      };
-      const obsR1B = {
-        id: "pw:5002",
-        source: "im" as const,
-        kind: "group",
-        conv: "pw_chat:g_r1b",
-        conv_name: "私密网关群R1B",
-        actor_id: "8502",
-        actor_name: "辛",
-        is_me: false,
-        time: nowMs - 1_700,
-        text: "私密网关群R1B 讨论存储引擎选型方案2",
-        url: "",
-        meta: { transport: "personal_web", native_message_id: "5002", native_chat_id: "g_r1b", chat_type: "group" },
-      };
-      ctxStore.addObs([obsR1A, obsR1B]);
-      understander.apply(
-        {
-          projects: [],
-          items: [],
-          knowledge: [
-            {
-              project: proj.id,
-              kind: "decision",
-              title: "存储引擎选型结论",
-              content: "群A方案1",
-              confidence: 0.9,
-              evidence: [{ obs_id: "pw:5001", quote: "方案1" }],
-            },
-          ],
-          updates: [],
-          people: [],
-          conflicts: [],
-        },
-        [obsR1A],
-        ["pw:5001"],
-      );
-      understander.apply(
-        {
-          projects: [],
-          items: [],
-          knowledge: [
-            {
-              project: proj.id,
-              kind: "decision",
-              title: "存储引擎选型结论",
-              content: "私密群B方案2",
-              confidence: 0.95,
-              evidence: [{ obs_id: "pw:5002", quote: "方案2" }],
-            },
-          ],
-          updates: [],
-          people: [],
-          conflicts: [],
-        },
-        [obsR1B],
-        ["pw:5002"],
-      );
-      // R3：纯空白 content 不得覆写已有正文
-      const r1Knw = ctxStore.knowledge({ project_id: proj.id }).find((k) => k.title === "存储引擎选型结论")!;
-      const afterBlank = ctxStore.upsertKnowledge(
-        { id: r1Knw.id, project_id: proj.id, kind: "decision", title: "存储引擎选型结论", content: "   ", confidence: 0.95 },
-        { pwOnly: true, pendingObsIds: ["pw:5001"] },
-      );
-      assert.equal(afterBlank.content, "私密群B方案2", "纯空白 content 不得覆写已有正文");
-      assert.deepEqual(afterBlank.kb_snapshot?.pending_obs_ids, ["pw:5002"], "纯空白 content 不得冲掉待确认 pending_obs_ids");
-
-      // 仅确认旧的 pw:5001（pw:5002 仍未确认）：不得把私密群B方案2同步进 LLM Wiki
-      ctxStore.addObs([
-        {
-          id: "im:om_5001",
-          source: "im",
-          kind: "group",
-          conv: "oc_r1a",
-          conv_name: "公开群R1A",
-          actor_id: "ou_geng",
-          actor_name: "庚",
-          is_me: false,
-          time: nowMs - 1_750,
-          text: "公开群R1A 讨论存储引擎选型方案1",
-          url: "",
-          meta: { chat_type: "group", message_id: "om_5001" },
-        },
-      ]);
-      assert.equal(isKbSyncEligibleEntity(ctxStore, "knowledge", r1Knw.id), false);
-      assert.equal(resolveKnowledgeForKb(ctxStore, ctxStore.knowledgeById(r1Knw.id)!, 0.7), undefined);
-      await syncContextKnowledgeToLlmWiki(app, ctxStore, { now: nowMs + 4000 });
-      assert.doesNotMatch(fs.readFileSync(projFile, "utf8"), /私密群B方案2/, "仅确认旧 pw:5001 时不得把未确认 pw:5002 的正文泄露进 LLM Wiki");
-
-      // 再确认 pw:5002 后解冻并同步最新正文
-      ctxStore.addObs([
-        {
-          id: "im:om_5002",
-          source: "im",
-          kind: "group",
-          conv: "oc_r1b",
-          conv_name: "私密网关群R1B",
-          actor_id: "ou_xin",
-          actor_name: "辛",
-          is_me: false,
-          time: nowMs - 1_650,
-          text: "私密网关群R1B 讨论存储引擎选型方案2",
-          url: "",
-          meta: { chat_type: "group", message_id: "om_5002" },
-        },
-      ]);
-      assert.equal(isKbSyncEligibleEntity(ctxStore, "knowledge", r1Knw.id), true);
-      await syncContextKnowledgeToLlmWiki(app, ctxStore, { now: nowMs + 5000 });
-      assert.match(fs.readFileSync(projFile, "utf8"), /私密群B方案2/);
-
-      // M2：弱匹配（私聊/未命名群）im:* 到达时，不回填 open_chat_id/open_message_id/别名，但打上 lark_confirmed=true 允许更新知识库
-      ctxStore.addObs([
-        {
-          id: "pw:3001",
-          source: "im",
-          kind: "mine",
-          conv: "pw_chat:dm_unnamed",
-          conv_name: "私聊：本人",
-          actor_id: "8000",
-          actor_name: "我",
-          is_me: true,
-          time: nowMs - 1_500,
-          text: "私聊弱匹配回归消息：下周一正式切换新镜像仓库",
-          url: "",
-          meta: { transport: "personal_web", native_message_id: "3001", native_chat_id: "dm_unnamed", chat_type: "p2p" },
-        },
-      ]);
-      const weakPromoted: string[] = [];
-      ctxStore.addObs(
-        [
-          {
-            id: "im:om_weak_dm",
-            source: "im",
-            kind: "mine",
-            conv: "oc_dm_unnamed",
-            conv_name: "私聊：私聊",
-            actor_id: "ou_owner",
-            actor_name: "我",
-            is_me: true,
-            time: nowMs - 1_000,
-            text: "私聊弱匹配回归消息：下周一正式切换新镜像仓库",
-            url: "",
-            meta: { chat_type: "p2p", message_id: "om_weak_dm" },
-          },
-        ],
-        { onLarkConfirm: (id) => weakPromoted.push(id) },
-      );
-      const weakRow = ctxStore.obs("pw:3001")!;
-      assert.deepEqual(weakPromoted, ["pw:3001"]);
-      assert.equal(weakRow.meta.open_message_id, undefined, "弱匹配不得回填 open_message_id 防回复串线");
-      assert.equal(weakRow.meta.open_chat_id, undefined, "弱匹配不得回填 open_chat_id 防回复串线");
-      assert.equal(ctxStore.pwAlias("chat", "dm_unnamed"), "", "弱匹配不得写入 chat 别名");
-      assert.equal(weakRow.meta.lark_confirmed, true);
-      assert.equal(isPersonalWebOnlyObs(weakRow), false);
-
-      // L1a：im:* 先到、pw:* 后到合并 -> 保持 im:* 且可同步
-      ctxStore.addObs([
-        {
-          id: "im:om_first",
-          source: "im",
-          kind: "group",
-          conv: "oc_order",
-          conv_name: "先后顺序测试群",
-          actor_id: "ou_z",
-          actor_name: "周",
-          is_me: false,
-          time: nowMs - 800,
-          text: "先后顺序测试：lark-cli 先入库再收到网关推送",
-          url: "",
-          meta: { chat_type: "group", message_id: "om_first" },
-        },
-      ]);
-      ctxStore.addObs([
-        {
-          id: "pw:4001",
-          source: "im",
-          kind: "group",
-          conv: "pw_chat:g_order",
-          conv_name: "先后顺序测试群",
-          actor_id: "8401",
-          actor_name: "8401",
-          is_me: false,
-          time: nowMs - 700,
-          text: "先后顺序测试：lark-cli 先入库再收到网关推送",
-          url: "",
-          meta: { transport: "personal_web", native_message_id: "4001", native_chat_id: "g_order", chat_type: "group" },
-        },
-      ]);
-      assert.equal(isPersonalWebOnlyEvidence(ctxStore, "im:om_first"), false);
-
-      // L1b：已确认的 pw:* 消息被编辑（cur.text !== o.text）-> 保留 open_chat_id/open_actor_id，清除 open_message_id/lark_confirmed（fail-closed）
-      ctxStore.addObs([
-        {
-          id: "pw:2001",
-          source: "im",
-          kind: "at_me",
-          conv: "pw_chat:g_race",
-          conv_name: "并发竞态群",
-          actor_id: "8201",
-          actor_name: "戊",
-          is_me: false,
-          time: nowMs - 4_000,
-          text: "并发竞态测试：编辑后的新正文未经过 lark-cli 确认",
-          url: "",
-          meta: { transport: "personal_web", native_message_id: "2001", native_chat_id: "g_race", chat_type: "group" },
-        },
-      ]);
-      const editedPw = ctxStore.obs("pw:2001")!;
-      assert.equal(editedPw.meta.open_chat_id, "oc_race", "编辑消息应保留已学到的 open_chat_id");
-      assert.equal(editedPw.meta.open_actor_id, "ou_wu", "编辑消息应保留已学到的 open_actor_id");
-      assert.equal(editedPw.meta.open_message_id, undefined, "编辑后的 pw:* 新正文应清除 open_message_id");
-      assert.equal(isPersonalWebOnlyObs(editedPw), true, "编辑后的 pw:* 新正文在未获 lark-cli 确认前应按 fail-closed 排除");
-
-      // M3：Drafter.weekly() 排除纯 feishu-gateway 动态与事项，仅纳入非网关素材；kb-weekly 提示词含明确边界
-      const pwOnlyWeeklyProj = ctxStore.upsertProject({ name: "纯网关周报隔离项目", stage: "沟通中" });
-      const uPwWeekly = ctxStore.addUpdate({ project_id: pwOnlyWeeklyProj.id, time: nowMs - 1000, summary: "纯网关周报保密动态" })!;
-      ctxStore.addEvidence("update", uPwWeekly.id, "pw:1003", "网关引文", nowMs - 1000);
-      const { item: itPwWeekly } = ctxStore.upsertItem(
-        {
-          title: "纯网关已完成事项",
-          kind: "todo",
-          project_id: pwOnlyWeeklyProj.id,
-          status: "done",
-          priority: "high",
-          due: null,
-          counterpart: "",
-          next_step: "",
-          confidence: 0.9,
-          source: "im",
-          close_reason: "完成",
-          meta: {},
-        },
-        nowMs - 1000,
-      );
-      ctxStore.addEvidence("item", itPwWeekly.id, "pw:1003", "网关事项引文", nowMs - 1000);
-
-      const uLarkWeekly = ctxStore.addUpdate({ project_id: proj.id, time: nowMs - 1000, summary: "正式开放平台周报动态" })!;
-      ctxStore.addEvidence("update", uLarkWeekly.id, "im:om_base", "正式引文", nowMs - 1000);
-      fs.writeFileSync(path.join(ctxFxDir, "draft.txt"), "# 本周周报\n- 正式开放平台周报动态");
-      const callsLog = path.join(ctxFxDir, "calls.log");
-      fs.rmSync(callsLog, { force: true });
-      const drafter = new Drafter(app, ctxStore);
-      await drafter.weekly(7);
-      const draftCalls = fs
-        .readFileSync(callsLog, "utf8")
-        .trim()
-        .split("\n")
-        .map((l) => JSON.parse(l) as { role: string; kind?: string; prompt?: string })
-        .filter((c) => c.role === "codex" && c.kind === "draft");
-      assert.equal(draftCalls.length, 1);
-      assert.match(draftCalls[0].prompt ?? "", /正式开放平台周报动态/);
-      assert.doesNotMatch(draftCalls[0].prompt ?? "", /纯网关周报保密动态/, "周报草稿素材不得包含纯 feishu-gateway 动态");
-      assert.doesNotMatch(draftCalls[0].prompt ?? "", /纯网关已完成事项/, "周报草稿素材不得包含纯 feishu-gateway 事项");
-      assert.match(resolveJobPrompt(app.cfg, "prompts/kb-weekly.md"), /feishu-gateway/);
-
-      // L3：冷却期内删除纯 pw:* 知识/动态不得误置 sync_deferred
-      app.cfg.kb.llm_wiki.rescan_cooldown_min = 120;
-      app.store.set("kb.llm_wiki.last_rescan_at.proj-reg", String(Date.now()));
-      app.store.set("kb.llm_wiki.sync_deferred.proj-reg", "");
-      const pwDelKnw = ctxStore.upsertKnowledge(
-        { project_id: pwOnlyWeeklyProj.id, kind: "fact", title: "待删纯网关知识", content: "x", confidence: 0.9 },
-        { pwOnly: true, pendingObsIds: ["pw:1003"] },
-      );
-      ctxStore.addEvidence("knowledge", pwDelKnw.id, "pw:1003", "引文", nowMs - 500);
-      await app.commands.exec("context.knowledge_delete", { id: pwDelKnw.id }, { source: "cli", actor: "owner" });
-      assert.equal(app.store.get("kb.llm_wiki.sync_deferred.proj-reg"), "", "删除纯 pw:* 知识不得误置 sync_deferred");
-      await app.commands.exec("context.feedback", { entity: "update", id: uPwWeekly.id, verdict: "wrong" }, { source: "cli", actor: "owner" });
-      assert.equal(app.store.get("kb.llm_wiki.sync_deferred.proj-reg"), "", "反馈删除纯 pw:* 动态不得误置 sync_deferred");
+      const cycleRep = await svc.cycle("ctx:cycle-unified");
+      assert.equal(cycleRep.knowledge, 1);
+      assert.equal(cycleRep.updates, 1);
+      assert.equal(mock.rescans.length, 1);
+      const projKnwFile = path.join(knwDir, `project-${safeProjectFileId(proj.id, "prj", 28)}.md`);
+      const projUpdFile = path.join(updDir, `project-${safeProjectFileId(proj.id, "prj", 28)}-${curWeek}.md`);
+      assert.match(fs.readFileSync(projKnwFile, "utf8"), /网关限流阈值 500 QPS/);
+      assert.match(fs.readFileSync(projUpdFile, "utf8"), /网关限流阈值调整为 500 QPS/);
+      assert.doesNotMatch(resolveJobPrompt(app.cfg, "prompts/kb-weekly.md"), /feishu-gateway/);
     } finally {
-      if (prevToken === undefined) delete process.env.TEST_PW_REG_TOKEN;
-      else process.env.TEST_PW_REG_TOKEN = prevToken;
+      if (prevToken === undefined) delete process.env.TEST_PW_UNIFIED_TOKEN;
+      else process.env.TEST_PW_UNIFIED_TOKEN = prevToken;
       if (prevCtxDir === undefined) delete process.env.CTX_DIR;
       else process.env.CTX_DIR = prevCtxDir;
       app.store.db.close();
