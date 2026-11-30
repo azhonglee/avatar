@@ -162,7 +162,7 @@ export function overview(app: App): Overview {
     },
     health: {
       ok: !!h.daemon.last_heartbeat && Date.now() - h.daemon.last_heartbeat < 60_000 && h.failed.every((f) => f.acknowledged),
-      pending_events: ledger.active("event").length,
+      pending_events: ledger.active("event").length + ledger.active("chat").length,
       pending_effects: ledger.active("effect").length,
       dead: h.failed.filter((f) => !f.acknowledged).length,
       daemon_owner: h.daemon.owner,

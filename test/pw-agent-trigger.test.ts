@@ -19,7 +19,7 @@ import { startGatewayServer } from "../src/gateway/server.ts";
 import { FeishuGatewayService } from "../src/gateway/service.ts";
 import { GatewayStore } from "../src/gateway/store.ts";
 import { isHotPath } from "../src/settings.ts";
-import { truncateUtf8Bytes } from "../src/workflows/agent.ts";
+import { runAgentJob, truncateUtf8Bytes } from "../src/workflows/agent.ts";
 
 function makeTmp(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -583,7 +583,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
       assert.equal(sentReplies[0].chat_id, "dm-self");
       assert.equal(sentReplies[0].message_id, "msg-help");
       assert.match(sentReplies[0].text, /可用指令/);
-      assert.doesNotMatch(sentReplies[0].text, /Avatar 代答/, "私聊回复不应附加群聊代答后缀");
+      assert.ok(sentReplies[0].text.endsWith("\n\n— Avatar 代答"), "无法区分与自己的会话和与他人的私聊，私聊回复同样附加代答标识（fail-closed）");
 
       // 2) 本人无参 /do -> 直接回复纯文本用法，不触发 doForm 卡片（群聊附带代答标识）
       app.ledger.enqueue({
@@ -762,7 +762,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
       assert.match(capturedPrompt, /帮我回复一下这条问题/);
       assert.doesNotMatch(capturedPrompt, /留给主人决定的事/, "个人会话触发应使用直接回复口吻而非汇报模板");
 
-      // 3b) parentId 不可见时回退标注 rootId 为【被引用】，且同时间戳按 position 稳定排序
+      // 3b) parentId 为空时回退标注 rootId 为【被引用】、parentId 存在但不可见时不打标签，且同时间戳按 position 稳定排序
       const origReadCtxClient = (ctxSvc.personalWeb as unknown as { hooks: { gatewayClient?: unknown } }).hooks.gatewayClient;
       try {
         (ctxSvc.personalWeb as unknown as { hooks: { gatewayClient?: unknown } }).hooks.gatewayClient = {
@@ -804,7 +804,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
             id: "msg-quote-miss-parent",
             conversationId: "grp-chat",
             rootId: "bg-root-fallback",
-            parentId: "bg-deleted-parent",
+            parentId: "",
             threadId: "",
             position: 15,
             createdAtMs: freeNow,
@@ -812,8 +812,25 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
         });
         const fbLines = fallbackCtx.split("\n");
         assert.equal(fbLines.length, 2);
-        assert.match(fbLines[0], /【被引用】张三: 话题根消息/, "parentId 不可见时应回退标注 rootId");
+        assert.match(fbLines[0], /【被引用】张三: 话题根消息/, "parentId 为空时应回退标注 rootId");
         assert.match(fbLines[1], /第二条同毫秒/, "同毫秒消息应按 position 升序排列");
+
+        // parentId 存在但不可见（图片/空文本被过滤、已删除）时不得回退把 rootId 标成【被引用】
+        const missParentCtx = await ctxSvc.personalWeb.readRecentContext({
+          conv: "pw_chat:grp-chat",
+          conv_name: "项目协作群",
+          exclude_obs_id: "pw:msg-quote-miss-parent",
+          anchor: {
+            id: "msg-quote-miss-parent",
+            conversationId: "grp-chat",
+            rootId: "bg-root-fallback",
+            parentId: "bg-deleted-parent",
+            threadId: "",
+            position: 15,
+            createdAtMs: freeNow,
+          },
+        });
+        assert.doesNotMatch(missParentCtx, /【被引用】/, "parentId 不可见时不得把 rootId 误标为【被引用】");
       } finally {
         (ctxSvc.personalWeb as unknown as { hooks: { gatewayClient?: unknown } }).hooks.gatewayClient = origReadCtxClient;
       }
@@ -901,6 +918,10 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
 
         // (c) harness exit 0 但无文本输出 -> 仅私信通知主人，绝不发「（无输出，exit 0）」到群里
         fs.writeFileSync(modeFile, "empty", "utf8");
+        // 定时作业等直接调用 runAgentJob：正常退出但无最终文本仍算成功（empty 仅供对话自行判断），不得误报「作业失败」
+        const emptyJob = await runAgentJob(app.cfg, app.store, app.ledger, { name: "job-empty-output", task: "整理纪要" });
+        assert.equal(emptyJob.ok, true, "exit 0 且无最终文本的作业不得判为失败");
+        assert.equal(emptyJob.empty, true);
         app.ledger.enqueue({
           id: "chat:pw:msg-harness-empty",
           kind: "chat",
@@ -923,7 +944,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
         await app.engine.drain(["event", "chat", "effect"]);
         assert.equal(sentReplies.length, 3, "空输出绝不得发 pw.reply 到群里");
         assert.equal(notifyEffects.length, 3);
-        assert.match(notifyEffects[2], /无输出/);
+        assert.match(notifyEffects[2], /返回了空内容/);
 
         // (d) 内部执行抛错（如命令异常）-> 仅私信通知主人，绝不发「处理失败：...」到群里
         fs.writeFileSync(modeFile, "ok", "utf8");
@@ -1175,6 +1196,103 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
       app.store.db.close();
       if (prevKey === undefined) delete process.env.FEISHU_GW_KEY;
       else process.env.FEISHU_GW_KEY = prevKey;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("chat queue keeps at-most-once across upgrade, cancels stale triggers at execution, and never sends legacy cached text", async () => {
+    const dir = makeTmp("pa-pw-chat-guards-");
+    const { script, promptFile } = makeFakeHarnessScript(dir);
+    const app = makeApp(dir, { agent_trigger: true, send_replies: true, harnessCmd: script });
+    const sentReplies: string[] = [];
+    const notified: string[] = [];
+    app.effectHooks.pwReply = async (args) => {
+      sentReplies.push(args.text);
+    };
+    app.lark.notifyOwner = async (markdown: string) => {
+      notified.push(markdown);
+    };
+    const basePayload = (messageId: string, extra: Record<string, unknown> = {}) => ({
+      trigger_kind: "self_mention",
+      prompt: "帮我整理今天的工作",
+      raw_text: "@李迎忠 帮我整理今天的工作",
+      conv: "pw_chat:grp-1",
+      conv_name: "研发讨论群",
+      conversation_kind: "group",
+      chat_id: "grp-1",
+      message_id: messageId,
+      root_id: messageId,
+      actor_id: "owner-1",
+      actor_name: "李迎忠",
+      is_me: true,
+      ...extra,
+    });
+    try {
+      // 1) 升级前旧版在 event 队列里跑对话时被中断（attempts 已为 1）：转发到 chat 后不得重跑 Agent，也不得回复原会话
+      app.ledger.enqueue({
+        id: "event:personal_web.agent_trigger:msg-legacy-interrupted",
+        kind: "event",
+        ref: "personal_web.agent_trigger",
+        payload: basePayload("msg-legacy-interrupted"),
+      });
+      app.store.db.prepare("UPDATE work SET attempts = 1 WHERE id = ?").run("event:personal_web.agent_trigger:msg-legacy-interrupted");
+      await app.engine.drain(["event", "chat", "effect"]);
+      assert.equal(app.ledger.get("chat:pw:msg-legacy-interrupted")?.payload.interrupted, true);
+      assert.equal(fs.existsSync(promptFile), false, "旧版中断后转发的对话不得重跑 harness");
+      assert.deepEqual(sentReplies, [], "旧版中断后转发的对话不得回复原会话");
+      assert.equal(notified.length, 1);
+      assert.match(notified[0], /进程中断/);
+
+      // 同样适用于机器人私聊：旧 event 项中断后转发不得重跑 Agent
+      app.ledger.enqueue({
+        id: "event:im.message.receive_v1:evt-legacy-dm",
+        kind: "event",
+        ref: "im.message.receive_v1",
+        payload: { sender_id: "ou_owner", chat_type: "p2p", message_id: "om_legacy_dm", content: "帮我整理今天的工作" },
+      });
+      app.store.db.prepare("UPDATE work SET attempts = 1 WHERE id = ?").run("event:im.message.receive_v1:evt-legacy-dm");
+      await app.engine.drain(["event", "chat", "effect"]);
+      assert.equal(fs.existsSync(promptFile), false, "旧版中断后转发的私聊不得重跑 harness");
+      assert.equal(notified.length, 2);
+      assert.match(notified[1], /进程中断/);
+
+      // 2) 入队后积压超过新鲜度窗口才执行：取消执行、仅私信主人，不跑 harness 也不回复原会话
+      app.ledger.enqueue({
+        id: "chat:pw:msg-stale",
+        kind: "chat",
+        ref: "personal_web.agent_trigger",
+        payload: basePayload("msg-stale", {
+          anchor: {
+            id: "msg-stale",
+            conversationId: "grp-1",
+            rootId: "",
+            parentId: "",
+            threadId: "",
+            position: 10,
+            createdAtMs: Date.now() - MAX_AGENT_TRIGGER_AGE_MS - 60_000,
+          },
+        }),
+      });
+      await app.engine.drain(["event", "chat", "effect"]);
+      assert.equal(fs.existsSync(promptFile), false, "超过新鲜度窗口的积压触发不得执行 harness");
+      assert.deepEqual(sentReplies, [], "超过新鲜度窗口的积压触发不得回复原会话");
+      assert.equal(notified.length, 3);
+      assert.match(notified[2], /仍未执行，已取消/);
+
+      // 3) 旧版缓存的纯文本结果（如「处理失败：…」）不得当作正常回复发到原会话
+      app.store.set("op.pw.agent.reply.msg-legacy-cache", "处理失败：ENOENT /secret/state.db");
+      app.ledger.enqueue({
+        id: "chat:pw:msg-legacy-cache",
+        kind: "chat",
+        ref: "personal_web.agent_trigger",
+        payload: basePayload("msg-legacy-cache"),
+      });
+      await app.engine.drain(["event", "chat", "effect"]);
+      assert.deepEqual(sentReplies, [], "旧版缓存的纯文本不得发往原会话");
+      assert.equal(notified.length, 4);
+      assert.match(notified[3], /旧版缓存/);
+    } finally {
+      app.store.db.close();
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });

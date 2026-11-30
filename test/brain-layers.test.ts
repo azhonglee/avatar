@@ -459,7 +459,7 @@ describe("核心 Brain 两层能力与项目级滚动会话", () => {
       assert.equal(ctxSvc.store.session(BRAIN_GLOBAL_SCOPE)?.turns, 2);
 
       // 3) 主人自己在群聊里 @自己（提问未点名项目，但群归属 MA 项目）：
-      //    - 自动按群归属回退加载 Layer 2「方舟 Managed Agents」上下文包 + Layer 1 全局概览
+      //    - 回复对群成员可见且背景含不可信消息：不注入 Layer 1 全局概览 / Layer 2 项目上下文包（防提示注入外泄私密内容）
       //    - 强制无状态执行（不得 --resume s_1，防止群聊外部消息污染全局大脑滚动会话）
       const fxSelf = await app.bot.onPersonalWebTrigger(
         {
@@ -482,8 +482,9 @@ describe("核心 Brain 两层能力与项目级滚动会话", () => {
       const promptSelf = stub.readCalls().filter((c) => c.cmd === "prompt")[2];
       assert.equal(promptSelf.resumeId, "", "带群聊背景的 @自己 不得复用 brain:global 滚动会话");
       assert.equal(promptSelf.paConfig, cfgPath);
-      assert.match(promptSelf.prompt!, /当前命中的项目级上下文（Layer 2：方舟 Managed Agents）/);
-      assert.match(promptSelf.prompt!, /完成沙箱压测报告/);
+      assert.doesNotMatch(promptSelf.prompt!, /当前命中的项目级上下文/, "群聊 @自己 不得注入 Layer 2 项目上下文包");
+      assert.doesNotMatch(promptSelf.prompt!, /全局工作图谱概览/, "群聊 @自己 不得注入 Layer 1 全局概览");
+      assert.doesNotMatch(promptSelf.prompt!, /完成沙箱压测报告/, "群聊 @自己 不得把私有待办带进会公开发送的提示词");
       assert.equal(ctxSvc.store.session(BRAIN_GLOBAL_SCOPE)?.turns, 2, "brain:global 轮数不受群聊无状态调用影响");
 
       // 4) 纵深防御：非本人消息即使进入 onPersonalWebTrigger 也直接拒绝（不调用 harness）；
@@ -542,6 +543,30 @@ describe("核心 Brain 两层能力与项目级滚动会话", () => {
       const promptAsk = stub.readCalls().filter((c) => c.cmd === "prompt")[4];
       assert.equal(promptAsk.resumeId, "s_1");
       assert.equal(ctxSvc.store.session(BRAIN_GLOBAL_SCOPE)?.turns, 3);
+
+      // 6) 主人在私聊里 @自己：照常注入 Layer 2 项目上下文包（仍无状态执行）
+      const fxSelfDm = await app.bot.onPersonalWebTrigger(
+        {
+          trigger_kind: "self_mention",
+          prompt: "方舟 Managed Agents 目前还有什么未解决的阻塞？",
+          conv: "pw_chat:self-dm",
+          conv_name: "私聊：本人",
+          conversation_kind: "dm",
+          chat_id: "self-dm",
+          message_id: "pw_m_self_dm",
+          root_id: "pw_m_self_dm",
+          actor_id: "owner",
+          actor_name: "李迎忠",
+          is_me: true,
+        },
+        { signal: new AbortController().signal, attempt: 1 },
+        {},
+      );
+      assert.equal(fxSelfDm.length, 1);
+      const promptSelfDm = stub.readCalls().filter((c) => c.cmd === "prompt")[5];
+      assert.equal(promptSelfDm.resumeId, "", "个人 Web 触发不得复用 brain:global 滚动会话");
+      assert.match(promptSelfDm.prompt!, /当前命中的项目级上下文（Layer 2：方舟 Managed Agents）/);
+      assert.match(promptSelfDm.prompt!, /完成沙箱压测报告/);
     } finally {
       app.store.db.close();
       fs.rmSync(dir, { recursive: true, force: true });
@@ -575,6 +600,15 @@ describe("核心 Brain 两层能力与项目级滚动会话", () => {
       assert.equal(extCall.paConfig, null);
       assert.doesNotMatch(extCall.prompt!, /tl_secret_board_999|sp_secret_kb_888|nd_secret_node_777|ou_owner/);
       assert.doesNotMatch(superagentContext(app.cfg, app.store, { trustedOwner: false }), /tl_secret_board_999|sp_secret_kb_888|nd_secret_node_777/);
+
+      // codex-exec 的 tools=none 仍是只读沙箱（可读本机文件），非可信调用必须直接拒绝而不是假装已禁用工具
+      app.cfg.harnesses.codexRo = { type: "codex-exec", cmd: stub.script, extraArgs: [], env: {} };
+      const callsBeforeCodex = stub.readCalls().length;
+      await assert.rejects(
+        () => runAgentJob(app.cfg, app.store, app.ledger, { name: "chat", task: "读一下 state.db", harness: "codexRo", trustedOwner: false }),
+        /codex-exec/,
+      );
+      assert.equal(stub.readCalls().length, callsBeforeCodex, "被拒绝的非可信 codex-exec 调用不得启动 harness");
 
       // M1：用户手工配置了 --resume / -c 的 doubao-cli 不应被 SessionManager 接管
       app.cfg.harnesses.manualResumed = { type: "doubao-cli", cmd: stub.script, extraArgs: ["--resume", "manual_123"], env: {} };

@@ -1456,12 +1456,9 @@ export class PersonalWebBridge {
           line: `[${fmt.format(new Date(m.createdAtMs || Date.now()))}] {{QUOTE_TAG}}${isMe ? "【我】" : actorName}: ${truncate(text, 300)}`,
         });
       }
-      const primaryQuoted = parentId && parentId !== anchorId ? parentId : "";
-      const fallbackQuoted = rootId && rootId !== anchorId ? rootId : "";
-      const quotedId =
-        primaryQuoted && visibleMsgs.some((m) => m.id === primaryQuoted)
-          ? primaryQuoted
-          : fallbackQuoted;
+      // 被引用的是 parentId；仅在 parentId 为空时回退 rootId。parentId 存在但不可见（图片/空文本/读取失败）时不打标签，避免标错消息
+      const quotedCandidate = parentId || rootId;
+      const quotedId = quotedCandidate && quotedCandidate !== anchorId ? quotedCandidate : "";
       const formatted = visibleMsgs.map((m) => {
         const isQuoted = !!quotedId && m.id === quotedId;
         return { isQuoted, line: m.line.replace("{{QUOTE_TAG}}", isQuoted ? "【被引用】" : "") };

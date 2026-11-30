@@ -449,6 +449,25 @@ describe("feishu-web client end-to-end (mock Feishu HTTP + ws server)", () => {
         "rootId 与 parentId 分别落在窗口内外时，两条都必须保留不被挤掉",
       );
 
+      // 话题（thread）锚点只取话题根与父消息，不得混入主会话窗口里与话题无关的近期消息
+      const threadHist = await client.readContext(
+        {
+          id: "msg-thread-trigger",
+          conversationId: "chat-quote",
+          rootId: "msg-quoted-early",
+          parentId: "msg-quoted-early",
+          threadId: "thread-1",
+          position: 24,
+          createdAtMs: nowSec * 1000,
+        },
+        { limit: 3 },
+      );
+      assert.deepEqual(
+        threadHist.map((m) => m.id),
+        ["msg-quoted-early"],
+        "话题内触发不得把主会话窗口里的无关消息当作背景",
+      );
+
       // sendVerifiedReply succeeds and passes independent readback
       const reply = await client.sendVerifiedReply({
         chatId: "chat-100",

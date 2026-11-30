@@ -87,8 +87,10 @@ function chatHandler(app: Pick<App, "cfg" | "ledger" | "bot" | "ext">): Handler<
     concurrency: 3,
     maxAttempts: cfg.engine.event_attempts,
     refundOnStop: false,
-    async run(item, ctx) {
+    async run(item, rawCtx) {
       const ev = item.payload;
+      // 由旧版 event 队列中断后转发而来（升级前已执行过一部分）：按「已中断」处理，绝不重跑 Agent
+      const ctx = ev.interrupted === true ? { ...rawCtx, attempt: Math.max(rawCtx.attempt, 2) } : rawCtx;
       switch (item.ref) {
         case "im.message.receive_v1":
           await bot.onMessage(ev, ctx, item.id);
@@ -128,15 +130,17 @@ function eventHandler(app: Pick<App, "cfg" | "ledger" | "capture" | "engine" | "
     refundOnStop: true,
     async run(item, ctx) {
       const ev = item.payload;
+      // 升级前旧版直接在 event 队列里跑对话：被中断的旧项（attempt > 1）转发时带上 interrupted，chat 侧据此不重跑（至多一次）
+      const chatPayload = ctx.attempt > 1 ? { ...ev, interrupted: true } : ev;
       switch (item.ref) {
         case "im.message.receive_v1": {
           const msgId = String(ev.message_id ?? "").trim() || item.id;
-          if (ledger.enqueue({ id: `chat:bot:${msgId}`, kind: "chat", ref: "im.message.receive_v1", payload: ev })) engine.kick();
+          if (ledger.enqueue({ id: `chat:bot:${msgId}`, kind: "chat", ref: "im.message.receive_v1", payload: chatPayload })) engine.kick();
           break;
         }
         case "personal_web.agent_trigger": {
           const msgId = String(ev.message_id ?? "").trim() || item.id;
-          if (ledger.enqueue({ id: `chat:pw:${msgId}`, kind: "chat", ref: "personal_web.agent_trigger", payload: ev })) engine.kick();
+          if (ledger.enqueue({ id: `chat:pw:${msgId}`, kind: "chat", ref: "personal_web.agent_trigger", payload: chatPayload })) engine.kick();
           break;
         }
         case "task.task.update_user_access_v2":

@@ -1,6 +1,7 @@
 import path from "node:path";
 import type { Board } from "../board.ts";
 import { ROOT, type Config } from "../config.ts";
+import { MAX_AGENT_TRIGGER_AGE_MS } from "../context/personal-web.ts";
 import { notify } from "../effects.ts";
 import { checkpoint, type Ctx, type Handler } from "../engine.ts";
 import type { Extensions } from "../ext.ts";
@@ -235,9 +236,13 @@ export async function runAgentJob(
   store: Store,
   ledger: Ledger,
   job: AgentJobOpts,
-): Promise<{ ok: boolean; text: string }> {
+): Promise<{ ok: boolean; text: string; empty: boolean }> {
   const harness = job.harness ?? cfg.roles.brain;
   const trustedOwner = job.trustedOwner !== false;
+  // codex-exec 的 tools=none 仍是只读沙箱（可执行 shell 读本机文件），兑现不了「禁用所有工具」，非可信请求直接拒绝
+  if (!trustedOwner && cfg.harnesses[harness]?.type === "codex-exec") {
+    throw new Error(`harness ${harness} 为 codex-exec，无法真正禁用工具，拒绝执行非可信请求`);
+  }
   const useRolling = Boolean(job.rollingBrain && trustedOwner && job.contextExt?.runBrainSession);
   // 延迟到已持有 brain:global 锁时（或无状态调用前夕）实时读取图谱快照，避免并发私聊拿到排队前的陈旧权威状态
   const loadCtxOpts = (): SuperagentContextOpts => {
@@ -319,11 +324,10 @@ export async function runAgentJob(
         exposePaConfig: trustedOwner,
       });
     }
-    const hasText = Boolean(r.text.trim());
     const text = r.text || `（无输出，exit ${r.exitCode}）`;
-    const ok = r.ok && hasText;
-    ledger.endStep(step, ok ? "ok" : "failed", truncate(text, 500));
-    return { ok, text };
+    ledger.endStep(step, r.ok ? "ok" : "failed", truncate(text, 500));
+    // empty 仅供需要「必须有回复正文」的调用方（对话）自行判断；定时作业正常退出但无最终文本仍算成功
+    return { ok: r.ok, text, empty: !r.text.trim() };
   } catch (e) {
     ledger.endStep(step, "failed", errMsg(e));
     throw e;
@@ -394,8 +398,9 @@ const HELP = [
 const BUILTIN_COMMANDS = new Set(["/help", "/brief", "/capture", "/dispatch", "/do", "/status"]);
 const PW_REPLY_MAX_BYTES = MAX_REPLY_TEXT_BYTES - 512;
 const PW_REPLY_TRUNC_SUFFIX = "\n…（回复过长已截断）";
-const PW_GROUP_REPLY_MARK = "— Avatar 代答";
-const PW_GROUP_REPLY_SUFFIX = `\n\n${PW_GROUP_REPLY_MARK}`;
+/** 代答标识：个人 Web 私聊无法区分「与自己的会话」和与他人的单聊，所有回复都附加（fail-closed） */
+const PW_REPLY_MARK = "— Avatar 代答";
+const PW_REPLY_SUFFIX = `\n\n${PW_REPLY_MARK}`;
 
 type HandleResult =
   | { ok: true; text: string }
@@ -417,9 +422,12 @@ function parsePwReplyOutcome(raw: string): PwReplyOutcome {
       }
     }
   } catch {
-    // 兼容升级前旧缓存的纯文本回复
+    // 升级前旧版缓存的纯文本：可能是「处理失败」或「进程中断」文案，无法确认是正常回复，按查不清处理
   }
-  return { kind: "reply", text: raw };
+  return {
+    kind: "notify_failure",
+    markdown: `⚠️ 个人会话 @自己 请求命中了旧版缓存结果，无法确认是正常回复，为避免误发未回复原会话：\n\n${truncate(raw, 500)}`,
+  };
 }
 
 function sliceUtf8(text: string, maxBytes: number): string {
@@ -593,6 +601,13 @@ export class BotHandler {
     let rawOutcome: string;
     try {
       rawOutcome = await this.store.once(`pw.agent.reply.${messageId}`, async () => {
+        // 入队时已校验新鲜度，但 chat 队列积压或停机后才执行的触发不得再回复过时消息：执行前按原消息时间再核验一次
+        if (anchor && anchor.createdAtMs > 0 && Date.now() - anchor.createdAtMs > MAX_AGENT_TRIGGER_AGE_MS) {
+          return JSON.stringify({
+            kind: "notify_failure",
+            markdown: `⚠️ 个人会话（${convName || chatId}）的 @自己 请求超过 ${MAX_AGENT_TRIGGER_AGE_MS / 60_000} 分钟仍未执行，已取消（未向原会话发送任何内容），需要的话请重新发送。`,
+          } satisfies PwReplyOutcome);
+        }
         const [cmd] = prompt.split(/\s+/);
         let chatTaskPrompt: string | undefined;
         if (!BUILTIN_COMMANDS.has(cmd) && ctx.attempt <= 1) {
@@ -649,7 +664,8 @@ export class BotHandler {
             chatTaskPrompt,
             trustedOwner: true,
             // 个人 Web 触发包含会话内外部消息背景，始终无状态隔离执行（不污染 Avatar · 全局大脑滚动会话）；
-            // 主人本人 @自己 仍完整注入 Layer 1 全局图谱与命中的 Layer 2 项目上下文包。
+            // 群聊回复对其他成员可见且背景含不可信消息，不注入 Layer 1 全局图谱 / Layer 2 项目上下文包（防提示注入外泄私密内容）。
+            withBrainContext: conversationKind !== "group",
             rollingBrain: false,
             conv,
             convName,
@@ -710,7 +726,7 @@ export class BotHandler {
         notify(`⚠️ 个人会话（${convName || chatId}）的 @自己 请求返回了空回复，已取消向原会话发送。`, "failure"),
       ];
     }
-    const tailSuffix = conversationKind === "group" && !body.endsWith(PW_GROUP_REPLY_MARK) ? PW_GROUP_REPLY_SUFFIX : "";
+    const tailSuffix = body.endsWith(PW_REPLY_MARK) ? "" : PW_REPLY_SUFFIX;
     const safeReply = truncateUtf8Bytes(body, PW_REPLY_MAX_BYTES, tailSuffix);
     return [
       {
@@ -734,6 +750,8 @@ export class BotHandler {
       doSourceLabel?: string;
       chatTaskPrompt?: string;
       trustedOwner?: boolean;
+      /** 是否注入 Layer 1/2 工作图谱上下文（默认 true；个人 Web 群聊触发为 false） */
+      withBrainContext?: boolean;
       rollingBrain?: boolean;
       conv?: string;
       convName?: string;
@@ -797,7 +815,7 @@ export class BotHandler {
       task: ctx.chatTaskPrompt ?? `主人在飞书私聊里对你说：\n\n${text}\n\n完成后用中文简洁回复（你的最终回复会原样发给主人）。`,
       workId: ctx.workId,
       signal: ctx.signal,
-      contextExt: this.ext?.context,
+      contextExt: ctx.withBrainContext === false ? undefined : this.ext?.context,
       trustedOwner,
       rollingBrain,
       queryText: text,
@@ -807,9 +825,10 @@ export class BotHandler {
     });
     checkpoint(ctx); // 被中止的半截输出不能当作回复缓存下来
     if (!r.ok) {
-      return { ok: false, kind: "failed", detail: truncate(r.text, 500) };
+      // 私聊机器人把失败输出原样发给主人（保留 6000 字上限）；个人 Web 失败只进 notify，取短摘要
+      return { ok: false, kind: "failed", detail: truncate(r.text, ctx.replyMode === "personal_web_chat" ? 500 : 6000) };
     }
-    if (!r.text.trim()) {
+    if (r.empty) {
       return { ok: false, kind: "failed", detail: "Agent 返回了空内容" };
     }
     return { ok: true, text: truncate(r.text, 6000) };

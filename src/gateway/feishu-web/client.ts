@@ -552,9 +552,13 @@ export class FeishuWebClient {
         // fall back to window scan
       }
     }
-    if (anchor.position > 0) {
+    // 话题（thread）锚点只取 root / parent（会话级窗口是主会话里与话题无关的消息），窗口扫描仅用于补齐没读到的引用消息；
+    // 普通引用回复与非回复消息才追加近期会话窗口
+    const missing = [...preservedIds].filter((id) => !msgs.some((m) => m.id === id));
+    if (anchor.position > 0 && (!anchor.threadId || missing.length > 0)) {
       try {
-        msgs.push(...(await readWindow(anchor.position, limit)));
+        const win = await readWindow(anchor.position, limit);
+        msgs.push(...(anchor.threadId ? win.filter((m) => missing.includes(m.id)) : win));
       } catch (err) {
         if (opts.signal?.aborted || msgs.length === 0) throw err;
       }
