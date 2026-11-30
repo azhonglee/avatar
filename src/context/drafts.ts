@@ -4,6 +4,7 @@ import type { CtxDraftKind } from "../api/types.ts";
 import type { Effect } from "../ledger.ts";
 import { loadPrompt, runHarness } from "../harness.ts";
 import { errMsg, log, render, truncate } from "../util.ts";
+import { isKbSyncEligibleEntity } from "./kb-sync.ts";
 import type { ContextStore, DraftRow, ItemRow, Obs } from "./store.ts";
 
 /**
@@ -206,9 +207,17 @@ export class Drafter {
     const projects = this.store.projects();
     const lines: string[] = [];
     for (const p of projects) {
-      const ups = this.store.updates({ project_id: p.id, since, limit: 10 });
-      const done = this.store.items({ status: ["done"], project_id: p.id, limit: 50 }).filter((i) => (i.closed_at ?? 0) >= since);
-      const open = this.store.items({ status: ["open"], project_id: p.id, limit: 50 }).filter((i) => !i.meta.legacy);
+      // 周报草稿确认后会落盘至知识库，排除仅来自 feishu-gateway（未获 lark-cli 确认）的动态与事项
+      const ups = this.store
+        .updates({ project_id: p.id, since, limit: 100 })
+        .filter((u) => isKbSyncEligibleEntity(this.store, "update", u.id))
+        .slice(0, 10);
+      const done = this.store
+        .items({ status: ["done"], project_id: p.id, limit: 200 })
+        .filter((i) => (i.closed_at ?? 0) >= since && isKbSyncEligibleEntity(this.store, "item", i.id));
+      const open = this.store
+        .items({ status: ["open"], project_id: p.id, limit: 200 })
+        .filter((i) => !i.meta.legacy && isKbSyncEligibleEntity(this.store, "item", i.id));
       if (!ups.length && !done.length) continue;
       lines.push(`## ${p.name}（${p.stage || "阶段未知"}）`);
       for (const u of ups) lines.push(`- 动态 ${fmt(u.time, tz)}：${u.summary}`);

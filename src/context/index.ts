@@ -28,7 +28,13 @@ import {
 import { Connectors, relinkMeegoItems } from "./connectors.ts";
 import { defaultDraftKind, Drafter } from "./drafts.ts";
 import { FocusManager } from "./focus.ts";
-import { bestEffortSyncKnowledgeToLlmWiki, hasDueLlmWikiSync, syncContextKnowledgeToLlmWiki } from "./kb-sync.ts";
+import {
+  bestEffortSyncKnowledgeToLlmWiki,
+  hasDueLlmWikiSync,
+  isKbSyncEligibleEntity,
+  isPersonalWebOnlyEvidence,
+  syncContextKnowledgeToLlmWiki,
+} from "./kb-sync.ts";
 import { legacyPersonalWebArtifacts, PersonalWebBridge, type FastAnchor } from "./personal-web.ts";
 import { ContextStore, norm, type ItemRow, type ProjectRow } from "./store.ts";
 import { splitProject, Understander, UnderstandParseError, type SplitResult } from "./understand.ts";
@@ -201,10 +207,13 @@ export class ContextService {
     const kv = this.app.store;
     try {
       this.store.wakeSnoozed();
-      rep.sources = await this.connectors.pullAll();
-      for (const s of rep.sources) if (s.error) rep.errors.push(`${s.source}: ${s.error}`);
+      const pulled = await this.connectors.pullAll();
+      rep.sources = pulled;
+      const promotedKb = pulled.some((s) => (s.promoted_kb ?? 0) > 0);
+      for (const s of pulled) if (s.error) rep.errors.push(`${s.source}: ${s.error}`);
       await this.ensureOwnerName();
       const created: ItemRow[] = [];
+      let kbEligibleChanges = 0;
       if (this.cfg.context.understand) {
         // 每轮最多理解 max_convs_per_cycle 个会话批次；按图谱关注分级（直接信号 / focus 优先，digest 到点再批处理，cold 跳过）
         let budget = this.cfg.context.max_convs_per_cycle;
@@ -264,6 +273,7 @@ export class ContextService {
               rep.closed += r.closed.length;
               rep.knowledge += r.knowledge;
               rep.updates += r.updates;
+              kbEligibleChanges += r.kbEligibleKnowledge + r.kbEligibleUpdates;
               rep.conflicts += r.conflicts;
               rep.rejected += r.rejected;
               created.push(...r.created);
@@ -298,8 +308,8 @@ export class ContextService {
       rep.nudged = this.nudge(created);
       this.autonomy(created);
       if (
-        rep.knowledge > 0 ||
-        rep.updates > 0 ||
+        kbEligibleChanges > 0 ||
+        promotedKb ||
         (this.app.kb.isLlmWiki() && this.cfg.kb.llm_wiki.sync_context && hasDueLlmWikiSync(this.app.store, this.cfg.kb.llm_wiki.rescan_cooldown_min))
       ) {
         await bestEffortSyncKnowledgeToLlmWiki(this.app, this.store);
@@ -340,7 +350,9 @@ export class ContextService {
     this.syncDrafts();
     const nudged = this.nudge(r.created);
     this.autonomy(r.created);
-    if (r.knowledge > 0 || r.updates > 0) {
+    // 仅当本次快通道理解的证据已被 lark-cli 确认（如防抖/LLM 期间被 pullIm 回填确认）时才同步外部知识库；
+    // 纯未确认的 feishu-gateway 消息两个计数均为 0，绝不触发同步或污染冷却延后标记。
+    if (r.kbEligibleKnowledge > 0 || r.kbEligibleUpdates > 0) {
       await bestEffortSyncKnowledgeToLlmWiki(this.app, this.store);
     }
 
@@ -873,8 +885,9 @@ export function registerContext(app: App): ContextService | undefined {
         case "update": {
           svc.store.addFeedback(a.entity, a.id, a.verdict, note, "");
           if (a.verdict === "wrong") {
+            const wasEligible = isKbSyncEligibleEntity(svc.store, a.entity, a.id);
             svc.store.deleteEntity(a.entity, a.id);
-            await bestEffortSyncKnowledgeToLlmWiki(app, svc.store);
+            if (wasEligible) await bestEffortSyncKnowledgeToLlmWiki(app, svc.store);
           }
           return ok(a.verdict === "wrong" ? "已删除" : "收到", a.id);
         }
@@ -963,14 +976,26 @@ export function registerContext(app: App): ContextService | undefined {
       const c = svc.store.conflict(a.id);
       if (!c) throw new CommandError("not_found", "没有这个冲突");
       if (c.status === "resolved") throw new CommandError("conflict", "已经确认过了");
+      const customResolution = a.resolution?.trim() ?? "";
       const chosen = a.choice !== undefined ? c.claims[a.choice] : undefined;
-      const resolution = a.resolution?.trim() || chosen?.claim;
+      const resolution = customResolution || chosen?.claim;
       if (!resolution) throw new CommandError("invalid", "请选择一个说法或写下结论");
       svc.store.resolveConflict(c.id, resolution);
-      // 你的判断沉淀为一条决策知识
-      const k = svc.store.upsertKnowledge({ project_id: c.project_id, kind: "decision", title: c.topic, content: resolution, confidence: 1 });
-      if (chosen) svc.store.addEvidence("knowledge", k.id, chosen.obs_id, chosen.quote, chosen.time);
-      await bestEffortSyncKnowledgeToLlmWiki(app, svc.store);
+      // 你的判断沉淀为一条决策知识：自定义结论标记为手工知识并跳过附挂 pw:* 证据；选纯 feishu-gateway 选项时冻结已有知识快照且不触发同步
+      const isManual = Boolean(customResolution);
+      const chosenPwOnly = !isManual && Boolean(chosen?.obs_id) && isPersonalWebOnlyEvidence(svc.store, chosen!.obs_id);
+      const k = svc.store.upsertKnowledge(
+        { project_id: c.project_id, kind: "decision", title: c.topic, content: resolution, confidence: 1 },
+        isManual
+          ? { manual: true }
+          : chosenPwOnly
+            ? { pwOnly: true, pendingObsIds: [chosen!.obs_id] }
+            : { pwOnly: false },
+      );
+      if (!isManual && chosen && chosen.obs_id) svc.store.addEvidence("knowledge", k.id, chosen.obs_id, chosen.quote, chosen.time);
+      if (!chosenPwOnly && isKbSyncEligibleEntity(svc.store, "knowledge", k.id)) {
+        await bestEffortSyncKnowledgeToLlmWiki(app, svc.store);
+      }
       return ok(`已确认：${truncate(resolution, 60)}`, c.id);
     },
   });
@@ -1061,14 +1086,17 @@ export function registerContext(app: App): ContextService | undefined {
           projectId = p.id;
         }
       }
-      const row = svc.store.upsertKnowledge({
-        id: prev?.id,
-        project_id: projectId,
-        kind: a.kind ?? prev?.kind ?? "fact",
-        title: a.title,
-        content: a.content ?? prev?.content ?? "",
-        confidence: 1,
-      });
+      const row = svc.store.upsertKnowledge(
+        {
+          id: prev?.id,
+          project_id: projectId,
+          kind: a.kind ?? prev?.kind ?? "fact",
+          title: a.title,
+          content: a.content ?? prev?.content ?? "",
+          confidence: 1,
+        },
+        { manual: true },
+      );
       await bestEffortSyncKnowledgeToLlmWiki(app, svc.store);
       return ok(`已保存知识「${truncate(row.title, 50)}」`, row.id);
     },
@@ -1082,8 +1110,9 @@ export function registerContext(app: App): ContextService | undefined {
     run: async (a) => {
       const prev = svc.store.knowledgeById(a.id);
       if (!prev) throw new CommandError("not_found", `未找到知识：${a.id}`);
+      const wasEligible = isKbSyncEligibleEntity(svc.store, "knowledge", prev.id);
       svc.store.deleteEntity("knowledge", prev.id);
-      await bestEffortSyncKnowledgeToLlmWiki(app, svc.store);
+      if (wasEligible) await bestEffortSyncKnowledgeToLlmWiki(app, svc.store);
       return ok(`已删除知识「${truncate(prev.title, 50)}」`, prev.id);
     },
   });

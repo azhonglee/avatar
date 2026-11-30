@@ -15,6 +15,8 @@ export interface SourceReport {
   count: number;
   error: string;
   dropped?: number;
+  /** 本轮 lark-cli 采集通过跨通道合并新确认、且已被知识/动态引用的原 pw:* 观测数 */
+  promoted_kb?: number;
 }
 
 type Raw = Record<string, any>;
@@ -366,7 +368,7 @@ export class Connectors {
     };
   }
 
-  async pullIm(): Promise<{ count: number; dropped: number }> {
+  async pullIm(): Promise<{ count: number; dropped: number; promoted_kb?: number }> {
     const me = this.cfg.owner.open_id;
     const now = Date.now();
     const lookback = this.cfg.context.lookback_days * DAY;
@@ -458,14 +460,16 @@ export class Connectors {
     for (const o of obs) if (o.meta.chat_type === "p2p") o.conv_name = `私聊：${p2pName.get(o.conv) ?? o.conv_name}`;
     // 观测落库与所有游标推进同事务提交：落库失败时绝不提前推进任何群游标或全局游标
     let n = 0;
+    const confirmedPwObs: string[] = [];
     this.store.tx(() => {
-      n = this.store.addObs(obs);
+      n = this.store.addObs(obs, { onLarkConfirm: (obsId) => confirmedPwObs.push(obsId) });
       this.setKv("spoken_groups", JSON.stringify(spoken));
       for (const chatId of failedInitialChats) this.setKv(`cursor.chat.${chatId}`, String(since));
       for (const chatId of succeededChats) this.setKv(`cursor.chat.${chatId}`, String(now));
       this.setKv("cursor.im", String(now));
     });
-    return { count: n, dropped };
+    const promotedKb = confirmedPwObs.length ? this.store.countKbEvidenceObs(confirmedPwObs) : 0;
+    return promotedKb > 0 ? { count: n, dropped, promoted_kb: promotedKb } : { count: n, dropped };
   }
 
   // ───────── 妙记 → 观测 ─────────

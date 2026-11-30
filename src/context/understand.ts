@@ -12,7 +12,7 @@ import {
   SessionManager,
   type ScopeTarget,
 } from "./brain.ts";
-import type { ContextStore, ItemRow, KnowledgeRow, Obs, ProjectRow } from "./store.ts";
+import { isPersonalWebOnlyEvidence, isPersonalWebOnlyObs, type ContextStore, type ItemRow, type KnowledgeRow, type Obs, type ProjectRow } from "./store.ts";
 
 /**
  * 理解层：把待处理的会话观测交给模型，得到结构化的图谱更新（项目 / 事项 / 知识 / 动态 / 人 / 冲突），
@@ -116,6 +116,8 @@ export interface ApplyResult {
   updated: number;
   knowledge: number;
   updates: number;
+  kbEligibleKnowledge: number;
+  kbEligibleUpdates: number;
   people: number;
   conflicts: number;
   rejected: number;
@@ -447,9 +449,15 @@ export class Understander {
           continue;
         }
         const project = resolveProject(k.project, latestTime(evs));
-        const row = this.store.upsertKnowledge({ project_id: project?.id ?? "", kind: k.kind as KnowledgeRow["kind"], title: k.title.trim(), content: k.content, confidence: k.confidence });
+        // 读取事务内最新观测判断来源，避免 LLM 耗时期间 pullIm 已回填确认却被旧内存快照误判为 pw-only
+        const hasAllowedEv = evs.some((e) => !isPersonalWebOnlyObs(this.store.obs(e.obs_id) ?? byId.get(e.obs_id)!));
+        const row = this.store.upsertKnowledge(
+          { project_id: project?.id ?? "", kind: k.kind as KnowledgeRow["kind"], title: k.title.trim(), content: k.content, confidence: k.confidence },
+          hasAllowedEv ? { pwOnly: false } : { pwOnly: true, pendingObsIds: evs.map((e) => e.obs_id) },
+        );
         for (const e of evs) this.store.addEvidence("knowledge", row.id, e.obs_id, e.quote, byId.get(e.obs_id)!.time);
         res.knowledge++;
+        if (hasAllowedEv) res.kbEligibleKnowledge++;
       }
 
       for (const u of out.updates) {
@@ -461,10 +469,27 @@ export class Understander {
         const t = Date.parse(u.time);
         const time = Number.isNaN(t) ? latestTime(evs) : t;
         const project = resolveProject(u.project, time);
-        const row = this.store.addUpdate({ project_id: project?.id ?? "", time, summary: u.summary });
+        const hasAllowedEv = evs.some((e) => !isPersonalWebOnlyObs(this.store.obs(e.obs_id) ?? byId.get(e.obs_id)!));
+        const row = this.store.addUpdate(
+          { project_id: project?.id ?? "", time, summary: u.summary },
+          {
+            onDuplicate: (dup) => {
+              // 已有相似动态（例如先前仅由 feishu-gateway 写入）：补挂本次证据；
+              // 若因此首次获得非网关证据，同时将动态文案替换为本次非网关来源的 summary，避免泄露原未确认网关措辞
+              const prevEvs = this.store.allEvidence("update", dup.id);
+              const wasEligible = prevEvs.length === 0 || prevEvs.some((e) => !isPersonalWebOnlyEvidence(this.store, e.obs_id));
+              for (const e of evs) this.store.addEvidence("update", dup.id, e.obs_id, e.quote, byId.get(e.obs_id)!.time);
+              if (hasAllowedEv && !wasEligible) {
+                this.store.setUpdateSummary(dup.id, u.summary);
+                res.kbEligibleUpdates++;
+              }
+            },
+          },
+        );
         if (row) {
           for (const e of evs) this.store.addEvidence("update", row.id, e.obs_id, e.quote, byId.get(e.obs_id)!.time);
           res.updates++;
+          if (hasAllowedEv) res.kbEligibleUpdates++;
         }
       }
 
@@ -575,7 +600,19 @@ export async function splitProject(u: Understander, workId: string, projectId: s
 }
 
 function emptyResult(): ApplyResult {
-  return { projects: 0, created: [], closed: [], updated: 0, knowledge: 0, updates: 0, people: 0, conflicts: 0, rejected: 0 };
+  return {
+    projects: 0,
+    created: [],
+    closed: [],
+    updated: 0,
+    knowledge: 0,
+    updates: 0,
+    kbEligibleKnowledge: 0,
+    kbEligibleUpdates: 0,
+    people: 0,
+    conflicts: 0,
+    rejected: 0,
+  };
 }
 
 /** 已知项目按两层树列出：顶层在前，子项目缩进在下 */
