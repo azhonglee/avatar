@@ -8,7 +8,7 @@ import YAML from "yaml";
 import { createApp } from "../src/app.ts";
 import { loadConfig } from "../src/config.ts";
 import { draftCard } from "../src/context/cards.ts";
-import { bestEffortSyncKnowledgeToLlmWiki, hasPendingLlmWikiRescan, syncContextKnowledgeToLlmWiki } from "../src/context/kb-sync.ts";
+import { bestEffortSyncKnowledgeToLlmWiki, hasPendingLlmWikiRescan, hasPendingLlmWikiSync, syncContextKnowledgeToLlmWiki } from "../src/context/kb-sync.ts";
 import { ContextStore } from "../src/context/store.ts";
 import { runDoctor } from "../src/doctor.ts";
 import {
@@ -40,6 +40,7 @@ async function startMockLlmWikiServer(opts: { token: string; projects: MockWikiP
   let projects = opts.projects;
   let failRescan = false;
   let returnHtml = false;
+  let emptySearch = false;
   let rescanDelayMs = 0;
 
   const server = http.createServer(async (req, res) => {
@@ -93,6 +94,16 @@ async function startMockLlmWikiServer(opts: { token: string; projects: MockWikiP
       const chunks: Buffer[] = [];
       for await (const c of req) chunks.push(c as Buffer);
       const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { query?: string; topK?: number; includeContent?: boolean };
+      if (emptySearch) {
+        return send(200, {
+          ok: true,
+          projectId: proj.id,
+          mode: "keyword",
+          tokenHits: 0,
+          vectorHits: 0,
+          results: [],
+        });
+      }
       return send(200, {
         ok: true,
         projectId: proj.id,
@@ -126,11 +137,13 @@ async function startMockLlmWikiServer(opts: { token: string; projects: MockWikiP
 
     if (req.method === "GET" && sub === "files/content") {
       const rel = url.searchParams.get("path") ?? "";
+      const diskPath = path.join(proj.path, rel);
+      const content = fs.existsSync(diskPath) && fs.statSync(diskPath).isFile() ? fs.readFileSync(diskPath, "utf8") : `# 内容\n\n来自 ${rel}`;
       return send(200, {
         ok: true,
         projectId: proj.id,
         path: rel,
-        content: `# 内容\n\n来自 ${rel}`,
+        content,
       });
     }
 
@@ -179,6 +192,9 @@ async function startMockLlmWikiServer(opts: { token: string; projects: MockWikiP
     },
     setReturnHtml: (v: boolean) => {
       returnHtml = v;
+    },
+    setEmptySearch: (v: boolean) => {
+      emptySearch = v;
     },
     setRescanDelayMs: (ms: number) => {
       rescanDelayMs = ms;
@@ -715,6 +731,92 @@ describe("LLM Wiki 知识库集成", () => {
         () => app.commands.exec("kb.write", { title: "禁止写入", content: "正文" }, { source: "cli", actor: "owner" }),
         /知识库未启用/,
       );
+    } finally {
+      app.store.db.close();
+      await mock.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("写后立即可读可搜（raw_source 兜底与 wiki 优先）、非 prj_ 项目清理、活跃系统项目保底同步与空项目恢复自动补同步", async () => {
+    const dir = makeTmp("pa-llmwiki-rw-");
+    const projDir = path.join(dir, "wiki-rw");
+    fs.mkdirSync(path.join(projDir, "raw", "sources"), { recursive: true });
+    const tokenFile = path.join(dir, "api-token");
+    fs.writeFileSync(tokenFile, "tok_rw_1\n", { mode: 0o600 });
+
+    // 先以空项目启动，模拟 LLM Wiki 尚未打开项目时的知识写入
+    const mock = await startMockLlmWikiServer({ token: "tok_rw_1", projects: [] });
+    const { app } = makeWikiApp(dir, mock.url, tokenFile);
+    try {
+      const ctxStore = new ContextStore(app.store.db);
+
+      // 1) 空项目时写入工作图谱知识 -> 正常落盘 Avatar SQLite，且记录 kb.llm_wiki.sync_pending
+      const customProj = ctxStore.upsertProject({ id: "custom_proj_1", name: "基础架构升级", status: "active" }, Date.now());
+      const sysProj = ctxStore.upsertProject({ id: "sys_meego_demo", name: "Meego · 研发流", status: "active" }, Date.now());
+      await app.commands.exec(
+        "context.knowledge_upsert",
+        { project: customProj.id, kind: "decision", title: "数据库连接池统一走 PgBouncer", content: "线上最大连接数 500，事务池模式。" },
+        { source: "cli", actor: "owner" },
+      );
+      await app.commands.exec(
+        "context.knowledge_upsert",
+        { project: sysProj.id, kind: "fact", title: "发布审批必须附带压测报告", content: "Meego 流转前置条件" },
+        { source: "cli", actor: "owner" },
+      );
+      assert.equal(ctxStore.knowledge({ q: "PgBouncer" }).length, 1, "Avatar SQLite 知识表应已正常落盘可读");
+      assert.equal(hasPendingLlmWikiSync(app.store), true, "LLM Wiki 无项目时应记录 sync_pending 等待后续补同步");
+
+      // 2) 用户在 LLM Wiki 打开项目后 -> 补同步成功，清空 sync_pending；写入项目源文档 + 活跃系统项目保底进 global.md
+      mock.setProjects([{ id: "p-rw", name: "工作知识库", path: projDir, current: true }]);
+      const rep = await syncContextKnowledgeToLlmWiki(app, ctxStore);
+      assert.equal(rep.skipped, false);
+      assert.equal(rep.written.length, 2);
+      assert.equal(rep.rescanned, true);
+      assert.equal(hasPendingLlmWikiSync(app.store), false, "补同步成功后应清除 sync_pending");
+      const customMdPath = path.join(projDir, "raw", "sources", "avatar", "knowledge", "project-custom_proj_1.md");
+      const globalMdPath = path.join(projDir, "raw", "sources", "avatar", "knowledge", "global.md");
+      assert.equal(fs.existsSync(customMdPath), true);
+      assert.match(fs.readFileSync(globalMdPath, "utf8"), /发布审批必须附带压测报告/);
+
+      // 3) 通过 kb.write 写入一篇新笔记；即使 LLM Wiki 尚未编织到 wiki/（/search 返回空），仍应立即可搜且可读全文
+      const wRes = await app.commands.exec(
+        "kb.write",
+        { title: "灰度发布检查清单", category: "notes", content: "灰度前必须确认回滚镜像与告警静默窗口。" },
+        { source: "cli", actor: "owner" },
+      );
+      assert.equal(wRes.ok, true);
+
+      // 放一个指向外部的软链文件，验证兜底检索严格跳过软链不泄露外部数据
+      const secretOutside = path.join(dir, "outside-secret.md");
+      fs.writeFileSync(secretOutside, "# PgBouncer 外部机密\n不应被兜底检索读到");
+      fs.symlinkSync(secretOutside, path.join(projDir, "raw", "sources", "avatar", "notes", "leak.md"));
+
+      mock.setEmptySearch(true);
+      const s1 = await app.kb.llmWiki.search("PgBouncer 事务池", { includeContent: true });
+      assert.equal(s1.mode, "raw_source_fallback");
+      assert.equal(s1.results.length, 1);
+      assert.equal(s1.results[0].source, "raw_source");
+      assert.equal(s1.results[0].path, "raw/sources/avatar/knowledge/project-custom_proj_1.md");
+      assert.match(s1.results[0].content ?? "", /线上最大连接数 500/);
+      assert.equal(s1.results.some((h) => h.path.includes("leak.md")), false, "软链文件不得被检索读入");
+
+      // 再经 LLM Wiki readFile API 读回刚写入的源文档，确认完整可读
+      const readBack = await app.kb.llmWiki.readFile(wRes.target!);
+      assert.match(readBack.content, /回滚镜像与告警静默窗口/);
+
+      // 4) 当 LLM Wiki 编织出 wiki/ 页面后，原生 wiki/ 命中永远排在 raw_source 兜底之前
+      mock.setEmptySearch(false);
+      const s2 = await app.kb.llmWiki.search("PgBouncer", { topK: 5 });
+      assert.equal(s2.mode, "hybrid");
+      assert.equal(s2.results[0].source, "wiki");
+      assert.equal(s2.results[0].path, "wiki/concepts/sandbox.md");
+      assert.equal(s2.results[1].source, "raw_source");
+      assert.equal(s2.results[1].path, "raw/sources/avatar/knowledge/project-custom_proj_1.md");
+
+      // 5) 静音非 prj_ 前缀顶层项目后，其托管源文件 project-custom_proj_1.md 应被正常清理
+      await app.commands.exec("context.project_mute", { id: customProj.id, muted: true }, { source: "cli", actor: "owner" });
+      assert.equal(fs.existsSync(customMdPath), false, "非 prj_ 前缀顶层项目静音后也应清理对应源文档");
     } finally {
       app.store.db.close();
       await mock.close();

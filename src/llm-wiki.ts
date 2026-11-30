@@ -59,6 +59,8 @@ export interface LlmWikiSearchHit {
   vectorScore?: number | null;
   images?: { url: string; alt: string }[];
   content?: string | null;
+  /** 结果来源：wiki = LLM Wiki 已编织页面/向量索引；raw_source = Avatar 托管的待编织源文档兜底命中 */
+  source?: "wiki" | "raw_source";
 }
 
 export interface LlmWikiSearchResult {
@@ -67,6 +69,7 @@ export interface LlmWikiSearchResult {
   mode: string;
   tokenHits: number;
   vectorHits: number;
+  fallbackHits?: number;
   results: LlmWikiSearchHit[];
 }
 
@@ -110,6 +113,9 @@ export class LlmWikiError extends Error {
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 const SAFE_SEGMENT_RE = /^[A-Za-z0-9\u4e00-\u9fff._-]+$/;
 const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
+const MAX_FALLBACK_FILES = 500;
+const MAX_FALLBACK_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_FALLBACK_DEPTH = 6;
 
 /** 校验 LLM Wiki API URL 必须为回环根地址（防止 SSRF 与令牌泄露到远端）。 */
 export function validateLlmWikiUrl(raw: string): URL {
@@ -211,7 +217,7 @@ export function resolveLlmWikiToken(
   return { token: "", source: "none" };
 }
 
-function lstatOrUndefined(p: string): fs.Stats | undefined {
+export function lstatOrUndefined(p: string): fs.Stats | undefined {
   try {
     return fs.lstatSync(p);
   } catch (e) {
@@ -221,32 +227,25 @@ function lstatOrUndefined(p: string): fs.Stats | undefined {
 }
 
 /**
- * 基于 `realpathSync(projectPath)` 逐段安全遍历（可选创建）`raw/sources/<source_subdir>/<category>`：
+ * 基于 `realpathSync(projectPath)` 逐段安全遍历（可选创建）`raw/sources/<source_subdir>` 根目录：
  *   - 支持项目父目录包含合法软链（如 `/home/user -> /data00/home/user` 或 macOS `/var -> /private/var`）；
- *   - 在任何 `mkdirSync` 之前，逐段以 `lstatSync` 检查每个组件，遇到任何符号链接（含悬空软链）或非目录立刻拒绝；
- *   - 最终返回 `{ realProjectRoot, managedRoot, targetDir }`，保证全部严格位于 `<realProjectRoot>/raw/sources/<source_subdir>` 内。
+ *   - 在任何 `mkdirSync` 之前，逐段以 `lstatSync` 检查每个组件，遇到任何符号链接（含悬空软链）或非目录立刻拒绝。
  */
-export function resolveSafeManagedDir(
+export function resolveSafeManagedRoot(
   projectPath: string,
   sourceSubdir: string,
-  category: string,
   opts: { create: boolean },
-): { realProjectRoot: string; managedRoot: string; targetDir: string; exists: boolean } {
+): { realProjectRoot: string; managedRoot: string; exists: boolean } {
   if (!projectPath || !fs.existsSync(projectPath) || !fs.statSync(projectPath).isDirectory()) {
     throw new LlmWikiError(`LLM Wiki 项目路径不可访问：${projectPath}`);
   }
   const realProjectRoot = fs.realpathSync(projectPath);
   const subdir = validateLlmWikiSourceSubdir(sourceSubdir);
-  const cat = mapKbCategory(category);
-  const prefixSegs = ["raw", "sources", ...subdir.split("/")];
-  const allSegs = [...prefixSegs, cat];
-
+  const segs = ["raw", "sources", ...subdir.split("/")];
   let cur = realProjectRoot;
-  let managedRoot = realProjectRoot;
   let exists = true;
 
-  for (let i = 0; i < allSegs.length; i++) {
-    const seg = allSegs[i];
+  for (const seg of segs) {
     if (!seg || seg === "." || seg === ".." || seg.includes("/") || seg.includes("\\")) {
       throw new LlmWikiError(`非法路径段：${seg}`);
     }
@@ -276,14 +275,212 @@ export function resolveSafeManagedDir(
     } else {
       exists = false;
     }
-    if (i === prefixSegs.length - 1) managedRoot = cur;
+  }
+  return { realProjectRoot, managedRoot: cur, exists };
+}
+
+/**
+ * 基于 `realpathSync(projectPath)` 逐段安全遍历（可选创建）`raw/sources/<source_subdir>/<category>`：
+ *   - 最终返回 `{ realProjectRoot, managedRoot, targetDir }`，保证全部严格位于 `<realProjectRoot>/raw/sources/<source_subdir>` 内。
+ */
+export function resolveSafeManagedDir(
+  projectPath: string,
+  sourceSubdir: string,
+  category: string,
+  opts: { create: boolean },
+): { realProjectRoot: string; managedRoot: string; targetDir: string; exists: boolean } {
+  const { realProjectRoot, managedRoot, exists: rootExists } = resolveSafeManagedRoot(projectPath, sourceSubdir, opts);
+  const cat = mapKbCategory(category);
+  if (!cat || cat === "." || cat === ".." || cat.includes("/") || cat.includes("\\")) {
+    throw new LlmWikiError(`非法路径段：${cat}`);
+  }
+  const targetDir = path.join(managedRoot, cat);
+  const relFromManaged = path.relative(managedRoot, targetDir);
+  if (relFromManaged.startsWith("..") || path.isAbsolute(relFromManaged)) {
+    throw new LlmWikiError(`分类目录越出受管范围：${targetDir}`);
+  }
+  let exists = rootExists;
+  if (rootExists || opts.create) {
+    const st = lstatOrUndefined(targetDir);
+    if (st) {
+      if (st.isSymbolicLink()) {
+        throw new LlmWikiError(`检测到越界软链，拒绝访问：${targetDir}`);
+      }
+      if (!st.isDirectory()) {
+        throw new LlmWikiError(`路径组件不是目录：${targetDir}`);
+      }
+    } else if (opts.create) {
+      try {
+        fs.mkdirSync(targetDir);
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+        const raced = lstatOrUndefined(targetDir);
+        if (!raced || raced.isSymbolicLink() || !raced.isDirectory()) {
+          throw new LlmWikiError(`并发创建目录异常或检测到软链：${targetDir}`);
+        }
+      }
+    } else {
+      exists = false;
+    }
+  }
+  return { realProjectRoot, managedRoot, targetDir, exists };
+}
+
+function extractMarkdownTitle(content: string, fallbackName: string): { title: string; body: string } {
+  let body = content;
+  let fmTitle = "";
+  const fmMatch = content.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+  if (fmMatch) {
+    body = content.slice(fmMatch[0].length);
+    const titleLine = fmMatch[1].match(/^title:\s*(.+)$/m);
+    if (titleLine) {
+      const raw = titleLine[1].trim();
+      try {
+        fmTitle = raw.startsWith('"') && raw.endsWith('"') ? String(JSON.parse(raw)) : raw.replace(/^['"]|['"]$/g, "");
+      } catch {
+        fmTitle = raw.replace(/^['"]|['"]$/g, "");
+      }
+    }
+  }
+  const h1 = body.match(/^#\s+(.+)$/m)?.[1]?.trim() ?? "";
+  return { title: fmTitle || h1 || fallbackName.replace(/\.md$/i, ""), body };
+}
+
+function buildSnippet(body: string, anchor: string): string {
+  const flat = body.replace(/\s+/g, " ").trim();
+  if (!flat) return "";
+  const idx = anchor ? flat.toLowerCase().indexOf(anchor.toLowerCase()) : -1;
+  if (idx < 0) return flat.slice(0, 160) + (flat.length > 160 ? "…" : "");
+  const start = Math.max(0, idx - 50);
+  const end = Math.min(flat.length, idx + anchor.length + 110);
+  return `${start > 0 ? "…" : ""}${flat.slice(start, end)}${end < flat.length ? "…" : ""}`;
+}
+
+/**
+ * 对 `<realpath(projectPath)>/raw/sources/<source_subdir>/**\/*.md` 执行有界只读关键词兜底检索：
+ *   - 保障 Avatar 写入/同步的源文档在 LLM Wiki 尚未完成异步编织（或未配置 LLM 编织模型）前即可立即可搜可读；
+ *   - 严格跳过任何符号链接与隐藏文件，限制扫描数量与单文件体积，绝不越界读取项目外文件。
+ */
+export function searchManagedSources(
+  projectPath: string,
+  sourceSubdir: string,
+  query: string,
+  limit: number,
+  includeContent: boolean,
+): LlmWikiSearchHit[] {
+  const q = query.trim();
+  if (!q || limit <= 0) return [];
+  const { realProjectRoot, managedRoot, exists } = resolveSafeManagedRoot(projectPath, sourceSubdir, { create: false });
+  if (!exists) return [];
+
+  const qLower = q.toLowerCase();
+  const terms = [...new Set(qLower.split(/[\s,，。；;、/\\|()（）【】[\]<>:："'`?!！？]+/).filter(Boolean))];
+  const cjkRuns = terms.filter((t) => /^[\u4e00-\u9fff]{4,}$/.test(t));
+  const cjkBigrams = cjkRuns.flatMap((t) => {
+    const out: string[] = [];
+    for (let i = 0; i < t.length - 1; i++) out.push(t.slice(i, i + 2));
+    return out;
+  });
+
+  const hits: LlmWikiSearchHit[] = [];
+  const stack: { dir: string; depth: number }[] = [{ dir: managedRoot, depth: 0 }];
+  let scanned = 0;
+
+  while (stack.length && scanned < MAX_FALLBACK_FILES) {
+    const { dir, depth } = stack.pop()!;
+    let names: string[];
+    try {
+      names = fs.readdirSync(dir).sort();
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      if (scanned >= MAX_FALLBACK_FILES) break;
+      if (name.startsWith(".")) continue;
+      const abs = path.join(dir, name);
+      const st = lstatOrUndefined(abs);
+      if (!st || st.isSymbolicLink()) continue;
+      if (st.isDirectory()) {
+        if (depth < MAX_FALLBACK_DEPTH) stack.push({ dir: abs, depth: depth + 1 });
+        continue;
+      }
+      if (!st.isFile() || !/\.md$/i.test(name) || st.size > MAX_FALLBACK_FILE_BYTES) continue;
+      scanned++;
+      let content: string;
+      try {
+        content = fs.readFileSync(abs, "utf8");
+      } catch {
+        continue;
+      }
+      const { title, body } = extractMarkdownTitle(content, name);
+      const titleLower = title.toLowerCase();
+      const bodyLower = body.toLowerCase();
+
+      let score = 0;
+      let titleMatch = false;
+      let anchor = "";
+
+      if (titleLower.includes(qLower)) {
+        score += 120;
+        titleMatch = true;
+        anchor = q;
+      }
+      if (bodyLower.includes(qLower)) {
+        score += 60;
+        if (!anchor) anchor = q;
+      }
+      if (terms.length > 0) {
+        let matchedTerms = 0;
+        for (const t of terms) {
+          const inTitle = titleLower.includes(t);
+          const inBody = bodyLower.includes(t);
+          if (inTitle || inBody) {
+            matchedTerms++;
+            if (inTitle) {
+              score += 25;
+              titleMatch = true;
+            }
+            if (inBody) score += 10;
+            if (!anchor) anchor = t;
+          }
+        }
+        if (terms.length > 1 && matchedTerms < Math.ceil(terms.length / 2) && !titleLower.includes(qLower) && !bodyLower.includes(qLower)) {
+          score = 0;
+        } else if (terms.length > 1 && matchedTerms === terms.length) {
+          score += 30;
+        }
+      }
+      if (score === 0 && cjkBigrams.length >= 2) {
+        const uniq = [...new Set(cjkBigrams)];
+        let matched = 0;
+        for (const bg of uniq) {
+          if (titleLower.includes(bg) || bodyLower.includes(bg)) {
+            matched++;
+            if (titleLower.includes(bg)) titleMatch = true;
+            if (!anchor) anchor = bg;
+          }
+        }
+        if (matched >= Math.max(2, Math.ceil(uniq.length * 0.5))) {
+          score = matched * 5;
+        }
+      }
+      if (score <= 0) continue;
+
+      const relPath = path.relative(realProjectRoot, abs).split(path.sep).join("/");
+      hits.push({
+        path: relPath,
+        title,
+        snippet: buildSnippet(body, anchor),
+        titleMatch,
+        score,
+        images: [],
+        source: "raw_source",
+        ...(includeContent ? { content } : {}),
+      });
+    }
   }
 
-  const relFromManaged = path.relative(managedRoot, cur);
-  if (relFromManaged.startsWith("..") || path.isAbsolute(relFromManaged)) {
-    throw new LlmWikiError(`分类目录越出受管范围：${cur}`);
-  }
-  return { realProjectRoot, managedRoot, targetDir: cur, exists };
+  return hits.sort((a, b) => b.score - a.score || a.path.localeCompare(b.path)).slice(0, limit);
 }
 
 /** 原子写入文件（O_EXCL | O_NOFOLLOW 防竞态与符号链接覆盖），失败自动清理临时文件。 */
@@ -515,12 +712,31 @@ export class LlmWikiClient {
     if (!q) throw new LlmWikiError("搜索关键词不能为空");
     const project = await this.resolveProject(opts.project);
     const topK = Math.max(1, Math.min(50, Math.floor(opts.topK ?? 8)));
+    const includeContent = Boolean(opts.includeContent);
     const r = await this.request<LlmWikiSearchResult>("POST", `/api/v1/projects/${encodeURIComponent(project.id)}/search`, {
-      body: { query: q, topK, includeContent: Boolean(opts.includeContent) },
+      body: { query: q, topK, includeContent },
     });
+    const nativeResults: LlmWikiSearchHit[] = (Array.isArray(r.results) ? r.results : []).map((h) => ({
+      ...h,
+      source: "wiki",
+    }));
+    let fallback: LlmWikiSearchHit[] = [];
+    if (nativeResults.length < topK && project.path) {
+      try {
+        const seen = new Set(nativeResults.map((h) => h.path));
+        fallback = searchManagedSources(project.path, this.wcfg.source_subdir, q, topK - nativeResults.length, includeContent).filter(
+          (h) => !seen.has(h.path),
+        );
+      } catch (e) {
+        log("warn", "LLM Wiki 源文档兜底检索失败（保留原生检索结果）", { err: errMsg(e) });
+      }
+    }
+    const mode = nativeResults.length > 0 ? r.mode : fallback.length > 0 ? "raw_source_fallback" : r.mode;
     return {
       ...r,
-      results: Array.isArray(r.results) ? r.results : [],
+      mode,
+      fallbackHits: fallback.length,
+      results: [...nativeResults, ...fallback],
       project,
     };
   }

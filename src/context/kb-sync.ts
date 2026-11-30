@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { App } from "../app.ts";
-import { formatWikiSourceDoc, resolveSafeManagedDir, sanitizeWikiSegment } from "../llm-wiki.ts";
+import { formatWikiSourceDoc, lstatOrUndefined, resolveSafeManagedDir, sanitizeWikiSegment } from "../llm-wiki.ts";
 import { errMsg, log, truncate } from "../util.ts";
 import { activeTopProjects, projectFamilyIds } from "./brain.ts";
 import type { ContextStore, KnowledgeRow, ProjectRow, UpdateRow } from "./store.ts";
@@ -132,7 +132,10 @@ function renderProjectDigest(
 function renderGlobalDigest(store: ContextStore, entries: KnowledgeRow[], tz: string): { filename: string; content: string } {
   const maxUpdated = Math.max(0, ...entries.map((k) => k.updated || 0));
   const body: string[] = [`共收录 ${entries.length} 条全局工作知识与决策。`, ""];
-  for (const k of entries) body.push(...renderKnowledgeEntry(store, k, tz));
+  for (const k of entries) {
+    const label = k.project_id ? store.project(k.project_id)?.name : undefined;
+    body.push(...renderKnowledgeEntry(store, k, tz, label));
+  }
   const content = formatWikiSourceDoc(
     {
       title: "全局工作知识与决策",
@@ -192,8 +195,10 @@ async function doSyncContextKnowledgeToLlmWiki(
   let removed = 0;
   const expectedFiles = new Set<string>();
 
+  const coveredProjectIds = new Set<string>();
   for (const top of tops) {
     const famIds = projectFamilyIds(store, top.id);
+    for (const pid of famIds) coveredProjectIds.add(pid);
     const famSet = new Set(famIds);
     // 按 created / id 稳定排序，避免子项目仅 last_activity 变化就改写文件触发无意义 rescan
     const children = store
@@ -221,7 +226,14 @@ async function doSyncContextKnowledgeToLlmWiki(
     else unchanged++;
   }
 
-  const globalEntries = allKnowledge.filter((k) => !k.project_id);
+  const globalEntries = allKnowledge.filter((k) => {
+    if (!k.project_id) return true;
+    if (coveredProjectIds.has(k.project_id)) return false;
+    const p = store.project(k.project_id);
+    // 已归档/静音/历史项目（含其父项目）不进全局；活跃系统项目与孤儿知识保底归入全局，避免静默丢失
+    if (p && store.hidden(p)) return false;
+    return true;
+  });
   if (globalEntries.length) {
     const digest = renderGlobalDigest(store, globalEntries, tz);
     expectedFiles.add(`${digest.filename}.md`);
@@ -254,10 +266,11 @@ async function doSyncContextKnowledgeToLlmWiki(
     );
     if (exists) {
       for (const name of fs.readdirSync(knwDir)) {
-        if (!/^project-prj_[A-Za-z0-9_-]+\.md$/.test(name)) continue;
+        if (!/^project-[A-Za-z0-9_-]+\.md$/.test(name)) continue;
         if (expectedFiles.has(name)) continue;
         const abs = path.join(knwDir, name);
-        if (fs.lstatSync(abs).isSymbolicLink()) continue;
+        const st = lstatOrUndefined(abs);
+        if (!st || st.isSymbolicLink()) continue;
         const del = await app.kb.llmWiki.removeManagedSource({
           category: "knowledge",
           filename: name,
@@ -286,6 +299,10 @@ async function doSyncContextKnowledgeToLlmWiki(
     }
   }
 
+  if (app.store.get("kb.llm_wiki.sync_pending")) {
+    app.store.set("kb.llm_wiki.sync_pending", "");
+  }
+
   return {
     skipped: false,
     project_name: targetProject.name,
@@ -296,11 +313,15 @@ async function doSyncContextKnowledgeToLlmWiki(
   };
 }
 
-/** 是否存在上次同步落盘后尚未成功补发的 LLM Wiki rescan 标记。 */
-export function hasPendingLlmWikiRescan(kv: App["store"]): boolean {
+/** 是否存在上次同步失败或落盘后尚未成功补发的 LLM Wiki 同步/rescan 标记。 */
+export function hasPendingLlmWikiSync(kv: App["store"]): boolean {
+  if (kv.get("kb.llm_wiki.sync_pending")) return true;
   const row = kv.db.prepare("SELECT 1 AS ok FROM kv WHERE k LIKE 'kb.llm_wiki.rescan_pending.%' AND v != '' LIMIT 1").get();
   return Boolean(row);
 }
+
+/** 兼容旧名导出：是否存在待补发的 rescan / 同步标记。 */
+export const hasPendingLlmWikiRescan = hasPendingLlmWikiSync;
 
 /** 同步 Avatar 工作图谱知识到 LLM Wiki `raw/sources/<source_subdir>/knowledge/`（串行保护 + 变更 diff + rescan 失败自动补发）。 */
 export async function syncContextKnowledgeToLlmWiki(
@@ -338,6 +359,8 @@ export async function bestEffortSyncKnowledgeToLlmWiki(app: App, store: ContextS
           });
         }
       } catch (e) {
+        // LLM Wiki 暂未打开项目或临时不可用：记下待补同步标记，后续周期自动补跑
+        app.store.set("kb.llm_wiki.sync_pending", String(Date.now()));
         log("warn", "同步工作图谱知识到 LLM Wiki 失败（已保留本地图谱，稍后重试）", { err: errMsg(e) });
       }
     } while (state.dirty);

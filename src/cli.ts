@@ -728,7 +728,8 @@ async function kbCli(app: ReturnType<typeof createApp>, rest: string[]): Promise
             ? `score=${score.toFixed(4)}, vec=${vec.toFixed(2)}`
             : `score=${score.toFixed(2)}`
           : "";
-      console.log(`- [${h.path}] ${h.title}${scoreText ? `（${scoreText}）` : ""}`);
+      const badge = h.source === "raw_source" ? " [源文档]" : "";
+      console.log(`- [${h.path}] ${h.title}${badge}${scoreText ? `（${scoreText}）` : ""}`);
       if (h.snippet) console.log(`  ${h.snippet.replace(/\s+/g, " ").trim()}`);
       if (values.content && h.content) console.log(`\n${h.content.trim()}\n`);
     }
@@ -772,8 +773,13 @@ async function kbCli(app: ReturnType<typeof createApp>, rest: string[]): Promise
         if (n.children?.length) printTree(n.children, depth + 1);
       }
     };
-    if (!res.files.length) console.log("（暂无文件）");
-    else printTree(res.files);
+    if (!res.files.length) {
+      console.log(
+        res.root === "wiki"
+          ? "（wiki/ 暂无已编织页面；可用 `pa kb files --root sources` 或 `--root all` 查看原始源文档）"
+          : "（暂无文件）",
+      );
+    } else printTree(res.files);
     return;
   }
 
