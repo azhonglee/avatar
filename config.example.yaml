@@ -170,7 +170,7 @@ context:
     read_token_env: FEISHU_GW_READ_TOKEN    # 只读令牌的变量名（按 环境变量 > systemd 凭据 > <data_dir>/gateway.env[0600] 加载，勿把明文写进本文件）
     reply_token_env: FEISHU_GW_REPLY_TOKEN  # 回复令牌的变量名（仅 send_replies: true 时使用）
     send_replies: false       # 允许经独立网关向触发会话回复消息（需网关侧同时开启 allow_reply 并提供独立 reply_token）
-    agent_trigger: false      # 私聊或群聊中本人 @自己，或他人 @我 且带 /pa 时直接触发 Agent 并以本人身份回复原会话（需同时开启 send_replies 与网关 allow_reply）
+    agent_trigger: false      # 仅限本人消息开头 @自己 时触发只读自由问答并以本人身份回复原会话（禁用内置指令与工具，附带「— AI 代答」；需同时开启 send_replies 与网关 allow_reply）
 
 capture:
   min_confidence: 0.6        # ≥ 该值进“待确认”

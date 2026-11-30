@@ -704,7 +704,7 @@ export function SettingsForm({ view, onSaved }: { view: SettingsView; onSaved: (
             <div className="toggles">
               <Toggle path="context.personal_web.enabled" label="启用独立个人 Web 网关客户端" hint="需先独立部署并启动 feishu-gateway，并在 config.yaml 配置 gateway_socket 或回环 gateway_url 与令牌环境变量；改后需重启常驻进程" />
               <Toggle path="context.personal_web.send_replies" label="允许经网关发送回复消息" hint="用于个人会话触发 Agent 后以本人身份回复原会话，同时需网关侧开启 allow_reply 并提供独立 reply_token" />
-              <Toggle path="context.personal_web.agent_trigger" label="个人会话 @自己 / 他人 @我 + /pa 触发 Agent" hint="私聊或群聊中本人 @自己，或他人 @我 且带 /pa 时直接触发 Agent 并以本人身份回复原会话（需开启上方网关回复权限；他人亦可触发完整 Agent，请注意安全风险）" />
+              <Toggle path="context.personal_web.agent_trigger" label="个人会话开头 @自己 触发 Agent" hint="仅本人发消息且开头 @自己 时触发只读自由问答并以本人身份回复原会话（禁用内置指令与本地/飞书工具，可只读检索知识库，不泄露私聊对话与工作图谱；回复末尾自动附带「— AI 代答」；需开启上方网关回复权限）" />
             </div>
           </Section>
         )}

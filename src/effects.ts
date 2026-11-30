@@ -29,7 +29,7 @@ export interface EffectHooks {
    */
   gate?: (kind: NotifyKind | undefined, e: Effect) => number | false | undefined;
   /**
-   * 个人 Web 协议回复执行器（由工作上下文模块注册，用于确认后的草稿或显式开启 agent_trigger 后的会话回复，带发送前核验与独立回读确认）。
+   * 个人 Web 协议回复执行器（由工作上下文模块注册，用于开启 agent_trigger 后本人开头 `@自己` 触发的会话回复，带发送前核验与独立回读确认）。
    */
   pwReply?: (args: { chat_id: string; message_id: string; root_id?: string; text: string; cid: string }) => Promise<void>;
   /**

@@ -508,13 +508,16 @@ export class FeishuWebClient {
     opts: { limit?: number; signal?: AbortSignal } = {},
   ): Promise<WebMessage[]> {
     const limit = Math.max(1, Math.min(50, opts.limit ?? 20));
+    const preservedIds = new Set<string>();
+    for (const id of [anchor.rootId, anchor.parentId]) {
+      if (id && id !== anchor.id) preservedIds.add(id);
+    }
+
     const matches = (m: WebMessage): boolean => {
       if (!m.id || m.id === anchor.id || m.conversationId !== anchor.conversationId) return false;
       if (!m.createdAtMs || (anchor.createdAtMs && m.createdAtMs > anchor.createdAtMs)) return false;
       if (!m.text.trim() && m.resources.length === 0) return false;
-      if (anchor.rootId) {
-        return m.id === anchor.rootId || (m.id === anchor.parentId && m.rootId === anchor.rootId);
-      }
+      if (preservedIds.has(m.id)) return true;
       return m.position < anchor.position;
     };
 
@@ -540,42 +543,39 @@ export class FeishuWebClient {
       return collected;
     };
 
-    let msgs: WebMessage[] = [];
-    if (anchor.threadId || anchor.rootId) {
-      const wanted = new Set<string>();
-      for (const id of [anchor.rootId, anchor.parentId]) {
-        if (id && id !== anchor.id) wanted.add(id);
+    const msgs: WebMessage[] = [];
+    for (const id of preservedIds) {
+      try {
+        const m = await this.readMessage(id, opts.signal);
+        if (matches(m)) msgs.push(m);
+      } catch {
+        // fall back to window scan
       }
-      for (const id of [...wanted]) {
-        try {
-          const m = await this.readMessage(id, opts.signal);
-          if (matches(m)) {
-            msgs.push(m);
-            wanted.delete(id);
-          }
-        } catch {
-          // fall back to window scan
-        }
+    }
+    // 话题（thread）锚点只取 root / parent（会话级窗口是主会话里与话题无关的消息），窗口扫描仅用于补齐没读到的引用消息；
+    // 普通引用回复与非回复消息才追加近期会话窗口
+    const missing = [...preservedIds].filter((id) => !msgs.some((m) => m.id === id));
+    if (anchor.position > 0 && (!anchor.threadId || missing.length > 0)) {
+      try {
+        const win = await readWindow(anchor.position, limit);
+        msgs.push(...(anchor.threadId ? win.filter((m) => missing.includes(m.id)) : win));
+      } catch (err) {
+        if (opts.signal?.aborted || msgs.length === 0) throw err;
       }
-      if (wanted.size > 0 && anchor.position > 0) {
-        try {
-          for (const m of await readWindow(anchor.position, limit)) {
-            if (wanted.has(m.id)) {
-              msgs.push(m);
-              wanted.delete(m.id);
-            }
-          }
-        } catch {
-          // best effort
-        }
-      }
-    } else if (anchor.position > 0) {
-      msgs = await readWindow(anchor.position, limit);
     }
 
     const dedup = new Map<string, WebMessage>();
     for (const m of msgs) dedup.set(m.id, m);
-    return [...dedup.values()].sort((a, b) => a.createdAtMs - b.createdAtMs).slice(-limit);
+    const sorted = [...dedup.values()].sort((a, b) => a.createdAtMs - b.createdAtMs || a.position - b.position);
+    if (sorted.length <= limit) return sorted;
+    const preserved = sorted.filter((m) => preservedIds.has(m.id));
+    const preservedSet = new Set(preserved.map((m) => m.id));
+    const others = sorted.filter((m) => !preservedSet.has(m.id));
+    const keptOthersCount = Math.max(0, limit - preserved.length);
+    const keptOthers = keptOthersCount > 0 ? others.slice(-keptOthersCount) : [];
+    return [...preserved, ...keptOthers]
+      .sort((a, b) => a.createdAtMs - b.createdAtMs || a.position - b.position)
+      .slice(-limit);
   }
 
   /** Send a text reply once with a deterministic CID (command 5), preserving both root and selected parent IDs. */

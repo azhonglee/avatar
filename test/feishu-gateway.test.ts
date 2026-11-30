@@ -515,13 +515,13 @@ describe("independent feishu-gateway daemon (Unix socket, scope isolation, SSE c
 
     try {
       // 1) Gateway-side deny_chats drops denied message before SQLite ingest
-      const dropped = await gwService.handleMessage(makeWebMsg({ id: "m-secret", conversationId: "chat-secret", text: "@我 /pa 高管机密" }));
+      const dropped = await gwService.handleMessage(makeWebMsg({ id: "m-secret", actorId: "owner-1", conversationId: "chat-secret", text: "@我 高管机密" }));
       assert.equal(dropped, null);
       assert.equal(gwStore.listEvents(0, 50).events.length, 0);
 
       // 2) Start Avatar bridge -> receive live Agent trigger message 1 over SSE without writing to ctx_obs
       bridge.start();
-      await gwService.handleMessage(makeWebMsg({ id: "m-live-1", conversationId: "chat-alpha", text: "@我 /pa 第一条实时消息" }));
+      await gwService.handleMessage(makeWebMsg({ id: "m-live-1", actorId: "owner-1", conversationId: "chat-alpha", text: "@我 第一条实时消息" }));
       const waitUntil = async (cond: () => boolean, ms = 3_000) => {
         const deadline = Date.now() + ms;
         while (!cond() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
@@ -534,7 +534,7 @@ describe("independent feishu-gateway daemon (Unix socket, scope isolation, SSE c
 
       // 3) Simulate Avatar restart: stop bridge while gateway stays up and ingests m-missed-2 + recalls m-live-1
       bridge.stop();
-      await gwService.handleMessage(makeWebMsg({ id: "m-missed-2", conversationId: "chat-alpha", text: "@我 /pa 主进程重启期间到达的消息" }));
+      await gwService.handleMessage(makeWebMsg({ id: "m-missed-2", actorId: "owner-1", conversationId: "chat-alpha", text: "@我 主进程重启期间到达的消息" }));
       await gwService.handleMessage(makeWebMsg({ id: "m-live-1", conversationId: "chat-alpha", text: "", unsupported: true }));
 
       // Verify gateway scrubbed historical payload of recalled m-live-1 from SQLite
@@ -604,7 +604,7 @@ describe("independent feishu-gateway daemon (Unix socket, scope isolation, SSE c
       try {
         bridge3.start();
         await waitUntil(() => bridge3.cursor() === 0);
-        await resetSvc.handleMessage(makeWebMsg({ id: "m-new-db-1", conversationId: "chat-alpha", text: "@我 /pa 新库第一条消息" }));
+        await resetSvc.handleMessage(makeWebMsg({ id: "m-new-db-1", actorId: "owner-1", conversationId: "chat-alpha", text: "@我 新库第一条消息" }));
         await waitUntil(() => resetTriggers.includes("m-new-db-1") && bridge3.cursor() === 1);
         assert.deepEqual(resetTriggers, ["m-new-db-1"]);
         assert.equal(svc.store.obs("pw:m-new-db-1"), undefined);

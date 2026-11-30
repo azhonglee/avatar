@@ -300,7 +300,7 @@ describe("SettingsPage", () => {
       .mockResolvedValueOnce(new Response(JSON.stringify(updatedView), { status: 200 }));
 
     renderSettings();
-    const toggle = await screen.findByLabelText(/个人会话 @自己 \/ 他人 @我 \+ \/pa 触发 Agent/);
+    const toggle = await screen.findByLabelText(/个人会话开头 @自己 触发 Agent/);
     await user.click(toggle);
     await user.click(screen.getByRole("button", { name: "保存" }));
 

@@ -639,16 +639,16 @@ roles: { brain: brain }
           onNeedsLogin: () => undefined,
           watchIntervalMs: 50,
         });
-        // 预先在网关写入一条私聊 @我 /pa 触发事件
+        // 预先在网关写入一条本人开头 @自己 触发事件
         gw.gwStore.appendMessage({
           id: "99001",
           conversationId: "dm-env-file-test",
           conversationKind: "dm",
           chatName: "张三",
           chatNameResolved: true,
-          actorId: "actor-zs",
+          actorId: "1001",
           senderType: GATEWAY_USER_SENDER_TYPE,
-          text: "@测试主人 /pa 验证纯 gateway.env 启动 SSE 消费",
+          text: "@测试主人 验证纯 gateway.env 启动 SSE 消费",
           createdAtMs: Date.now(),
           rootId: "",
           parentId: "",

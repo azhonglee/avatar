@@ -60,6 +60,7 @@ export function createApp(cfg: Config) {
   bus.on("work.changed", () => engine.kick());
   const ext: Extensions = {};
   bot.ext = ext;
+  bot.kb = kb;
   const effectHooks: EffectHooks = {};
   if (kb.isLlmWiki()) {
     effectHooks.createDoc = (a) => kb.createDoc(a.category ?? "weekly", a.title, a.markdown);
@@ -68,6 +69,7 @@ export function createApp(cfg: Config) {
   engine.register(effectHandler(cfg, ledger, board, lark, store, effectHooks));
   engine.register(dispatcher.handler());
   engine.register(jobHandler(cfg, store, ledger, ext));
+  engine.register(chatHandler(app));
   engine.register(eventHandler(app));
   registerCoreCommands(commands, { cfg, ledger, store, board, kb, dispatcher, ext });
   registerModules(app);
@@ -76,23 +78,25 @@ export function createApp(cfg: Config) {
 export type App = ReturnType<typeof createApp>;
 
 /**
- * inbox 处理器：飞书事件落库后由这里处理。每个分支都是幂等的，失败抛错即可，引擎会退避重试；
- * 重试耗尽私信告诉你。这里只做“把输入变成账本里的工作”，耗时的事交给对应的工作类型。
+ * 对话处理器：承载机器人私聊与个人 Web `@自己` 触发的 Agent 对话（独立于 `event` 队列，避免长对话阻塞卡片操作）。
+ * 自由对话是“至多一次”语义（refundOnStop=false）：崩溃重启后通过 `ctx.attempt > 1` 识别上次中断，绝不悄悄重跑。
  */
-function eventHandler(app: Pick<App, "cfg" | "ledger" | "capture" | "bot" | "engine" | "hooks" | "ext">): Handler<Record<string, unknown>> {
-  const { cfg, ledger, capture, bot, engine, hooks } = app;
+function chatHandler(app: Pick<App, "cfg" | "ledger" | "bot" | "ext">): Handler<Record<string, unknown>> {
+  const { cfg, ledger, bot } = app;
   return {
-    kind: "event",
+    kind: "chat",
     concurrency: 3,
     maxAttempts: cfg.engine.event_attempts,
-    // 事件处理器大多幂等，多算一次尝试无妨；私聊里的自由对话靠这一点在重启后识别“上次被中断”
     refundOnStop: false,
-    async run(item, ctx) {
+    async run(item, rawCtx) {
       const ev = item.payload;
+      // 由旧版 event 队列中断后转发而来（升级前已执行过一部分）：按「已中断」处理，绝不重跑 Agent
+      const ctx = ev.interrupted === true ? { ...rawCtx, attempt: Math.max(rawCtx.attempt, 2) } : rawCtx;
       switch (item.ref) {
         case "im.message.receive_v1":
           await bot.onMessage(ev, ctx, item.id);
-          break;
+          ledger.transition(item, { state: "done", terminal: true });
+          return;
         case "personal_web.agent_trigger": {
           const effects = await bot.onPersonalWebTrigger(ev, ctx, {
             workId: item.id,
@@ -101,6 +105,44 @@ function eventHandler(app: Pick<App, "cfg" | "ledger" | "capture" | "bot" | "eng
           });
           ledger.transition(item, { state: "done", terminal: true }, effects);
           return;
+        }
+        default:
+          log("warn", "未知对话任务类型，忽略", { key: item.ref });
+          ledger.transition(item, { state: "done", terminal: true });
+      }
+    },
+    onExhausted: (item, err) => ({
+      patch: { state: "dead" },
+      effects: [notify(`⚠️ 对话处理失败（${item.ref}），已重试 ${cfg.engine.event_attempts} 次：${truncate(err, 500)}`, "failure")],
+    }),
+  };
+}
+
+/**
+ * inbox 处理器：飞书事件落库后由这里快速分发。每个分支都是幂等的，失败抛错即可，引擎会退避重试；
+ * 重试耗尽私信告诉你。耗时的对话/Agent 执行交由 `chat` 队列处理，避免阻塞卡片按钮等轻量事件。
+ */
+function eventHandler(app: Pick<App, "cfg" | "ledger" | "capture" | "engine" | "hooks" | "ext">): Handler<Record<string, unknown>> {
+  const { cfg, ledger, capture, engine, hooks } = app;
+  return {
+    kind: "event",
+    concurrency: 3,
+    maxAttempts: cfg.engine.event_attempts,
+    refundOnStop: true,
+    async run(item, ctx) {
+      const ev = item.payload;
+      // 升级前旧版直接在 event 队列里跑对话：被中断的旧项（attempt > 1）转发时带上 interrupted，chat 侧据此不重跑（至多一次）
+      const chatPayload = ctx.attempt > 1 ? { ...ev, interrupted: true } : ev;
+      switch (item.ref) {
+        case "im.message.receive_v1": {
+          const msgId = String(ev.message_id ?? "").trim() || item.id;
+          if (ledger.enqueue({ id: `chat:bot:${msgId}`, kind: "chat", ref: "im.message.receive_v1", payload: chatPayload })) engine.kick();
+          break;
+        }
+        case "personal_web.agent_trigger": {
+          const msgId = String(ev.message_id ?? "").trim() || item.id;
+          if (ledger.enqueue({ id: `chat:pw:${msgId}`, kind: "chat", ref: "personal_web.agent_trigger", payload: chatPayload })) engine.kick();
+          break;
         }
         case "task.task.update_user_access_v2":
           hooks.onTaskUpdate();

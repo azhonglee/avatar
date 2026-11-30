@@ -18,7 +18,7 @@ import { isAlive } from "./util.ts";
  * （fencing），失去租约的旧执行者无法覆盖新执行者的进度。
  */
 
-export type WorkKind = "event" | "effect" | "dispatch" | "job" | "delivery" | "context";
+export type WorkKind = "event" | "effect" | "dispatch" | "job" | "delivery" | "context" | "chat";
 
 export interface WorkItem<P = Record<string, unknown>> {
   seq: number;
@@ -56,7 +56,7 @@ export type Effect =
   | { op: "im.reply"; args: { message_id: string; text: string; draft_id?: string } }
   /** 以你本人身份在会话里发一条消息（只在你确认草稿后产生） */
   | { op: "im.send"; args: { chat_id: string; text: string; draft_id?: string } }
-  /** 以你本人身份经个人 Web 协议回复（带发送前核验与独立回读确认；用于确认后的草稿或开启 agent_trigger 后的会话回复） */
+  /** 以你本人身份经个人 Web 协议回复（带发送前核验与独立回读确认；用于本人开头 `@自己` 触发后的会话回复） */
   | { op: "pw.reply"; args: { chat_id: string; message_id: string; root_id?: string; text: string; draft_id?: string } }
   /** 以你本人身份给 Meego 工作项写评论（只在你确认草稿后产生） */
   | { op: "meego.comment"; args: { project_key: string; work_item_id: string; content: string; draft_id?: string } }
