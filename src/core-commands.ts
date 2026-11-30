@@ -212,7 +212,14 @@ export function registerCoreCommands(commands: Commands, d: CoreDeps): void {
       if (!d.ext?.context?.syncKb) throw new CommandError("unavailable", "工作上下文未启用，无法同步图谱知识");
       const r = await d.ext.context.syncKb(a.project);
       if (r.skipped) return { ok: true, message: r.reason ?? "已跳过同步", target: a.project ?? "" };
-      const rescanNote = r.rescanned ? "（已触发重新索引）" : r.rescan_deferred ? "（源文件已更新，索引编织在冷却窗口内延后批量触发）" : "";
+      if (r.rescan_deferred) {
+        return {
+          ok: true,
+          message: `LLM Wiki「${r.project_name}」当前处于同步冷却窗口，已延后批量落盘与编织`,
+          target: r.project_name ?? "",
+        };
+      }
+      const rescanNote = r.rescanned ? "（已触发重新索引）" : "";
       return {
         ok: true,
         message: `已同步到 LLM Wiki「${r.project_name}」：更新 ${r.written.length} 份、无变化 ${r.unchanged} 份${r.removed ? `、清理 ${r.removed} 份` : ""}${rescanNote}`,

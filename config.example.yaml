@@ -208,7 +208,7 @@ kb:
     source_subdir: avatar                    # 源文件写入子目录（<project>/raw/sources/<source_subdir>/）
     sync_context: true                       # 自动将工作图谱高置信度知识/项目结论按子项目拆分同步到 LLM Wiki
     sync_min_confidence: 0.7                 # 自动同步的最低知识置信度（人工/命令写入的 1.0 始终同步）
-    rescan_cooldown_min: 120                 # 自动同步触发 LLM Wiki 大模型编织（sources/rescan）的冷却间隔（分钟；0=每次立即触发；源文件仍实时落盘立即可搜可读）
+    rescan_cooldown_min: 120                 # 自动同步批量落盘并触发 LLM Wiki 大模型编织（sources/rescan）的冷却间隔（分钟；0=每次立即同步；冷却期内本地图谱仍实时更新，避免高频改写反复触发 Source Watch 编织，手动 pa kb sync 可立即执行）
 
 jobs:                        # 定时 agent 作业：brain 带受限的 lark-cli 执行一段提示词
   kb-weekly:

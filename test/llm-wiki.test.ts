@@ -863,7 +863,7 @@ describe("LLM Wiki 知识库集成", () => {
     }
   });
 
-  it("子项目细粒度拆分、周动态解耦与历史归档保留、冷却攒批 rescan 以及 Drafter 只读背景检索", async () => {
+  it("子项目细粒度拆分、周动态解耦与历史归档保留、冷却攒批落盘与 rescan 以及 Drafter 只读背景检索", async () => {
     const dir = makeTmp("pa-llmwiki-opt-");
     const projDir = path.join(dir, "wiki-opt");
     fs.mkdirSync(path.join(projDir, "raw", "sources"), { recursive: true });
@@ -874,7 +874,7 @@ describe("LLM Wiki 知识库集成", () => {
       token: "tok_opt_1",
       projects: [{ id: "p-opt", name: "工作库", path: projDir, current: true }],
     });
-    // 使用默认 120 分钟冷却间隔验证攒批行为
+    // 使用默认 120 分钟冷却间隔验证攒批落盘与 rescan 行为
     const { app } = makeWikiApp(dir, mock.url, tokenFile, { rescan_cooldown_min: 120 });
     try {
       const ctxStore = new ContextStore(app.store.db);
@@ -903,60 +903,103 @@ describe("LLM Wiki 知识库集成", () => {
       assert.equal(mock.rescans.length, 1);
       assert.equal(fs.existsSync(oldArchivePath), true, "活跃项目的历史周动态归档不得被清理");
 
-      // 2) 仅触碰顶层 project.updated（元数据未实际变化）-> 0 文件重写、0 rescan
+      // 2) 仅触碰顶层 project.updated（元数据未实际变化，forceRescan 实际走渲染与磁盘比对）-> 0 文件重写、0 rescan
       ctxStore.upsertProject({ id: top.id, name: "方舟 MA", stage: "迭代中" }, t0 + 60_000);
-      const rTouch = await syncContextKnowledgeToLlmWiki(app, ctxStore, { now: t0 + 60_000 });
+      const rTouch = await syncContextKnowledgeToLlmWiki(app, ctxStore, { forceRescan: true, now: t0 + 60_000 });
       assert.equal(rTouch.written.length, 0);
+      assert.equal(rTouch.unchanged, 4);
       assert.equal(rTouch.rescanned, false);
       assert.equal(mock.rescans.length, 1);
 
-      // 3) 冷却窗口内（5 分钟后）仅新增 subA 一条知识 -> 只改写 subA 单个小文件，不惊动概览/subB/动态，且 rescan 延后
+      // 3) 冷却窗口内（5 分钟后）新增 subA 知识与周动态 -> 不写盘也不 rescan，防止触发 LLM Wiki 实时 Source Watch 反复编织
+      const subAPath = path.join(projDir, "raw", "sources", "avatar", "knowledge", "project-prj_ma_sub_prj_sbx.md");
+      const weekPath = path.join(histUpdDir, `project-prj_ma-${isoWeekKey(t0, "Asia/Shanghai")}.md`);
+      const subABefore = fs.readFileSync(subAPath, "utf8");
+      const weekBefore = fs.readFileSync(weekPath, "utf8");
+
       ctxStore.upsertKnowledge({ project_id: subA.id, kind: "fact", title: "独立沙箱支持延迟休眠", content: "默认 200 秒", confidence: 1 });
       const t1 = t0 + 5 * 60_000;
       const r2 = await syncContextKnowledgeToLlmWiki(app, ctxStore, { now: t1 });
-      assert.deepEqual(r2.written, ["raw/sources/avatar/knowledge/project-prj_ma_sub_prj_sbx.md"]);
-      assert.equal(r2.unchanged, 3);
+      assert.deepEqual(r2.written, []);
+      assert.equal(r2.removed, 0);
       assert.equal(r2.rescanned, false);
       assert.equal(r2.rescan_deferred, true);
+      assert.equal(fs.readFileSync(subAPath, "utf8"), subABefore, "冷却期内不得改写源文件，避免触发 LLM Wiki Source Watch");
       assert.equal(mock.rescans.length, 1, "冷却窗口内不应重复触发 LLM Wiki rescan");
       assert.equal(hasPendingLlmWikiSync(app.store), true);
       assert.equal(hasDueLlmWikiSync(app.store, 120, t1), false, "冷却期内未到期，cycle 无需补跑");
 
-      // 冷却期内新增一条动态 -> 只改写当周 updates/ 文件，知识文件零触碰，仍立即可搜可读
       ctxStore.addUpdate({ project_id: subB.id, summary: "E2B 网关灰度切流 20%", time: t1 + 60_000 });
       const r3 = await syncContextKnowledgeToLlmWiki(app, ctxStore, { now: t1 + 60_000 });
-      assert.deepEqual(r3.written, [`raw/sources/avatar/updates/project-prj_ma-${isoWeekKey(t0, "Asia/Shanghai")}.md`]);
+      assert.deepEqual(r3.written, []);
       assert.equal(r3.rescanned, false);
       assert.equal(r3.rescan_deferred, true);
+      assert.equal(fs.readFileSync(weekPath, "utf8"), weekBefore, "冷却期内周动态文件也不得改写");
       assert.equal(mock.rescans.length, 1);
 
-      // 验证虽延后 rescan，新写入的知识经 raw_source 兜底仍立即可搜
+      // 4) 冷却期满（121 分钟后）-> hasDueLlmWikiSync 为 true，一次性批量写入 2 份变更文件（概览与 subB 保持无变化）+ 1 次 rescan 并清零 pending
+      const t2 = t0 + 121 * 60_000;
+      assert.equal(hasDueLlmWikiSync(app.store, 120, t2), true);
+      const r4 = await syncContextKnowledgeToLlmWiki(app, ctxStore, { now: t2 });
+      assert.deepEqual(
+        [...r4.written].sort(),
+        [
+          "raw/sources/avatar/knowledge/project-prj_ma_sub_prj_sbx.md",
+          `raw/sources/avatar/updates/project-prj_ma-${isoWeekKey(t0, "Asia/Shanghai")}.md`,
+        ].sort(),
+      );
+      assert.equal(r4.unchanged, 2, "仅改动的 subA 与当周动态写盘，概览与 subB 保持不变");
+      assert.equal(r4.rescanned, true);
+      assert.equal(r4.rescan_deferred, undefined);
+      assert.equal(mock.rescans.length, 2);
+      assert.equal(hasPendingLlmWikiSync(app.store), false);
+      assert.equal(hasDueLlmWikiSync(app.store, 120, t2), false);
+
+      // 落盘后即便 LLM Wiki 尚未完成异步编织，新写入的知识经 raw_source 兜底仍立即可搜
       mock.setEmptySearch(true);
       const immediateHit = await app.kb.llmWiki.search("延迟休眠 200 秒");
       assert.equal(immediateHit.results.length, 1);
       assert.equal(immediateHit.results[0].path, "raw/sources/avatar/knowledge/project-prj_ma_sub_prj_sbx.md");
       mock.setEmptySearch(false);
 
-      // 4) 冷却期满（121 分钟后）-> hasDueLlmWikiSync 为 true，触发一次合并批量 rescan 并清零 pending
-      const t2 = t0 + 121 * 60_000;
-      assert.equal(hasDueLlmWikiSync(app.store, 120, t2), true);
-      const r4 = await syncContextKnowledgeToLlmWiki(app, ctxStore, { now: t2 });
-      assert.equal(r4.written.length, 0);
-      assert.equal(r4.rescanned, true);
+      // 5) 冷却期内新增后又撤销（净变化为 0）-> 冷却到期后清掉 sync_deferred，但 0 写盘、0 rescan 且不刷新 last_rescan_at
+      const tempK = ctxStore.upsertKnowledge({ project_id: subB.id, kind: "fact", title: "临时试探条目", content: "稍后撤销", confidence: 1 });
+      const rTemp = await syncContextKnowledgeToLlmWiki(app, ctxStore, { now: t2 + 60_000 });
+      assert.equal(rTemp.rescan_deferred, true);
+      assert.equal(rTemp.written.length, 0);
+      ctxStore.deleteEntity("knowledge", tempK.id);
+      const t3 = t2 + 121 * 60_000;
+      assert.equal(hasDueLlmWikiSync(app.store, 120, t3), true);
+      const rReverted = await syncContextKnowledgeToLlmWiki(app, ctxStore, { now: t3 });
+      assert.equal(rReverted.written.length, 0);
+      assert.equal(rReverted.removed, 0);
+      assert.equal(rReverted.rescanned, false, "冷却期内改动已撤销时不得触发空 rescan");
       assert.equal(mock.rescans.length, 2);
       assert.equal(hasPendingLlmWikiSync(app.store), false);
+      assert.equal(app.store.get("kb.llm_wiki.last_rescan_at.p-opt"), String(t2), "无变更到期不刷新冷却起点");
 
-      // 5) 冷却期内手动执行 command kb.sync（forceRescan: true）-> 立即触发 rescan
-      ctxStore.upsertKnowledge({ project_id: subB.id, kind: "fact", title: "E2B 并发上限 500", content: "每租户限流", confidence: 1 });
-      const rDeferred = await syncContextKnowledgeToLlmWiki(app, ctxStore, { now: t2 + 60_000 });
+      // 6) 冷却期内手动执行 command kb.sync（forceRescan: true）-> 立即落盘并触发 rescan
+      // 显式以真实墙钟 Date.now() - 60s 锚定生效中的冷却起点，避免任何运行时刻命中时钟回拨或过期分支导致空验证
+      app.store.set("kb.llm_wiki.last_rescan_at.p-opt", String(Date.now() - 60_000));
+      const subBPath = path.join(projDir, "raw", "sources", "avatar", "knowledge", "project-prj_ma_sub_prj_e2b.md");
+      ctxStore.upsertKnowledge({ project_id: subB.id, kind: "fact", title: "E2B 网关熔断阈值", content: "错误率 5% 熔断", confidence: 1 });
+      // 不带 forceRescan（使用真实墙钟）先验证确实处于冷却期内：延后且不写盘
+      const rDeferred = await syncContextKnowledgeToLlmWiki(app, ctxStore);
+      assert.equal(rDeferred.written.length, 0);
       assert.equal(rDeferred.rescan_deferred, true);
+      assert.equal(hasDueLlmWikiSync(app.store, 120), false, "真实墙钟下当前处于冷却期，尚未到期");
+      assert.doesNotMatch(fs.readFileSync(subBPath, "utf8"), /熔断阈值/);
       assert.equal(mock.rescans.length, 2);
+      // 手动 kb.sync 绕过生效中的冷却窗口：立即落盘、触发 rescan 并清空 sync_deferred
       const manual = await app.commands.exec("kb.sync", {}, { source: "cli", actor: "owner" });
       assert.equal(manual.ok, true);
+      assert.match(manual.message, /更新 1 份/);
       assert.match(manual.message, /已触发重新索引/);
+      assert.match(fs.readFileSync(subBPath, "utf8"), /熔断阈值/);
       assert.equal(mock.rescans.length, 3);
+      assert.equal(hasPendingLlmWikiSync(app.store), false);
 
-      // 6) Drafter 只读背景检索：LLM Wiki 可用时返回精选只读摘要；不可用时降级为空且不抛错
+      // 7) Drafter 只读背景检索：LLM Wiki 可用时返回精选只读摘要；不可用时降级为空且不抛错
       const drafter = new Drafter(app, ctxStore);
       const bg = await drafter.wikiBackground("独立沙箱架构");
       assert.match(bg, /LLM Wiki 相关知识（只读参考）/);
@@ -967,9 +1010,9 @@ describe("LLM Wiki 知识库集成", () => {
       assert.equal(bgDown, "");
       mock.setEnabled(true);
 
-      // 7) 静音顶层项目后，概览、全部子项目、当周及历史周动态文件全部清理
+      // 8) 静音顶层项目后，概览、全部子项目、当周及历史周动态文件全部清理
       ctxStore.setProject(top.id, { muted: true, pinned: true });
-      const rClean = await syncContextKnowledgeToLlmWiki(app, ctxStore, { forceRescan: true, now: t2 + 120_000 });
+      const rClean = await syncContextKnowledgeToLlmWiki(app, ctxStore, { forceRescan: true, now: t3 + 120_000 });
       assert.equal(rClean.removed, 5);
       assert.equal(fs.existsSync(oldArchivePath), false, "静音顶层项目后应清理其全部动态文件");
     } finally {
@@ -1040,15 +1083,19 @@ describe("LLM Wiki 知识库集成", () => {
       }
       assert.equal(r1.rescanned, true);
 
-      // 静音这两个项目后 6 份文件应全部彻底清理（无漏删）
+      // 静音这两个项目并在冷却期内自动同步 -> 暂不删盘也不 rescan，仅记下 sync_deferred
       ctxStore.setProject(longTop, { muted: true, pinned: true });
       ctxStore.setProject(dotTop, { muted: true, pinned: true });
+      app.store.set("kb.llm_wiki.sync_pending", String(t0 + 30_000));
       const r2 = await syncContextKnowledgeToLlmWiki(app, ctxStore, { now: t0 + 60_000 });
-      assert.equal(r2.removed, 6, "长/特殊 ID 的知识与周动态文件静音后必须全部清理");
-      assert.equal(r2.rescan_deferred, true, "冷却期内延后 rescan");
+      assert.equal(r2.removed, 0, "冷却期内暂不删盘，避免触发 Source Watch");
+      assert.equal(r2.rescan_deferred, true, "冷却期内延后落盘与 rescan");
+      assert.ok(app.store.get("kb.llm_wiki.sync_deferred.proj-a"), "应记录 proj-a 延后同步标记");
+      assert.equal(app.store.get("kb.llm_wiki.sync_pending"), "", "连通后冷却期接管 sync_pending，避免每周期空跑");
+      assert.equal(hasDueLlmWikiSync(app.store, 120, t0 + 60_000), false);
 
-      // 3) 多项目切换：proj-a 留有 rescan_pending，切到 proj-b 同步后 hasDueLlmWikiSync 不因 proj-a 空转；切回 proj-a 仍会补发
-      ctxStore.setProject(dotTop, { muted: false, status: "active", pinned: true });
+      // 3) 多项目切换：proj-a 留有 sync_deferred，切到 proj-b 同步后 hasDueLlmWikiSync 不因 proj-a 空转；切回 proj-a 到期后彻底清理全部 6 份文件并 rescan
+      ctxStore.upsertKnowledge({ project_id: "", kind: "fact", title: "全局保底知识", content: "global", confidence: 1 });
       mock.setProjects([
         { id: "proj-a", name: "项目库A", path: projDirA, current: false },
         { id: "proj-b", name: "项目库B", path: projDirB, current: true },
@@ -1057,37 +1104,112 @@ describe("LLM Wiki 知识库集成", () => {
       assert.equal(rB.project_name, "项目库B");
       assert.equal(rB.rescanned, true);
       assert.equal(app.store.get("kb.llm_wiki.project_id"), "proj-b");
-      // 即使超过 120 分钟，默认项目为 proj-b（无 pending），hasDueLlmWikiSync 必须为 false（不因 proj-a 空转）
+      // 即使超过 120 分钟，默认项目为 proj-b（无 pending/deferred），hasDueLlmWikiSync 必须为 false（不因 proj-a 空转）
       assert.equal(hasDueLlmWikiSync(app.store, 120, t0 + 200 * 60_000), false);
 
-      // 切回 proj-a 后，proj-a 遗留的 rescan_pending 仍会被补发
+      // 切回 proj-a 且冷却到期后，proj-a 遗留的 6 份已静音长/特殊 ID 文件被彻底清理（无漏删）并触发 rescan
       mock.setProjects([
         { id: "proj-a", name: "项目库A", path: projDirA, current: true },
         { id: "proj-b", name: "项目库B", path: projDirB, current: false },
       ]);
       const rBackA = await syncContextKnowledgeToLlmWiki(app, ctxStore, { now: t0 + 200 * 60_000 });
       assert.equal(rBackA.project_name, "项目库A");
+      assert.equal(rBackA.removed, 6, "长/特殊 ID 的知识与周动态文件静音后必须全部清理");
       assert.equal(rBackA.rescanned, true);
+      assert.equal(app.store.get("kb.llm_wiki.sync_deferred.proj-a"), "");
 
-      // 孤儿项目（proj-deleted）的 pending 在下次同步时应被自动清除
+      // 孤儿项目（proj-deleted）的 rescan_pending 与 sync_deferred 在下次同步时均应被自动清除
       app.store.set("kb.llm_wiki.rescan_pending.proj-deleted", String(t0));
+      app.store.set("kb.llm_wiki.sync_deferred.proj-deleted", String(t0));
       await syncContextKnowledgeToLlmWiki(app, ctxStore, { now: t0 + 201 * 60_000 });
       assert.equal(app.store.get("kb.llm_wiki.rescan_pending.proj-deleted"), "");
+      assert.equal(app.store.get("kb.llm_wiki.sync_deferred.proj-deleted"), "");
 
-      // 4) 时钟回拨（last_rescan_at > now）与 NaN 防护 + Settings 热更新 rescan_cooldown_min -> 0 立即到期
-      app.store.set("kb.llm_wiki.rescan_pending.proj-a", String(t0));
+      // 3b) 临时 opts.project 命中冷却时不得覆盖默认 project_id，也不得误清全局 sync_pending
+      app.store.set("kb.llm_wiki.last_rescan_at.proj-b", String(t0 + 200 * 60_000));
+      app.store.set("kb.llm_wiki.sync_pending", String(t0 + 200 * 60_000));
+      const rTempProj = await syncContextKnowledgeToLlmWiki(app, ctxStore, { project: "proj-b", now: t0 + 201 * 60_000 });
+      assert.equal(rTempProj.rescan_deferred, true);
+      assert.equal(rTempProj.written.length, 0);
+      assert.equal(app.store.get("kb.llm_wiki.project_id"), "proj-a", "临时 --project 不得覆盖默认 project_id");
+      assert.ok(app.store.get("kb.llm_wiki.sync_pending"), "临时 --project 命中冷却不得误清全局 sync_pending");
+      assert.ok(app.store.get("kb.llm_wiki.sync_deferred.proj-b"));
+      app.store.set("kb.llm_wiki.sync_pending", "");
+      app.store.set("kb.llm_wiki.sync_deferred.proj-b", "");
+
+      // 3c) project_id 为空时 hasDueLlmWikiSync 回退扫描 sync_deferred.% 与 rescan_pending.%
+      app.store.set("kb.llm_wiki.project_id", "");
+      app.store.set("kb.llm_wiki.last_rescan_at.proj-a", String(t0 + 200 * 60_000));
+      app.store.set("kb.llm_wiki.sync_deferred.proj-a", String(t0 + 201 * 60_000));
+      assert.equal(hasDueLlmWikiSync(app.store, 120, t0 + 201 * 60_000), false);
+      assert.equal(hasDueLlmWikiSync(app.store, 120, t0 + 321 * 60_000), true, "无 project_id 时应识别到期的 sync_deferred");
+      app.store.set("kb.llm_wiki.sync_deferred.proj-a", "");
+      app.store.set("kb.llm_wiki.rescan_pending.proj-a", String(t0 + 201 * 60_000));
+      assert.equal(hasDueLlmWikiSync(app.store, 120, t0 + 201 * 60_000), false);
+      assert.equal(hasDueLlmWikiSync(app.store, 120, t0 + 321 * 60_000), true, "无 project_id 时应识别到期的 rescan_pending");
+      app.store.set("kb.llm_wiki.rescan_pending.proj-a", "");
+      app.store.set("kb.llm_wiki.project_id", "proj-a");
+
+      // 3d) 冷却到期写盘成功但 rescan 失败 -> sync_deferred 交接为 rescan_pending 且不刷新 last_rescan_at；
+      //     下轮即便与 sync_deferred 并存且 0 写盘，仍补发 rescan 并清空全部标记
+      ctxStore.upsertKnowledge({ project_id: "", kind: "fact", title: "冷却交接测试", content: "handoff", confidence: 1 });
+      const rDeferHandoff = await syncContextKnowledgeToLlmWiki(app, ctxStore, { now: t0 + 202 * 60_000 });
+      assert.equal(rDeferHandoff.rescan_deferred, true);
+      assert.ok(app.store.get("kb.llm_wiki.sync_deferred.proj-a"));
+      mock.setFailRescan(true);
+      await assert.rejects(() => syncContextKnowledgeToLlmWiki(app, ctxStore, { now: t0 + 325 * 60_000 }), /rescan/);
+      mock.setFailRescan(false);
+      const globalAPath = path.join(projDirA, "raw", "sources", "avatar", "knowledge", "global.md");
+      assert.match(fs.readFileSync(globalAPath, "utf8"), /冷却交接测试/, "rescan 失败前变更已落盘");
+      assert.equal(app.store.get("kb.llm_wiki.sync_deferred.proj-a"), "", "落盘完成后应清除 sync_deferred");
+      assert.ok(app.store.get("kb.llm_wiki.rescan_pending.proj-a"), "rescan 失败后应交接记录 rescan_pending");
+      assert.equal(app.store.get("kb.llm_wiki.last_rescan_at.proj-a"), String(t0 + 200 * 60_000), "rescan 失败不得刷新冷却起点");
+      assert.equal(hasDueLlmWikiSync(app.store, 120, t0 + 326 * 60_000), true);
+      // 模拟旧版升级后 rescan_pending 与 sync_deferred 并存且净变化为 0 -> 仍必须补发 rescan 并清空两者
+      app.store.set("kb.llm_wiki.sync_deferred.proj-a", String(t0 + 325 * 60_000));
+      const rRetryHandoff = await syncContextKnowledgeToLlmWiki(app, ctxStore, { now: t0 + 326 * 60_000 });
+      assert.equal(rRetryHandoff.written.length, 0);
+      assert.equal(rRetryHandoff.removed, 0);
+      assert.equal(rRetryHandoff.rescanned, true, "存在 rescan_pending 时即便 0 写盘也必须补发 rescan");
+      assert.equal(app.store.get("kb.llm_wiki.sync_deferred.proj-a"), "");
+      assert.equal(app.store.get("kb.llm_wiki.rescan_pending.proj-a"), "");
+      assert.equal(app.store.get("kb.llm_wiki.last_rescan_at.proj-a"), String(t0 + 326 * 60_000));
+
+      // 3e) 写盘中途失败（前序项目文件已落盘，后续 global.md 为软链抛错）-> 保留 sync_deferred 且记下 rescan_pending；恢复后重试清空
+      ctxStore.setProject(dotTop, { muted: false, status: "active", pinned: true });
+      const rDeferPartial = await syncContextKnowledgeToLlmWiki(app, ctxStore, { now: t0 + 327 * 60_000 });
+      assert.equal(rDeferPartial.rescan_deferred, true);
+      fs.unlinkSync(globalAPath);
+      fs.symlinkSync(path.join(dir, "dummy-target.md"), globalAPath);
+      await assert.rejects(() => syncContextKnowledgeToLlmWiki(app, ctxStore, { now: t0 + 450 * 60_000 }), /软链/);
+      assert.ok(app.store.get("kb.llm_wiki.sync_deferred.proj-a"), "写盘中途失败必须保留 sync_deferred 供下轮重试");
+      assert.ok(app.store.get("kb.llm_wiki.rescan_pending.proj-a"), "已有部分文件落盘时应同时记下 rescan_pending");
+      fs.unlinkSync(globalAPath);
+      const rRecovered = await syncContextKnowledgeToLlmWiki(app, ctxStore, { now: t0 + 451 * 60_000 });
+      assert.equal(rRecovered.rescanned, true);
+      assert.equal(app.store.get("kb.llm_wiki.sync_deferred.proj-a"), "");
+      assert.equal(app.store.get("kb.llm_wiki.rescan_pending.proj-a"), "");
+
+      // 4) 时钟回拨（last_rescan_at > now）与 NaN 防护 + Settings 热更新 rescan_cooldown_min -> 0 立即到期并落盘
+      app.store.set("kb.llm_wiki.sync_deferred.proj-a", String(t0));
       app.store.set("kb.llm_wiki.last_rescan_at.proj-a", String(t0 + 999_999_999));
       assert.equal(hasDueLlmWikiSync(app.store, 120, t0 + 1000), true, "时钟回拨后应视为到期避免假死");
-      assert.equal(hasDueLlmWikiSync(app.store, Number.NaN, t0 + 1000), true, "NaN 冷却值不得阻塞 rescan");
+      assert.equal(hasDueLlmWikiSync(app.store, Number.NaN, t0 + 1000), true, "NaN 冷却值不得阻塞同步");
 
-      app.store.set("kb.llm_wiki.last_rescan_at.proj-a", String(t0 + 200 * 60_000));
-      assert.equal(hasDueLlmWikiSync(app.store, 120, t0 + 201 * 60_000), false);
+      app.store.set("kb.llm_wiki.last_rescan_at.proj-a", String(t0 + 451 * 60_000));
+      assert.equal(hasDueLlmWikiSync(app.store, 120, t0 + 452 * 60_000), false);
       assert.equal(isHotPath(["kb", "llm_wiki", "rescan_cooldown_min"]), true);
       const settings = new SettingsService(app);
       const putRes = await settings.put({ kb: { llm_wiki: { rescan_cooldown_min: 0 } } });
       assert.equal(putRes.ok, true);
       assert.equal(putRes.restart_required, false);
-      assert.equal(hasDueLlmWikiSync(app.store, app.cfg.kb.llm_wiki.rescan_cooldown_min, t0 + 201 * 60_000), true);
+      assert.equal(hasDueLlmWikiSync(app.store, app.cfg.kb.llm_wiki.rescan_cooldown_min, t0 + 452 * 60_000), true);
+      // 设为 0 后冷却期内变动立即落盘并 rescan
+      ctxStore.upsertKnowledge({ project_id: "", kind: "fact", title: "热更新立即同步", content: "now", confidence: 1 });
+      const rZero = await syncContextKnowledgeToLlmWiki(app, ctxStore, { now: t0 + 452 * 60_000 });
+      assert.deepEqual(rZero.written, ["raw/sources/avatar/knowledge/global.md"]);
+      assert.equal(rZero.rescanned, true);
+      assert.equal(rZero.rescan_deferred, undefined);
 
       // 5) Drafter.wikiBackground：清洗 title/path 换行防注入、projects() 挂起遵守总超时预算、feishu 模式短路返回空
       const drafter = new Drafter(app, ctxStore);

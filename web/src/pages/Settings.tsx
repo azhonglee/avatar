@@ -738,14 +738,14 @@ export function SettingsForm({ view, onSaved }: { view: SettingsView; onSaved: (
                   <Text path="kb.llm_wiki.project" label="LLM Wiki 目标项目" hint="current（当前打开项目）或项目名 / UUID / 绝对路径" />
                   <Text path="kb.llm_wiki.source_subdir" label="源文件子目录" hint="写入 <项目>/raw/sources/<子目录>/，默认 avatar" />
                   <Num path="kb.llm_wiki.sync_min_confidence" label="自动同步最低置信度" min={0} max={1} step={0.05} hint="工作图谱知识置信度达到该值才自动同步到 LLM Wiki" />
-                  <Num path="kb.llm_wiki.rescan_cooldown_min" label="自动编织冷却间隔（分钟）" min={0} max={1440} step={10} hint="自动同步触发 LLM Wiki 大模型编织的最小间隔（默认 120；0=每次变动立即编织；源文件仍实时落盘可读）" />
+                  <Num path="kb.llm_wiki.rescan_cooldown_min" label="自动编织冷却间隔（分钟）" min={0} max={1440} step={10} hint="自动同步批量落盘与触发 LLM Wiki 大模型编织的最小间隔（默认 120；0=每次变动立即同步；冷却期内本地图谱仍实时更新，避免高频写入反复触发 Source Watch 编织，手动 pa kb sync 可立即执行）" />
                 </>
               )}
             </div>
             <div className="toggles">
               <Toggle path="kb.minutes_notes" label="妙记生成后自动整理进知识库" hint="自动提炼会议结论与待办" />
               {getIn(draft, "kb.provider") === "llm_wiki" && (
-                <Toggle path="kb.llm_wiki.sync_context" label="工作图谱知识自动同步到 LLM Wiki" hint="自动将工作图谱知识按子项目拆分写入 raw/sources，并按冷却间隔批量触发 rescan" />
+                <Toggle path="kb.llm_wiki.sync_context" label="工作图谱知识自动同步到 LLM Wiki" hint="按冷却间隔将工作图谱知识按子项目拆分批量写入 raw/sources 并触发 rescan（手动 pa kb sync 可立即同步）" />
               )}
             </div>
           </Section>

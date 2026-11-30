@@ -106,7 +106,7 @@ const Schema = z.object({
           sync_context: z.boolean().default(true),
           /** 自动同步到 LLM Wiki 的最低知识置信度（默认 0.7；人工/命令写入的 confidence=1 始终同步） */
           sync_min_confidence: z.number().min(0).max(1).default(0.7),
-          /** 自动后台同步触发 LLM Wiki `sources/rescan`（大模型编织与向量化）的冷却间隔（分钟；默认 120，0 表示每次变动立即 rescan；文件仍实时落盘立即可搜可读） */
+          /** 自动后台同步批量落盘并触发 LLM Wiki `sources/rescan`（大模型编织与向量化）的冷却间隔（分钟；默认 120，0 表示每次变动立即同步；冷却期内本地工作图谱仍实时更新，避免高频写入反复触发 Source Watch 编织，手动 `pa kb sync` 可立即执行） */
           rescan_cooldown_min: z.number().int().min(0).max(1440).default(120),
         })
         .prefault({}),
