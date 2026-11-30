@@ -9,7 +9,7 @@ import { KnowledgeBase } from "../src/board.ts";
 import { loadConfig, ROOT } from "../src/config.ts";
 import { parseEventStderr } from "../src/events.ts";
 import { decide } from "../src/guard.ts";
-import { extractDoubaoSessionId, inspectCodexSandbox, resolveBin, resolveOptionalBin, runHarness } from "../src/harness.ts";
+import { deleteDoubaoSession, extractDoubaoSessionId, inspectCodexSandbox, renameDoubaoSession, resolveBin, resolveOptionalBin, runHarness } from "../src/harness.ts";
 import { extractOwnerOpenId, Lark, LarkError } from "../src/lark.ts";
 import { Store } from "../src/store.ts";
 import { endOfLocalDay } from "../src/workflows/brief.ts";
@@ -513,6 +513,127 @@ process.stdout.write("OK:" + sid);
     } finally {
       if (prevKey === undefined) delete process.env.PA_FEISHU_WEB_KEY;
       else process.env.PA_FEISHU_WEB_KEY = prevKey;
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("doubao-cli 滚动会话原语：keepSession / resumeSessionId / exposePaConfig / renameDoubaoSession / deleteDoubaoSession", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pa-doubao-rolling-"));
+  try {
+    const mgmtLog = path.join(tmp, "mgmt.log");
+    const fake = path.join(tmp, "fake-doubao");
+    fs.writeFileSync(
+      fake,
+      `#!/usr/bin/env node
+const fs = require("node:fs");
+const argv = process.argv.slice(2);
+if (argv[0] === "rename" || argv[0] === "delete") {
+  const stdinIsSocket = fs.fstatSync(0).isSocket();
+  if (stdinIsSocket) {
+    process.stderr.write("stdin must be a terminal, pipe or regular file\\n");
+    process.exit(1);
+  }
+  fs.appendFileSync(${JSON.stringify(mgmtLog)}, JSON.stringify({ cmd: argv[0], argv, noUpdate: process.env.DOUBAO_CLI_NO_UPDATE_CHECK, leaked: process.env.PA_FEISHU_WEB_KEY || "", paConfig: process.env.PA_CONFIG ?? null, proxy: process.env.TEST_EXPANDED ?? "" }) + "\\n");
+  process.exit(0);
+}
+const input = fs.readFileSync(0, "utf8");
+const ri = argv.indexOf("--resume");
+const sid = ri >= 0 ? argv[ri + 1] : "sess_created_1";
+process.stderr.write(JSON.stringify({ type: "session", session_id: sid }) + "\\n");
+process.stdout.write(JSON.stringify({ argv, input, paConfig: process.env.PA_CONFIG ?? null }));
+`,
+      { mode: 0o755 },
+    );
+    const cfgFile = path.join(tmp, "config.yaml");
+    fs.writeFileSync(
+      cfgFile,
+      JSON.stringify({
+        data_dir: path.join(tmp, "data"),
+        owner: { open_id: "ou_owner" },
+        harnesses: { doubao: { type: "doubao-cli", cmd: fake, env: { TEST_EXPANDED: "${TEST_SRC_VAL}" } } },
+        roles: { brain: "doubao" },
+      }),
+    );
+    const cfg = loadConfig(cfgFile);
+    const cwd = path.join(tmp, "work");
+    const readMgmt = () =>
+      fs.existsSync(mgmtLog)
+        ? fs.readFileSync(mgmtLog, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l) as { cmd: string; argv: string[]; noUpdate: string; leaked: string; paConfig: string | null; proxy: string })
+        : [];
+
+    const prevKey = process.env.PA_FEISHU_WEB_KEY;
+    const prevCfg = process.env.PA_CONFIG;
+    const prevSrc = process.env.TEST_SRC_VAL;
+    process.env.PA_FEISHU_WEB_KEY = "secret-must-not-leak";
+    process.env.PA_CONFIG = "/host/should-not-leak.yaml";
+    process.env.TEST_SRC_VAL = "expanded-ok";
+    try {
+      // 1) keepSession=true 不自动 delete，且默认剥离 PA_CONFIG
+      const r1 = await runHarness(cfg, {
+        harness: "doubao",
+        prompt: "turn 1",
+        cwd,
+        tools: "write",
+        lark: "agent",
+        timeoutSec: 30,
+        logFile: path.join(tmp, "t1.log"),
+        keepSession: true,
+      });
+      assert.equal(r1.ok, true);
+      assert.equal(r1.sessionId, "sess_created_1");
+      assert.equal(JSON.parse(r1.text).paConfig, null, "默认不得透传宿主 PA_CONFIG");
+      assert.equal(readMgmt().length, 0, "keepSession=true 不得自动删除云端会话");
+
+      // 2) resumeSessionId + exposePaConfig=true：传 --resume 且暴露当前实例 cfg.file，不自动 delete
+      const r2 = await runHarness(cfg, {
+        harness: "doubao",
+        prompt: "turn 2",
+        cwd,
+        tools: "write",
+        lark: "agent",
+        timeoutSec: 30,
+        logFile: path.join(tmp, "t2.log"),
+        resumeSessionId: "sess_created_1",
+        keepSession: true,
+        exposePaConfig: true,
+      });
+      assert.equal(r2.ok, true);
+      assert.equal(r2.sessionId, "sess_created_1");
+      const out2 = JSON.parse(r2.text) as { argv: string[]; paConfig: string | null };
+      const ri = out2.argv.indexOf("--resume");
+      assert.ok(ri >= 0 && out2.argv[ri + 1] === "sess_created_1");
+      assert.equal(out2.paConfig, cfgFile);
+      assert.equal(readMgmt().length, 0);
+
+      // 3) renameDoubaoSession & deleteDoubaoSession（stdin 非 socket、剥离敏感 env、拒绝非法 ID）
+      assert.equal(await renameDoubaoSession(cfg, "doubao", "sess_created_1", "Avatar · 测试项目\n多行"), true);
+      assert.equal(await renameDoubaoSession(cfg, "doubao", "--bad-id", "x"), false);
+      const delBad = await deleteDoubaoSession(cfg, "doubao", "--all");
+      assert.equal(delBad.ok, false);
+      const delOk = await deleteDoubaoSession(cfg, "doubao", "sess_created_1");
+      assert.equal(delOk.ok, true);
+
+      const logs = readMgmt();
+      assert.equal(logs.length, 2);
+      assert.deepEqual(logs[0].argv, ["rename", "sess_created_1", "Avatar · 测试项目 多行"]);
+      assert.equal(logs[0].noUpdate, "1");
+      assert.equal(logs[0].leaked, "");
+      assert.equal(logs[0].paConfig, null, "管理子命令不得透传宿主 PA_CONFIG");
+      assert.equal(logs[0].proxy, "expanded-ok", "管理子命令应对 harness.env 展开 ${VAR}");
+      assert.deepEqual(logs[1].argv, ["delete", "sess_created_1", "--yes"]);
+      assert.equal(logs[1].noUpdate, "1");
+      assert.equal(logs[1].leaked, "");
+      assert.equal(logs[1].paConfig, null);
+      assert.equal(logs[1].proxy, "expanded-ok");
+    } finally {
+      if (prevKey === undefined) delete process.env.PA_FEISHU_WEB_KEY;
+      else process.env.PA_FEISHU_WEB_KEY = prevKey;
+      if (prevCfg === undefined) delete process.env.PA_CONFIG;
+      else process.env.PA_CONFIG = prevCfg;
+      if (prevSrc === undefined) delete process.env.TEST_SRC_VAL;
+      else process.env.TEST_SRC_VAL = prevSrc;
     }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });

@@ -124,6 +124,56 @@ function SourcesCard({ s }: { s: CtxStatus }) {
   );
 }
 
+function SessionsCard({ s }: { s: CtxStatus }) {
+  const cmd = useCommand();
+  const list = s.sessions ?? [];
+  if (!list.length) return null;
+  const kindLabel = (k: "brain" | "project" | "global") => (k === "brain" ? "全局大脑" : k === "project" ? "项目上下文" : "全局图谱");
+  const anyBusy = cmd.isPending("session:all") || list.some((x) => cmd.isPending(`session:${x.scope}`));
+  return (
+    <Card
+      title={
+        <>
+          活跃滚动会话<span className="count">{list.length}</span>
+        </>
+      }
+      actions={
+        <button
+          className="btn btn-sm"
+          disabled={anyBusy}
+          onClick={() => void cmd.run("context.session_reset", {}, { key: "session:all" })}
+        >
+          全部重置
+        </button>
+      }
+    >
+      <ul className="src-list">
+        {list.map((x) => {
+          const key = `session:${x.scope}`;
+          return (
+            <li key={x.scope}>
+              <span className={`dot ${x.kind === "brain" ? "dot-info" : "dot-success"}`} aria-hidden />
+              <span className="src-name" title={`${kindLabel(x.kind)} · ${x.harness} · ${x.session_id}`}>
+                {x.title || x.scope}
+              </span>
+              <span className="muted small">
+                {x.turns}/{x.max_turns} 轮 · <RelTime ts={x.updated} />
+              </span>
+              <button
+                className="btn btn-sm"
+                disabled={anyBusy}
+                onClick={() => void cmd.run("context.session_reset", { scope: x.scope }, { key })}
+              >
+                重置
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+    </Card>
+  );
+}
+
 export function TodayPage() {
   const meta = useMeta();
   const cmd = useCommand();
@@ -228,6 +278,7 @@ export function TodayPage() {
                     )}
                   </Card>
                   <SourcesCard s={t.status} />
+                  <SessionsCard s={t.status} />
                   {t.status.running && <Pill tone="info">正在采集与理解…</Pill>}
                 </div>
               </div>

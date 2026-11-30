@@ -1,0 +1,982 @@
+import type { App } from "../app.ts";
+import type { CtxConvTier, CtxItemStatus, CtxItemView, CtxSessionView } from "../api/types.ts";
+import { deleteDoubaoSession, isDoubaoResumed, renameDoubaoSession, type HarnessResult } from "../harness.ts";
+import { errMsg, log, truncate } from "../util.ts";
+import type { FocusManager } from "./focus.ts";
+import { norm, realConvName, type ContextStore, type ItemRow, type ProjectRow, type SessionRow } from "./store.ts";
+import type { ContextViews } from "./views.ts";
+
+/**
+ * 核心 Brain 两层能力基础设施：
+ *   - Layer 1（全局意图与知识大脑）：全局图谱概览、按需只读检索、主人交互滚动会话（Avatar · 全局大脑）；
+ *   - Layer 2（项目级上下文）：按顶层活跃项目归属路由、项目族完整上下文包（跨群事项/知识/动态/冲突/联系人）、
+ *     每项目独立滚动长会话（Avatar · <项目名>）与按轮数/时长轮转、手删自愈、失败孤儿清理。
+ */
+
+const HOUR = 3_600_000;
+const DAY = 24 * HOUR;
+
+export const BRAIN_GLOBAL_SCOPE = "brain:global";
+export const BRAIN_GLOBAL_TITLE = "Avatar · 全局大脑";
+export const GRAPH_GLOBAL_SCOPE = "global";
+export const GRAPH_GLOBAL_TITLE = "Avatar · 全局图谱";
+
+export function projectScope(rootId: string): string {
+  return `project:${rootId}`;
+}
+
+export function projectSessionTitle(name: string): string {
+  const clean = name.replace(/[\r\n]+/g, " ").trim();
+  return `Avatar · ${clean.slice(0, 50) || "未命名项目"}`;
+}
+
+export function isSystemProject(p: ProjectRow): boolean {
+  return p.name.startsWith("Meego · ") || p.name === "飞书任务" || p.name === "飞书任务（历史）";
+}
+
+/** 归约到活跃、非静音、非系统的顶层项目；若已归档/静音/系统项目则返回 undefined */
+export function rootProjectOf(store: ContextStore, projectId: string): ProjectRow | undefined {
+  if (!projectId) return undefined;
+  const p = store.project(projectId);
+  if (!p) return undefined;
+  const top = p.parent_id ? (store.project(p.parent_id) ?? p) : p;
+  if (top.status !== "active" || top.muted || isSystemProject(top)) return undefined;
+  return top;
+}
+
+/** 列出所有活跃、非静音、非系统的顶层项目 */
+export function activeTopProjects(store: ContextStore): ProjectRow[] {
+  return store.projects().filter((p) => !p.parent_id && p.status === "active" && !p.muted && !isSystemProject(p));
+}
+
+/** 返回项目族 ID 列表：顶层项目 + 全部活跃未静音子项目 */
+export function projectFamilyIds(store: ContextStore, rootId: string): string[] {
+  const kids = store.children(rootId).filter((c) => c.status === "active" && !c.muted);
+  return [rootId, ...kids.map((c) => c.id)];
+}
+
+const fmtShort = (ms: number, tz: string) =>
+  new Intl.DateTimeFormat("zh-CN", {
+    timeZone: tz,
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).format(new Date(ms));
+
+const fmtDate = (ms: number, tz: string) =>
+  new Intl.DateTimeFormat("zh-CN", { timeZone: tz, month: "2-digit", day: "2-digit" }).format(new Date(ms));
+
+const hasCjk = (s: string) => /[\u4e00-\u9fff]/.test(s);
+
+/** 判断候选关键词是否足够具体（避免 "ai" / "群" / "测试" 等超短词误命中） */
+function isSpecificKey(n: string): boolean {
+  if (!n) return false;
+  return hasCjk(n) ? n.length >= 3 : n.length >= 4;
+}
+
+/** 构造所有活跃项目（顶层 + 子项目）到其顶层项目的匹配键表 */
+function projectMatchEntries(store: ContextStore): { root: ProjectRow; key: string; raw: string }[] {
+  const out: { root: ProjectRow; key: string; raw: string }[] = [];
+  for (const p of store.projects()) {
+    if (p.status !== "active" || p.muted || isSystemProject(p)) continue;
+    const root = rootProjectOf(store, p.id);
+    if (!root) continue;
+    for (const raw of [p.name, ...p.aliases]) {
+      const k = norm(raw);
+      if (isSpecificKey(k)) out.push({ root, key: k, raw });
+    }
+  }
+  return out;
+}
+
+/**
+ * 基于工作图谱证据边（跨 oc_ / pw_chat: 别名）与会话真实名，推导某个会话归属的顶层项目。
+ * 若证据跨多个顶层项目且无明显主归属，或尚无归属信号，返回 undefined（路由到全局作用域）。
+ */
+export function resolveConvProject(
+  store: ContextStore,
+  focus: FocusManager,
+  conv: string,
+  convName = "",
+): ProjectRow | undefined {
+  const aliases = focus.aliasesOf(conv);
+  const scores = new Map<string, { project: ProjectRow; score: number }>();
+  const addScore = (projectId: string, weight: number) => {
+    const root = rootProjectOf(store, projectId);
+    if (!root) return;
+    const cur = scores.get(root.id);
+    if (cur) cur.score += weight;
+    else scores.set(root.id, { project: root, score: weight });
+  };
+
+  if (aliases.length) {
+    const placeholders = aliases.map(() => "?").join(",");
+    const since = Date.now() - 14 * DAY;
+
+    const itemRows = store.db
+      .prepare(
+        `SELECT DISTINCT i.id, i.project_id, i.status, i.last_seen
+         FROM ctx_evidence e
+         JOIN ctx_obs o ON o.id = e.obs_id
+         JOIN ctx_item i ON i.id = e.entity_id
+         WHERE e.entity = 'item' AND o.conv IN (${placeholders}) AND i.project_id != ''`,
+      )
+      .all(...aliases) as { id: string; project_id: string; status: string; last_seen: number }[];
+    for (const r of itemRows) {
+      if (r.status === "open" || r.status === "snoozed") addScore(r.project_id, 3);
+      else if (r.status === "done" && r.last_seen >= since) addScore(r.project_id, 1);
+    }
+
+    const knwRows = store.db
+      .prepare(
+        `SELECT DISTINCT k.id, k.project_id
+         FROM ctx_evidence e
+         JOIN ctx_obs o ON o.id = e.obs_id
+         JOIN ctx_knowledge k ON k.id = e.entity_id
+         WHERE e.entity = 'knowledge' AND o.conv IN (${placeholders}) AND k.project_id != ''`,
+      )
+      .all(...aliases) as { id: string; project_id: string }[];
+    for (const r of knwRows) addScore(r.project_id, 2);
+
+    const updRows = store.db
+      .prepare(
+        `SELECT DISTINCT u.id, u.project_id
+         FROM ctx_evidence e
+         JOIN ctx_obs o ON o.id = e.obs_id
+         JOIN ctx_update u ON u.id = e.entity_id
+         WHERE e.entity = 'update' AND o.conv IN (${placeholders}) AND u.project_id != '' AND u.time >= ?`,
+      )
+      .all(...aliases, since) as { id: string; project_id: string }[];
+    for (const r of updRows) addScore(r.project_id, 1);
+
+    const aliasSet = new Set(aliases);
+    for (const c of store.conflicts("open")) {
+      if (!c.project_id) continue;
+      if (c.claims.some((cl) => {
+        const o = cl.obs_id ? store.obs(cl.obs_id) : undefined;
+        return !!o && aliasSet.has(o.conv);
+      })) {
+        addScore(c.project_id, 3);
+      }
+    }
+  }
+
+  if (scores.size) {
+    const ranked = [...scores.values()].sort((a, b) => b.score - a.score);
+    if (ranked.length === 1 || ranked[0].score >= ranked[1].score * 2) return ranked[0].project;
+    return undefined;
+  }
+
+  // 冷启动兜底：会话真实名称（含跨通道 oc_ / pw_chat: 别名与个人 Web 群名缓存）明确包含且仅命中 1 个活跃顶层项目
+  const nameCandidates: string[] = [];
+  const pushName = (s?: string) => {
+    const clean = realConvName(s ?? "");
+    if (clean && !nameCandidates.includes(clean)) nameCandidates.push(clean);
+  };
+  pushName(convName);
+  for (const a of aliases) {
+    pushName(store.latestRealConvName(a));
+    if (a.startsWith("pw_chat:")) pushName(store.pwAlias("chat_name", a.slice("pw_chat:".length)));
+  }
+  for (const name of nameCandidates) {
+    const matched = matchUniqueProjectByText(store, name);
+    if (matched) return matched;
+  }
+  return undefined;
+}
+
+/** 根据用户提问或会话名匹配所有命中的活跃顶层项目（用于区分 0 命中 / 唯一命中 / 跨多项目对比） */
+export function matchProjectsByText(store: ContextStore, text: string): ProjectRow[] {
+  if (!text.trim()) return [];
+  // 1) 显式项目 ID 命中（如 prj_xxxxxxxx）
+  const idMatches = text.match(/\bprj_[a-zA-Z0-9_-]{4,}\b/g);
+  if (idMatches?.length) {
+    const roots = new Map<string, ProjectRow>();
+    for (const id of idMatches) {
+      const r = rootProjectOf(store, id);
+      if (r) roots.set(r.id, r);
+    }
+    if (roots.size) return [...roots.values()];
+  }
+
+  // 2) 名称 / 别名子串命中
+  const hay = norm(text);
+  if (!hay) return [];
+  const matched = new Map<string, { root: ProjectRow; bestLen: number }>();
+  for (const e of projectMatchEntries(store)) {
+    if (!hay.includes(e.key)) continue;
+    const cur = matched.get(e.root.id);
+    if (!cur || e.key.length > cur.bestLen) matched.set(e.root.id, { root: e.root, bestLen: e.key.length });
+  }
+  return [...matched.values()].sort((a, b) => b.bestLen - a.bestLen).map((x) => x.root);
+}
+
+/** 根据用户提问或会话名匹配唯一活跃顶层项目；命中多个顶层项目时返回 undefined（交由全局层统筹） */
+export function matchUniqueProjectByText(store: ContextStore, text: string): ProjectRow | undefined {
+  const list = matchProjectsByText(store, text);
+  return list.length === 1 ? list[0] : undefined;
+}
+
+export interface ScopeTarget {
+  scope: string;
+  title: string;
+  rootProject?: ProjectRow;
+}
+
+/** 解析单个会话在后台理解层应路由到的滚动会话作用域 */
+export function scopeForConv(store: ContextStore, focus: FocusManager, conv: string, convName = ""): ScopeTarget {
+  const root = resolveConvProject(store, focus, conv, convName);
+  if (root) {
+    return {
+      scope: projectScope(root.id),
+      title: projectSessionTitle(root.name),
+      rootProject: root,
+    };
+  }
+  return { scope: GRAPH_GLOBAL_SCOPE, title: GRAPH_GLOBAL_TITLE };
+}
+
+// ───────── 滚动会话管理器（Layer 1 全局大脑 + Layer 2 项目上下文共用） ─────────
+
+export interface RollingCallOpts<T> {
+  scope: string;
+  title: string;
+  harness: string;
+  /** true 时强制无状态执行（如他人 /pa、定时 job、或非滚动路径），绝不复用/写入 ctx_session */
+  stateless?: boolean;
+  signal?: AbortSignal;
+  invoke: (ctx: { isResume: boolean; resumeSessionId?: string; keepSession: boolean }) => Promise<HarnessResult>;
+  parse: (r: HarnessResult) => T;
+  /** 续接失败时是否允许自动冷启动重跑（超时绝不重跑；写能力对话需显式收紧以保证至多一次） */
+  canFallback?: (r: HarnessResult, err: string, elapsedMs: number) => boolean;
+  onFallback?: (reason: string) => void;
+}
+
+export interface RollingCallResult<T> {
+  value: T;
+  result: HarnessResult;
+  resumed: boolean;
+  rotated: boolean;
+}
+
+export class SessionManager {
+  app: App;
+  store: ContextStore;
+  /** per-scope 串行互斥链：同 scope 严格串行，不同 scope 可并发 */
+  private readonly locks = new Map<string, Promise<void>>();
+
+  constructor(app: App, store: ContextStore) {
+    this.app = app;
+    this.store = store;
+  }
+
+  private get cfg() {
+    return this.app.cfg;
+  }
+
+  /** 判断某 harness 在当前配置下是否启用了云端滚动会话（手工配置了 --resume/-c 时不接管，避免误改名/误删用户会话） */
+  isRollingEnabled(harnessName: string): boolean {
+    if (this.cfg.context.session.mode !== "project") return false;
+    const h = this.cfg.harnesses[harnessName];
+    return !!h && h.type === "doubao-cli" && !isDoubaoResumed(h.extraArgs);
+  }
+
+  /** 可中断的 per-scope 串行锁：取消等待时只放行自身槽位，不破坏前序仍在运行的锁保护 */
+  async withScopeLock<T>(scope: string, signal: AbortSignal | undefined, fn: () => Promise<T>): Promise<T> {
+    if (signal?.aborted) throw new Error("aborted");
+    const prev = this.locks.get(scope) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((r) => {
+      release = r;
+    });
+    const tail = prev.then(
+      () => next,
+      () => next,
+    );
+    this.locks.set(scope, tail);
+    void tail.finally(() => {
+      if (this.locks.get(scope) === tail) this.locks.delete(scope);
+    });
+
+    let onAbort: (() => void) | undefined;
+    try {
+      if (signal) {
+        await new Promise<void>((resolve, reject) => {
+          if (signal.aborted) {
+            reject(new Error("aborted"));
+            return;
+          }
+          onAbort = () => reject(new Error("aborted"));
+          signal.addEventListener("abort", onAbort, { once: true });
+          prev.then(
+            () => resolve(),
+            () => resolve(),
+          );
+        });
+      } else {
+        await prev;
+      }
+    } catch (e) {
+      release();
+      throw e;
+    } finally {
+      if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+    }
+
+    if (signal?.aborted) {
+      release();
+      throw new Error("aborted");
+    }
+
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+
+  /** 在指定作用域的滚动会话中执行一次模型调用（自动处理续接、轮转、手删自愈与失败孤儿清理） */
+  async run<T>(opts: RollingCallOpts<T>): Promise<RollingCallResult<T>> {
+    if (opts.stateless || !this.isRollingEnabled(opts.harness)) {
+      const result = await opts.invoke({ isResume: false, resumeSessionId: undefined, keepSession: false });
+      const value = opts.parse(result);
+      return { value, result, resumed: false, rotated: false };
+    }
+
+    return this.withScopeLock(opts.scope, opts.signal, async () => {
+      const now = Date.now();
+      const sCfg = this.cfg.context.session;
+      const existing = this.store.session(opts.scope);
+      const needsRotate =
+        !!existing &&
+        (existing.harness !== opts.harness ||
+          existing.turns >= sCfg.max_turns ||
+          now - existing.created >= sCfg.max_age_hours * HOUR);
+
+      let oldToDeleteAfterColdStart: SessionRow | undefined = needsRotate ? existing : undefined;
+
+      // 1) 续接既有会话
+      if (existing && !needsRotate) {
+        const resumeStart = Date.now();
+        const r = await opts.invoke({ isResume: true, resumeSessionId: existing.session_id, keepSession: true });
+        const elapsedMs = Date.now() - resumeStart;
+        if (opts.signal?.aborted || r.aborted) {
+          throw new Error("aborted");
+        }
+        let resumeErr = "";
+        let parseThrown: unknown = undefined;
+        if (r.ok && r.text) {
+          try {
+            const value = opts.parse(r);
+            const sid = r.sessionId || existing.session_id;
+            const titleChanged = existing.title !== opts.title;
+            const updatedAt = Date.now();
+            this.store.upsertSession({
+              scope: opts.scope,
+              title: opts.title,
+              harness: opts.harness,
+              session_id: sid,
+              turns: existing.turns + 1,
+              created: existing.created,
+              updated: updatedAt,
+            });
+            if (titleChanged) {
+              await renameDoubaoSession(this.cfg, opts.harness, sid, opts.title);
+            }
+            return { value, result: r, resumed: true, rotated: false };
+          } catch (e) {
+            parseThrown = e;
+            resumeErr = errMsg(e);
+          }
+        } else {
+          resumeErr = `exit ${r.exitCode}${r.timedOut ? "，超时" : ""}${r.text ? "" : "，无输出"}${r.stderrSummary ? `（${truncate(r.stderrSummary, 120)}）` : ""}`;
+        }
+
+        // 硬护栏：超时绝不触发冷启动重跑（防翻倍超时及破坏非幂等至多一次语义）；同时遵循调用方 canFallback 策略
+        const allowFallback = !r.timedOut && (opts.canFallback ? opts.canFallback(r, resumeErr, elapsedMs) : true);
+        if (!allowFallback) {
+          if (r.sessionId && r.sessionId !== existing.session_id) {
+            await deleteDoubaoSession(this.cfg, opts.harness, r.sessionId);
+          }
+          if (parseThrown !== undefined) throw parseThrown;
+          opts.parse(r);
+          throw new Error(resumeErr);
+        }
+
+        // 续接失败（例如用户在豆包侧手工删了会话、云端会话失效或格式漂移）：清理旧记录并自动冷启动重建一次
+        log("warn", "滚动会话续接失败，自动冷启动重建", {
+          scope: opts.scope,
+          session_id: existing.session_id,
+          err: truncate(resumeErr, 200),
+        });
+        this.store.deleteSession(opts.scope);
+        if (sCfg.delete_rotated) {
+          await deleteDoubaoSession(this.cfg, existing.harness, existing.session_id);
+        }
+        if (r.sessionId && r.sessionId !== existing.session_id) {
+          await deleteDoubaoSession(this.cfg, opts.harness, r.sessionId);
+        }
+        oldToDeleteAfterColdStart = undefined;
+        opts.onFallback?.(resumeErr);
+      }
+
+      // 2) 冷启动新建会话（首次 / 轮转 / 续接失败自愈）
+      const cold = await opts.invoke({ isResume: false, resumeSessionId: undefined, keepSession: true });
+      const cleanupColdOrphan = async (timeoutMs?: number) => {
+        if (cold.sessionId) {
+          await deleteDoubaoSession(this.cfg, opts.harness, cold.sessionId, timeoutMs ? { timeoutMs } : {});
+        }
+      };
+
+      if (opts.signal?.aborted || cold.aborted) {
+        await cleanupColdOrphan(5_000);
+        throw new Error("aborted");
+      }
+
+      let value: T;
+      try {
+        value = opts.parse(cold);
+      } catch (e) {
+        await cleanupColdOrphan();
+        throw e;
+      }
+
+      const persistedAt = Date.now();
+      if (cold.sessionId) {
+        this.store.upsertSession({
+          scope: opts.scope,
+          title: opts.title,
+          harness: opts.harness,
+          session_id: cold.sessionId,
+          turns: 1,
+          created: persistedAt,
+          updated: persistedAt,
+        });
+        await renameDoubaoSession(this.cfg, opts.harness, cold.sessionId, opts.title);
+        if (oldToDeleteAfterColdStart && oldToDeleteAfterColdStart.session_id !== cold.sessionId && sCfg.delete_rotated) {
+          await deleteDoubaoSession(this.cfg, oldToDeleteAfterColdStart.harness, oldToDeleteAfterColdStart.session_id);
+        }
+      } else if (oldToDeleteAfterColdStart) {
+        // harness 未输出 session_id（如测试 stub）：仍需清除已过期的旧会话记录并清理旧云端会话
+        if (sCfg.delete_rotated && oldToDeleteAfterColdStart.session_id) {
+          await deleteDoubaoSession(this.cfg, oldToDeleteAfterColdStart.harness, oldToDeleteAfterColdStart.session_id);
+        }
+        this.store.deleteSession(opts.scope);
+      }
+      return { value, result: cold, resumed: false, rotated: needsRotate };
+    });
+  }
+
+  /** 重置单个或全部滚动会话（覆盖正在飞行中的首次冷启动锁；开启 delete_rotated 时同步删除云端会话） */
+  async reset(scope?: string): Promise<{ count: number; deletedCloud: number }> {
+    const scopes = scope
+      ? this.store.session(scope) || this.locks.has(scope)
+        ? [scope]
+        : []
+      : [...new Set([...this.store.sessions().map((s) => s.scope), ...this.locks.keys()])];
+    let count = 0;
+    let deletedCloud = 0;
+    for (const sc of scopes) {
+      await this.withScopeLock(sc, undefined, async () => {
+        const cur = this.store.session(sc);
+        if (!cur) return;
+        if (this.cfg.context.session.delete_rotated && cur.session_id) {
+          const del = await deleteDoubaoSession(this.cfg, cur.harness, cur.session_id);
+          if (del.ok) deletedCloud++;
+        }
+        if (this.store.deleteSession(cur.scope)) count++;
+      });
+    }
+    return { count, deletedCloud };
+  }
+
+  /** 返回当前持久化滚动会话的只读视图列表 */
+  views(): CtxSessionView[] {
+    const sCfg = this.cfg.context.session;
+    return this.store.sessions().map((s) => ({
+      scope: s.scope,
+      kind: s.scope === BRAIN_GLOBAL_SCOPE ? "brain" : s.scope.startsWith("project:") ? "project" : "global",
+      project_id: s.scope.startsWith("project:") ? s.scope.slice("project:".length) : "",
+      title: s.title,
+      harness: s.harness,
+      session_id: s.session_id,
+      turns: s.turns,
+      max_turns: sCfg.max_turns,
+      created: s.created,
+      updated: s.updated,
+      expires_at: s.created + sCfg.max_age_hours * HOUR,
+    }));
+  }
+}
+
+// ───────── 两层上下文渲染（Layer 1 全局概览 + Layer 2 项目上下文包） ─────────
+
+const KIND_ZH: Record<string, string> = {
+  ask_me: "别人在等我",
+  my_commitment: "我答应过",
+  risk: "风险",
+  meeting_action: "会议行动项",
+  todo: "待办",
+  waiting_on: "我在等别人",
+};
+
+const KNW_ZH: Record<string, string> = {
+  decision: "决策",
+  conclusion: "结论",
+  doc: "文档",
+  howto: "排障/指南",
+  fact: "事实",
+};
+
+const HEALTH_ZH: Record<string, string> = {
+  ok: "正常",
+  risk: "有风险",
+  blocked: "阻塞",
+  unknown: "未知",
+};
+
+/** Layer 1：精简全局工作图谱概览（注入全局大脑提示词，控制在 ~4000 字内） */
+export function buildGlobalOverview(store: ContextStore, views: ContextViews, tz: string): string {
+  const tops = activeTopProjects(store);
+  const openAll = views.openItems();
+  const conflicts = store.conflicts("open");
+  const knowledge = store.knowledge({ limit: 15 });
+  const totals = store.totals();
+
+  const projLines: string[] = [];
+  for (const t of tops.slice(0, 15)) {
+    const kids = store.children(t.id).filter((c) => c.status === "active" && !c.muted);
+    const famIds = new Set([t.id, ...kids.map((c) => c.id)]);
+    const famOpen = openAll.filter((i) => famIds.has(i.project_id)).length;
+    projLines.push(
+      `- [${t.id}] ${t.name}｜状态:${HEALTH_ZH[t.health] ?? t.health}｜未关事项:${famOpen}${t.stage ? `｜阶段:${truncate(t.stage, 50)}` : ""}${t.aliases.length ? `（别名:${t.aliases.slice(0, 3).join("、")}）` : ""}`,
+    );
+    for (const c of kids.slice(0, 12)) {
+      const cOpen = openAll.filter((i) => i.project_id === c.id).length;
+      projLines.push(`  - [${c.id}] ${c.name}｜未关:${cOpen}${c.stage ? `｜${truncate(c.stage, 40)}` : ""}`);
+    }
+  }
+
+  const focusLines = openAll
+    .filter((i) => !i.needs_review)
+    .slice(0, 8)
+    .map(
+      (i) =>
+        `- [${i.id}] 【${KIND_ZH[i.kind] ?? i.kind}】${truncate(i.title, 70)}${i.project_name ? `｜项目:${i.project_name}` : ""}${i.counterpart ? `｜对方:${i.counterpart}` : ""}${i.due ? `｜截止:${fmtDate(i.due, tz)}` : ""}`,
+    );
+
+  const conflictLines = conflicts
+    .slice(0, 8)
+    .map((c) => `- [${c.id}] ${truncate(c.topic, 60)}（${store.project(c.project_id)?.name ?? "全局"}）`);
+
+  const knwLines = knowledge.slice(0, 12).map((k) => {
+    const pName = store.project(k.project_id)?.name ?? "全局";
+    return `- [${k.id}] 【${KNW_ZH[k.kind] ?? k.kind}】${truncate(k.title, 60)}（${pName}）${k.content ? `：${truncate(k.content.replace(/\s+/g, " "), 90)}` : ""}`;
+  });
+
+  const parts = [
+    `全局图谱统计：活跃项目 ${totals.projects} 个，未关闭事项 ${totals.open_items} 件，知识沉淀 ${totals.knowledge} 条，联系人 ${totals.people} 人，未解决冲突 ${conflicts.length} 项。`,
+    "",
+    "### 活跃项目树（顶层 / 子项目）",
+    projLines.length ? projLines.join("\n") : "（暂无活跃项目）",
+    "",
+    "### 今日最需关注的事项（前 8 项）",
+    focusLines.length ? focusLines.join("\n") : "（暂无）",
+  ];
+  if (conflictLines.length) {
+    parts.push("", "### 未解决冲突", conflictLines.join("\n"));
+  }
+  if (knwLines.length) {
+    parts.push("", "### 近期全局知识与决策（最近 12 条）", knwLines.join("\n"));
+  }
+  return truncate(parts.join("\n"), 4500);
+}
+
+export interface ProjectPackOpts {
+  /** 回溯天数（知识/动态），默认 14 天 */
+  days?: number;
+  /** 最多纳入未关事项数，默认 35 */
+  maxItems?: number;
+  /** 最多纳入知识条数，默认 20 */
+  maxKnowledge?: number;
+  /** 最多纳入动态条数，默认 15 */
+  maxUpdates?: number;
+  /** 是否附带关联会话列表与近期关键证据（前台深度问答用） */
+  includeEvidence?: boolean;
+  /** 最大总字符数，默认 6000 */
+  maxChars?: number;
+}
+
+/**
+ * Layer 2：项目级完整上下文包（聚合顶层项目及其全部活跃子项目的跨群事项、知识、动态、冲突与联系人）。
+ * 同时服务于：
+ *   1) 后台 Understander 冷启动（彻底补齐跨群盲区）
+ *   2) 前台 Layer 1 路由命中项目时的深度问答 / 推进建议
+ *   3) CLI `pa context query project <key>`
+ */
+export function buildProjectContextPack(
+  store: ContextStore,
+  rootProjectId: string,
+  tz: string,
+  opts: ProjectPackOpts = {},
+): string {
+  const root = store.project(rootProjectId);
+  if (!root) return "";
+  const top = root.parent_id ? (store.project(root.parent_id) ?? root) : root;
+  const kids = store.children(top.id).filter((c) => c.status === "active" && !c.muted);
+  const famIds = [top.id, ...kids.map((c) => c.id)];
+  const famSet = new Set(famIds);
+  const projName = (pid: string) => store.project(pid)?.name ?? top.name;
+
+  const days = opts.days ?? 14;
+  const since = Date.now() - days * DAY;
+  const maxItems = opts.maxItems ?? 35;
+  const maxKnowledge = opts.maxKnowledge ?? 20;
+  const maxUpdates = opts.maxUpdates ?? 15;
+
+  const items: ItemRow[] = famIds
+    .flatMap((pid) => store.items({ project_id: pid, status: ["open", "snoozed"], limit: 300 }))
+    .filter((i) => !i.meta.legacy)
+    .sort((a, b) => {
+      const pOrder = (p: string) => (p === "high" ? 0 : p === "medium" ? 1 : 2);
+      return pOrder(a.priority) - pOrder(b.priority) || b.last_seen - a.last_seen;
+    })
+    .slice(0, maxItems);
+
+  const knowledge = famIds
+    .flatMap((pid) => store.knowledge({ project_id: pid, limit: 100 }))
+    .sort((a, b) => b.updated - a.updated)
+    .slice(0, maxKnowledge);
+
+  const updates = famIds
+    .flatMap((pid) => store.updates({ project_id: pid, since, limit: 60 }))
+    .sort((a, b) => b.time - a.time)
+    .slice(0, maxUpdates);
+
+  const conflicts = store.conflicts("open").filter((c) => famSet.has(c.project_id));
+  const people = store
+    .people()
+    .filter((p) => p.projects.some((pid) => famSet.has(pid)))
+    .slice(0, 20);
+
+  const parts: string[] = [
+    `## 项目上下文：${top.name} [${top.id}]`,
+    [
+      `健康度：${HEALTH_ZH[top.health] ?? top.health}`,
+      top.my_role && `我的角色：${top.my_role}`,
+      top.stage && `当前阶段：${top.stage}`,
+      top.aliases.length && `别名：${top.aliases.join("、")}`,
+    ]
+      .filter(Boolean)
+      .join(" ｜ "),
+  ];
+  if (top.description) parts.push(`简介：${truncate(top.description, 300)}`);
+
+  if (kids.length) {
+    parts.push(
+      "",
+      "### 子项目",
+      ...kids.map((c) => `- [${c.id}] ${c.name}｜${HEALTH_ZH[c.health] ?? c.health}${c.stage ? `｜${truncate(c.stage, 60)}` : ""}`),
+    );
+  }
+
+  parts.push(
+    "",
+    `### 项目未关闭事项（${items.length} 条）`,
+    ...(items.length
+      ? items.map(
+          (i) =>
+            `- [${i.id}] 【${KIND_ZH[i.kind] ?? i.kind}｜${i.priority}】${truncate(i.title, 80)}｜归属:${projName(i.project_id)}${i.counterpart ? `｜对方:${i.counterpart}` : ""}${i.due ? `｜截止:${fmtDate(i.due, tz)}` : ""}${i.next_step ? `｜下一步:${truncate(i.next_step, 50)}` : ""}`,
+        )
+      : ["（无）"]),
+  );
+
+  parts.push(
+    "",
+    `### 项目知识与结论（${knowledge.length} 条）`,
+    ...(knowledge.length
+      ? knowledge.map(
+          (k) =>
+            `- [${k.id}] 【${KNW_ZH[k.kind] ?? k.kind}】${truncate(k.title, 70)}（${projName(k.project_id)}，${fmtDate(k.updated, tz)}）${k.content ? `：${truncate(k.content.replace(/\s+/g, " "), 160)}` : ""}`,
+        )
+      : ["（暂无）"]),
+  );
+
+  if (updates.length) {
+    parts.push(
+      "",
+      `### 近 ${days} 天项目动态（${updates.length} 条）`,
+      ...updates.map((u) => `- ${fmtShort(u.time, tz)}（${projName(u.project_id)}）：${truncate(u.summary, 140)}`),
+    );
+  }
+
+  if (conflicts.length) {
+    parts.push(
+      "",
+      `### 未解决冲突（${conflicts.length} 项）`,
+      ...conflicts.map((c) => {
+        const claims = c.claims.slice(0, 3).map((cl, idx) => `说法${idx + 1}: ${truncate(cl.claim, 60)}`).join("；");
+        return `- [${c.id}] ${c.topic}（${projName(c.project_id)}）— ${claims}`;
+      }),
+    );
+  }
+
+  if (people.length) {
+    parts.push(
+      "",
+      `### 核心联系人`,
+      people.map((p) => `${p.name}${p.relation ? `（${p.relation}）` : ""}`).join("、"),
+    );
+  }
+
+  if (opts.includeEvidence) {
+    const quotes: string[] = [];
+    const seenObs = new Set<string>();
+    for (const it of items.slice(0, 10)) {
+      const ev = store.evidence("item", it.id, 1)[0];
+      if (!ev || seenObs.has(ev.obs_id)) continue;
+      seenObs.add(ev.obs_id);
+      const o = store.obs(ev.obs_id);
+      if (!o) continue;
+      quotes.push(`- ${fmtShort(o.time, tz)} ${o.conv_name || o.conv} · ${o.is_me ? "我" : o.actor_name || o.actor_id}：${truncate(ev.quote || o.text, 100)}`);
+    }
+    if (quotes.length) {
+      parts.push("", "### 近期关键跨群证据摘录", ...quotes.slice(0, 8));
+    }
+  }
+
+  return truncate(parts.join("\n"), opts.maxChars ?? 6000);
+}
+
+/** 为后台 Understander 冷启动构建精简的项目跨群背景（知识 + 动态 + 联系人，不重复列出未关事项因为事项区已有） */
+export function buildUnderstandProjectMemory(store: ContextStore, rootProjectId: string, tz: string): string {
+  const top = store.project(rootProjectId);
+  if (!top) return "（全局范围）";
+  const famIds = projectFamilyIds(store, top.id);
+  const projName = (pid: string) => store.project(pid)?.name ?? top.name;
+  const since = Date.now() - 14 * DAY;
+
+  const knowledge = famIds
+    .flatMap((pid) => store.knowledge({ project_id: pid, limit: 60 }))
+    .sort((a, b) => b.updated - a.updated)
+    .slice(0, 15);
+  const updates = famIds
+    .flatMap((pid) => store.updates({ project_id: pid, since, limit: 40 }))
+    .sort((a, b) => b.time - a.time)
+    .slice(0, 10);
+
+  const lines: string[] = [`当前聚焦顶层项目：${top.name} [${top.id}]${top.stage ? `（${top.stage}）` : ""}`];
+  if (knowledge.length) {
+    lines.push("已有跨群知识/结论：");
+    for (const k of knowledge) {
+      lines.push(`- 【${KNW_ZH[k.kind] ?? k.kind}】${truncate(k.title, 60)}（${projName(k.project_id)}）${k.content ? `：${truncate(k.content.replace(/\s+/g, " "), 100)}` : ""}`);
+    }
+  }
+  if (updates.length) {
+    lines.push("近 14 天重要动态：");
+    for (const u of updates) {
+      lines.push(`- ${fmtShort(u.time, tz)}（${projName(u.project_id)}）：${truncate(u.summary, 100)}`);
+    }
+  }
+  if (lines.length === 1) lines.push("（暂无历史跨群知识或近期动态）");
+  return truncate(lines.join("\n"), 3200);
+}
+
+// ───────── 统一只读查询入口（供 Layer 1 Brain 工具与 CLI 使用） ─────────
+
+export interface ContextQueryArgs {
+  kind: "overview" | "projects" | "project" | "items" | "knowledge" | "updates" | "people" | "conflicts" | "convs" | "sessions";
+  key?: string;
+  project?: string;
+  q?: string;
+  status?: string;
+  tier?: CtxConvTier | "all";
+  days?: number;
+  limit?: number;
+  legacy?: boolean;
+}
+
+/** 格式化只读查询结果（同时返回结构化数据与可读文本，供 CLI `--json` 和 Brain 工具共用） */
+export function runContextQuery(
+  store: ContextStore,
+  views: ContextViews,
+  focus: FocusManager,
+  sessions: SessionManager,
+  tz: string,
+  args: ContextQueryArgs,
+): { text: string; data: unknown } {
+  views.clearCache();
+  const resolveProjectFilter = (key?: string): { provided: boolean; project?: ProjectRow } => {
+    const trimmed = key?.trim() ?? "";
+    if (!trimmed) return { provided: false };
+    return { provided: true, project: store.findProject(trimmed) ?? matchUniqueProjectByText(store, trimmed) };
+  };
+  const clampLimit = (fallback: number) => {
+    const raw = args.limit;
+    if (raw === undefined || !Number.isFinite(raw)) return fallback;
+    return Math.max(1, Math.min(500, Math.floor(raw)));
+  };
+  const clampDays = (fallback: number) => {
+    const raw = args.days;
+    if (raw === undefined || !Number.isFinite(raw)) return fallback;
+    return Math.max(1, Math.min(365, Math.floor(raw)));
+  };
+
+  switch (args.kind) {
+    case "overview": {
+      const text = buildGlobalOverview(store, views, tz);
+      return { text, data: { overview: text, totals: store.totals() } };
+    }
+    case "projects": {
+      const list = views.projects(!!args.legacy);
+      const q = args.q?.trim().toLowerCase();
+      const filtered = q
+        ? list.filter((p) => {
+            const aliases = store.project(p.id)?.aliases ?? [];
+            return `${p.name} ${p.stage} ${p.description} ${aliases.join(" ")}`.toLowerCase().includes(q);
+          })
+        : list;
+      const sliced = filtered.slice(0, clampLimit(50));
+      const text = sliced.length
+        ? sliced
+            .map((p) => `- [${p.id}] ${p.parent_id ? "  ↳ " : ""}${p.name}｜${p.status}${p.muted ? "(静音)" : ""}｜未关:${p.open_items}｜阶段:${p.stage || "-"}`)
+            .join("\n")
+        : "（无匹配项目）";
+      return { text, data: sliced };
+    }
+    case "project": {
+      const target = args.key?.trim() || args.project?.trim() || "";
+      if (!target) return { text: "请指定项目名称或 ID", data: null };
+      const p = store.findProject(target) ?? matchUniqueProjectByText(store, target);
+      if (!p) return { text: `未找到项目：${target}`, data: null };
+      const rootId = p.parent_id || p.id;
+      const pack = buildProjectContextPack(store, rootId, tz, { days: clampDays(14), includeEvidence: true, maxChars: 8000 });
+      return { text: pack, data: views.projectDetail(rootId) };
+    }
+    case "items": {
+      const pf = resolveProjectFilter(args.project);
+      if (pf.provided && !pf.project) return { text: `未找到项目：${args.project}`, data: [] };
+      const fam = pf.project ? new Set(pf.project.parent_id ? [pf.project.id] : projectFamilyIds(store, pf.project.id)) : undefined;
+      let list: CtxItemView[];
+      if (!args.status || args.status === "open") {
+        list = views.openItems();
+      } else {
+        const st = args.status === "all" ? undefined : ([args.status] as CtxItemStatus[]);
+        list = store.items({ status: st, limit: 1000 }).map((i) => views.itemView(i));
+      }
+      if (fam) list = list.filter((i) => fam.has(i.project_id));
+      if (args.q?.trim()) {
+        const q = args.q.trim().toLowerCase();
+        list = list.filter((i) => `${i.title} ${i.counterpart} ${i.project_name} ${i.next_step}`.toLowerCase().includes(q));
+      }
+      const sliced = list.slice(0, clampLimit(40));
+      const text = sliced.length
+        ? sliced
+            .map(
+              (i) =>
+                `- [${i.id}] 【${KIND_ZH[i.kind] ?? i.kind}｜${i.priority}｜${i.status}】${i.title}${i.project_name ? `｜项目:${i.project_name}` : ""}${i.counterpart ? `｜对方:${i.counterpart}` : ""}${i.due ? `｜截止:${fmtDate(i.due, tz)}` : ""}`,
+            )
+            .join("\n")
+        : "（无匹配事项）";
+      return { text, data: sliced };
+    }
+    case "knowledge": {
+      const pf = resolveProjectFilter(args.project);
+      if (pf.provided && !pf.project) return { text: `未找到项目：${args.project}`, data: [] };
+      const fam = pf.project ? new Set(pf.project.parent_id ? [pf.project.id] : projectFamilyIds(store, pf.project.id)) : undefined;
+      let list = store.knowledge({ q: args.q, limit: 300 }).map((k) => views.knowledgeView(k));
+      if (fam) list = list.filter((k) => fam.has(k.project_id));
+      const sliced = list.slice(0, clampLimit(40));
+      const text = sliced.length
+        ? sliced
+            .map(
+              (k) =>
+                `- [${k.id}] 【${KNW_ZH[k.kind] ?? k.kind}】${k.title}（${k.project_name || "全局"}，${fmtDate(k.updated, tz)}）${k.content ? `\n  ${truncate(k.content.replace(/\s+/g, " "), 240)}` : ""}`,
+            )
+            .join("\n")
+        : "（无匹配知识）";
+      return { text, data: sliced };
+    }
+    case "updates": {
+      const pf = resolveProjectFilter(args.project);
+      if (pf.provided && !pf.project) return { text: `未找到项目：${args.project}`, data: [] };
+      const fam = pf.project ? new Set(pf.project.parent_id ? [pf.project.id] : projectFamilyIds(store, pf.project.id)) : undefined;
+      const since = Date.now() - clampDays(14) * DAY;
+      let list = store.updates({ since, limit: 300 }).map((u) => views.updateView(u));
+      if (fam) list = list.filter((u) => fam.has(u.project_id));
+      if (args.q?.trim()) {
+        const q = args.q.trim().toLowerCase();
+        list = list.filter((u) => `${u.summary} ${u.project_name}`.toLowerCase().includes(q));
+      }
+      const sliced = list.slice(0, clampLimit(40));
+      const text = sliced.length
+        ? sliced.map((u) => `- ${fmtShort(u.time, tz)}（${u.project_name || "全局"}）：${u.summary}`).join("\n")
+        : "（无匹配动态）";
+      return { text, data: sliced };
+    }
+    case "people": {
+      const pf = resolveProjectFilter(args.project);
+      if (pf.provided && !pf.project) return { text: `未找到项目：${args.project}`, data: [] };
+      const famNames = pf.project
+        ? new Set((pf.project.parent_id ? [pf.project.id] : projectFamilyIds(store, pf.project.id)).map((id) => store.project(id)?.name ?? ""))
+        : undefined;
+      let list = views.people();
+      if (famNames) list = list.filter((x) => x.projects.some((n) => famNames.has(n)));
+      if (args.q?.trim()) {
+        const q = args.q.trim().toLowerCase();
+        list = list.filter((x) => `${x.name} ${x.relation} ${x.projects.join(" ")}`.toLowerCase().includes(q));
+      }
+      const sliced = list.slice(0, clampLimit(40));
+      const text = sliced.length
+        ? sliced.map((x) => `- ${x.name}${x.relation ? `（${x.relation}）` : ""}｜项目:${x.projects.join("、") || "-"}｜未关事项:${x.open_items}`).join("\n")
+        : "（无匹配联系人）";
+      return { text, data: sliced };
+    }
+    case "conflicts": {
+      const pf = resolveProjectFilter(args.project);
+      if (pf.provided && !pf.project) return { text: `未找到项目：${args.project}`, data: [] };
+      const fam = pf.project ? new Set(pf.project.parent_id ? [pf.project.id] : projectFamilyIds(store, pf.project.id)) : undefined;
+      const st = args.status === "resolved" ? "resolved" : args.status === "all" ? undefined : "open";
+      let list = store.conflicts(st).map((c) => views.conflictView(c));
+      if (fam) list = list.filter((c) => fam.has(c.project_id));
+      const sliced = list.slice(0, clampLimit(30));
+      const text = sliced.length
+        ? sliced
+            .map((c) => `- [${c.id}] (${c.status}) ${c.topic}（${c.project_name || "全局"}）${c.resolution ? ` => 结论:${c.resolution}` : ""}`)
+            .join("\n")
+        : "（无冲突）";
+      return { text, data: sliced };
+    }
+    case "convs": {
+      let list = focus.listConvs({ tier: args.tier ?? "all" });
+      if (args.q?.trim()) {
+        const q = args.q.trim().toLowerCase();
+        list = list.filter((c) => `${c.name} ${c.conv} ${c.active_projects.join(" ")}`.toLowerCase().includes(q));
+      }
+      const sliced = list.slice(0, clampLimit(40));
+      const text = sliced.length
+        ? sliced
+            .map(
+              (c) =>
+                `- [${c.conv}] ${c.name}｜分级:${c.tier}${c.override !== "auto" ? `(手动:${c.override})` : ""}｜项目:${c.active_projects.join("、") || "-"}｜未关:${c.open_items}`,
+            )
+            .join("\n")
+        : "（无匹配会话）";
+      return { text, data: sliced };
+    }
+    case "sessions": {
+      const list = sessions.views();
+      const text = list.length
+        ? list
+            .map(
+              (s) =>
+                `- [${s.scope}] ${s.title}｜harness:${s.harness}｜轮数:${s.turns}/${s.max_turns}｜session:${s.session_id.slice(0, 12)}｜更新:${fmtShort(s.updated, tz)}`,
+            )
+            .join("\n")
+        : "（当前无活跃滚动会话）";
+      return { text, data: list };
+    }
+  }
+}

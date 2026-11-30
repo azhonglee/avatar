@@ -254,6 +254,19 @@ const Schema = z.object({
           digest_interval_min: z.number().int().min(0).max(1440).default(180),
         })
         .prefault({}),
+      /** 理解层项目级滚动会话（仅当理解 harness 为 doubao-cli 时生效） */
+      session: z
+        .object({
+          /** project = 按顶层项目复用滚动长会话（跨群连贯记忆，定时/按轮数轮转）；ephemeral = 每次新建并在结束后清理 */
+          mode: z.enum(["project", "ephemeral"]).default("project"),
+          /** 单个滚动会话最多连续复用轮数，达到后自动轮转新建并删旧会话 */
+          max_turns: z.number().int().min(1).max(200).default(20),
+          /** 单个滚动会话最长存活小时数，超过后自动轮转新建并删旧会话 */
+          max_age_hours: z.number().int().min(1).max(168).default(24),
+          /** 轮转或重置时是否自动删除旧云端会话（默认 true，保持豆包侧边栏每个项目只占 1 行） */
+          delete_rotated: z.boolean().default(true),
+        })
+        .prefault({}),
       groups_allow: z.array(z.string()).default([]),
       /** 永远不读的会话（chat_id 或群名关键字；个人 Web 通道还可写 pw_chat:<原生会话ID>） */
       groups_deny: z.array(z.string()).default([]),

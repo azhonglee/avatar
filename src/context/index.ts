@@ -11,11 +11,25 @@ import type { Effect, NotifyKind } from "../ledger.ts";
 import { localMinutes, parseHHMM } from "../notify-prefs.ts";
 import { deepFind, errMsg, log, truncate } from "../util.ts";
 import { draftCard, eveningCard, itemCard, KIND_LABEL, morningCard, type CtxRenderCtx } from "./cards.ts";
+import {
+  BRAIN_GLOBAL_SCOPE,
+  BRAIN_GLOBAL_TITLE,
+  buildGlobalOverview,
+  buildProjectContextPack,
+  matchProjectsByText,
+  projectScope,
+  resolveConvProject,
+  runContextQuery,
+  scopeForConv,
+  SessionManager,
+  type ContextQueryArgs,
+  type ScopeTarget,
+} from "./brain.ts";
 import { Connectors, relinkMeegoItems } from "./connectors.ts";
 import { defaultDraftKind, Drafter } from "./drafts.ts";
 import { FocusManager } from "./focus.ts";
 import { legacyPersonalWebArtifacts, PersonalWebBridge, type FastAnchor } from "./personal-web.ts";
-import { ContextStore, type ItemRow } from "./store.ts";
+import { ContextStore, norm, type ItemRow, type ProjectRow } from "./store.ts";
 import { splitProject, Understander, UnderstandParseError, type SplitResult } from "./understand.ts";
 import { ContextViews, startOfDay } from "./views.ts";
 
@@ -73,6 +87,7 @@ export class ContextService {
   app: App;
   store: ContextStore;
   focus: FocusManager;
+  sessions: SessionManager;
   connectors: Connectors;
   understander: Understander;
   views: ContextViews;
@@ -86,9 +101,10 @@ export class ContextService {
     this.app = app;
     this.store = new ContextStore(app.store.db);
     this.focus = new FocusManager(app, this.store);
+    this.sessions = new SessionManager(app, this.store);
     this.connectors = new Connectors(app, this.store, this.focus);
-    this.understander = new Understander(app, this.store);
-    this.views = new ContextViews(app, this.store, this.focus);
+    this.understander = new Understander(app, this.store, this.sessions);
+    this.views = new ContextViews(app, this.store, this.focus, this.sessions);
     this.drafter = new Drafter(app, this.store);
     this.personalWeb = new PersonalWebBridge(
       app,
@@ -195,18 +211,45 @@ export class ContextService {
         const failedInCycle = new Set<string>();
         while (budget > 0 && !signal?.aborted) {
           const plan = this.focus.planPending(Date.now(), true, this.activeConvs);
-          const pending = plan.ready
-            .filter((c) => !this.activeConvs.has(c.conv) && !failedInCycle.has(c.conv))
-            .slice(0, Math.min(budget, 8 * par));
-          if (!pending.length) break;
-          const groups: (typeof pending)[] = Array.from({ length: Math.min(par, pending.length) }, () => []);
-          pending.forEach((c, i) => groups[i % groups.length].push(c));
-          for (const c of pending) this.activeConvs.add(c.conv);
+          const candidates = plan.ready.filter((c) => !this.activeConvs.has(c.conv) && !failedInCycle.has(c.conv));
+          if (!candidates.length) break;
+          // 按顶层项目作用域归组：同项目跨群进入同一项目滚动会话（串行连贯），不同项目之间仍可并行
+          const byScope = new Map<string, { target: ScopeTarget; convs: typeof candidates }>();
+          for (const c of candidates) {
+            const target = scopeForConv(this.store, this.focus, c.conv, c.conv_name);
+            const cur = byScope.get(target.scope);
+            if (cur) cur.convs.push(c);
+            else byScope.set(target.scope, { target, convs: [c] });
+          }
+          const rolling = this.sessions.isRollingEnabled(this.cfg.context.harness || this.cfg.roles.brain);
+          const groups: { target: ScopeTarget; convs: typeof candidates }[] = [];
+          let pickBudget = budget;
+          if (rolling) {
+            for (const g of byScope.values()) {
+              if (groups.length >= par || pickBudget <= 0) break;
+              const slice = g.convs.slice(0, Math.min(8, pickBudget));
+              if (!slice.length) continue;
+              groups.push({ target: g.target, convs: slice });
+              pickBudget -= slice.length;
+            }
+          } else {
+            for (const g of byScope.values()) {
+              for (let i = 0; i < g.convs.length && groups.length < par && pickBudget > 0; i += 8) {
+                const slice = g.convs.slice(i, i + Math.min(8, pickBudget));
+                if (!slice.length) continue;
+                groups.push({ target: g.target, convs: slice });
+                pickBudget -= slice.length;
+              }
+            }
+          }
+          const waveConvs = groups.flatMap((g) => g.convs);
+          if (!waveConvs.length) break;
+          for (const c of waveConvs) this.activeConvs.add(c.conv);
           let results: PromiseSettledResult<Awaited<ReturnType<Understander["runBatch"]>>>[];
           try {
-            results = await Promise.allSettled(groups.map((g) => this.understander.runBatch(workId, g, signal)));
+            results = await Promise.allSettled(groups.map((g) => this.understander.runBatch(workId, g.convs, signal, g.target)));
           } finally {
-            for (const c of pending) this.activeConvs.delete(c.conv);
+            for (const c of waveConvs) this.activeConvs.delete(c.conv);
           }
           if (signal?.aborted) throw new Error("aborted");
           let progress = 0;
@@ -226,14 +269,15 @@ export class ContextService {
               for (const c of r.convs) kv.db.prepare("DELETE FROM kv WHERE k = ?").run(`ctx.fail.${c}`);
               return;
             }
-            budget -= groups[gi].length;
-            for (const c of groups[gi]) failedInCycle.add(c.conv);
+            const failedConvs = groups[gi].convs;
+            budget -= failedConvs.length;
+            for (const c of failedConvs) failedInCycle.add(c.conv);
             const reason = truncate(errMsg(res.reason), 300);
             rep.errors.push(`理解失败：${reason}`);
-            log("warn", "理解批次失败", { err: reason, convs: groups[gi].map((c) => c.conv_name) });
+            log("warn", "理解批次失败", { err: reason, scope: groups[gi].target.scope, convs: failedConvs.map((c) => c.conv_name) });
             // 只在模型输出无法解析时按会话累计失败并在第 3 次跳过；spawn ENOENT / 超时 / 无输出等环境故障保留待处理，修复后继续跑
             if (res.reason instanceof UnderstandParseError) {
-              for (const c of groups[gi]) {
+              for (const c of failedConvs) {
                 const n = Number(kv.get(`ctx.fail.${c.conv}`) ?? 0) + 1;
                 kv.set(`ctx.fail.${c.conv}`, String(n));
                 if (n >= 3) {
@@ -280,7 +324,8 @@ export class ContextService {
     }
     const window = this.store.convWindow(p.conv);
     if (!window.length) return { fresh: 0, created: 0, nudged: 0, pre_drafted: 0 };
-    const r = await this.understander.runBatch(workId, [{ conv: p.conv, conv_name: p.conv_name }], signal);
+    const scope = scopeForConv(this.store, this.focus, p.conv, p.conv_name);
+    const r = await this.understander.runBatch(workId, [{ conv: p.conv, conv_name: p.conv_name }], signal, scope);
     relinkMeegoItems(this.store);
     this.store.mergeConflicts();
     this.markNotImportant();
@@ -600,6 +645,44 @@ export class ContextService {
     };
   }
 
+  /** 为前台 Layer 1 大脑构建全局工作图谱概览 + 自动命中的 Layer 2 项目上下文包（非主人调用返回空，严守隐私隔离） */
+  brainContext(opts: { text: string; conv?: string; conv_name?: string; trustedOwner: boolean }): {
+    globalOverview: string;
+    projectContext: string;
+    matchedProjectName: string;
+    matchedProjectId: string;
+  } {
+    if (!opts.trustedOwner) {
+      return { globalOverview: "", projectContext: "", matchedProjectName: "", matchedProjectId: "" };
+    }
+    const tz = this.cfg.owner.timezone;
+    const globalOverview = buildGlobalOverview(this.store, this.views, tz);
+    // 单轮直通路由：提问命中唯一项目 -> 预加载该项目；显式命中 2+ 个顶层项目 -> 保持全局对比，不回退到单一群项目；0 命中 -> 按所在会话归属回退
+    const textMatches = matchProjectsByText(this.store, opts.text);
+    const matched =
+      textMatches.length === 1
+        ? textMatches[0]
+        : textMatches.length > 1
+          ? undefined
+          : opts.conv
+            ? resolveConvProject(this.store, this.focus, opts.conv, opts.conv_name ?? "")
+            : undefined;
+    const projectContext = matched
+      ? buildProjectContextPack(this.store, matched.id, tz, { days: 14, includeEvidence: true, maxChars: 6000 })
+      : "";
+    return {
+      globalOverview,
+      projectContext,
+      matchedProjectName: matched?.name ?? "",
+      matchedProjectId: matched?.id ?? "",
+    };
+  }
+
+  /** 统一只读查询入口（供 CLI 与 Layer 1 大脑工具调用） */
+  query(args: ContextQueryArgs): { text: string; data: unknown } {
+    return runContextQuery(this.store, this.views, this.focus, this.sessions, this.cfg.owner.timezone, args);
+  }
+
   /** 立即拆分一个项目（命令行用） */
   async splitNow(key: string): Promise<SplitResult> {
     const p = this.store.findProject(key);
@@ -770,6 +853,7 @@ export function registerContext(app: App): ContextService | undefined {
           svc.store.addFeedback("project", p.id, a.verdict, note, `项目｜${p.name}`);
           if (a.verdict === "wrong") svc.store.setProject(p.id, { status: "archived", muted: true, pinned: true });
           if (a.verdict === "unimportant") svc.store.setProject(p.id, { muted: true, pinned: true });
+          if (a.verdict !== "right" && !p.parent_id) await svc.sessions.reset(projectScope(p.id));
           return ok("收到", p.id);
         }
         case "knowledge":
@@ -794,6 +878,7 @@ export function registerContext(app: App): ContextService | undefined {
       const p = svc.store.project(a.id);
       if (!p) throw new CommandError("not_found", "没有这个项目");
       svc.store.setProject(p.id, a.muted ? { muted: true, pinned: true } : { muted: false, status: "active", pinned: true });
+      if (a.muted && !p.parent_id) await svc.sessions.reset(projectScope(p.id));
       return ok(a.muted ? `已静音「${p.name}」，它的事项不再出现在今天` : `已恢复「${p.name}」`, p.id);
     },
   });
@@ -934,6 +1019,179 @@ export function registerContext(app: App): ContextService | undefined {
     },
   });
 
+  commands.register({
+    name: "context.knowledge_upsert",
+    title: "新增或更新一条工作知识/决策",
+    schema: z.object({
+      id: z.string().trim().min(1).optional(),
+      project: z.string().trim().max(200).optional(),
+      kind: z.enum(["decision", "conclusion", "doc", "howto", "fact"]).optional(),
+      title: z.string().trim().min(1, "请填写知识标题").max(200),
+      content: z.string().max(4000).optional(),
+    }),
+    target: (a) => a.id ?? a.title,
+    run: async (a) => {
+      const prev = a.id ? svc.store.knowledgeById(a.id) : undefined;
+      if (a.id && !prev) throw new CommandError("not_found", `未找到知识：${a.id}`);
+      let projectId = prev?.project_id ?? "";
+      if (a.project !== undefined) {
+        if (!a.project) {
+          projectId = "";
+        } else {
+          const p = svc.store.findProject(a.project);
+          if (!p) throw new CommandError("not_found", `未找到项目：${a.project}`);
+          projectId = p.id;
+        }
+      }
+      const row = svc.store.upsertKnowledge({
+        id: prev?.id,
+        project_id: projectId,
+        kind: a.kind ?? prev?.kind ?? "fact",
+        title: a.title,
+        content: a.content ?? prev?.content ?? "",
+        confidence: 1,
+      });
+      return ok(`已保存知识「${truncate(row.title, 50)}」`, row.id);
+    },
+  });
+
+  commands.register({
+    name: "context.knowledge_delete",
+    title: "删除一条工作知识",
+    schema: z.object({ id }),
+    target: (a) => a.id,
+    run: async (a) => {
+      const prev = svc.store.knowledgeById(a.id);
+      if (!prev) throw new CommandError("not_found", `未找到知识：${a.id}`);
+      svc.store.deleteEntity("knowledge", prev.id);
+      return ok(`已删除知识「${truncate(prev.title, 50)}」`, prev.id);
+    },
+  });
+
+  commands.register({
+    name: "context.project_upsert",
+    title: "新建或更新项目信息",
+    schema: z.object({
+      id: z.string().trim().min(1).optional(),
+      name: z.string().trim().min(1, "请填写项目名称").max(120),
+      parent: z.string().trim().max(120).optional(),
+      description: z.string().max(1000).optional(),
+      my_role: z.string().max(100).optional(),
+      stage: z.string().max(200).optional(),
+      health: z.enum(["ok", "risk", "blocked", "unknown"]).optional(),
+      status: z.enum(["active", "archived"]).optional(),
+      aliases: z.array(z.string().trim().min(1).max(80)).max(20).optional(),
+      refs: z.array(z.string().trim().min(1).max(120)).max(50).optional(),
+    }),
+    target: (a) => a.id ?? a.name,
+    run: async (a) => {
+      const existing = a.id ? svc.store.project(a.id) : svc.store.findProject(a.name);
+      if (a.id && !existing) throw new CommandError("not_found", `未找到项目：${a.id}`);
+      let parentId: string | undefined;
+      if (a.parent) {
+        const parent = svc.store.findProject(a.parent);
+        if (!parent) throw new CommandError("not_found", `未找到上级项目：${a.parent}`);
+        const resolvedParent = parent.parent_id || parent.id;
+        if ((existing && resolvedParent === existing.id) || (!existing && norm(parent.name) === norm(a.name))) {
+          throw new CommandError("invalid", "不能把项目设为自己的上级项目");
+        }
+        if (existing && svc.store.children(existing.id).length > 0) {
+          throw new CommandError("invalid", "该项目已有子项目，不能再设为其他项目的子项目（最多支持两层）");
+        }
+        parentId = resolvedParent;
+      }
+      const wasTop = existing ? !existing.parent_id : false;
+      const row = svc.store.upsertProject(
+        {
+          id: existing?.id,
+          name: a.name,
+          aliases: a.aliases,
+          refs: a.refs,
+          description: a.description,
+          my_role: a.my_role,
+          stage: a.stage,
+          health: a.health as ProjectRow["health"] | undefined,
+          status: a.status,
+          ...(parentId ? { parent_id: parentId } : {}),
+        },
+        Date.now(),
+      );
+      if (parentId !== undefined && parentId !== row.id && row.parent_id !== parentId) {
+        svc.store.setProject(row.id, { parent_id: parentId });
+      }
+      const effectiveParentId = parentId !== undefined && parentId !== row.id ? parentId : row.parent_id;
+      if (wasTop && effectiveParentId) {
+        await svc.sessions.reset(projectScope(row.id));
+      }
+      if (a.status === "archived") {
+        svc.store.setProject(row.id, { status: "archived", pinned: true });
+        if (!effectiveParentId) await svc.sessions.reset(projectScope(row.id));
+      } else if (a.status === "active" && existing && (existing.status !== "active" || existing.muted)) {
+        svc.store.setProject(row.id, { status: "active", muted: false, pinned: true });
+      }
+      return ok(`已更新项目「${row.name}」`, row.id);
+    },
+  });
+
+  commands.register({
+    name: "context.item_create",
+    title: "手动记一条工作事项",
+    schema: z.object({
+      title: z.string().trim().min(1, "请填写事项标题").max(200),
+      kind: z.enum(["todo", "ask_me", "my_commitment", "waiting_on", "meeting_action", "risk"]).default("todo"),
+      project: z.string().trim().max(200).optional(),
+      priority: z.enum(["high", "medium", "low"]).default("medium"),
+      due: z.string().trim().max(64).optional(),
+      counterpart: z.string().trim().max(100).default(""),
+      next_step: z.string().trim().max(500).default(""),
+    }),
+    target: (a) => a.title,
+    run: async (a) => {
+      let projectId = "";
+      if (a.project) {
+        const p = svc.store.findProject(a.project);
+        if (!p) throw new CommandError("not_found", `未找到项目：${a.project}`);
+        projectId = p.id;
+      }
+      let due: number | undefined;
+      if (a.due) {
+        const parsed = Date.parse(a.due);
+        if (Number.isNaN(parsed)) throw new CommandError("invalid", `无效的截止时间：${a.due}`);
+        due = parsed;
+      }
+      const { item } = svc.store.upsertItem(
+        {
+          title: a.title,
+          kind: a.kind ?? "todo",
+          project_id: projectId,
+          status: "open",
+          priority: a.priority ?? "medium",
+          ...(due !== undefined ? { due } : {}),
+          counterpart: a.counterpart ?? "",
+          next_step: a.next_step ?? "",
+          confidence: 1,
+          source: "manual",
+          close_reason: "",
+          meta: { manual: true },
+        },
+        Date.now(),
+      );
+      return ok(`已记录事项「${truncate(item.title, 50)}」`, item.id);
+    },
+  });
+
+  commands.register({
+    name: "context.session_reset",
+    title: "重置工作上下文 / 大脑滚动会话",
+    schema: z.object({ scope: z.string().trim().min(1).max(120).optional() }),
+    target: (a) => a.scope ?? "all",
+    run: async (a) => {
+      const r = await svc.sessions.reset(a.scope);
+      if (!r.count) return ok(a.scope ? `当前没有活跃会话：${a.scope}` : "当前没有活跃滚动会话", a.scope ?? "all");
+      return ok(`已重置 ${r.count} 个滚动会话${r.deletedCloud ? `（同步清理云端 ${r.deletedCloud} 个）` : ""}`, a.scope ?? "all");
+    },
+  });
+
   // 卡片：操作后原地刷新
   const cards = app.ext.cards;
   if (cards?.register) {
@@ -955,7 +1213,21 @@ export function registerContext(app: App): ContextService | undefined {
     convs: (f) => svc.focus.listConvs(f),
     conflicts: (status) => svc.store.conflicts(status).map((c) => svc.views.conflictView(c)),
     drafts: (status) => (svc.syncDrafts(), svc.store).drafts(status ? { status: status.split(",") as never } : {}).map((d) => svc.views.draftView(d)),
+    sessions: () => svc.sessions.views(),
     status: () => svc.views.status(svc.running, svc.personalWeb.status()),
+    query: (args) => svc.query(args),
+    brainContext: (opts) => svc.brainContext(opts),
+    runBrainSession: (opts) =>
+      svc.sessions.run({
+        scope: BRAIN_GLOBAL_SCOPE,
+        title: BRAIN_GLOBAL_TITLE,
+        harness: opts.harness,
+        stateless: opts.stateless,
+        signal: opts.signal,
+        invoke: opts.invoke,
+        parse: opts.parse,
+        canFallback: opts.canFallback,
+      }),
     start: () => svc.start(),
     refresh: () => void svc.enqueue(`cycle:hint-${Math.floor(Date.now() / 60_000)}`, { task: "cycle" }),
     runOnce: () => svc.runOnce(),

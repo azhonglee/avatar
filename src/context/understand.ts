@@ -4,6 +4,14 @@ import type { App } from "../app.ts";
 import type { CtxItemKind, CtxPriority } from "../api/types.ts";
 import { loadPrompt, runHarness } from "../harness.ts";
 import { errMsg, log, render, truncate } from "../util.ts";
+import {
+  buildUnderstandProjectMemory,
+  GRAPH_GLOBAL_SCOPE,
+  GRAPH_GLOBAL_TITLE,
+  projectFamilyIds,
+  SessionManager,
+  type ScopeTarget,
+} from "./brain.ts";
 import type { ContextStore, ItemRow, KnowledgeRow, Obs, ProjectRow } from "./store.ts";
 
 /**
@@ -116,20 +124,29 @@ export interface ApplyResult {
 const fmt = (ms: number, tz: string) =>
   new Intl.DateTimeFormat("zh-CN", { timeZone: tz, month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false }).format(new Date(ms));
 
+export interface SelectedBatch {
+  sections: string[];
+  obs: Obs[];
+  fresh: string[];
+  convs: string[];
+}
+
 export class Understander {
   app: App;
   store: ContextStore;
-  constructor(app: App, store: ContextStore) {
+  sessions: SessionManager;
+  constructor(app: App, store: ContextStore, sessions?: SessionManager) {
     this.app = app;
     this.store = store;
+    this.sessions = sessions ?? new SessionManager(app, store);
   }
 
   private get cfg() {
     return this.app.cfg;
   }
 
-  /** 组装一批会话（控制总长度），返回提示词和这批涉及的观测 */
-  buildBatch(convs: { conv: string; conv_name: string }[], maxChars = 24_000): { prompt: string; obs: Obs[]; fresh: string[]; convs: string[] } {
+  /** 按字符预算截取一批待理解的会话窗口与新鲜观测，供冷启动 / 续接提示词共享同一份观测集 */
+  selectBatch(convs: { conv: string; conv_name: string }[], maxChars = 24_000): SelectedBatch {
     const tz = this.cfg.owner.timezone;
     const sections: string[] = [];
     const all: Obs[] = [];
@@ -153,22 +170,74 @@ export class Understander {
         if (!this.isProcessed(o.id)) fresh.push(o.id);
       }
     }
-    const actors = new Set(all.map((o) => o.actor_name).filter(Boolean));
-    const related = this.relatedItems(new Set(used), actors);
-    const projects = this.store.projects({ includeLegacy: true }).filter((p) => !p.name.startsWith("Meego · ") && p.name !== "飞书任务" && p.name !== "飞书任务（历史）");
-    const prompt = render(loadPrompt("context-understand.md"), {
+    return { sections, obs: all, fresh, convs: used };
+  }
+
+  /** 渲染冷启动或增量续接提示词（统一以本地 SQLite 权威状态校准） */
+  renderPrompt(selected: SelectedBatch, opts: { scope?: ScopeTarget; isResume?: boolean } = {}): string {
+    const tz = this.cfg.owner.timezone;
+    const rootProject = opts.scope?.rootProject;
+    const actors = new Set(selected.obs.map((o) => o.actor_name).filter(Boolean));
+    const related = this.relatedItems(new Set(selected.convs), actors, rootProject?.id);
+    const allProjects = this.store
+      .projects({ includeLegacy: true })
+      .filter((p) => !p.name.startsWith("Meego · ") && p.name !== "飞书任务" && p.name !== "飞书任务（历史）");
+
+    if (opts.isResume) {
+      // 续接轮次只保留当前项目族 + 全部顶层项目目录，压缩重复提示词同时确保跨项目/最新状态同步
+      const famSet = rootProject ? new Set(projectFamilyIds(this.store, rootProject.id)) : undefined;
+      const compactProjects = famSet
+        ? allProjects.filter((p) => !p.parent_id || famSet.has(p.id))
+        : allProjects;
+      const openConflicts = this.store.conflicts("open");
+      const sortedConflicts = famSet
+        ? [...openConflicts].sort((a, b) => Number(famSet.has(b.project_id)) - Number(famSet.has(a.project_id)))
+        : openConflicts;
+      return render(loadPrompt("context-understand-resume.md"), {
+        owner_name: this.app.store.get("ctx.owner_name") ?? "主人",
+        scope_name: rootProject ? rootProject.name : "全局图谱",
+        now: new Date().toLocaleString("zh-CN", { timeZone: tz }),
+        timezone: tz,
+        projects: compactProjects.length ? projectTree(compactProjects) : "（暂无，按需新建）",
+        items: related.length ? related.map((i) => itemLine(i, this.store)).join("\n") : "（无）",
+        conflicts:
+          sortedConflicts
+            .slice(0, 25)
+            .map((c) => `- [${c.id}] ${c.topic}（${this.store.project(c.project_id)?.name ?? "无项目"}）`)
+            .join("\n") || "（无）",
+        conversations: selected.sections.join("\n\n"),
+      });
+    }
+
+    return render(loadPrompt("context-understand.md"), {
       owner_name: this.app.store.get("ctx.owner_name") ?? "主人",
       now: new Date().toLocaleString("zh-CN", { timeZone: tz }),
       timezone: tz,
-      projects: projects.length ? projectTree(projects) : "（暂无，按需新建）",
+      projects: allProjects.length ? projectTree(allProjects) : "（暂无，按需新建）",
       meego: this.unlinkedMeego() || "（无）",
       items: related.length ? related.map((i) => itemLine(i, this.store)).join("\n") : "（无）",
+      project_memory: rootProject ? buildUnderstandProjectMemory(this.store, rootProject.id, tz) : "（全局范围）",
       feedback: this.feedbackText() || "（暂无）",
       not_important: this.cfg.context.not_important.length ? this.cfg.context.not_important.map((x) => `- ${x}`).join("\n") : "（无）",
-      conflicts: this.store.conflicts("open").slice(0, 30).map((c) => `- [${c.id}] ${c.topic}（${this.store.project(c.project_id)?.name ?? "无项目"}）`).join("\n") || "（无）",
-      conversations: sections.join("\n\n"),
+      conflicts:
+        this.store
+          .conflicts("open")
+          .slice(0, 30)
+          .map((c) => `- [${c.id}] ${c.topic}（${this.store.project(c.project_id)?.name ?? "无项目"}）`)
+          .join("\n") || "（无）",
+      conversations: selected.sections.join("\n\n"),
     });
-    return { prompt, obs: all, fresh, convs: used };
+  }
+
+  /** 组装一批会话（控制总长度），返回提示词和这批涉及的观测 */
+  buildBatch(
+    convs: { conv: string; conv_name: string }[],
+    maxChars = 24_000,
+    opts: { scope?: ScopeTarget; isResume?: boolean } = {},
+  ): { prompt: string; obs: Obs[]; fresh: string[]; convs: string[] } {
+    const selected = this.selectBatch(convs, maxChars);
+    const prompt = this.renderPrompt(selected, opts);
+    return { prompt, obs: selected.obs, fresh: selected.fresh, convs: selected.convs };
   }
 
   private processedCache = new Map<string, boolean>();
@@ -180,22 +249,27 @@ export class Understander {
     return this.processedCache.get(id)!;
   }
 
-  /** 和这些会话 / 人有关的未关闭事项 */
-  private relatedItems(convs: Set<string>, actors: Set<string>): ItemRow[] {
+  /** 和这些会话 / 项目族 / 人有关的未关闭事项（补齐同项目跨群闭环可见性） */
+  private relatedItems(convs: Set<string>, actors: Set<string>, rootProjectId?: string): ItemRow[] {
+    const fam = rootProjectId ? new Set(projectFamilyIds(this.store, rootProjectId)) : undefined;
     const open = this.store.items({ status: ["open", "snoozed"], limit: 2000 }).filter((i) => i.source !== "meego" && i.source !== "task");
     const scored = open
       .map((it) => {
         let s = 0;
         for (const e of this.store.evidence("item", it.id, 10)) {
           const o = this.store.obs(e.obs_id);
-          if (o && convs.has(o.conv)) s += 3;
+          if (o && convs.has(o.conv)) {
+            s += 3;
+            break;
+          }
         }
+        if (fam && fam.has(it.project_id)) s += 2;
         if (it.counterpart && [...actors].some((a) => it.counterpart.includes(a))) s += 1;
         return { it, s };
       })
       .filter((x) => x.s > 0)
-      .sort((a, b) => b.s - a.s);
-    return scored.slice(0, 40).map((x) => x.it);
+      .sort((a, b) => b.s - a.s || b.it.last_seen - a.it.last_seen);
+    return scored.slice(0, 45).map((x) => x.it);
   }
 
   private unlinkedMeego(): string {
@@ -217,36 +291,60 @@ export class Understander {
       .join("\n");
   }
 
-  /** 跑一批：调用模型 → 解析 → 写入 */
-  async runBatch(workId: string, convs: { conv: string; conv_name: string }[], signal?: AbortSignal): Promise<ApplyResult & { convs: string[]; fresh: number }> {
+  /** 跑一批：按项目级滚动会话（或临时会话）调用模型 → 解析 → 写入 */
+  async runBatch(
+    workId: string,
+    convs: { conv: string; conv_name: string }[],
+    signal?: AbortSignal,
+    scope: ScopeTarget = { scope: GRAPH_GLOBAL_SCOPE, title: GRAPH_GLOBAL_TITLE },
+  ): Promise<ApplyResult & { convs: string[]; fresh: number; resumed?: boolean }> {
     this.processedCache.clear();
-    const batch = this.buildBatch(convs);
-    if (!batch.fresh.length) {
+    const selected = this.selectBatch(convs);
+    if (!selected.fresh.length) {
       // 没有可处理的新观测（理论上不会发生）：把这些会话的待处理标掉，避免周期里反复空转
-      for (const c of batch.convs) this.store.skipConv(c);
-      return { ...emptyResult(), convs: batch.convs, fresh: 0 };
+      for (const c of selected.convs) this.store.skipConv(c);
+      return { ...emptyResult(), convs: selected.convs, fresh: 0 };
     }
     const harness = this.cfg.context.harness || this.cfg.roles.brain;
-    const logFile = path.join(this.cfg.dataDir, "runs", `context-${Date.now()}.log`);
-    const step = this.app.ledger.startStep({ work_id: workId, name: "understand", harness, log: logFile });
+    const suffix = Math.random().toString(36).slice(2, 6);
+    const baseLogFile = path.join(this.cfg.dataDir, "runs", `context-${Date.now()}-${suffix}.log`);
+    const step = this.app.ledger.startStep({ work_id: workId, name: "understand", harness, log: baseLogFile });
+    let invokeCount = 0;
     try {
-      const r = await runHarness(this.cfg, {
+      const run = await this.sessions.run<UnderstandOut>({
+        scope: scope.scope,
+        title: scope.title,
         harness,
-        prompt: batch.prompt,
-        cwd: path.join(this.cfg.dataDir, "workspace", "context"),
-        tools: "write",
-        lark: "agent",
-        timeoutSec: 900,
-        logFile,
         signal,
-        onSpawn: (pid) => this.app.ledger.setStepPid(step, pid),
-        stepId: step,
+        invoke: async ({ isResume, resumeSessionId, keepSession }) => {
+          invokeCount++;
+          const logFile = invokeCount === 1 ? baseLogFile : baseLogFile.replace(/\.log$/, `-cold.log`);
+          const prompt = this.renderPrompt(selected, { scope, isResume });
+          return runHarness(this.cfg, {
+            harness,
+            prompt,
+            cwd: path.join(this.cfg.dataDir, "workspace", "context"),
+            tools: "write",
+            lark: "agent",
+            timeoutSec: 900,
+            logFile,
+            signal,
+            onSpawn: (pid) => this.app.ledger.setStepPid(step, pid),
+            stepId: step,
+            resumeSessionId,
+            keepSession,
+          });
+        },
+        parse: (r) => {
+          if (!r.ok) throw new Error(`理解 harness 失败（exit ${r.exitCode}${r.timedOut ? "，超时" : ""}）`);
+          if (!r.text) throw new Error(`理解 harness 无输出（exit ${r.exitCode}）`);
+          return parseUnderstand(r.text);
+        },
       });
-      if (!r.text) throw new Error(`理解 harness 无输出（exit ${r.exitCode}${r.timedOut ? "，超时" : ""}）`);
-      const out = parseUnderstand(r.text);
-      const res = this.apply(out, batch.obs, batch.fresh);
-      this.app.ledger.endStep(step, "ok", `新事项 ${res.created.length}，关闭 ${res.closed.length}，知识 ${res.knowledge}`);
-      return { ...res, convs: batch.convs, fresh: batch.fresh.length };
+      const res = this.apply(run.value, selected.obs, selected.fresh);
+      const modeTag = run.resumed ? "续接" : run.rotated ? "轮转" : "新会话";
+      this.app.ledger.endStep(step, "ok", `${scope.title}（${modeTag}）：新事项 ${res.created.length}，关闭 ${res.closed.length}，知识 ${res.knowledge}`);
+      return { ...res, convs: selected.convs, fresh: selected.fresh.length, resumed: run.resumed };
     } catch (e) {
       this.app.ledger.endStep(step, "failed", errMsg(e));
       throw e;

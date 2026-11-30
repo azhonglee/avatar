@@ -11,6 +11,7 @@ import type {
   CtxPersonView,
   CtxProjectDetail,
   CtxProjectSummary,
+  CtxSessionView,
   CtxStatus,
   CtxToday,
   CtxUpdateView,
@@ -21,6 +22,7 @@ import type {
 } from "./api/types.ts";
 import type { Ctx } from "./engine.ts";
 import type { GatewayAnchor } from "./gateway/protocol.ts";
+import type { HarnessResult } from "./harness.ts";
 
 /**
  * 可选模块的扩展点。每个模块在 src/modules.ts 里注册自己，填充对应字段；
@@ -76,7 +78,36 @@ export interface Extensions {
     convs(f?: { tier?: CtxConvTier | "all" }): CtxConvFocusView[];
     conflicts(status?: "open" | "resolved"): CtxConflictView[];
     drafts(status?: string): CtxDraftView[];
+    sessions(): CtxSessionView[];
     status(): CtxStatus;
+    /** 统一只读查询（供 CLI 与 Layer 1 全局大脑按需检索） */
+    query(args: {
+      kind: "overview" | "projects" | "project" | "items" | "knowledge" | "updates" | "people" | "conflicts" | "convs" | "sessions";
+      key?: string;
+      project?: string;
+      q?: string;
+      status?: string;
+      tier?: CtxConvTier | "all";
+      days?: number;
+      limit?: number;
+      legacy?: boolean;
+    }): { text: string; data: unknown };
+    /** 为前台 Layer 1 交互大脑构建全局图谱概览 + 命中的 Layer 2 项目上下文包（非主人调用强制返回空以隔离隐私） */
+    brainContext(opts: { text: string; conv?: string; conv_name?: string; trustedOwner: boolean }): {
+      globalOverview: string;
+      projectContext: string;
+      matchedProjectName: string;
+      matchedProjectId: string;
+    };
+    /** 通过共享 SessionManager 在 Layer 1 全局大脑滚动会话中执行调用（支持 stateless 强制隔离） */
+    runBrainSession<T>(opts: {
+      harness: string;
+      stateless?: boolean;
+      signal?: AbortSignal;
+      invoke: (ctx: { isResume: boolean; resumeSessionId?: string; keepSession: boolean }) => Promise<HarnessResult>;
+      parse: (r: HarnessResult) => T;
+      canFallback?: (r: HarnessResult, err: string, elapsedMs: number) => boolean;
+    }): Promise<{ value: T; result: HarnessResult; resumed: boolean; rotated: boolean }>;
     /** 常驻进程里启动定时采集、晨间 / 收尾卡、周报草稿 */
     start(): { stop(): void };
     /** 尽快跑一轮（例如收到文档评论 @我 事件后） */

@@ -434,6 +434,8 @@ export async function startServer(app: App, o: { version: string; port?: number;
               return send(res, 200, c.conflicts((q("status") as "open" | "resolved" | undefined) ?? undefined));
             case "drafts":
               return send(res, 200, c.drafts(q("status")));
+            case "sessions":
+              return send(res, 200, c.sessions());
             case "status":
               return send(res, 200, c.status());
           }

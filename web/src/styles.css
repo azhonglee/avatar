@@ -3256,6 +3256,10 @@ textarea {
   background: var(--success-text);
 }
 
+.dot-info {
+  background: var(--accent);
+}
+
 .dot-danger {
   background: var(--danger-text);
 }

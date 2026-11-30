@@ -58,11 +58,12 @@ export function createApp(cfg: Config) {
   // 账本每次变更（含 transition/enqueue 附带的 outbox 副作用）都立刻唤醒引擎，不必等下一个 tick_ms
   bus.on("work.changed", () => engine.kick());
   const ext: Extensions = {};
+  bot.ext = ext;
   const effectHooks: EffectHooks = {};
   const app = { cfg, store, ledger, lark, board, kb, capture, dispatcher, engine, bot, hooks, bus, commands, ext, effectHooks };
   engine.register(effectHandler(cfg, ledger, board, lark, store, effectHooks));
   engine.register(dispatcher.handler());
-  engine.register(jobHandler(cfg, store, ledger));
+  engine.register(jobHandler(cfg, store, ledger, ext));
   engine.register(eventHandler(app));
   registerCoreCommands(commands, { cfg, ledger, store, board, dispatcher, ext });
   registerModules(app);

@@ -208,4 +208,62 @@ describe("工作上下文", () => {
     await user.click(screen.getByRole("button", { name: "立即采集一轮" }));
     await waitFor(() => expect(posts).toContainEqual({ name: "context.refresh", args: {} }));
   });
+
+  it("活跃滚动会话卡片：渲染全局大脑与项目会话并支持单条与全部重置", async () => {
+    const posts: { name: string; args: unknown }[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      const ok = (v: unknown) => new Response(JSON.stringify(v), { status: 200 });
+      if (init?.method === "POST") {
+        posts.push({ name: url.split("/").pop()!, args: JSON.parse(String(init.body)).args });
+        return ok({ ok: true, message: "已重置", target: "" });
+      }
+      if (url === "/api/meta") return ok(meta);
+      if (url === "/api/context/today") {
+        const t = today();
+        t.status.sessions = [
+          {
+            scope: "brain:global",
+            kind: "brain",
+            project_id: "",
+            title: "Avatar · 全局大脑",
+            harness: "doubao",
+            session_id: "s_brain_1",
+            turns: 3,
+            max_turns: 20,
+            created: Date.now() - 3600_000,
+            updated: Date.now() - 60_000,
+            expires_at: Date.now() + 23 * 3600_000,
+          },
+          {
+            scope: "project:prj_1",
+            kind: "project",
+            project_id: "prj_1",
+            title: "Avatar · Ark v2 发布",
+            harness: "doubao",
+            session_id: "s_proj_1",
+            turns: 5,
+            max_turns: 20,
+            created: Date.now() - 7200_000,
+            updated: Date.now() - 120_000,
+            expires_at: Date.now() + 22 * 3600_000,
+          },
+        ];
+        return ok(t);
+      }
+      return ok({});
+    });
+    const user = userEvent.setup();
+    renderAt("/");
+    expect(await screen.findByText("Avatar · 全局大脑")).toBeTruthy();
+    expect(screen.getByText("Avatar · Ark v2 发布")).toBeTruthy();
+    expect(screen.getByText(/3\/20 轮/)).toBeTruthy();
+
+    const resetBtns = screen.getAllByRole("button", { name: "重置" });
+    await user.click(resetBtns[0]);
+    await waitFor(() => expect(posts).toContainEqual({ name: "context.session_reset", args: { scope: "brain:global" } }));
+
+    await user.click(screen.getByRole("button", { name: "全部重置" }));
+    await waitFor(() => expect(posts).toContainEqual({ name: "context.session_reset", args: {} }));
+  });
 });

@@ -293,11 +293,16 @@ export type CommandName =
   | "context.item_reopen"
   | "context.item_snooze"
   | "context.item_delegate"
+  | "context.item_create"
   | "context.feedback"
   | "context.project_mute"
+  | "context.project_upsert"
   | "context.conv_mute"
   | "context.conv_focus"
   | "context.conflict_resolve"
+  | "context.knowledge_upsert"
+  | "context.knowledge_delete"
+  | "context.session_reset"
   | "context.draft_create"
   | "context.draft_approve"
   | "context.draft_discard"
@@ -327,11 +332,41 @@ export interface CommandArgs {
   "context.item_reopen": { id: string };
   "context.item_snooze": { id: string; hours?: number; until?: string };
   "context.item_delegate": { id: string; harness?: string; repo?: string };
+  "context.item_create": {
+    title: string;
+    kind?: CtxItemKind;
+    project?: string;
+    priority?: CtxPriority;
+    due?: string;
+    counterpart?: string;
+    next_step?: string;
+  };
   "context.feedback": { entity: "item" | "project" | "knowledge" | "update" | "person"; id: string; verdict: "right" | "wrong" | "unimportant"; note?: string };
   "context.project_mute": { id: string; muted: boolean };
+  "context.project_upsert": {
+    id?: string;
+    name: string;
+    parent?: string;
+    description?: string;
+    my_role?: string;
+    stage?: string;
+    health?: "ok" | "risk" | "blocked" | "unknown";
+    status?: "active" | "archived";
+    aliases?: string[];
+    refs?: string[];
+  };
   "context.conv_mute": { conv: string; muted: boolean; name?: string };
   "context.conv_focus": { conv: string; mode: CtxConvOverride; name?: string };
   "context.conflict_resolve": { id: string; choice?: number; resolution?: string };
+  "context.knowledge_upsert": {
+    id?: string;
+    project?: string;
+    kind?: "decision" | "conclusion" | "doc" | "howto" | "fact";
+    title: string;
+    content?: string;
+  };
+  "context.knowledge_delete": { id: string };
+  "context.session_reset": { scope?: string };
   "context.draft_create": { item_id: string; kind?: CtxDraftKind };
   "context.draft_approve": { id: string; content?: string };
   "context.draft_discard": { id: string };
@@ -566,6 +601,20 @@ export interface CtxConvFocusView {
   next_digest_at: number | null;
 }
 
+export interface CtxSessionView {
+  scope: string;
+  kind: "brain" | "project" | "global";
+  project_id: string;
+  title: string;
+  harness: string;
+  session_id: string;
+  turns: number;
+  max_turns: number;
+  created: number;
+  updated: number;
+  expires_at: number;
+}
+
 export interface CtxStatus {
   last_cycle: number | null;
   last_error: string;
@@ -575,6 +624,8 @@ export interface CtxStatus {
   deferred_convs?: number;
   totals: { projects: number; open_items: number; knowledge: number; people: number };
   understand_enabled: boolean;
+  session_mode?: "project" | "ephemeral";
+  sessions?: CtxSessionView[];
   personal_web?: CtxPersonalWebStatus;
 }
 

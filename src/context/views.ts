@@ -17,6 +17,7 @@ import type {
 } from "../api/types.ts";
 import { defaultDraftKind } from "./drafts.ts";
 import { FocusManager } from "./focus.ts";
+import { SessionManager } from "./brain.ts";
 import type { ContextStore, DraftRow, ItemRow, ProjectRow } from "./store.ts";
 
 /**
@@ -88,16 +89,21 @@ export class ContextViews {
   app: App;
   store: ContextStore;
   focus: FocusManager;
-  constructor(app: App, store: ContextStore, focus?: FocusManager) {
+  sessions: SessionManager;
+  constructor(app: App, store: ContextStore, focus?: FocusManager, sessions?: SessionManager) {
     this.app = app;
     this.store = store;
     this.focus = focus ?? new FocusManager(app, store);
+    this.sessions = sessions ?? new SessionManager(app, store);
   }
   private get tz() {
     return this.app.cfg.owner.timezone;
   }
 
   private projectCache = new Map<string, ProjectRow | undefined>();
+  clearCache(): void {
+    this.projectCache.clear();
+  }
   private proj(id: string): ProjectRow | undefined {
     if (!this.projectCache.has(id)) this.projectCache.set(id, this.store.project(id));
     return this.projectCache.get(id);
@@ -286,6 +292,8 @@ export class ContextViews {
       deferred_convs: this.focus.planPending(Date.now(), false).deferred.length,
       totals: this.store.totals(),
       understand_enabled: this.app.cfg.context.understand,
+      session_mode: this.app.cfg.context.session.mode,
+      sessions: this.sessions.views(),
       ...(personalWeb ? { personal_web: personalWeb } : {}),
     };
   }

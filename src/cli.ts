@@ -43,6 +43,9 @@ const USAGE = `用法：pa <命令>
   dispatch                    立即对账“派给Agent”列并执行派单（含崩溃后未完成的），等待完成
   context run                 立即采集并理解一轮（Meego / 飞书任务 / 消息 / 妙记 / 日历），打印结果
   context today               打印「今天」：最该处理的事、冲突、草稿、今天的会
+  context query <类型> [选项] 查询工作图谱（overview/projects/project/items/knowledge/updates/people/conflicts/convs/sessions）
+  context sessions [--json]   查看当前活跃的大脑与项目级滚动会话
+  context session-reset [范围] 重置指定或全部滚动会话（同步清理云端旧会话）
   context digest [morning|evening]   发送晨间卡 / 收尾卡（--print 只打印不发送）
   context split <项目>        把一个大项目拆成子项目（模型归类，可重复执行）
   context web-setup [选项]           自动配置个人 Web 网关地址并同步只读令牌到 <data_dir>/gateway.env（0600）
@@ -325,7 +328,15 @@ async function main(): Promise<void> {
       if (!rest[0]) throw new Error("用法：pa job <名称>");
       return void console.log(await runConfiguredJob(app, rest[0]));
     case "ask": {
-      const r = await runAgentJob(cfg, app.store, app.ledger, { name: "ask", task: rest.join(" ") });
+      const text = rest.join(" ");
+      const r = await runAgentJob(cfg, app.store, app.ledger, {
+        name: "ask",
+        task: text,
+        contextExt: app.ext.context,
+        trustedOwner: true,
+        rollingBrain: true,
+        queryText: text,
+      });
       return void console.log(r.text);
     }
     case "publish-doc": {
@@ -545,6 +556,68 @@ async function context(app: ReturnType<typeof createApp>, rest: string[]): Promi
     console.log(`留在原项目：${r.left} 条`);
     return;
   }
+  if (sub === "query") {
+    const { values, positionals } = parseArgs({
+      args: more,
+      options: {
+        project: { type: "string" },
+        q: { type: "string" },
+        status: { type: "string" },
+        tier: { type: "string" },
+        days: { type: "string" },
+        limit: { type: "string" },
+        all: { type: "boolean" },
+        json: { type: "boolean" },
+      },
+      allowPositionals: true,
+    });
+    const validKinds = new Set(["overview", "projects", "project", "items", "knowledge", "updates", "people", "conflicts", "convs", "sessions"]);
+    const kind = positionals[0] ?? "overview";
+    if (!validKinds.has(kind)) {
+      throw new Error("用法：pa context query <overview|projects|project|items|knowledge|updates|people|conflicts|convs|sessions> [项目名或ID] [--project ...] [--q ...] [--status ...] [--tier ...] [--days N] [--limit N] [--all] [--json]");
+    }
+    const key = positionals.slice(1).join(" ").trim() || undefined;
+    const parsePosInt = (raw: string | undefined, name: string, max: number): number | undefined => {
+      if (raw === undefined) return undefined;
+      const n = Number(raw);
+      if (!Number.isInteger(n) || n < 1 || n > max) throw new Error(`无效的 --${name}：${raw}（需要 1~${max} 的整数）`);
+      return n;
+    };
+    const days = parsePosInt(values.days, "days", 365);
+    const limit = parsePosInt(values.limit, "limit", 500);
+    const validTiers = new Set(["focus", "digest", "cold", "muted", "all"]);
+    if (values.tier !== undefined && !validTiers.has(values.tier)) {
+      throw new Error(`无效的 --tier：${values.tier}（可选 focus|digest|cold|muted|all）`);
+    }
+    const validStatuses = new Set(["open", "done", "snoozed", "dismissed", "resolved", "all"]);
+    if (values.status !== undefined && !validStatuses.has(values.status)) {
+      throw new Error(`无效的 --status：${values.status}（可选 open|done|snoozed|dismissed|resolved|all）`);
+    }
+    const res = ctx.query({
+      kind: kind as "overview",
+      key,
+      project: values.project,
+      q: values.q,
+      status: values.status,
+      tier: values.tier as "all" | undefined,
+      days,
+      limit,
+      legacy: values.all,
+    });
+    console.log(values.json ? JSON.stringify(res.data, null, 2) : res.text);
+    return;
+  }
+  if (sub === "sessions") {
+    const res = ctx.query({ kind: "sessions" });
+    console.log(more.includes("--json") ? JSON.stringify(res.data, null, 2) : res.text);
+    return;
+  }
+  if (sub === "session-reset") {
+    const scope = more[0]?.trim() || undefined;
+    const r = await app.commands.exec("context.session_reset", scope ? { scope } : {}, { source: "cli", actor: "owner" });
+    console.log(`${r.ok ? "✅" : "❌"} ${r.message}`);
+    return;
+  }
   if (sub === "digest") {
     const { values, positionals } = parseArgs({ args: more, options: { print: { type: "boolean" } }, allowPositionals: true });
     const mode = positionals[0] === "evening" ? "evening" : "morning";
@@ -553,7 +626,7 @@ async function context(app: ReturnType<typeof createApp>, rest: string[]): Promi
     await app.engine.drain(["effect"]);
     return;
   }
-  throw new Error("用法：pa context run | today | split <项目> | digest [morning|evening] [--print] | web-setup [选项] | web-status [--verify] | web-unbind | web-logout（个人 Web 扫码登录/登出请使用独立网关命令 feishu-gateway login / logout）");
+  throw new Error("用法：pa context run | today | query <类型> | sessions | session-reset [范围] | split <项目> | digest [morning|evening] [--print] | web-setup [选项] | web-status [--verify] | web-unbind | web-logout（个人 Web 扫码登录/登出请使用独立网关命令 feishu-gateway login / logout）");
 }
 
 async function doctor(app: ReturnType<typeof createApp>): Promise<void> {

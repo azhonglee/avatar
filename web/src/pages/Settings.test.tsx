@@ -311,4 +311,58 @@ describe("SettingsPage", () => {
     });
     expect(screen.queryByText(/需要重启常驻进程/)).toBeNull();
   });
+
+  it("hot-saves context.session.* without restart banner", async () => {
+    const user = userEvent.setup();
+    const baseContext = {
+      understand: true,
+      nudge: true,
+      sources: { meego: true, im: true, minutes: true, calendar: true, tasks: true, docs: true },
+      harness: "",
+      groups: "smart",
+      focus: { spoken_watch_hours: 24, digest_interval_min: 180 },
+      session: { mode: "project", max_turns: 20, max_age_hours: 24, delete_rotated: true },
+      max_groups: 40,
+      min_confidence: 0.5,
+      legacy_days: 180,
+      schedule: { active_start: "10:00", active_end: "23:30", active_interval_min: 10, idle_interval_min: 60 },
+      morning: "30 8 * * 1-5",
+      evening: "30 18 * * 1-5",
+      weekly: "0 17 * * 5",
+      autonomy: { auto_close: true, mute_legacy: true, create_own_todo: false },
+      personal_web: { enabled: false, fast_lane: true, pre_draft: false, send_replies: false, agent_trigger: false, debounce_ms: 2500 },
+    };
+    const view = makeSettingsView({
+      hot_reload: { ...makeSettingsView().hot_reload, context: true },
+      config: { ...makeSettingsView().config, context: baseContext },
+    });
+    const updatedView = makeSettingsView({
+      hot_reload: view.hot_reload,
+      config: {
+        ...view.config,
+        context: { ...baseContext, session: { ...baseContext.session, mode: "ephemeral", max_turns: 30 } },
+      },
+    });
+    const okRes: SettingsUpdateResult = { ok: true, errors: [], restart_required: false };
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify(view), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(okRes), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(updatedView), { status: 200 }));
+
+    renderSettings();
+    const modeSelect = await screen.findByLabelText("会话模式");
+    await user.selectOptions(modeSelect, "ephemeral");
+    const turnsInput = screen.getByLabelText("单会话轮转上限");
+    await user.clear(turnsInput);
+    await user.type(turnsInput, "30");
+    await user.click(screen.getByRole("button", { name: "保存" }));
+
+    await waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(3));
+    const putInit = fetchSpy.mock.calls[1][1] as RequestInit;
+    expect(JSON.parse(String(putInit.body))).toEqual({
+      context: { session: { mode: "ephemeral", max_turns: 30 } },
+    });
+    expect(screen.queryByText(/需要重启常驻进程/)).toBeNull();
+  });
 });

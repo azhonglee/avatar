@@ -129,6 +129,18 @@ export interface DraftRow {
   updated: number;
 }
 
+export interface SessionRow {
+  /** 会话作用域：brain:global | project:<rootId> | global */
+  scope: string;
+  /** 豆包侧边栏展示名，如 "Avatar · 全局大脑" / "Avatar · 方舟 Managed Agents" */
+  title: string;
+  harness: string;
+  session_id: string;
+  turns: number;
+  created: number;
+  updated: number;
+}
+
 type Row = Record<string, unknown>;
 const j = <T>(v: unknown, d: T): T => {
   try {
@@ -281,6 +293,9 @@ export class ContextStore {
       CREATE TABLE IF NOT EXISTS ctx_mute_conv (conv TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS ctx_conv_pref (conv TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', mode TEXT NOT NULL, updated INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS ctx_pw_alias (kind TEXT NOT NULL, native_id TEXT NOT NULL, value TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (kind, native_id));
+      CREATE TABLE IF NOT EXISTS ctx_session (
+        scope TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', harness TEXT NOT NULL DEFAULT '',
+        session_id TEXT NOT NULL, turns INTEGER NOT NULL DEFAULT 1, created INTEGER NOT NULL, updated INTEGER NOT NULL);
     `);
     // 迁移：子项目
     const cols = new Set((db.prepare("PRAGMA table_info(ctx_project)").all() as { name: string }[]).map((c) => c.name));
@@ -940,16 +955,29 @@ export class ContextStore {
 
   upsertKnowledge(k: Omit<KnowledgeRow, "id" | "created" | "updated"> & { id?: string }): KnowledgeRow {
     const now = Date.now();
+    const byId = k.id ? this.knowledgeById(k.id) : undefined;
+    if (byId) {
+      const nextTitle = k.title.trim() || byId.title;
+      const nextContent = k.content || byId.content;
+      this.db
+        .prepare("UPDATE ctx_knowledge SET project_id = ?, kind = ?, title = ?, content = ?, confidence = ?, updated = ? WHERE id = ?")
+        .run(k.project_id, k.kind, nextTitle, nextContent, Math.max(byId.confidence, k.confidence), now, byId.id);
+      return { ...byId, project_id: k.project_id, kind: k.kind, title: nextTitle, content: nextContent, confidence: Math.max(byId.confidence, k.confidence), updated: now };
+    }
     const same = (this.db.prepare("SELECT * FROM ctx_knowledge WHERE project_id = ?").all(k.project_id) as unknown as KnowledgeRow[]).find(
       (x) => similarity(x.title, k.title) >= 0.6,
     );
     if (same) {
       this.db.prepare("UPDATE ctx_knowledge SET content = ?, kind = ?, confidence = ?, updated = ? WHERE id = ?").run(k.content || same.content, k.kind, Math.max(same.confidence, k.confidence), now, same.id);
-      return { ...same, content: k.content || same.content, updated: now };
+      return { ...same, content: k.content || same.content, kind: k.kind, confidence: Math.max(same.confidence, k.confidence), updated: now };
     }
     const id = k.id || newId("knw");
     this.db.prepare("INSERT INTO ctx_knowledge (id, project_id, kind, title, content, confidence, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?)").run(id, k.project_id, k.kind, k.title, k.content, k.confidence, now, now);
     return { ...k, id, created: now, updated: now };
+  }
+
+  knowledgeById(id: string): KnowledgeRow | undefined {
+    return this.db.prepare("SELECT * FROM ctx_knowledge WHERE id = ?").get(id) as unknown as KnowledgeRow | undefined;
   }
 
   knowledge(f: { project_id?: string; q?: string; limit?: number } = {}): KnowledgeRow[] {
@@ -1124,6 +1152,49 @@ export class ContextStore {
   /** 今天（since 之后）关闭的事项 */
   closedSince(since: number): ItemRow[] {
     return (this.db.prepare("SELECT * FROM ctx_item WHERE status = 'done' AND closed_at >= ? ORDER BY closed_at DESC LIMIT 100").all(since) as Row[]).map((r) => this.toItem(r));
+  }
+
+  // ───────── 滚动会话（Brain / 项目级上下文） ─────────
+
+  session(scope: string): SessionRow | undefined {
+    const r = this.db.prepare("SELECT * FROM ctx_session WHERE scope = ?").get(scope) as Row | undefined;
+    if (!r) return undefined;
+    return {
+      scope: String(r.scope),
+      title: String(r.title ?? ""),
+      harness: String(r.harness ?? ""),
+      session_id: String(r.session_id),
+      turns: Number(r.turns ?? 1),
+      created: Number(r.created ?? 0),
+      updated: Number(r.updated ?? 0),
+    };
+  }
+
+  sessions(): SessionRow[] {
+    return (this.db.prepare("SELECT * FROM ctx_session ORDER BY updated DESC").all() as Row[]).map((r) => ({
+      scope: String(r.scope),
+      title: String(r.title ?? ""),
+      harness: String(r.harness ?? ""),
+      session_id: String(r.session_id),
+      turns: Number(r.turns ?? 1),
+      created: Number(r.created ?? 0),
+      updated: Number(r.updated ?? 0),
+    }));
+  }
+
+  upsertSession(s: SessionRow): SessionRow {
+    this.db
+      .prepare(
+        `INSERT INTO ctx_session (scope, title, harness, session_id, turns, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(scope) DO UPDATE SET title = excluded.title, harness = excluded.harness, session_id = excluded.session_id,
+           turns = excluded.turns, created = excluded.created, updated = excluded.updated`,
+      )
+      .run(s.scope, s.title, s.harness, s.session_id, s.turns, s.created, s.updated);
+    return s;
+  }
+
+  deleteSession(scope: string): boolean {
+    return Number(this.db.prepare("DELETE FROM ctx_session WHERE scope = ?").run(scope).changes) > 0;
   }
 
   totals(): { projects: number; open_items: number; knowledge: number; people: number } {

@@ -676,6 +676,23 @@ export function SettingsForm({ view, onSaved }: { view: SettingsView; onSaved: (
               <Num path="context.schedule.active_interval_min" label="活跃时段间隔" min={1} max={1440} suffix="分钟" hint="活跃时段内每隔多少分钟采集一轮" />
               <Num path="context.schedule.idle_interval_min" label="非活跃时段间隔" min={0} max={1440} suffix="分钟" hint="非活跃时段的采集间隔；0 表示暂停定时采集" />
             </div>
+            <h3 className="group-title">核心大脑与项目滚动会话（doubao-cli 生效，保存即生效）</h3>
+            <div className="form-grid">
+              <Select
+                path="context.session.mode"
+                label="会话模式"
+                hint="project 模式为全局大脑与每个活跃顶层项目各保留 1 个滚动长会话；ephemeral 每次新建后自动清理"
+                options={[
+                  { value: "project", label: "全局大脑 + 按顶层项目复用滚动会话（推荐）" },
+                  { value: "ephemeral", label: "无痕临时会话（每次新建后清理）" },
+                ]}
+              />
+              <Num path="context.session.max_turns" label="单会话轮转上限" min={1} max={200} suffix="轮" hint="达到轮数后自动新建干净会话并同步最新图谱" />
+              <Num path="context.session.max_age_hours" label="单会话最长存活" min={1} max={168} suffix="小时" hint="超过时长自动轮转，防止上下文陈旧膨胀" />
+            </div>
+            <div className="toggles">
+              <Toggle path="context.session.delete_rotated" label="轮转或重置时自动删除旧云端会话" hint="保持豆包侧边栏整洁，全局大脑与每个活跃项目仅占 1 行" />
+            </div>
             <h3 className="group-title">自主等级（只影响你自己的低风险动作）</h3>
             <div className="toggles">
               <Toggle path="context.autonomy.auto_close" label="有证据时自动关闭事项" hint="例如你已在群里回复、Meego 节点已流转" />
