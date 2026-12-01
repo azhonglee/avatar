@@ -8,11 +8,12 @@
  *      对 src/api/types.ts 的顶层纯类型导入/再导出（确保 verbatimModuleSyntax 下零运行时依赖）；
  *   4. Node 内置模块必须显式带 node: 前缀；
  *   5. 双域传递闭包零互引（全仓有向 import 图传递闭包）+ 两域禁导 src/api/types.ts + modules.ts 仅允许被 cli.ts（及测试）导入；
- *   6. 工作上下文传递闭包零网关依赖（Phase 3 清零 baseline）；
- *   7. 任务交付传递闭包零 Web 控制台依赖（Phase 4 清零 baseline）；
+ *   6. 工作上下文传递闭包零网关依赖；
+ *   7. 任务交付传递闭包零 Web 控制台依赖；
  *   8. 内核反向隔离：除 modules.ts（仅导入域 index.ts）与 src/api/types.ts（仅纯类型导出 context/types.ts）外，
- *      共享内核禁止导入 src/context/** 或 src/delivery/**（Phase 4 清零 baseline）；
- *   9. SQLite 表归属与下线清理：ctx_* 表名仅允许出现在 src/context/**，src/** 禁止读写 signals 表（Phase 4 追加已下线路由清理）。
+ *      共享内核禁止导入 src/context/** 或 src/delivery/**；
+ *   9. SQLite 表归属与下线清理：ctx_* 表名仅允许出现在 src/context/**，src/** 禁止读写 signals 表，
+ *      src/server/** 与 web/src/** 禁止残留已下线派单/候选页面与 API 路由。
  */
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -42,14 +43,6 @@ const CONTEXT_INDEX_FILE = path.join(CONTEXT_DIR, "index.ts");
 const DELIVERY_INDEX_FILE = path.join(DELIVERY_DIR, "index.ts");
 const WEB_SRC_DIR = path.join(ROOT, "web", "src");
 const WEB_API_TYPES_FILE = path.join(WEB_SRC_DIR, "api", "types.ts");
-
-/**
- * 阶段过渡期显式 baseline 白名单（Phase 4 已全部清零，Phase 6 移除变量骨架）。
- */
-const RULE6_BASELINE = new Set<string>([]);
-const RULE7_BASELINE = new Set<string>([]);
-const RULE8_BASELINE = new Set<string>([]);
-const RULE9_CTX_TABLE_BASELINE = new Set<string>([]);
 
 interface ModuleRef {
   specifier: string;
@@ -308,7 +301,6 @@ test("架构边界 #6：工作上下文传递闭包零网关依赖", () => {
   const graph = buildSrcImportGraph();
   const violations: string[] = [];
   for (const file of listTsFiles(CONTEXT_DIR)) {
-    if (RULE6_BASELINE.has(relFromRoot(file))) continue;
     const reach = reachableWithPath(graph, file);
     for (const [target, trail] of reach) {
       if (isInside(target, GATEWAY_DIR)) {
@@ -324,11 +316,10 @@ test("架构边界 #6：工作上下文传递闭包零网关依赖", () => {
   );
 });
 
-test("架构边界 #7：任务交付传递闭包零 Web 控制台依赖（含 Phase 2 过渡 baseline）", () => {
+test("架构边界 #7：任务交付传递闭包零 Web 控制台依赖", () => {
   const graph = buildSrcImportGraph();
   const violations: string[] = [];
   for (const file of listTsFiles(DELIVERY_DIR)) {
-    if (RULE7_BASELINE.has(relFromRoot(file))) continue;
     const reach = reachableWithPath(graph, file);
     for (const [target, trail] of reach) {
       if (isInside(target, SERVER_DIR)) {
@@ -358,8 +349,6 @@ test("架构边界 #8：共享内核反向隔离（除 modules.ts 与 api/types.
       if (file === MODULES_FILE && (resolved === CONTEXT_INDEX_FILE || resolved === DELIVERY_INDEX_FILE)) continue;
       if (file === API_TYPES_FILE && resolved === CONTEXT_TYPES_FILE && ref.typeOnly) continue;
 
-      const edge = `${relFromRoot(file)} -> ${relFromRoot(resolved)}`;
-      if (RULE8_BASELINE.has(edge)) continue;
       violations.push(`${relFromRoot(file)}:${ref.line} -> ${ref.specifier}`);
     }
   }
@@ -381,7 +370,7 @@ test("架构边界 #9：SQLite 表归属（ctx_* 表仅限 src/context/**、零 
   for (const file of listTsFiles(SRC_DIR)) {
     const code = fs.readFileSync(file, "utf8");
     const rel = relFromRoot(file);
-    if (!isInside(file, CONTEXT_DIR) && !RULE9_CTX_TABLE_BASELINE.has(rel)) {
+    if (!isInside(file, CONTEXT_DIR)) {
       const m = code.match(CTX_TABLE_RE);
       if (m) ctxViolations.push(`${rel}: ${[...new Set(m)].join(", ")}`);
     }
