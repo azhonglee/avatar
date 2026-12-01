@@ -21,6 +21,11 @@ export function encodeQrMatrix(text: string): QrMatrix {
   return { size, modules };
 }
 
+/** Minimum terminal column width required to display the QR code without wrapping (which breaks scanning). */
+export function qrTerminalWidth(text: string, quiet = 4): number {
+  return encodeQrMatrix(text).size + quiet * 2;
+}
+
 /** Render QR matrix with explicit black-on-white ANSI colors and a 4-module white quiet zone (theme-independent for dark and light terminals). */
 export function renderQrTerminal(text: string, quiet = 4): string {
   const { size, modules } = encodeQrMatrix(text);

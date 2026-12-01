@@ -60,6 +60,17 @@ export interface GatewayMessagePayload {
   resources: GatewayResource[];
   ownerId: string;
   ownerName: string;
+  /** 仅本人私聊发送的不支持/无法解码消息（如语音/视频/贴纸）作为接管控制信号保留时为 true */
+  unsupported?: boolean;
+}
+
+export interface GatewayReactionEventPayload {
+  messageId: string;
+  conversationId: string;
+  chatName: string;
+  emoji: string;
+  removed: boolean;
+  operatorId: string;
 }
 
 export type GatewayEvent =
@@ -77,6 +88,14 @@ export type GatewayEvent =
       message_id: string;
       chat_id: string;
       created_at: number;
+    }
+  | {
+      seq: number;
+      kind: "reaction";
+      message_id: string;
+      chat_id: string;
+      created_at: number;
+      reaction: GatewayReactionEventPayload;
     };
 
 export interface GatewayStatus {
@@ -125,6 +144,39 @@ export interface GatewayContextResponse {
   owner_name: string;
   chat_name: string;
   messages: GatewayMessagePayload[];
+}
+
+export interface GatewayChatDetails {
+  id: string;
+  name: string;
+  kind: number;
+  conversation_kind: "dm" | "group" | "";
+  mode: number;
+  role: number;
+  owner_id: string;
+  member_count: number;
+  last_message_id: string;
+  last_visible_message_id: string;
+  writable: boolean;
+  self_chat: boolean;
+}
+
+export interface GatewayMessagesListRequest {
+  chat_id: string;
+  limit?: number;
+  cursor?: string;
+}
+
+export interface GatewayMessagesListResponse {
+  chat_id: string;
+  chat_name: string;
+  owner_id: string;
+  owner_name: string;
+  messages: GatewayMessagePayload[];
+  coverage: "recent_messages" | "partial" | "empty_chat";
+  truncated: boolean;
+  next_cursor: string;
+  snapshot: false;
 }
 
 export interface GatewayReplyRequest {
@@ -177,6 +229,65 @@ export interface GatewayReactionResponse {
   result: GatewayReactionResult;
 }
 
+export interface GatewayMediaSendRequest {
+  chat_id: string;
+  media_kind: "image" | "file";
+  name: string;
+  data_base64: string;
+  reply_to?: string;
+  root_id?: string;
+  cid: string;
+  /** 可选：调用方期望网关当前绑定的个人账号 ID，不匹配时原子拒绝（防跨账号误发） */
+  expected_owner_id?: string;
+  /** 客户端侧的排除规则（会话 ID 或子串关键字），网关在发送前用实时会话名一并核对 */
+  client_deny?: string[];
+  /** 客户端侧的精确会话名排除规则（如静音会话名、oc_ 反查群名） */
+  client_deny_exact?: string[];
+}
+
+export interface GatewayMediaSendResult {
+  messageId: string;
+  rootId: string;
+  parentId: string;
+  threadId: string;
+  resourceKey: string;
+  mediaKind: "image" | "file";
+  size: number;
+  sha256: string;
+  verified: boolean;
+}
+
+export interface GatewayMediaSendResponse {
+  ok: true;
+  result: GatewayMediaSendResult;
+}
+
+export interface GatewayMediaDownloadResponse {
+  chat_id: string;
+  message_id: string;
+  kind: "image" | "file";
+  name: string;
+  mime: string;
+  size: number;
+  sha256: string;
+  quality: "original";
+  data_base64: string;
+}
+
+export interface GatewayDeliveryStatus {
+  cid: string;
+  status: "sending" | "created" | "verified";
+  reply_id: string;
+  chat_id: string;
+  root_id: string;
+  parent_id: string;
+  threaded: boolean;
+  thread_id: string;
+  text_hash: string;
+  resource_key?: string;
+  updated_at: number;
+}
+
 export interface GatewayErrorBody {
   ok: false;
   code: string;
@@ -209,8 +320,12 @@ export class GatewayHttpError extends Error {
 
 export const GATEWAY_USER_SENDER_TYPE = 1;
 export const MAX_REPLY_TEXT_BYTES = 16 * 1024;
+export const MAX_MEDIA_BYTES = 8 * 1024 * 1024;
+export const MAX_MEDIA_JSON_BODY = 12 * 1024 * 1024;
 export const MAX_CONTEXT_LIMIT = 30;
+export const MAX_RECENT_MESSAGES_LIMIT = 20;
 export const MAX_EVENTS_LIMIT = 500;
+export const SAFE_GATEWAY_ID_RE = /^[^\s/\\?#\x00-\x1f]{1,128}$/;
 export const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 export const CID_RE = /^[A-Za-z0-9._:-]{8,128}$/;
 export const REACTION_TYPE_RE = /^[A-Za-z0-9_]{1,64}$/;

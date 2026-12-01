@@ -18,6 +18,8 @@ import {
   encodePacket,
   encodeRichText,
   FeishuWebClient,
+  LogoutError,
+  logoutWebSession,
   MessageNotFoundError,
   parseProto,
   pollLogin,
@@ -66,7 +68,9 @@ function buildMessageBytes(opts: {
 }
 
 function buildChatBytes(chatId: string, name: string, kind = CHAT_KIND_GROUP, mode = CHAT_MODE_TOPIC): Buffer {
-  return new ProtoWriter().str(1, chatId).uint(2, kind).str(4, name).uint(39, mode).finish();
+  const w = new ProtoWriter().str(1, chatId).uint(2, kind).str(4, name).uint(39, mode);
+  if (kind !== 1) w.uint(20, 1);
+  return w.finish();
 }
 
 function mapEntry(key: string, val: Buffer): Buffer {
@@ -473,6 +477,25 @@ describe("feishu-web client end-to-end (mock Feishu HTTP + ws server)", () => {
         "话题内触发不得把主会话窗口里的无关消息当作背景",
       );
 
+      // H1 回归：当非话题锚点缺少主群 position (position=0) 时，借用 rootId 的群内位置 + 1 作为窗口游标，且 matches 必须放行周边历史消息
+      const zeroPosHist = await client.readContext(
+        {
+          id: "msg-zero-pos-trigger",
+          conversationId: "chat-quote",
+          rootId: "msg-recent-3",
+          parentId: "msg-recent-3",
+          threadId: "",
+          position: 0,
+          createdAtMs: nowSec * 1000,
+        },
+        { limit: 5 },
+      );
+      assert.deepEqual(
+        zeroPosHist.map((m) => m.id),
+        ["msg-recent-1", "msg-recent-2", "msg-recent-3"],
+        "anchor.position=0 时应借用根消息位置兜底拉回周边历史消息",
+      );
+
       // sendVerifiedReply succeeds and passes independent readback
       const reply = await client.sendVerifiedReply({
         chatId: "chat-100",
@@ -624,6 +647,200 @@ describe("feishu-web client end-to-end (mock Feishu HTTP + ws server)", () => {
       );
     } finally {
       await mock.close();
+    }
+  });
+
+  it("does NOT reset credential denial counter on transient transport/5xx errors between 401s", async () => {
+    const profileStatuses = [200, 401, 502, 401, 503, 401];
+    let profileIdx = 0;
+    const srv = http.createServer((req, res) => {
+      const u = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (u.pathname === "/messenger/") {
+        res.writeHead(200, {
+          "content-type": "text/html",
+          "set-cookie": ["passport_web_did=did-retry; Path=/", "session=s-retry; Path=/"],
+        });
+        res.end(`<script>window.passport_web_did="did-retry"; var cfg={appKey:"ak-retry"};</script>`);
+        return;
+      }
+      if (u.pathname === "/accounts/web/user") {
+        const status = profileStatuses[Math.min(profileIdx++, profileStatuses.length - 1)]!;
+        res.writeHead(status, { "content-type": "application/json" });
+        res.end(status === 200 ? `{"code":0,"data":{"user":{"id":"10001","name":"Owner"}}}` : `{"code":1}`);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    const port = (srv.address() as { port: number }).port;
+    const base = `http://127.0.0.1:${port}`;
+    const endpoints: WebEndpoints = {
+      messengerUrl: `${base}/messenger/`,
+      qrInitUrl: `${base}/accounts/qrlogin/init`,
+      qrPollUrl: `${base}/accounts/qrlogin/polling`,
+      qrRedirectUri: `${base}/next/messenger`,
+      profileUrl: `${base}/accounts/web/user?app_id=12`,
+      gatewayUrl: `${base}/im/gateway/`,
+      ticketUrl: `${base}/suite/passport/frontier_ticket/`,
+      websocketUrl: `ws://127.0.0.1:${port}/ws/v2`,
+      accountsOrigin: base,
+      accountsReferer: `${base}/accounts/page/login`,
+      messengerOrigin: base,
+      allowInsecureHttp: true,
+      extraAllowedHosts: ["127.0.0.1"],
+    };
+    try {
+      const client = await FeishuWebClient.connect(
+        {
+          owner_id: "10001",
+          owner_name: "Owner",
+          cookies: [
+            { name: "session", value: "s-retry", domain: "127.0.0.1", path: "/" },
+            { name: "passport_web_did", value: "did-retry", domain: "127.0.0.1", path: "/" },
+          ],
+        },
+        {
+          endpoints,
+          reconnectBaseMs: 5,
+          reconnectCeilingMs: 10,
+          sessionDenialThreshold: 3,
+          sessionDenialRetryMs: 5,
+        },
+      );
+      const states: string[] = [];
+      await assert.rejects(
+        () =>
+          client.listen({
+            signal: new AbortController().signal,
+            onMessage: () => undefined,
+            onState: (s) => states.push(s),
+          }),
+        SessionNeedsLoginError,
+      );
+      assert.equal(profileIdx, 6, "3 denials with 2 interleaved 5xx errors must hit needs_login without resetting denial count");
+      assert.ok(states.includes("reconnecting"));
+      assert.ok(states.includes("reverifying"));
+      assert.equal(states[states.length - 1], "needs_login");
+    } finally {
+      await new Promise<void>((r) => srv.close(() => r()));
+    }
+  });
+
+  it("performs official scope=current logout with CSRF and independent pre-logout credential revocation check", async () => {
+    let revokedOnServer = false;
+    let keepSessionAliveBug = false;
+    let failLogoutEndpoint = false;
+    let seenScope = "";
+    let seenCsrfHeader = "";
+    let probeChecks = 0;
+
+    const srv = http.createServer(async (req, res) => {
+      const u = new URL(req.url ?? "/", "http://127.0.0.1");
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+      const body = Buffer.concat(chunks).toString("utf8");
+      const cookie = String(req.headers.cookie ?? "");
+
+      if (u.pathname === "/accounts/web/user") {
+        probeChecks++;
+        if (revokedOnServer || !cookie.includes("session=sess-live")) {
+          res.writeHead(401, { "content-type": "application/json" });
+          res.end(`{"code":401}`);
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(`{"code":0,"data":{"user":{"id":"10001","name":"Owner"}}}`);
+        return;
+      }
+      if (u.pathname === "/accounts/csrf") {
+        res.writeHead(200, {
+          "content-type": "application/json",
+          "set-cookie": "swp_csrf_token=csrf-logout-99; Path=/",
+        });
+        res.end(`{"code":0}`);
+        return;
+      }
+      if (u.pathname === "/accounts/logout/web") {
+        if (failLogoutEndpoint) {
+          res.writeHead(502, { "content-type": "application/json" });
+          res.end(`{"code":500}`);
+          return;
+        }
+        seenCsrfHeader = String(req.headers["x-csrf-token"] ?? "");
+        const parsed = JSON.parse(body || "{}") as { scope?: string };
+        seenScope = parsed.scope ?? "";
+        if (!keepSessionAliveBug) {
+          revokedOnServer = true;
+        }
+        // Clear cookie in live jar to prove revocation check uses the independent pre-logout clone, not the live jar
+        res.writeHead(200, {
+          "content-type": "application/json",
+          "set-cookie": "session=; Max-Age=0; Path=/",
+        });
+        res.end(`{"code":0}`);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    const port = (srv.address() as { port: number }).port;
+    const base = `http://127.0.0.1:${port}`;
+    const endpoints: WebEndpoints = {
+      messengerUrl: `${base}/messenger/`,
+      qrInitUrl: `${base}/accounts/qrlogin/init`,
+      qrPollUrl: `${base}/accounts/qrlogin/polling`,
+      qrRedirectUri: `${base}/next/messenger`,
+      profileUrl: `${base}/accounts/web/user?app_id=12`,
+      gatewayUrl: `${base}/im/gateway/`,
+      ticketUrl: `${base}/suite/passport/frontier_ticket/`,
+      websocketUrl: `ws://127.0.0.1:${port}/ws/v2`,
+      accountsOrigin: base,
+      accountsReferer: `${base}/accounts/page/login`,
+      messengerOrigin: base,
+      csrfUrl: `${base}/accounts/csrf`,
+      logoutUrl: `${base}/accounts/logout/web`,
+      allowInsecureHttp: true,
+      extraAllowedHosts: ["127.0.0.1"],
+    };
+    const login: WebLogin = {
+      owner_id: "10001",
+      owner_name: "Owner",
+      session_id: "sess-1",
+      cookies: [{ name: "session", value: "sess-live", domain: "127.0.0.1", path: "/" }],
+    };
+
+    try {
+      // 1) Server accepts logout but fails to revoke -> must fail with revocation_unconfirmed despite Set-Cookie clear
+      keepSessionAliveBug = true;
+      await assert.rejects(
+        () => logoutWebSession(login, { endpoints }),
+        (err: unknown) => err instanceof LogoutError && err.code === "revocation_unconfirmed" && err.result.serverAccepted && !err.result.sessionRevoked,
+      );
+      assert.equal(seenScope, "current");
+      assert.equal(seenCsrfHeader, "csrf-logout-99");
+      keepSessionAliveBug = false;
+
+      // 2) Logout endpoint 502 -> outcome_unknown
+      failLogoutEndpoint = true;
+      await assert.rejects(
+        () => logoutWebSession(login, { endpoints }),
+        (err: unknown) => err instanceof LogoutError && err.code === "outcome_unknown" && !err.result.serverAccepted,
+      );
+      failLogoutEndpoint = false;
+
+      // 3) Happy path: server revokes -> independent pre-logout probe sees 401 -> confirmed
+      probeChecks = 0;
+      const okRes = await logoutWebSession(login, { endpoints });
+      assert.deepEqual(okRes, { serverAccepted: true, sessionRevoked: true });
+      assert.ok(probeChecks >= 3, "must check live profile, preflight clone, and post-logout clone");
+
+      // 4) Already revoked session returns alreadyRevoked=true without calling logout again
+      const alreadyRes = await logoutWebSession(login, { endpoints });
+      assert.deepEqual(alreadyRes, { serverAccepted: false, sessionRevoked: true, alreadyRevoked: true });
+    } finally {
+      await new Promise<void>((r) => srv.close(() => r()));
     }
   });
 });

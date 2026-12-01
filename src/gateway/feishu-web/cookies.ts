@@ -278,6 +278,25 @@ function keyFileErrMsg(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
+function fsyncDirBestEffort(dir: string): void {
+  if (process.platform === "win32") return;
+  let dfd: number | undefined;
+  try {
+    dfd = fs.openSync(dir, fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0));
+    fs.fsyncSync(dfd);
+  } catch {
+    // 某些文件系统（如部分 tmpfs/容器挂载）不支持目录 fd fsync，尽最大努力落盘即可
+  } finally {
+    if (dfd !== undefined) {
+      try {
+        fs.closeSync(dfd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
 /**
  * 读取 `<data_dir>/gw.key` 受限本地加密密钥文件（单 fd 打开后 `fstatSync` 校验，消除 TOCTOU）：
  *   - 使用 `O_NOFOLLOW` 拒绝符号链接，并在同一 fd 上拒绝目录/FIFO/socket 等非普通文件；
@@ -320,6 +339,14 @@ function readStrictKeyFile(file: string): StrictKeyFileReadResult {
       };
     }
     if (process.platform !== "win32") {
+      if (st.nlink !== 1) {
+        return {
+          status: "unsafe",
+          file,
+          kind: "file_type",
+          error: `${file} 存在硬链接（nlink=${st.nlink}），拒绝加载`,
+        };
+      }
       if (typeof process.getuid === "function" && st.uid !== process.getuid()) {
         return {
           status: "unsafe",
@@ -426,6 +453,8 @@ export function writeFile0600IfAbsent(target: string, content: string): "created
 
     try {
       fs.linkSync(tmp, target);
+      fs.rmSync(tmp, { force: true });
+      fsyncDirBestEffort(dir);
       return "created";
     } catch (linkErr) {
       const code = (linkErr as NodeJS.ErrnoException).code;
@@ -441,6 +470,7 @@ export function writeFile0600IfAbsent(target: string, content: string): "created
           fs.fsyncSync(directFd);
           fs.closeSync(directFd);
           directFd = undefined;
+          fsyncDirBestEffort(dir);
           return "created";
         } catch (directErr) {
           if (directFd !== undefined) {
@@ -640,6 +670,7 @@ export class WebLoginStore {
       fd = undefined;
       fs.chmodSync(tmp, 0o600);
       fs.renameSync(tmp, this.file);
+      fsyncDirBestEffort(dir);
     } catch (e) {
       if (fd !== undefined) {
         try {

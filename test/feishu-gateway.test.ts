@@ -14,6 +14,13 @@ import { createApp } from "../src/app.ts";
 import { loadConfig } from "../src/config.ts";
 import { ContextService } from "../src/context/index.ts";
 import { PersonalWebBridge } from "../src/context/personal-web.ts";
+import {
+  assertTerminalWidthForQr,
+  classifyCliExitCode,
+  CliError,
+  GATEWAY_EXIT_CODES,
+  writeExclusive0600,
+} from "../src/gateway/cli.ts";
 import { FeishuGatewayClient } from "../src/gateway/client.ts";
 import { loadGatewayConfig } from "../src/gateway/config.ts";
 import {
@@ -21,15 +28,22 @@ import {
   CHAT_MODE_TOPIC,
   CMD_CHAT_MODE,
   CMD_HISTORY,
+  CMD_REACTION_PUSH,
   CMD_READ_MESSAGE,
   CMD_RESPONSE,
   CMD_SEND_MESSAGE,
   decodeRichText,
+  encodeFrame,
   encodePacket,
   encodeRichText,
   gatewayKeyFilePath,
+  MSG_FILE,
+  MSG_IMAGE,
+  MSG_SYSTEM,
   parseProto,
   ProtoWriter,
+  REACTION_ACTION_ADDED,
+  REACTION_ACTION_REMOVED,
   USER_SENDER_TYPE,
   WebLoginStore,
   type WebEndpoints,
@@ -38,7 +52,7 @@ import {
 import { initGateway } from "../src/gateway/init.ts";
 import { GatewayHttpError, type GatewayEvent } from "../src/gateway/protocol.ts";
 import { startGatewayServer } from "../src/gateway/server.ts";
-import { commitGatewayLogin, FeishuGatewayService, GATEWAY_BOUND_OWNER_KEY } from "../src/gateway/service.ts";
+import { commitGatewayLogin, FeishuGatewayService, GATEWAY_BOUND_OWNER_KEY, performGatewayLogout } from "../src/gateway/service.ts";
 import { GatewayStore } from "../src/gateway/store.ts";
 
 function makeTmp(prefix: string): string {
@@ -102,7 +116,9 @@ function buildMessageBytes(opts: {
 }
 
 function buildChatBytes(chatId: string, name: string, kind = CHAT_KIND_GROUP, mode = CHAT_MODE_TOPIC): Buffer {
-  return new ProtoWriter().str(1, chatId).uint(2, kind).str(4, name).uint(39, mode).finish();
+  const w = new ProtoWriter().str(1, chatId).uint(2, kind).str(4, name).uint(39, mode);
+  if (kind !== 1) w.uint(20, 1);
+  return w.finish();
 }
 
 function mapEntry(key: string, val: Buffer): Buffer {
@@ -118,14 +134,71 @@ async function startMockFeishu() {
   const messages = new Map<string, Buffer>([
     ["orig-100", buildMessageBytes({ id: "orig-100", chatId: "chat-alpha", actorId: "actor-9", text: "请确认上线窗口", cid: "c-orig", position: 10 })],
   ]);
+  const resources = new Map<string, { data: Buffer; name: string; mime: string }>();
+  let corruptNextDownload = false;
+  let onDownloadHook: (() => void) | undefined;
   let sendCount = 0;
+  let uploadCount = 0;
   let seq = 200;
+
+  const parseMultipart = (buf: Buffer, contentType: string): { meta: Record<string, unknown>; file: Buffer } => {
+    const m = /boundary=([^\s;]+)/.exec(contentType);
+    if (!m) throw new Error("missing boundary");
+    const delim = Buffer.from(`--${m[1]}`);
+    const p1 = buf.indexOf(delim);
+    const p2 = buf.indexOf(delim, p1 + delim.length);
+    const p3 = buf.indexOf(delim, p2 + delim.length);
+    const part1 = buf.subarray(p1 + delim.length + 2, p2 - 2);
+    const part2 = buf.subarray(p2 + delim.length + 2, p3 - 2);
+    const sep1 = part1.indexOf("\r\n\r\n");
+    const sep2 = part2.indexOf("\r\n\r\n");
+    return {
+      meta: JSON.parse(part1.subarray(sep1 + 4).toString("utf8")) as Record<string, unknown>,
+      file: Buffer.from(part2.subarray(sep2 + 4)),
+    };
+  };
 
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     const chunks: Buffer[] = [];
     for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
     const body = Buffer.concat(chunks);
+
+    if (url.pathname === "/uni_api/upload/file") {
+      uploadCount++;
+      const { meta, file } = parseMultipart(body, String(req.headers["content-type"] ?? ""));
+      const key = `res_v3_${uploadCount}`;
+      resources.set(key, {
+        data: file,
+        name: String(meta.name ?? ""),
+        mime: String(meta.mime ?? "application/octet-stream"),
+      });
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ code: 0, file: { file_key: key, name: meta.name, size: file.length } }));
+      return;
+    }
+    if (url.pathname === "/uni_api/download/file") {
+      const dataParam = JSON.parse(url.searchParams.get("data") ?? "{}") as { file_key?: string };
+      const item = resources.get(dataParam.file_key ?? "");
+      if (!item) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      const out = Buffer.from(item.data);
+      if (onDownloadHook) {
+        const hook = onDownloadHook;
+        onDownloadHook = undefined;
+        hook();
+      }
+      if (corruptNextDownload) {
+        corruptNextDownload = false;
+        out[0] = out[0] ^ 0xff;
+      }
+      res.writeHead(200, { "content-type": item.mime || "application/octet-stream" });
+      res.end(out);
+      return;
+    }
 
     if (url.pathname === "/messenger/") {
       res.writeHead(200, {
@@ -169,10 +242,13 @@ async function startMockFeishu() {
       }
       if (cmd === CMD_HISTORY) {
         const reqFields = parseProto(payload);
+        const reqChat = reqFields.str(1);
         const wanted = new Set(reqFields.allUints(2).map(Number));
         const out = new ProtoWriter();
         for (const [id, buf] of messages) {
-          const pos = parseProto(buf).int32(13);
+          const parsedMsg = parseProto(buf);
+          if (reqChat && parsedMsg.str(10) !== reqChat) continue;
+          const pos = parsedMsg.int32(13);
           if (wanted.size > 0 && !wanted.has(pos)) continue;
           out.bytes(1, mapEntry(id, buf));
         }
@@ -183,24 +259,77 @@ async function startMockFeishu() {
       if (cmd === CMD_SEND_MESSAGE) {
         sendCount++;
         const reqFields = parseProto(payload);
+        const msgKind = reqFields.uint(1);
+        const contentFields = parseProto(reqFields.bytes(2));
         const chatId = reqFields.str(3);
         const rootId = reqFields.str(4);
         const parentId = reqFields.str(5);
         const msgCid = reqFields.str(6);
         const inThread = reqFields.uint(12) === 1;
-        const sentText = decodeRichText(parseProto(reqFields.bytes(2)).bytes(14)).text;
         const replyId = `rep-${++seq}`;
-        const replyBuf = buildMessageBytes({
-          id: replyId,
-          chatId,
-          actorId: OWNER_ID,
-          text: sentText,
-          rootId,
-          parentId,
-          threadId: inThread || chats.has(chatId) ? `th-${rootId}` : "",
-          cid: msgCid,
-          position: 11,
-        });
+        let replyBuf: Buffer;
+        if (msgKind === MSG_IMAGE) {
+          const imgKey = contentFields.str(10);
+          const stored = resources.get(imgKey);
+          const imgContent = new ProtoWriter()
+            .bytes(2, new ProtoWriter().str(1, imgKey).finish())
+            .uint(4, stored?.data.length ?? 0)
+            .finish();
+          const w = new ProtoWriter()
+            .str(1, replyId)
+            .uint(2, MSG_IMAGE)
+            .str(3, OWNER_ID)
+            .uint(4, Math.floor(Date.now() / 1000))
+            .bytes(5, imgContent)
+            .uint(7, USER_SENDER_TYPE)
+            .str(10, chatId)
+            .str(12, msgCid)
+            .uint(13, 11)
+            .uint(46, CHAT_KIND_GROUP);
+          if (rootId) w.str(8, rootId);
+          if (parentId) w.str(9, parentId);
+          if (rootId && (inThread || chats.has(chatId))) w.str(20, `th-${rootId}`);
+          replyBuf = w.finish();
+        } else if (msgKind === MSG_FILE) {
+          const fileKey = contentFields.str(6);
+          const fileName = contentFields.str(11);
+          const fileMime = contentFields.str(12);
+          const fileSize = contentFields.uint(13);
+          const fileContent = new ProtoWriter()
+            .str(1, fileKey)
+            .str(2, fileName)
+            .uint(3, fileSize)
+            .str(4, fileMime)
+            .finish();
+          const w = new ProtoWriter()
+            .str(1, replyId)
+            .uint(2, MSG_FILE)
+            .str(3, OWNER_ID)
+            .uint(4, Math.floor(Date.now() / 1000))
+            .bytes(5, fileContent)
+            .uint(7, USER_SENDER_TYPE)
+            .str(10, chatId)
+            .str(12, msgCid)
+            .uint(13, 11)
+            .uint(46, CHAT_KIND_GROUP);
+          if (rootId) w.str(8, rootId);
+          if (parentId) w.str(9, parentId);
+          if (rootId && (inThread || chats.has(chatId))) w.str(20, `th-${rootId}`);
+          replyBuf = w.finish();
+        } else {
+          const sentText = decodeRichText(contentFields.bytes(14)).text;
+          replyBuf = buildMessageBytes({
+            id: replyId,
+            chatId,
+            actorId: OWNER_ID,
+            text: sentText,
+            rootId,
+            parentId,
+            threadId: inThread || chats.has(chatId) ? `th-${rootId}` : "",
+            cid: msgCid,
+            position: 11,
+          });
+        }
         messages.set(replyId, replyBuf);
         const respPayload = new ProtoWriter().bytes(1, replyBuf).finish();
         res.writeHead(200, { "content-type": "application/x-protobuf" });
@@ -234,13 +363,24 @@ async function startMockFeishu() {
     accountsOrigin: base,
     accountsReferer: `${base}/accounts/page/login`,
     messengerOrigin: base,
+    resourceBaseUrl: `${base}/uni_api`,
     allowInsecureHttp: true,
     extraAllowedHosts: ["127.0.0.1"],
   };
   return {
     endpoints,
+    chats,
     messages,
+    resources,
+    wss,
+    setCorruptNextDownload: (v: boolean) => {
+      corruptNextDownload = v;
+    },
+    setNextDownloadHook: (fn: (() => void) | undefined) => {
+      onDownloadHook = fn;
+    },
     getSendCount: () => sendCount,
+    getUploadCount: () => uploadCount,
     async close() {
       for (const c of wss.clients) c.terminate();
       await new Promise<void>((resolve) => wss.close(() => resolve()));
@@ -1458,6 +1598,917 @@ describe("independent feishu-gateway daemon (Unix socket, scope isolation, SSE c
       assert.equal(statusRun.status, 0, statusRun.stderr);
       assert.match(statusRun.stdout, /加密密钥：file（.*gw\.key）/);
     } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces durable logout_fence on unknown official logout, blocks session restore, supports --local-only, and clears fence on fresh login", async () => {
+    const dir = makeTmp("pa-gw-logout-fence-");
+    const gwCfgPath = path.join(dir, "gateway.yaml");
+    const gwDir = path.join(dir, "gw-data");
+    const prevKey = process.env.FEISHU_GW_KEY;
+    process.env.FEISHU_GW_KEY = "logout-fence-test-key-0123456789";
+
+    let failCsrf = true;
+    let failLogout = true;
+    let revoked = false;
+    const srv = http.createServer(async (req, res) => {
+      const u = new URL(req.url ?? "/", "http://127.0.0.1");
+      for await (const _ of req) {
+        // drain
+      }
+      if (u.pathname === "/accounts/web/user") {
+        if (revoked) {
+          res.writeHead(401, { "content-type": "application/json" });
+          res.end(`{"code":401}`);
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(`{"code":0,"data":{"user":{"id":"10001","name":"Owner"}}}`);
+        return;
+      }
+      if (u.pathname === "/accounts/csrf") {
+        if (failCsrf) {
+          res.writeHead(502);
+          res.end(`{"code":500}`);
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json", "set-cookie": "swp_csrf_token=csrf-1; Path=/" });
+        res.end(`{"code":0}`);
+        return;
+      }
+      if (u.pathname === "/accounts/logout/web") {
+        if (failLogout) {
+          res.writeHead(502);
+          res.end(`{"code":500}`);
+          return;
+        }
+        revoked = true;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(`{"code":0}`);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    const port = (srv.address() as { port: number }).port;
+    const base = `http://127.0.0.1:${port}`;
+    const endpoints: WebEndpoints = {
+      messengerUrl: `${base}/messenger/`,
+      qrInitUrl: `${base}/accounts/qrlogin/init`,
+      qrPollUrl: `${base}/accounts/qrlogin/polling`,
+      qrRedirectUri: `${base}/next/messenger`,
+      profileUrl: `${base}/accounts/web/user?app_id=12`,
+      gatewayUrl: `${base}/im/gateway/`,
+      ticketUrl: `${base}/suite/passport/frontier_ticket/`,
+      websocketUrl: `ws://127.0.0.1:${port}/ws/v2`,
+      accountsOrigin: base,
+      accountsReferer: `${base}/accounts/page/login`,
+      messengerOrigin: base,
+      csrfUrl: `${base}/accounts/csrf`,
+      logoutUrl: `${base}/accounts/logout/web`,
+      allowInsecureHttp: true,
+      extraAllowedHosts: ["127.0.0.1"],
+    };
+
+    fs.writeFileSync(
+      gwCfgPath,
+      YAML.stringify({ data_dir: gwDir, listen: { socket: path.join(dir, "gw.sock"), socket_mode: "0600" } }),
+    );
+    const gwCfg = loadGatewayConfig(gwCfgPath);
+    const gwStore = new GatewayStore(gwCfg.dataDir);
+    const loginStore = new WebLoginStore(gwCfg.dataDir);
+    const gwService = new FeishuGatewayService(gwCfg, gwStore, { clientOptions: { endpoints } });
+
+    try {
+      commitGatewayLogin(gwStore, loginStore, {
+        owner_id: "10001",
+        owner_name: "Owner",
+        cookies: [{ name: "session", value: "sess-1", domain: "127.0.0.1", path: "/" }],
+      });
+      assert.equal(gwService.status().logged_in, true);
+
+      // 0) M2 回归：前置 /accounts/csrf 失败发生在真正注销请求发出之前，不得写入 unknown 护栏，且允许继续重试官方注销
+      const preFail = await performGatewayLogout(gwStore, loginStore, { endpoints });
+      assert.equal(preFail.ok, false);
+      assert.equal(preFail.state, "failed");
+      assert.equal(gwStore.getLogoutFence(), undefined, "pre-logout CSRF failure must not lock logout_fence");
+      assert.equal(gwService.status().logged_in, true);
+      failCsrf = false;
+
+      // 1) Unknown official logout leaves fence=unknown, blocks status()/verifyStatus(), and refuses blind retry
+      const unknownRes = await performGatewayLogout(gwStore, loginStore, { endpoints });
+      assert.equal(unknownRes.ok, false);
+      assert.equal(unknownRes.state, "unknown");
+      assert.equal(gwStore.getLogoutFence()?.state, "unknown");
+      assert.equal(gwService.status().logged_in, false);
+      assert.equal(gwService.status().state, "needs_login");
+      await assert.rejects(
+        () => gwService.verifyStatus(),
+        (e: unknown) => e instanceof GatewayHttpError && e.code === "logout_fence_active",
+      );
+
+      // Second official logout attempt refuses blind retry while fence is unknown
+      const blockedRetry = await performGatewayLogout(gwStore, loginStore, { endpoints });
+      assert.equal(blockedRetry.ok, false);
+      assert.equal(blockedRetry.state, "unknown");
+
+      // 2) Fresh login clears logout_fence and restores logged_in=true
+      commitGatewayLogin(gwStore, loginStore, {
+        owner_id: "10001",
+        owner_name: "Owner",
+        cookies: [{ name: "session", value: "sess-2", domain: "127.0.0.1", path: "/" }],
+      });
+      assert.equal(gwStore.getLogoutFence(), undefined);
+      assert.equal(gwService.status().logged_in, true);
+
+      // 3) Confirmed official logout revokes session, sets confirmed fence, and deletes local credential file
+      failLogout = false;
+      const okRes = await performGatewayLogout(gwStore, loginStore, { endpoints });
+      assert.equal(okRes.ok, true);
+      assert.equal(okRes.state, "confirmed");
+      assert.equal(okRes.serverAccepted, true);
+      assert.equal(okRes.sessionRevoked, true);
+      assert.equal(loginStore.exists(), false);
+      assert.equal(gwService.status().logged_in, false);
+
+      // 4) --local-only clears local file and any unknown fence
+      commitGatewayLogin(gwStore, loginStore, {
+        owner_id: "10001",
+        owner_name: "Owner",
+        cookies: [{ name: "session", value: "sess-3", domain: "127.0.0.1", path: "/" }],
+      });
+      gwStore.setLogoutFence({ state: "unknown", owner_id: "10001", session_id: "s", updated_at: Date.now() });
+      const localRes = await performGatewayLogout(gwStore, loginStore, { localOnly: true });
+      assert.equal(localRes.ok, true);
+      assert.equal(localRes.mode, "local_only");
+      assert.equal(loginStore.exists(), false);
+      assert.equal(gwStore.getLogoutFence(), undefined);
+    } finally {
+      gwStore.close();
+      await new Promise<void>((r) => srv.close(() => r()));
+      if (prevKey === undefined) delete process.env.FEISHU_GW_KEY;
+      else process.env.FEISHU_GW_KEY = prevKey;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("supports GET /v1/chats/:id, anchor-free POST /v1/messages/list with HMAC cursor binding, writable guards, and owner DM takeover events", async () => {
+    const dir = makeTmp("pa-gw-chat-paging-");
+    const mockFeishu = await startMockFeishu();
+    const prevKey = process.env.FEISHU_GW_KEY;
+    process.env.FEISHU_GW_KEY = "chat-paging-test-key-01234567890";
+
+    const readToken = "read-token-paging-0123456789abcd";
+    const replyToken = "reply-token-paging-0123456789abc";
+    const sockPath = path.join(dir, "gw.sock");
+    const gwCfgPath = path.join(dir, "gateway.yaml");
+    fs.writeFileSync(
+      gwCfgPath,
+      YAML.stringify({
+        data_dir: path.join(dir, "gw-data"),
+        listen: { socket: sockPath, socket_mode: "0600" },
+        allow_reply: true,
+        deny_chats: ["高管私密"],
+      }),
+    );
+
+    const gwCfg = loadGatewayConfig(gwCfgPath);
+    const gwStore = new GatewayStore(gwCfg.dataDir);
+    const loginStore = new WebLoginStore(gwCfg.dataDir);
+    commitGatewayLogin(gwStore, loginStore, {
+      owner_id: "10001",
+      owner_name: "Owner",
+      cookies: [{ name: "session", value: "sess-1", domain: "127.0.0.1", path: "/" }],
+    });
+
+    // Seed self-chat, writable group with 3 messages, and read-only muted group
+    mockFeishu.chats.set(
+      "chat-self",
+      new ProtoWriter().str(1, "chat-self").uint(2, 1).str(3, "m3").str(4, "自聊").str(6, "10001").uint(12, 1).str(32, "m3").finish(),
+    );
+    mockFeishu.chats.set(
+      "chat-muted",
+      new ProtoWriter().str(1, "chat-muted").uint(2, CHAT_KIND_GROUP).str(4, "禁言公告群").uint(20, 1).uint(111, 0).finish(),
+    );
+    mockFeishu.chats.set(
+      "chat-secret",
+      new ProtoWriter().str(1, "chat-secret").uint(2, CHAT_KIND_GROUP).str(4, "高管私密群").uint(20, 1).uint(111, 0).finish(),
+    );
+    const nowSec = Math.floor(Date.now() / 1000);
+    mockFeishu.messages.set(
+      "m1",
+      buildMessageBytes({ id: "m1", chatId: "chat-self", actorId: "10001", text: "第一条", position: 1 }),
+    );
+    mockFeishu.messages.set(
+      "m2",
+      buildMessageBytes({ id: "m2", chatId: "chat-self", actorId: "10001", text: "第二条", position: 2 }),
+    );
+    mockFeishu.messages.set(
+      "m3",
+      buildMessageBytes({ id: "m3", chatId: "chat-self", actorId: "10001", text: "第三条", position: 3 }),
+    );
+    mockFeishu.messages.set(
+      "m-muted",
+      buildMessageBytes({ id: "m-muted", chatId: "chat-muted", actorId: "2002", text: "公告", position: 1 }),
+    );
+    mockFeishu.messages.set(
+      "m-secret",
+      buildMessageBytes({ id: "m-secret", chatId: "chat-secret", actorId: "2002", text: "机密", position: 1 }),
+    );
+    void nowSec;
+
+    const gwService = new FeishuGatewayService(gwCfg, gwStore, {
+      clientOptions: { endpoints: mockFeishu.endpoints },
+    });
+    const gwServer = await startGatewayServer(gwCfg, gwService, {
+      readToken,
+      replyToken,
+      readSource: "env",
+      replySource: "env",
+      file: path.join(dir, "tokens.json"),
+    });
+    const client = new FeishuGatewayClient({ socketPath: sockPath, readToken, replyToken });
+
+    try {
+      gwService.start();
+      const deadline = Date.now() + 3_000;
+      while (gwService.status().state !== "listening" && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+      assert.equal(gwService.status().state, "listening");
+
+      // 1) GET /v1/chats/:id reports self_chat & writable, and blocks denied chats
+      const selfMeta = await client.getChat("chat-self");
+      assert.equal(selfMeta.self_chat, true);
+      assert.equal(selfMeta.writable, true);
+      assert.equal(selfMeta.member_count, 1);
+
+      const mutedMeta = await client.getChat("chat-muted");
+      assert.equal(mutedMeta.writable, false);
+      assert.equal(mutedMeta.self_chat, false);
+
+      await assert.rejects(
+        () => client.getChat("chat-secret"),
+        (e: unknown) => e instanceof GatewayHttpError && e.statusCode === 403 && e.code === "chat_denied",
+      );
+
+      // 2) POST /v1/messages/list pages newest-first and binds HMAC cursor to owner+chat
+      const p1 = await client.listChatMessages({ chat_id: "chat-self", limit: 2 });
+      assert.equal(p1.snapshot, false);
+      assert.deepEqual(p1.messages.map((m) => m.id), ["m3", "m2"]);
+      assert.equal(p1.truncated, true);
+      assert.ok(p1.next_cursor.length > 10);
+
+      const p2 = await client.listChatMessages({ chat_id: "chat-self", limit: 2, cursor: p1.next_cursor });
+      assert.deepEqual(p2.messages.map((m) => m.id), ["m1"]);
+      // M5 回归：扫描到 position=0 末页且未截断时，truncated=false 且不签发无效 next_cursor
+      assert.equal(p2.truncated, false);
+      assert.equal(p2.next_cursor, "");
+
+      // M5 回归：最新消息为 MSG_SYSTEM（unsupported/空正文）时自动跳过并拉回更早的真实消息
+      mockFeishu.messages.set(
+        "m4-sys",
+        new ProtoWriter()
+          .str(1, "m4-sys")
+          .uint(2, MSG_SYSTEM)
+          .str(3, "10001")
+          .uint(4, Math.floor(Date.now() / 1000))
+          .uint(7, USER_SENDER_TYPE)
+          .str(10, "chat-self")
+          .uint(13, 4)
+          .uint(46, 1)
+          .finish(),
+      );
+      mockFeishu.chats.set(
+        "chat-self",
+        new ProtoWriter().str(1, "chat-self").uint(2, 1).str(3, "m4-sys").str(4, "自聊").str(6, "10001").uint(12, 1).str(32, "m4-sys").finish(),
+      );
+      const pSys = await client.listChatMessages({ chat_id: "chat-self", limit: 2 });
+      assert.deepEqual(pSys.messages.map((m) => m.id), ["m3", "m2"], "latest MSG_SYSTEM anchor must be skipped");
+
+      // Reusing cursor on a different chat or tampering with signature must fail with 400 invalid_cursor
+      await assert.rejects(
+        () => client.listChatMessages({ chat_id: "chat-muted", limit: 2, cursor: p1.next_cursor }),
+        (e: unknown) => e instanceof GatewayHttpError && e.statusCode === 400 && e.code === "invalid_cursor",
+      );
+      await assert.rejects(
+        () => client.listChatMessages({ chat_id: "chat-self", limit: 2, cursor: `${p1.next_cursor}tamper` }),
+        (e: unknown) => e instanceof GatewayHttpError && e.statusCode === 400 && e.code === "invalid_cursor",
+      );
+      await assert.rejects(
+        () => client.listChatMessages({ chat_id: "chat-secret", limit: 5 }),
+        (e: unknown) => e instanceof GatewayHttpError && e.statusCode === 403 && e.code === "chat_denied",
+      );
+
+      // 3) Non-writable group returns 403 chat_not_writable (without dirty sending delivery); denied+non-writable still returns 403 chat_denied
+      await assert.rejects(
+        () => client.sendReply({ chat_id: "chat-muted", message_id: "m-muted", text: "尝试回复", cid: "cid-muted-01" }),
+        (e: unknown) => e instanceof GatewayHttpError && e.statusCode === 403 && e.code === "chat_not_writable",
+      );
+      assert.equal(gwStore.getDelivery("cid-muted-01"), undefined, "rejected non-writable reply must not leave sending lock");
+
+      await assert.rejects(
+        () => client.sendReply({ chat_id: "chat-secret", message_id: "m-secret", text: "尝试探测", cid: "cid-secret-01" }),
+        (e: unknown) => e instanceof GatewayHttpError && e.statusCode === 403 && e.code === "chat_denied",
+      );
+
+      // 4) H2 回归：Owner DM unsupported message (takeover signal) is retained as message(unsupported=true),
+      //    and duplicate push/redelivery must NOT misclassify it as recall/delete or wipe its payload!
+      const takeoverMsg = makeWebMsg({
+        id: "dm-takeover-1",
+        ownerId: "10001",
+        actorId: "10001",
+        conversationId: "chat-self",
+        conversationKind: "dm",
+        text: "",
+        unsupported: true,
+      });
+      const takeoverEv = await gwService.handleMessage(takeoverMsg);
+      assert.equal(takeoverEv?.kind, "message");
+      assert.equal(takeoverEv?.kind === "message" ? takeoverEv.message.unsupported : false, true);
+
+      const dupTakeoverEv = await gwService.handleMessage(takeoverMsg);
+      assert.equal(dupTakeoverEv?.kind, "message", "duplicate owner DM takeover signal must not become delete tombstone");
+      const takeoverEvents = gwStore.listEvents(0, 50).events.filter((e) => e.message_id === "dm-takeover-1");
+      assert.equal(takeoverEvents.every((e) => e.kind === "message"), true);
+      assert.equal(takeoverEvents.length, 2, "original takeover event payload must remain intact");
+
+      // 5) M1 回归：已确认 logout_fence=confirmed 后，在 watchTimer 尚未触发前，活跃 client 读写请求立即被阻断
+      gwStore.setLogoutFence({ state: "confirmed", owner_id: "10001", session_id: "", updated_at: Date.now() });
+      await assert.rejects(
+        () => client.getChat("chat-self"),
+        (e: unknown) => e instanceof GatewayHttpError && e.statusCode === 503 && e.code === "offline",
+      );
+      await assert.rejects(
+        () => client.sendReply({ chat_id: "chat-self", message_id: "m3", text: "注销后禁止发送", cid: "cid-after-logout" }),
+        (e: unknown) => e instanceof GatewayHttpError && e.statusCode === 503 && e.code === "needs_login",
+      );
+    } finally {
+      await gwService.stop();
+      await gwServer.stop();
+      gwStore.close();
+      await mockFeishu.close();
+      if (prevKey === undefined) delete process.env.FEISHU_GW_KEY;
+      else process.env.FEISHU_GW_KEY = prevKey;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("streams CMD 27 owner reaction pushes and supports verified native media send & original download", async () => {
+    const dir = makeTmp("pa-gw-w3-");
+    const gwDir = path.join(dir, "gw-data");
+    const sockPath = path.join(dir, "gateway.sock");
+    const prevKey = process.env.FEISHU_GW_KEY;
+    process.env.FEISHU_GW_KEY = crypto.randomBytes(32).toString("base64");
+
+    const mockFeishu = await startMockFeishu();
+    mockFeishu.chats.set("700100", buildChatBytes("700100", "研发联调群"));
+    mockFeishu.chats.set("700200", buildChatBytes("700200", "高管私密群"));
+    // Non-writable chat for media guard
+    mockFeishu.chats.set(
+      "700300",
+      new ProtoWriter().str(1, "700300").uint(2, CHAT_KIND_GROUP).str(4, "全员禁言群").uint(20, 1).uint(111, 0).finish(),
+    );
+    mockFeishu.messages.set(
+      "orig-w3",
+      buildMessageBytes({ id: "orig-w3", chatId: "700100", actorId: "actor-9", text: "发一下截图", position: 10 }),
+    );
+    // Message with unknown media size (size=0) for 409 check
+    mockFeishu.messages.set(
+      "img-no-size",
+      new ProtoWriter()
+        .str(1, "img-no-size")
+        .uint(2, MSG_IMAGE)
+        .str(3, "10001")
+        .uint(4, Math.floor(Date.now() / 1000))
+        .bytes(5, new ProtoWriter().bytes(2, new ProtoWriter().str(1, "res_nosize").finish()).finish())
+        .uint(7, USER_SENDER_TYPE)
+        .str(10, "700100")
+        .uint(13, 12)
+        .uint(46, CHAT_KIND_GROUP)
+        .finish(),
+    );
+
+    const cfgPath = path.join(dir, "gateway.yaml");
+    fs.writeFileSync(
+      cfgPath,
+      YAML.stringify({
+        data_dir: gwDir,
+        allow_reply: true,
+        deny_chats: ["高管私密"],
+        listen: { socket: sockPath },
+      }),
+    );
+    const gwCfg = loadGatewayConfig(cfgPath);
+    const gwStore = new GatewayStore(gwCfg.dataDir);
+    const loginStore = new WebLoginStore(gwCfg.dataDir);
+    loginStore.save({
+      owner_id: "10001",
+      owner_name: "Owner",
+      cookies: [{ name: "session", value: "s-w3", domain: "127.0.0.1", path: "/", host_only: true }],
+      updated_at: new Date().toISOString(),
+    });
+    const tokens = gwStore.resolveTokens();
+    const gwService = new FeishuGatewayService(gwCfg, gwStore, { clientOptions: { endpoints: mockFeishu.endpoints } });
+    const gwServer = await startGatewayServer(gwCfg, gwService, tokens);
+    gwService.start();
+
+    try {
+      const deadline = Date.now() + 5_000;
+      while (gwService.status().state !== "listening" && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      assert.equal(gwService.status().state, "listening");
+
+      const client = new FeishuGatewayClient({
+        socketPath: sockPath,
+        readToken: tokens.readToken,
+        replyToken: tokens.replyToken,
+      });
+
+      // 1) Push CMD 27 reactions over live WSS: owner add, non-owner (ignored), denied chat (dropped), owner remove
+      const makeReactionFrame = (sid: string, msgId: string, action: number, operatorId: string, emoji: string, chatId: bigint) => {
+        const detail = new ProtoWriter().uint(1, action).str(3, operatorId).str(4, emoji).finish();
+        const change = new ProtoWriter().str(1, msgId).bytes(2, detail).finish();
+        const payload = new ProtoWriter().bytes(2, change).finish();
+        const chat = new ProtoWriter().uint(3, chatId).finish();
+        const pkt = new ProtoWriter().str(1, sid).uint(3, CMD_REACTION_PUSH).bytes(5, payload).bytes(7, chat).finish();
+        return encodeFrame(pkt);
+      };
+
+      const wsClient = [...mockFeishu.wss.clients][0];
+      assert.ok(wsClient, "expected active gateway WSS client");
+      wsClient.send(makeReactionFrame("sid-1", "orig-w3", REACTION_ACTION_ADDED, "10001", "THUMBSUP", 700100n));
+      wsClient.send(makeReactionFrame("sid-2", "orig-w3", REACTION_ACTION_ADDED, "99999", "OK", 700100n));
+      wsClient.send(makeReactionFrame("sid-3", "orig-secret", REACTION_ACTION_ADDED, "10001", "OK", 700200n));
+      wsClient.send(makeReactionFrame("sid-4", "orig-w3", REACTION_ACTION_REMOVED, "10001", "THUMBSUP", 700100n));
+
+      const evDeadline = Date.now() + 3_000;
+      while (Date.now() < evDeadline) {
+        const page = await client.listEvents(0, 50);
+        if (page.events.filter((e) => e.kind === "reaction").length >= 2) break;
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      const events = (await client.listEvents(0, 50)).events.filter((e) => e.kind === "reaction");
+      assert.equal(events.length, 2, "only owner reactions in allowed chats must be stored");
+      assert.equal(events[0]?.kind === "reaction" && events[0].reaction.emoji, "THUMBSUP");
+      assert.equal(events[0]?.kind === "reaction" && events[0].reaction.removed, false);
+      assert.equal(events[1]?.kind === "reaction" && events[1].reaction.removed, true);
+
+      // scrubDeniedMessages must also scrub reaction events when deny rule is later added
+      const scrubbed = gwStore.scrubDeniedMessages((cid) => cid === "700100");
+      assert.equal(scrubbed, 2);
+      assert.equal((await client.listEvents(0, 50)).events.filter((e) => e.kind === "reaction").length, 0);
+
+      // 2) Verified PNG image upload + send + readback + idempotent replay + cid conflict + download
+      const pngBytes = Buffer.alloc(24);
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(pngBytes, 0);
+      pngBytes.writeUInt32BE(13, 8);
+      pngBytes.write("IHDR", 12, "ascii");
+      pngBytes.writeUInt32BE(128, 16);
+      pngBytes.writeUInt32BE(64, 20);
+      const pngSha = crypto.createHash("sha256").update(pngBytes).digest("hex");
+
+      const sentImg = await client.sendMedia({
+        chat_id: "700100",
+        media_kind: "image",
+        name: "shot.png",
+        data_base64: pngBytes.toString("base64"),
+        reply_to: "orig-w3",
+        cid: "cid-media-img-01",
+      });
+      assert.equal(sentImg.verified, true);
+      assert.equal(sentImg.mediaKind, "image");
+      assert.equal(sentImg.size, pngBytes.length);
+      assert.equal(sentImg.sha256, pngSha);
+      assert.equal(sentImg.parentId, "orig-w3");
+      assert.ok(sentImg.resourceKey.startsWith("res_v3_"));
+      const sendsAfterFirst = mockFeishu.getSendCount();
+      const uploadsAfterFirst = mockFeishu.getUploadCount();
+
+      // Idempotent replay with same cid + payload must NOT re-upload or re-send
+      const replayedImg = await client.sendMedia({
+        chat_id: "700100",
+        media_kind: "image",
+        name: "shot.png",
+        data_base64: pngBytes.toString("base64"),
+        reply_to: "orig-w3",
+        cid: "cid-media-img-01",
+      });
+      assert.deepEqual(replayedImg, sentImg);
+      assert.equal(mockFeishu.getSendCount(), sendsAfterFirst);
+      assert.equal(mockFeishu.getUploadCount(), uploadsAfterFirst);
+
+      // Same cid with different filename -> 409 cid_mismatch
+      await assert.rejects(
+        () =>
+          client.sendMedia({
+            chat_id: "700100",
+            media_kind: "image",
+            name: "other.png",
+            data_base64: pngBytes.toString("base64"),
+            reply_to: "orig-w3",
+            cid: "cid-media-img-01",
+          }),
+        (e: unknown) => e instanceof GatewayHttpError && e.statusCode === 409 && e.code === "cid_mismatch",
+      );
+
+      // 3) Verified file send (standalone without reply_to) + original download
+      const fileBytes = Buffer.from("quarterly architecture report\n", "utf8");
+      const fileSha = crypto.createHash("sha256").update(fileBytes).digest("hex");
+      const sentFile = await client.sendMedia({
+        chat_id: "700100",
+        media_kind: "file",
+        name: "report.txt",
+        data_base64: fileBytes.toString("base64"),
+        cid: "cid-media-file-01",
+      });
+      assert.equal(sentFile.verified, true);
+      assert.equal(sentFile.mediaKind, "file");
+      assert.equal(sentFile.sha256, fileSha);
+
+      const downloaded = await client.downloadMedia("700100", sentFile.messageId);
+      assert.equal(downloaded.quality, "original");
+      assert.equal(downloaded.kind, "file");
+      assert.equal(downloaded.name, "report.txt");
+      assert.equal(downloaded.sha256, fileSha);
+      assert.ok(Buffer.from(downloaded.data_base64, "base64").equals(fileBytes));
+
+      // L4 回归：下载图片时应从头部推断出 image/png MIME（而非空串）
+      const downloadedImg = await client.downloadMedia("700100", sentImg.messageId);
+      assert.equal(downloadedImg.kind, "image");
+      assert.equal(downloadedImg.mime, "image/png");
+      assert.equal(downloadedImg.sha256, pngSha);
+
+      // M3 回归：上传/回读期间若外部触发切号或 logout_fence，onBeforeSend 必须二次拦截且不发 CMD 5、不落 sending 锁
+      const sendsBeforeToctou = mockFeishu.getSendCount();
+      mockFeishu.setNextDownloadHook(() => {
+        gwStore.setLogoutFence({ state: "pending", owner_id: "10001", session_id: "", updated_at: Date.now() });
+      });
+      await assert.rejects(
+        () =>
+          client.sendMedia({
+            chat_id: "700100",
+            media_kind: "file",
+            name: "toctou.bin",
+            data_base64: Buffer.from("toctou-payload").toString("base64"),
+            cid: "cid-media-toctou-01",
+          }),
+        (e: unknown) => e instanceof GatewayHttpError && e.statusCode === 503 && e.code === "needs_login",
+      );
+      assert.equal(mockFeishu.getSendCount(), sendsBeforeToctou, "TOCTOU logout_fence must block CMD_SEND_MESSAGE");
+      assert.equal(gwStore.getDelivery("cid-media-toctou-01"), undefined, "TOCTOU block must not write sending lock");
+      gwStore.clearLogoutFence();
+
+      // M6 回归：已中止的 signal 不得在 handleReactionPush 中写库（即使无 deny_chats）
+      const abortedCtrl = new AbortController();
+      abortedCtrl.abort();
+      const seqBeforeAbort = gwStore.seqStats().latest_seq;
+      const abortedReaction = await gwService.handleReactionPush(
+        { messageId: "orig-w3", conversationId: "700100", emoji: "OK", removed: false, operatorId: "10001" },
+        undefined,
+        abortedCtrl.signal,
+      );
+      assert.equal(abortedReaction, null);
+      assert.equal(gwStore.seqStats().latest_seq, seqBeforeAbort);
+
+      // 4) Upload integrity corruption aborts BEFORE CMD_SEND_MESSAGE and does NOT leave a sending lock
+      mockFeishu.setCorruptNextDownload(true);
+      const sendsBeforeCorrupt = mockFeishu.getSendCount();
+      await assert.rejects(
+        () =>
+          client.sendMedia({
+            chat_id: "700100",
+            media_kind: "file",
+            name: "corrupt.bin",
+            data_base64: Buffer.from("clean-bytes").toString("base64"),
+            cid: "cid-media-corrupt-01",
+          }),
+        (e: unknown) => e instanceof GatewayHttpError && e.statusCode === 502 && e.code === "media_send_failed",
+      );
+      assert.equal(mockFeishu.getSendCount(), sendsBeforeCorrupt, "corrupted upload must abort before CMD_SEND_MESSAGE");
+      assert.equal(gwStore.getDelivery("cid-media-corrupt-01"), undefined, "pre-send upload failure must not lock cid");
+
+      // 5) Security & validation guards on sendMedia and downloadMedia
+      await assert.rejects(
+        () =>
+          client.sendMedia({
+            chat_id: "700100",
+            media_kind: "image",
+            name: "bad.png",
+            data_base64: Buffer.from("not-a-png").toString("base64"),
+            cid: "cid-media-bad-img",
+          }),
+        (e: unknown) => e instanceof GatewayHttpError && e.statusCode === 400 && e.code === "invalid_media",
+      );
+      await assert.rejects(
+        () =>
+          client.sendMedia({
+            chat_id: "700200",
+            media_kind: "file",
+            name: "secret.txt",
+            data_base64: fileBytes.toString("base64"),
+            cid: "cid-media-denied",
+          }),
+        (e: unknown) => e instanceof GatewayHttpError && e.statusCode === 403 && e.code === "chat_denied",
+      );
+      await assert.rejects(
+        () =>
+          client.sendMedia({
+            chat_id: "700300",
+            media_kind: "file",
+            name: "muted.txt",
+            data_base64: fileBytes.toString("base64"),
+            cid: "cid-media-muted",
+          }),
+        (e: unknown) => e instanceof GatewayHttpError && e.statusCode === 403 && e.code === "chat_not_writable",
+      );
+      await assert.rejects(
+        () => client.downloadMedia("700100", "img-no-size"),
+        (e: unknown) => e instanceof GatewayHttpError && e.statusCode === 409 && e.code === "media_size_unknown",
+      );
+      await assert.rejects(
+        () => client.downloadMedia("chat-alpha", sentFile.messageId),
+        (e: unknown) => e instanceof GatewayHttpError && e.statusCode === 403 && e.code === "message_scope_mismatch",
+      );
+      await assert.rejects(
+        () => client.downloadMedia("700200", sentFile.messageId),
+        (e: unknown) => e instanceof GatewayHttpError && e.statusCode === 403 && e.code === "chat_denied",
+      );
+
+      // Scope separation: read_token cannot sendMedia; reply_token cannot downloadMedia
+      const readOnlyClient = new FeishuGatewayClient({ socketPath: sockPath, readToken: tokens.readToken, replyToken: tokens.readToken });
+      await assert.rejects(
+        () =>
+          readOnlyClient.sendMedia({
+            chat_id: "700100",
+            media_kind: "file",
+            name: "a.txt",
+            data_base64: fileBytes.toString("base64"),
+            cid: "cid-media-scope-1",
+          }),
+        (e: unknown) => e instanceof GatewayHttpError && e.statusCode === 403 && e.code === "insufficient_scope",
+      );
+      const replyOnlyClient = new FeishuGatewayClient({ socketPath: sockPath, readToken: tokens.replyToken, replyToken: tokens.replyToken });
+      await assert.rejects(
+        () => replyOnlyClient.downloadMedia("700100", sentFile.messageId),
+        (e: unknown) => e instanceof GatewayHttpError && e.statusCode === 403 && e.code === "insufficient_scope",
+      );
+    } finally {
+      await gwService.stop();
+      await gwServer.stop();
+      gwStore.close();
+      await mockFeishu.close();
+      if (prevKey === undefined) delete process.env.FEISHU_GW_KEY;
+      else process.env.FEISHU_GW_KEY = prevKey;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("hardens loopback HTTP headers (Host/Origin/query token/nosniff), exposes GET /v1/deliveries/:cid, and supports CLI capabilities/delivery/UX guards", async () => {
+    const dir = makeTmp("pa-gw-w4-");
+    const gwDir = path.join(dir, "gw-data");
+    const cfgPath = path.join(dir, "gateway.yaml");
+    fs.writeFileSync(
+      cfgPath,
+      YAML.stringify({
+        data_dir: gwDir,
+        allow_reply: true,
+        deny_chats: ["chat-denied-del"],
+        listen: { socket: "", host: "127.0.0.1", port: 17879 },
+      }),
+    );
+    const gwCfg = loadGatewayConfig(cfgPath);
+    const gwStore = new GatewayStore(gwCfg.dataDir);
+    const tokens = gwStore.resolveTokens();
+    const gwService = new FeishuGatewayService(gwCfg, gwStore);
+    const gwServer = await startGatewayServer({ ...gwCfg, listen: { ...gwCfg.listen, port: 0 } }, gwService, tokens);
+
+    const rawHttp = (opts: {
+      path: string;
+      headers?: Record<string, string>;
+    }): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }> =>
+      new Promise((resolve, reject) => {
+        const u = new URL(gwServer.url!);
+        const req = http.request(
+          {
+            hostname: u.hostname,
+            port: u.port,
+            path: opts.path,
+            method: "GET",
+            headers: opts.headers,
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (c: Buffer) => chunks.push(c));
+            res.on("end", () =>
+              resolve({
+                status: res.statusCode ?? 0,
+                headers: res.headers,
+                body: Buffer.concat(chunks).toString("utf8"),
+              }),
+            );
+          },
+        );
+        req.on("error", reject);
+        req.end();
+      });
+
+    try {
+      // 1) Host rebinding, browser Origin, query token rejection, and nosniff header
+      const badHost = await rawHttp({
+        path: "/v1/health",
+        headers: { host: "evil.example.com:7879", authorization: `Bearer ${tokens.readToken}` },
+      });
+      assert.equal(badHost.status, 403);
+      assert.equal(JSON.parse(badHost.body).code, "host_rejected");
+      assert.equal(badHost.headers["x-content-type-options"], "nosniff");
+
+      const badOrigin = await rawHttp({
+        path: "/v1/health",
+        headers: { origin: "https://evil.example.com", authorization: `Bearer ${tokens.readToken}` },
+      });
+      assert.equal(badOrigin.status, 403);
+      assert.equal(JSON.parse(badOrigin.body).code, "browser_origin_rejected");
+
+      const badQueryToken = await rawHttp({
+        path: `/v1/health?token=${tokens.readToken}`,
+        headers: { authorization: `Bearer ${tokens.readToken}` },
+      });
+      assert.equal(badQueryToken.status, 400);
+      assert.equal(JSON.parse(badQueryToken.body).code, "query_token_rejected");
+
+      const okHealth = await rawHttp({
+        path: "/v1/health",
+        headers: { authorization: `Bearer ${tokens.readToken}` },
+      });
+      assert.equal(okHealth.status, 200);
+      assert.equal(okHealth.headers["x-content-type-options"], "nosniff");
+
+      // 2) GET /v1/deliveries/:cid (found with cached name, M4 fail-closed on missing name while offline, 404, 400, denied chat 403, reply_token 403)
+      gwStore.upsertChat("chat-ok", "正常研发群", "group");
+      gwStore.saveDelivery({
+        cid: "cid-w4-inspect-01",
+        status: "verified",
+        reply_id: "rep-900",
+        chat_id: "chat-ok",
+        root_id: "root-1",
+        parent_id: "orig-1",
+        threaded: true,
+        thread_id: "th-1",
+        text_hash: "a".repeat(64),
+        resource_key: "res_v3_900",
+        updated_at: 1_700_000_000_000,
+      });
+      gwStore.saveDelivery({
+        cid: "cid-w4-unknown-01",
+        status: "verified",
+        reply_id: "rep-902",
+        chat_id: "chat-no-cached-name",
+        root_id: "root-3",
+        parent_id: "orig-3",
+        threaded: false,
+        thread_id: "",
+        text_hash: "c".repeat(64),
+        updated_at: 1_700_000_000_000,
+      });
+      gwStore.saveDelivery({
+        cid: "cid-w4-denied-01",
+        status: "verified",
+        reply_id: "rep-901",
+        chat_id: "chat-denied-del",
+        root_id: "root-2",
+        parent_id: "orig-2",
+        threaded: false,
+        thread_id: "",
+        text_hash: "b".repeat(64),
+        updated_at: 1_700_000_000_000,
+      });
+
+      const client = new FeishuGatewayClient({
+        baseUrl: gwServer.url!,
+        readToken: tokens.readToken,
+        replyToken: tokens.replyToken,
+      });
+      const del = await client.getDelivery("cid-w4-inspect-01");
+      assert.equal(del.status, "verified");
+      assert.equal(del.reply_id, "rep-900");
+      assert.equal(del.resource_key, "res_v3_900");
+
+      // M4 回归：存在 deny_chats 且离线缺失会话名缓存时，必须 fail-closed 返回 503 chat_lookup_failed
+      await assert.rejects(
+        () => client.getDelivery("cid-w4-unknown-01"),
+        (e: unknown) => e instanceof GatewayHttpError && e.statusCode === 503 && e.code === "chat_lookup_failed",
+      );
+
+      await assert.rejects(
+        () => client.getDelivery("cid-does-not-exist"),
+        (e: unknown) => e instanceof GatewayHttpError && e.statusCode === 404 && e.code === "delivery_not_found",
+      );
+      await assert.rejects(
+        () => client.getDelivery("bad"),
+        (e: unknown) => e instanceof GatewayHttpError && e.statusCode === 400 && e.code === "invalid_cid",
+      );
+      await assert.rejects(
+        () => client.getDelivery("cid-w4-denied-01"),
+        (e: unknown) => e instanceof GatewayHttpError && e.statusCode === 403 && e.code === "chat_denied",
+      );
+      const replyOnlyClient = new FeishuGatewayClient({
+        baseUrl: gwServer.url!,
+        readToken: tokens.replyToken,
+        replyToken: tokens.replyToken,
+      });
+      await assert.rejects(
+        () => replyOnlyClient.getDelivery("cid-w4-inspect-01"),
+        (e: unknown) => e instanceof GatewayHttpError && e.statusCode === 403 && e.code === "insufficient_scope",
+      );
+
+      // 3) writeExclusive0600 (0600 perms, refuses existing file & symlink), QR terminal width check, semantic exit codes
+      const qrFile = path.join(dir, "login-qr.svg");
+      writeExclusive0600(qrFile, "<svg/>");
+      if (process.platform !== "win32") {
+        assert.equal(fs.statSync(qrFile).mode & 0o777, 0o600);
+      }
+      assert.throws(
+        () => writeExclusive0600(qrFile, "<svg/>"),
+        (e: unknown) => e instanceof CliError && e.exitCode === GATEWAY_EXIT_CODES.INVALID_ARGS,
+      );
+      const qrSymlink = path.join(dir, "login-qr-link.svg");
+      fs.symlinkSync(path.join(dir, "nonexistent-target.svg"), qrSymlink);
+      assert.throws(
+        () => writeExclusive0600(qrSymlink, "<svg/>"),
+        (e: unknown) => e instanceof CliError && e.exitCode === GATEWAY_EXIT_CODES.INVALID_ARGS,
+      );
+
+      const sampleQr = JSON.stringify({ qrlogin: { token: "test-width-token" } });
+      assert.throws(
+        () => assertTerminalWidthForQr(sampleQr, 20, false),
+        (e: unknown) => e instanceof CliError && e.exitCode === GATEWAY_EXIT_CODES.INVALID_ARGS,
+      );
+      assert.equal(assertTerminalWidthForQr(sampleQr, 20, true), false);
+      assert.equal(assertTerminalWidthForQr(sampleQr, 120, false), true);
+
+      assert.equal(classifyCliExitCode(new GatewayHttpError(401, "unauthorized", "bad")), GATEWAY_EXIT_CODES.AUTH_ERROR);
+      assert.equal(classifyCliExitCode(new GatewayHttpError(409, "ambiguous_delivery", "unknown")), GATEWAY_EXIT_CODES.OUTCOME_UNKNOWN);
+      assert.equal(classifyCliExitCode(new GatewayHttpError(409, "logout_fence_active", "fence")), GATEWAY_EXIT_CODES.NEEDS_LOGIN);
+      assert.equal(classifyCliExitCode(new GatewayHttpError(409, "account_mismatch", "mismatch")), GATEWAY_EXIT_CODES.MANUAL_INTERVENTION);
+      assert.equal(classifyCliExitCode(new GatewayHttpError(504, "timeout", "slow")), GATEWAY_EXIT_CODES.TIMEOUT);
+
+      // 4) Subprocess CLI: capabilities (side-effect-free) and delivery <cid>
+      const cliFile = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src/gateway/cli.ts");
+      const freshDataDir = path.join(dir, "fresh-caps-data");
+      const freshCfgPath = path.join(dir, "fresh-caps.yaml");
+      fs.writeFileSync(freshCfgPath, YAML.stringify({ data_dir: freshDataDir, allow_reply: false, listen: { socket: path.join(dir, "c.sock") } }));
+
+      const capsRun = spawnSync(
+        process.execPath,
+        ["--experimental-strip-types", "--disable-warning=ExperimentalWarning", cliFile, "capabilities", "--config", freshCfgPath, "--json"],
+        { encoding: "utf8" },
+      );
+      assert.equal(capsRun.status, 0, capsRun.stderr);
+      assert.equal(fs.existsSync(path.join(freshDataDir, "gateway.db")), false, "capabilities must not initialize gateway.db");
+      const capsJson = JSON.parse(capsRun.stdout) as {
+        service: string;
+        protocol_version: number;
+        allow_reply: boolean;
+        capabilities: Record<string, boolean>;
+        exit_codes: Record<string, number>;
+      };
+      assert.equal(capsJson.service, "feishu-gateway");
+      assert.equal(capsJson.protocol_version, 1);
+      assert.equal(capsJson.allow_reply, false);
+      assert.equal(capsJson.capabilities.official_logout, true);
+      assert.equal(capsJson.capabilities.media_send, false);
+      assert.equal(capsJson.exit_codes.OUTCOME_UNKNOWN, 8);
+
+      const delOk = spawnSync(
+        process.execPath,
+        ["--experimental-strip-types", "--disable-warning=ExperimentalWarning", cliFile, "delivery", "cid-w4-inspect-01", "--config", cfgPath, "--json"],
+        { encoding: "utf8" },
+      );
+      assert.equal(delOk.status, 0, delOk.stderr);
+      const delOkJson = JSON.parse(delOk.stdout) as { ok: boolean; found: boolean; delivery: { reply_id: string } };
+      assert.equal(delOkJson.ok, true);
+      assert.equal(delOkJson.found, true);
+      assert.equal(delOkJson.delivery.reply_id, "rep-900");
+
+      const delMissing = spawnSync(
+        process.execPath,
+        ["--experimental-strip-types", "--disable-warning=ExperimentalWarning", cliFile, "delivery", "cid-not-present-1", "--config", cfgPath, "--json"],
+        { encoding: "utf8" },
+      );
+      assert.equal(delMissing.status, GATEWAY_EXIT_CODES.ERROR);
+      assert.equal(JSON.parse(delMissing.stdout).found, false);
+
+      const delBadCid = spawnSync(
+        process.execPath,
+        ["--experimental-strip-types", "--disable-warning=ExperimentalWarning", cliFile, "delivery", "x", "--config", cfgPath, "--json"],
+        { encoding: "utf8" },
+      );
+      assert.equal(delBadCid.status, GATEWAY_EXIT_CODES.INVALID_ARGS);
+    } finally {
+      await gwServer.stop();
+      gwStore.close();
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });

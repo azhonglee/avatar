@@ -14,8 +14,12 @@ export const CMD_PUSH_PACKET = 6;
 export const CMD_READ_MESSAGE = 8;
 export const CMD_PUT_REACTION = 25;
 export const CMD_DELETE_REACTION = 26;
+export const CMD_REACTION_PUSH = 27;
 export const CMD_HISTORY = 43;
 export const CMD_CHAT_MODE = 64;
+
+export const REACTION_ACTION_ADDED = 0;
+export const REACTION_ACTION_REMOVED = 1;
 
 // Native chat kinds & modes
 export const CHAT_KIND_P2P = 1;
@@ -27,16 +31,26 @@ export const CHAT_MODE_TOPIC_THREAD = 3;
 
 export const CHAT_ID_FIELD = 1;
 export const CHAT_KIND_FIELD = 2;
+export const CHAT_LAST_MESSAGE_ID_FIELD = 3;
 export const CHAT_NAME_FIELD = 4;
+export const CHAT_OWNER_ID_FIELD = 6;
+export const CHAT_STATUS_FIELD = 8;
+export const CHAT_MEMBER_COUNT_FIELD = 12;
+export const CHAT_ROLE_FIELD = 20;
+export const CHAT_IS_DISSOLVED_FIELD = 30;
+export const CHAT_LAST_VISIBLE_MESSAGE_ID_FIELD = 32;
+export const CHAT_IS_DELETED_FIELD = 36;
 export const CHAT_MODE_FIELD = 39;
+export const CHAT_ALLOW_POST_FIELD = 111;
 
 // Native message & sender types
 export const USER_SENDER_TYPE = 1;
 
 export const MSG_POST = 2;
+export const MSG_FILE = 3;
 export const MSG_TEXT = 4;
 export const MSG_IMAGE = 5;
-export const MSG_FILE = 6;
+export const MSG_SYSTEM = 6;
 export const MSG_SHARE_CHAT = 9;
 export const MSG_MERGE_FORWARD = 11;
 export const MSG_CARD = 14;
@@ -133,7 +147,9 @@ export interface WebMessage {
   messageType: string;
   createdAtMs: number;
   position: number;
+  positionKnown?: boolean;
   threadPosition: number;
+  threadPositionKnown?: boolean;
   sendToChat: boolean;
   text: string;
   mentions: WebMention[];
@@ -896,6 +912,82 @@ export function encodeReplyPacket(
   return encodePacket(CMD_SEND_MESSAGE, req.finish(), cid);
 }
 
+/**
+ * Encode a PutMessageRequest native image/file packet (CMD 5).
+ * Current official Web client sends images via Content.cryptoToken (field 10), not legacy imageKey (field 2).
+ */
+export function encodeResourceReplyPacket(
+  chatId: string,
+  rootId: string,
+  cid: string,
+  resource: Pick<WebResource, "key" | "name" | "mime" | "size"> & { kind: "image" | "file" },
+  inThread: boolean,
+  parentId = rootId,
+): Buffer {
+  const kind = resource.kind === "image" ? MSG_IMAGE : MSG_FILE;
+  const content =
+    resource.kind === "image"
+      ? new ProtoWriter().str(10, resource.key).finish()
+      : new ProtoWriter()
+          .str(6, resource.key)
+          .str(11, resource.name)
+          .str(12, resource.mime || "application/octet-stream")
+          .uint(13, resource.size)
+          .finish();
+  const req = new ProtoWriter()
+    .uint(1, kind)
+    .bytes(2, content)
+    .str(3, chatId);
+  if (rootId) {
+    req.str(4, rootId).str(5, parentId || rootId);
+  }
+  req.str(6, cid).uint(7, 1).uint(9, 1);
+  if (inThread && rootId) req.uint(12, 1);
+  return encodePacket(CMD_SEND_MESSAGE, req.finish(), cid);
+}
+
+export interface WebReactionChange {
+  messageId: string;
+  conversationId: string;
+  emoji: string;
+  removed: boolean;
+  operatorId: string;
+}
+
+/**
+ * Decode a CMD 27 reaction push packet.
+ * Returns the owner's own reaction add/remove event; other operators return `undefined`.
+ */
+export function decodeReactionPush(packet: ProtoFields, ownerId: string): WebReactionChange | undefined {
+  const payload = parseProto(packet.bytes(5), MAX_WIRE_BYTES);
+  const change = parseProto(payload.bytes(2), MAX_WIRE_BYTES);
+  const detail = parseProto(change.bytes(2), MAX_WIRE_BYTES);
+  const chat = parseProto(packet.bytes(7), MAX_WIRE_BYTES);
+  const messageId = change.str(1);
+  const action = detail.uint(1);
+  const operatorId = detail.str(3);
+  const emoji = detail.str(4);
+  const chatIdBig = chat.uint64(3);
+  if (
+    !messageId ||
+    !emoji ||
+    chatIdBig === 0n ||
+    (action !== REACTION_ACTION_ADDED && action !== REACTION_ACTION_REMOVED)
+  ) {
+    throw new GatewayError("个人 Web 表情推送载荷非法");
+  }
+  if (!ownerId || operatorId !== ownerId) {
+    return undefined;
+  }
+  return {
+    messageId,
+    conversationId: chatIdBig.toString(),
+    emoji,
+    removed: action === REACTION_ACTION_REMOVED,
+    operatorId,
+  };
+}
+
 /** Encode a reactions.PutReactionRequest payload (command 25: field 1 = messageId, field 2 = reactionType). */
 export function encodePutReactionPayload(messageId: string, reactionType: string): Buffer {
   return new ProtoWriter().str(1, messageId).str(2, reactionType).finish();
@@ -1249,6 +1341,8 @@ function decodeMessageInner(
   const conversationKind: WebMessage["conversationKind"] =
     chatKind === CHAT_KIND_P2P ? "dm" : isGroupChat(chatKind) ? "group" : "";
 
+  const positionField = fields.lastField(13);
+  const threadPositionField = fields.lastField(28);
   const msg: WebMessage = {
     id: fields.str(1),
     ownerId,
@@ -1264,7 +1358,9 @@ function decodeMessageInner(
     messageType: `native_${kind}`,
     createdAtMs: fields.uint(4) * 1000,
     position: fields.int32(13),
+    positionKnown: positionField?.type === WIRE_VARINT,
     threadPosition: fields.int32(28),
+    threadPositionKnown: threadPositionField?.type === WIRE_VARINT,
     sendToChat: fields.uint(21) !== 0,
     text: "",
     mentions: [],
@@ -1353,6 +1449,11 @@ function decodeMessageInner(
       msg.text = name ? `[分享群聊: ${name}]` : id ? `[分享群聊: ${id}]` : "[分享群聊]";
       break;
     }
+    case MSG_SYSTEM: {
+      msg.messageType = "system";
+      msg.unsupported = true;
+      break;
+    }
     case MSG_SHARE_USER: {
       msg.messageType = "share_user";
       const name = content.str(3) || content.str(1);
@@ -1377,14 +1478,56 @@ export interface ChatMeta {
   name: string;
   kind: number;
   mode: number;
+  role: number;
+  ownerId: string;
+  memberCount: number;
+  lastMessageId: string;
+  lastVisibleMessageId: string;
+  writable: boolean;
+  isSelfChat: boolean;
 }
 
-export function decodeChatRecord(data: Uint8Array, fallbackId = ""): ChatMeta {
+export function decodeChatRecord(data: Uint8Array, fallbackId = "", currentOwnerId = ""): ChatMeta {
   const f = parseProto(data, MAX_WIRE_BYTES);
+  const wireId = f.str(CHAT_ID_FIELD);
+  if (fallbackId && wireId && wireId !== fallbackId) {
+    throw new GatewayError(`个人 Web 会话详情返回不匹配的会话 ID (got=${wireId}, want=${fallbackId})`);
+  }
+  const id = wireId || fallbackId;
+  const kind = f.uint(CHAT_KIND_FIELD);
+  const mode = f.uint(CHAT_MODE_FIELD);
+  const role = f.uint(CHAT_ROLE_FIELD);
+  const ownerId = f.str(CHAT_OWNER_ID_FIELD);
+  const memberCount = f.uint(CHAT_MEMBER_COUNT_FIELD);
+  const lastMessageId = f.str(CHAT_LAST_MESSAGE_ID_FIELD);
+  const lastVisibleMessageId = f.str(CHAT_LAST_VISIBLE_MESSAGE_ID_FIELD);
+
+  const allowPostDenied = f.has(CHAT_ALLOW_POST_FIELD) && f.uint(CHAT_ALLOW_POST_FIELD) === 0;
+  const active =
+    f.uint(CHAT_STATUS_FIELD) === 0 &&
+    f.uint(CHAT_IS_DISSOLVED_FIELD) === 0 &&
+    f.uint(CHAT_IS_DELETED_FIELD) === 0 &&
+    !allowPostDenied;
+  // Role IGNORE (0) 可能在群主本人的 Chat 记录中省略成员角色，仅当 ownerId === currentOwnerId 且 role === 0 时视为群主成员，
+  // 绝不把未知 role=0 当成员，也不覆盖显式 visitor/follower (role>=2) 或 allowPost=false。
+  const isOwnerMember = !!currentOwnerId && ownerId === currentOwnerId && role === 0;
+  const member = kind === CHAT_KIND_P2P || role === 1 || isOwnerMember;
+  const supportedKind = kind === CHAT_KIND_P2P || isGroupChat(kind);
+  const writable = supportedKind && active && member;
+  const isSelfChat =
+    !!currentOwnerId && !!id && kind === CHAT_KIND_P2P && ownerId === currentOwnerId && memberCount === 1;
+
   return {
-    id: f.str(CHAT_ID_FIELD) || fallbackId,
+    id,
     name: f.str(CHAT_NAME_FIELD),
-    kind: f.uint(CHAT_KIND_FIELD),
-    mode: f.uint(CHAT_MODE_FIELD),
+    kind,
+    mode,
+    role,
+    ownerId,
+    memberCount,
+    lastMessageId,
+    lastVisibleMessageId,
+    writable,
+    isSelfChat,
   };
 }

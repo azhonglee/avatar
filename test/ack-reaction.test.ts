@@ -85,7 +85,9 @@ function buildMessageBytes(opts: {
 }
 
 function buildChatBytes(chatId: string, name: string, kind = CHAT_KIND_GROUP, mode = CHAT_MODE_TOPIC): Buffer {
-  return new ProtoWriter().str(1, chatId).uint(2, kind).str(4, name).uint(39, mode).finish();
+  const w = new ProtoWriter().str(1, chatId).uint(2, kind).str(4, name).uint(39, mode);
+  if (kind !== CHAT_KIND_P2P) w.uint(20, 1);
+  return w.finish();
 }
 
 function mapEntry(key: string, val: Buffer): Buffer {

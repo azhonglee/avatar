@@ -5,22 +5,40 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
+import zlib from "node:zlib";
 import { WebSocketServer } from "ws";
 import {
   BinaryWebSocket,
+  CHAT_ALLOW_POST_FIELD,
+  CHAT_IS_DELETED_FIELD,
+  CHAT_IS_DISSOLVED_FIELD,
+  CHAT_KIND_GROUP,
+  CHAT_KIND_P2P,
+  CHAT_LAST_MESSAGE_ID_FIELD,
+  CHAT_LAST_VISIBLE_MESSAGE_ID_FIELD,
+  CHAT_MEMBER_COUNT_FIELD,
+  CHAT_OWNER_ID_FIELD,
+  CHAT_ROLE_FIELD,
+  CHAT_STATUS_FIELD,
   CMD_CHAT_MODE,
   CMD_PUSH_PACKET,
+  CMD_REACTION_PUSH,
   CMD_READ_MESSAGE,
   CMD_RESPONSE,
   createGatewayKeyFileIfAbsent,
+  decodeChatRecord,
   decodeFrame,
   decodeMessage,
+  decodeReactionPush,
   decodeRichText,
   defaultCookiePath,
+  downloadNativeResource,
+  downloadNativeResourceRange,
   encodeAckFrame,
   encodeFrame,
   encodePacket,
   encodeReplyPacket,
+  encodeResourceReplyPacket,
   encodeRichText,
   encodeQrMatrix,
   fetchWithJar,
@@ -30,14 +48,28 @@ import {
   gatewayKeyFilePath,
   hasSessionCookie,
   inspectEncryptionKey,
+  inspectImageMetadata,
   isAllowedFeishuHost,
+  isDisallowedRemoteIp,
+  MediaSizeUnknownError,
+  MediaValidationError,
+  MSG_FILE,
+  MSG_IMAGE,
+  MSG_SYSTEM,
   parseProto,
   ProtoWireError,
   ProtoWriter,
+  qrTerminalWidth,
+  REACTION_ACTION_ADDED,
+  REACTION_ACTION_REMOVED,
   RecordingCookieJar,
   renderQrSvg,
   renderQrTerminal,
+  resolveEndpoints,
   unwrapGatewayPayload,
+  UPLOAD_PART_BYTES,
+  uploadNativeResource,
+  validateMediaFilename,
   WebHttpError,
   WebLoginStore,
 } from "../src/gateway/feishu-web/index.ts";
@@ -179,9 +211,11 @@ describe("feishu-web cookies & encrypted WebLoginStore (tough-cookie)", () => {
 
   it("encrypts credentials with AES-256-GCM (0600), rejects plaintext, and guards session_id on saveIfSessionMatches", () => {
     const dir = makeTmp("pa-pw-store-");
+    const prevGwKey = process.env.FEISHU_GW_KEY;
     const prevKey = process.env.PA_FEISHU_WEB_KEY;
     const prevCredDir = process.env.CREDENTIALS_DIRECTORY;
     try {
+      delete process.env.FEISHU_GW_KEY;
       delete process.env.PA_FEISHU_WEB_KEY;
       delete process.env.CREDENTIALS_DIRECTORY;
 
@@ -233,6 +267,8 @@ describe("feishu-web cookies & encrypted WebLoginStore (tough-cookie)", () => {
       assert.equal(store.saveIfSessionMatches(s2), null);
       assert.equal(store.exists(), false);
     } finally {
+      if (prevGwKey === undefined) delete process.env.FEISHU_GW_KEY;
+      else process.env.FEISHU_GW_KEY = prevGwKey;
       if (prevKey === undefined) delete process.env.PA_FEISHU_WEB_KEY;
       else process.env.PA_FEISHU_WEB_KEY = prevKey;
       if (prevCredDir === undefined) delete process.env.CREDENTIALS_DIRECTORY;
@@ -751,5 +787,546 @@ describe("feishu-web protobuf & wire codec", () => {
     formatReplyRichText("**a ***b*** ".repeat(1000));
     const elapsedMs = performance.now() - t0;
     assert.ok(elapsedMs < 500, `对抗性 16KB 输入格式化耗时过长（${elapsedMs.toFixed(1)}ms），存在复杂度退化风险`);
+  });
+
+  it("decodes native file messages with kind=3 (MSG_FILE) and rejects kind=6 (MSG_SYSTEM) as unsupported", () => {
+    assert.equal(MSG_FILE, 3);
+    assert.equal(MSG_SYSTEM, 6);
+
+    const fileContent = new ProtoWriter()
+      .str(1, "file_v3_key_abc")
+      .str(2, "report.pdf")
+      .uint(3, 12345)
+      .str(4, "application/pdf")
+      .finish();
+    const fileMsg = new ProtoWriter()
+      .str(1, "msg-file-1")
+      .uint(2, MSG_FILE)
+      .str(3, "7001")
+      .uint(4, 1700000000)
+      .bytes(5, fileContent)
+      .uint(7, 1)
+      .str(10, "chat-1")
+      .uint(13, 12)
+      .uint(46, 1)
+      .finish();
+    const decodedFile = decodeMessage(fileMsg, "7001");
+    assert.equal(decodedFile.unsupported, false);
+    assert.equal(decodedFile.messageType, "file");
+    assert.equal(decodedFile.text, "[文件: report.pdf]");
+    assert.deepEqual(decodedFile.resources, [
+      { kind: "file", key: "file_v3_key_abc", name: "report.pdf", mime: "application/pdf", size: 12345 },
+    ]);
+
+    const sysMsg = new ProtoWriter()
+      .str(1, "msg-sys-1")
+      .uint(2, MSG_SYSTEM)
+      .str(3, "7001")
+      .uint(4, 1700000001)
+      .bytes(5, new ProtoWriter().str(1, "sys_template_id").finish())
+      .uint(7, 1)
+      .str(10, "chat-1")
+      .uint(13, 13)
+      .uint(46, 2)
+      .finish();
+    const decodedSys = decodeMessage(sysMsg, "7001");
+    assert.equal(decodedSys.unsupported, true);
+    assert.equal(decodedSys.messageType, "system");
+    assert.deepEqual(decodedSys.resources, []);
+  });
+
+  it("distinguishes explicit position=0 from missing position and decodes full ChatMeta writable/selfChat semantics", () => {
+    // 1) positionKnown / threadPositionKnown
+    const withoutPos = new ProtoWriter()
+      .str(1, "m-nopos")
+      .uint(2, 4)
+      .str(3, "7001")
+      .uint(4, 1700000000)
+      .bytes(5, new ProtoWriter().str(1, "hello").finish())
+      .uint(7, 1)
+      .str(10, "chat-1")
+      .uint(46, 1)
+      .finish();
+    const dNoPos = decodeMessage(withoutPos, "7001");
+    assert.equal(dNoPos.positionKnown, false);
+    assert.equal(dNoPos.threadPositionKnown, false);
+
+    const withZeroPos = new ProtoWriter()
+      .str(1, "m-zeropos")
+      .uint(2, 4)
+      .str(3, "7001")
+      .uint(4, 1700000000)
+      .bytes(5, new ProtoWriter().str(1, "hello").finish())
+      .uint(7, 1)
+      .str(10, "chat-1")
+      .uint(13, 0)
+      .uint(28, 0)
+      .uint(46, 1)
+      .finish();
+    const dZero = decodeMessage(withZeroPos, "7001");
+    assert.equal(dZero.positionKnown, true);
+    assert.equal(dZero.position, 0);
+    assert.equal(dZero.threadPositionKnown, true);
+    assert.equal(dZero.threadPosition, 0);
+
+    // 2) ChatMeta: self-chat vs peer P2P
+    const selfChatRaw = new ProtoWriter()
+      .str(1, "1001")
+      .uint(2, CHAT_KIND_P2P)
+      .str(CHAT_LAST_MESSAGE_ID_FIELD, "9001")
+      .str(4, "我自己")
+      .str(CHAT_OWNER_ID_FIELD, "7001")
+      .uint(CHAT_MEMBER_COUNT_FIELD, 1)
+      .str(CHAT_LAST_VISIBLE_MESSAGE_ID_FIELD, "9000")
+      .finish();
+    const selfChat = decodeChatRecord(selfChatRaw, "1001", "7001");
+    assert.equal(selfChat.isSelfChat, true);
+    assert.equal(selfChat.writable, true);
+    assert.equal(selfChat.lastMessageId, "9001");
+    assert.equal(selfChat.lastVisibleMessageId, "9000");
+
+    const peerDmRaw = new ProtoWriter()
+      .str(1, "1002")
+      .uint(2, CHAT_KIND_P2P)
+      .str(CHAT_OWNER_ID_FIELD, "7001")
+      .uint(CHAT_MEMBER_COUNT_FIELD, 2)
+      .finish();
+    assert.equal(decodeChatRecord(peerDmRaw, "1002", "7001").isSelfChat, false);
+
+    // 3) Group writable rules: member(role=1), owner(role=0 & ownerId===owner), visitor(role=2), allowPost=0, dissolved/deleted
+    const memberGroup = decodeChatRecord(
+      new ProtoWriter().str(1, "g1").uint(2, CHAT_KIND_GROUP).uint(CHAT_ROLE_FIELD, 1).finish(),
+      "g1",
+      "7001",
+    );
+    assert.equal(memberGroup.writable, true);
+
+    const ownerIgnoreRoleGroup = decodeChatRecord(
+      new ProtoWriter().str(1, "g2").uint(2, CHAT_KIND_GROUP).str(CHAT_OWNER_ID_FIELD, "7001").uint(CHAT_ROLE_FIELD, 0).finish(),
+      "g2",
+      "7001",
+    );
+    assert.equal(ownerIgnoreRoleGroup.writable, true);
+
+    const nonOwnerIgnoreRole = decodeChatRecord(
+      new ProtoWriter().str(1, "g3").uint(2, CHAT_KIND_GROUP).str(CHAT_OWNER_ID_FIELD, "8888").uint(CHAT_ROLE_FIELD, 0).finish(),
+      "g3",
+      "7001",
+    );
+    assert.equal(nonOwnerIgnoreRole.writable, false);
+
+    const visitorGroup = decodeChatRecord(
+      new ProtoWriter().str(1, "g4").uint(2, CHAT_KIND_GROUP).str(CHAT_OWNER_ID_FIELD, "7001").uint(CHAT_ROLE_FIELD, 2).finish(),
+      "g4",
+      "7001",
+    );
+    assert.equal(visitorGroup.writable, false);
+
+    const mutedOwnerGroup = decodeChatRecord(
+      new ProtoWriter()
+        .str(1, "g5")
+        .uint(2, CHAT_KIND_GROUP)
+        .str(CHAT_OWNER_ID_FIELD, "7001")
+        .uint(CHAT_ROLE_FIELD, 1)
+        .uint(CHAT_ALLOW_POST_FIELD, 0)
+        .finish(),
+      "g5",
+      "7001",
+    );
+    assert.equal(mutedOwnerGroup.writable, false);
+
+    for (const field of [CHAT_STATUS_FIELD, CHAT_IS_DISSOLVED_FIELD, CHAT_IS_DELETED_FIELD]) {
+      const inactive = decodeChatRecord(
+        new ProtoWriter().str(1, "g6").uint(2, CHAT_KIND_GROUP).uint(CHAT_ROLE_FIELD, 1).uint(field, 1).finish(),
+        "g6",
+        "7001",
+      );
+      assert.equal(inactive.writable, false);
+    }
+
+    assert.throws(
+      () => decodeChatRecord(new ProtoWriter().str(1, "other-chat").uint(2, CHAT_KIND_GROUP).finish(), "want-chat", "7001"),
+      GatewayError,
+    );
+  });
+
+  it("decodes CMD 27 owner reaction push and encodes image(field 10) / file(kind 3) resource packets", () => {
+    const buildReactionPacket = (opts: { msgId: string; action: number; operatorId: string; emoji: string; chatId: bigint }) => {
+      const detail = new ProtoWriter()
+        .uint(1, opts.action)
+        .str(3, opts.operatorId)
+        .str(4, opts.emoji)
+        .finish();
+      const change = new ProtoWriter().str(1, opts.msgId).bytes(2, detail).finish();
+      const payload = new ProtoWriter().bytes(2, change).finish();
+      const chat = new ProtoWriter().uint(3, opts.chatId).finish();
+      return parseProto(
+        new ProtoWriter().str(1, "sid-r1").uint(3, CMD_REACTION_PUSH).bytes(5, payload).bytes(7, chat).finish(),
+      );
+    };
+
+    const added = decodeReactionPush(
+      buildReactionPacket({ msgId: "9001", action: REACTION_ACTION_ADDED, operatorId: "7001", emoji: "THUMBSUP", chatId: 7123456789012345678n }),
+      "7001",
+    );
+    assert.deepEqual(added, {
+      messageId: "9001",
+      conversationId: "7123456789012345678",
+      emoji: "THUMBSUP",
+      removed: false,
+      operatorId: "7001",
+    });
+
+    const removed = decodeReactionPush(
+      buildReactionPacket({ msgId: "9001", action: REACTION_ACTION_REMOVED, operatorId: "7001", emoji: "THUMBSUP", chatId: 10001n }),
+      "7001",
+    );
+    assert.equal(removed?.removed, true);
+
+    const otherUser = decodeReactionPush(
+      buildReactionPacket({ msgId: "9001", action: REACTION_ACTION_ADDED, operatorId: "9999", emoji: "OK", chatId: 10001n }),
+      "7001",
+    );
+    assert.equal(otherUser, undefined, "other operators must be ignored");
+
+    assert.throws(
+      () => decodeReactionPush(buildReactionPacket({ msgId: "9001", action: 2, operatorId: "7001", emoji: "OK", chatId: 10001n }), "7001"),
+      GatewayError,
+    );
+    assert.throws(
+      () => decodeReactionPush(buildReactionPacket({ msgId: "9001", action: 0, operatorId: "7001", emoji: "OK", chatId: 0n }), "7001"),
+      GatewayError,
+    );
+
+    // Image resource packet uses MSG_IMAGE (5) and Content.cryptoToken (field 10)
+    const imgPkt = encodeResourceReplyPacket(
+      "chat-1",
+      "root-1",
+      "cid-img-1",
+      { kind: "image", key: "img_v3_key", name: "a.png", mime: "image/png", size: 123 },
+      true,
+      "parent-2",
+    );
+    const imgReq = parseProto(parseProto(imgPkt).bytes(5));
+    assert.equal(imgReq.uint(1), MSG_IMAGE);
+    assert.equal(parseProto(imgReq.bytes(2)).str(10), "img_v3_key");
+    assert.equal(parseProto(imgReq.bytes(2)).str(2), "");
+    assert.equal(imgReq.str(3), "chat-1");
+    assert.equal(imgReq.str(4), "root-1");
+    assert.equal(imgReq.str(5), "parent-2");
+    assert.equal(imgReq.uint(12), 1);
+
+    // Standalone file resource packet uses MSG_FILE (3) and fields 6/11/12/13 without root/parent/inThread
+    const filePkt = encodeResourceReplyPacket(
+      "chat-1",
+      "",
+      "cid-file-1",
+      { kind: "file", key: "file_v3_key", name: "report.pdf", mime: "application/pdf", size: 4096 },
+      false,
+      "",
+    );
+    const fileReq = parseProto(parseProto(filePkt).bytes(5));
+    assert.equal(fileReq.uint(1), MSG_FILE);
+    const fileContent = parseProto(fileReq.bytes(2));
+    assert.equal(fileContent.str(6), "file_v3_key");
+    assert.equal(fileContent.str(11), "report.pdf");
+    assert.equal(fileContent.str(12), "application/pdf");
+    assert.equal(fileContent.uint(13), 4096);
+    assert.equal(fileReq.str(4), "");
+    assert.equal(fileReq.str(5), "");
+    assert.equal(fileReq.uint(12), 0);
+  });
+
+  it("validates media metadata and supports whole upload, chunked CRC32 upload, full download, and Range 206 download", async () => {
+    // 1) Filename validation & image dimension inspection (PNG / GIF / JPEG + 25M pixel limit)
+    for (const bad of ["", ".", "..", "a/b.png", "a\\b.png", " bad.png", "bad.png ", "a\0b.png", "a\nb.png"]) {
+      assert.throws(() => validateMediaFilename(bad), MediaValidationError);
+    }
+
+    const makePng = (w: number, h: number): Buffer => {
+      const buf = Buffer.alloc(24);
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(buf, 0);
+      buf.writeUInt32BE(13, 8);
+      buf.write("IHDR", 12, "ascii");
+      buf.writeUInt32BE(w, 16);
+      buf.writeUInt32BE(h, 20);
+      return buf;
+    };
+    const makeGif = (w: number, h: number): Buffer => {
+      const buf = Buffer.alloc(10);
+      buf.write("GIF89a", 0, "ascii");
+      buf.writeUInt16LE(w, 6);
+      buf.writeUInt16LE(h, 8);
+      return buf;
+    };
+    const makeJpeg = (w: number, h: number): Buffer => {
+      // SOI + APP0 (len=4) + SOF0 (len=11, precision=8, height, width) + EOI
+      const buf = Buffer.alloc(2 + 6 + 13 + 2);
+      buf[0] = 0xff;
+      buf[1] = 0xd8;
+      buf[2] = 0xff;
+      buf[3] = 0xe0;
+      buf.writeUInt16BE(4, 4);
+      buf[8] = 0xff;
+      buf[9] = 0xc0;
+      buf.writeUInt16BE(11, 10);
+      buf[12] = 8;
+      buf.writeUInt16BE(h, 13);
+      buf.writeUInt16BE(w, 15);
+      buf[21] = 0xff;
+      buf[22] = 0xd9;
+      return buf;
+    };
+
+    assert.deepEqual(inspectImageMetadata(makePng(320, 240)), { format: "png", width: 320, height: 240, mime: "image/png" });
+    assert.deepEqual(inspectImageMetadata(makeGif(64, 32)), { format: "gif", width: 64, height: 32, mime: "image/gif" });
+    assert.deepEqual(inspectImageMetadata(makeJpeg(1920, 1080)), { format: "jpeg", width: 1920, height: 1080, mime: "image/jpeg" });
+    assert.throws(() => inspectImageMetadata(makePng(5001, 5000)), MediaValidationError);
+    assert.throws(() => inspectImageMetadata(Buffer.from("not-an-image-at-all")), MediaValidationError);
+
+    // 2) Mock resource server testing whole (< 4 MiB), chunked (>= 4 MiB with CRC32), full download & Range 206
+    const stored = new Map<string, Buffer>();
+    const pendingParts = new Map<string, { chunks: Map<number, Buffer>; name: string; size: number }>();
+    let observedCompleteCrc: Record<string, number> | undefined;
+    let badRangeMode = false;
+
+    const parseMultipart = (buf: Buffer, contentType: string): { meta: Record<string, unknown>; file: Buffer } => {
+      const m = /boundary=([^\s;]+)/.exec(contentType);
+      assert.ok(m, "missing multipart boundary");
+      const delim = Buffer.from(`--${m[1]}`);
+      const p1 = buf.indexOf(delim);
+      const p2 = buf.indexOf(delim, p1 + delim.length);
+      const p3 = buf.indexOf(delim, p2 + delim.length);
+      const part1 = buf.subarray(p1 + delim.length + 2, p2 - 2);
+      const part2 = buf.subarray(p2 + delim.length + 2, p3 - 2);
+      const sep1 = part1.indexOf("\r\n\r\n");
+      const sep2 = part2.indexOf("\r\n\r\n");
+      return {
+        meta: JSON.parse(part1.subarray(sep1 + 4).toString("utf8")) as Record<string, unknown>,
+        file: Buffer.from(part2.subarray(sep2 + 4)),
+      };
+    };
+
+    const srv = http.createServer(async (req, res) => {
+      const u = new URL(req.url ?? "/", "http://127.0.0.1");
+      const bufs: Buffer[] = [];
+      for await (const c of req) bufs.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+      const body = Buffer.concat(bufs);
+
+      if (u.pathname === "/uni_api/upload/file") {
+        const { meta, file } = parseMultipart(body, String(req.headers["content-type"] ?? ""));
+        const key = `file_whole_${stored.size + 1}`;
+        stored.set(key, file);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ code: 0, file: { file_key: key, name: meta.name, size: file.length } }));
+        return;
+      }
+      if (u.pathname === "/uni_api/upload/create") {
+        const meta = JSON.parse(body.toString("utf8")) as { name: string; size: number };
+        const uploadId = "up-1";
+        pendingParts.set(uploadId, { chunks: new Map(), name: meta.name, size: meta.size });
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ upload_id: uploadId }));
+        return;
+      }
+      if (u.pathname === "/uni_api/upload/part") {
+        const { meta, file } = parseMultipart(body, String(req.headers["content-type"] ?? ""));
+        const up = pendingParts.get(String(meta.upload_id));
+        assert.ok(up);
+        const part = meta.part as { part_id: number };
+        up.chunks.set(part.part_id, file);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ code: 0 }));
+        return;
+      }
+      if (u.pathname === "/uni_api/upload/complete") {
+        const meta = JSON.parse(body.toString("utf8")) as { upload_id: string; name: string; part_to_crc32: Record<string, number> };
+        const up = pendingParts.get(meta.upload_id)!;
+        observedCompleteCrc = meta.part_to_crc32;
+        const ordered = [...up.chunks.entries()].sort((a, b) => a[0] - b[0]).map(([, b]) => b);
+        const full = Buffer.concat(ordered);
+        const key = `file_part_${stored.size + 1}`;
+        stored.set(key, full);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ code: 0, file: { file_key: key, name: meta.name, size: full.length } }));
+        return;
+      }
+      if (u.pathname === "/uni_api/download/file") {
+        const dataParam = JSON.parse(u.searchParams.get("data") ?? "{}") as { file_key?: string };
+        const blob = stored.get(dataParam.file_key ?? "");
+        if (!blob) {
+          res.writeHead(404);
+          res.end();
+          return;
+        }
+        const rangeHdr = req.headers.range;
+        if (typeof rangeHdr === "string") {
+          if (badRangeMode) {
+            res.writeHead(206, { "content-range": "bytes 0-99/99999999" });
+            res.end(blob.subarray(0, 10));
+            return;
+          }
+          const rm = /^bytes=(\d+)-(\d+)$/.exec(rangeHdr);
+          assert.ok(rm);
+          const start = Number.parseInt(rm[1], 10);
+          const end = Math.min(Number.parseInt(rm[2], 10), blob.length - 1);
+          res.writeHead(206, {
+            "content-type": "application/octet-stream",
+            "content-range": `bytes ${start}-${end}/${blob.length}`,
+          });
+          res.end(blob.subarray(start, end + 1));
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/octet-stream" });
+        res.end(blob);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    try {
+      const port = (srv.address() as { port: number }).port;
+      const base = `http://127.0.0.1:${port}`;
+      const endpoints = resolveEndpoints({
+        messengerOrigin: base,
+        resourceBaseUrl: `${base}/uni_api`,
+        allowInsecureHttp: true,
+        extraAllowedHosts: ["127.0.0.1"],
+      });
+      const jar = RecordingCookieJar.fromRecords(
+        [{ name: "session", value: "s1", domain: "127.0.0.1", path: "/", host_only: true }],
+        ["127.0.0.1"],
+      );
+
+      // Whole upload (< 4 MiB) + full download + Range 206 download
+      const smallPng = makePng(16, 16);
+      const upSmall = await uploadNativeResource(jar, endpoints, { kind: "image", key: "", name: "icon.png", mime: "", size: smallPng.length }, smallPng);
+      assert.ok(upSmall.key.startsWith("file_whole_"));
+      const dlSmall = await downloadNativeResource(jar, endpoints, upSmall);
+      assert.ok(dlSmall.equals(smallPng));
+
+      const r1 = await downloadNativeResourceRange(jar, endpoints, upSmall, { offset: 0, limit: 10 });
+      assert.equal(r1.total, smallPng.length);
+      assert.ok(r1.data.equals(smallPng.subarray(0, 10)));
+      const r2 = await downloadNativeResourceRange(jar, endpoints, upSmall, { offset: 10, limit: 20 });
+      assert.ok(r2.data.equals(smallPng.subarray(10)));
+
+      // Missing/unknown size rejected
+      await assert.rejects(() => downloadNativeResource(jar, endpoints, { key: upSmall.key, size: 0 }), MediaSizeUnknownError);
+
+      // Malformed/out-of-bounds Content-Range rejected
+      badRangeMode = true;
+      await assert.rejects(() => downloadNativeResourceRange(jar, endpoints, upSmall, { offset: 0, limit: 10 }), WebHttpError);
+      badRangeMode = false;
+
+      // Chunked upload (>= 4 MiB) with verified IEEE CRC32
+      const bigFile = Buffer.alloc(UPLOAD_PART_BYTES + 1024);
+      bigFile.fill(0x41, 0, UPLOAD_PART_BYTES);
+      bigFile.fill(0x42, UPLOAD_PART_BYTES);
+      const upBig = await uploadNativeResource(jar, endpoints, { kind: "file", key: "", name: "big.bin", mime: "", size: bigFile.length }, bigFile);
+      assert.ok(upBig.key.startsWith("file_part_"));
+      assert.deepEqual(observedCompleteCrc, {
+        "1": zlib.crc32(bigFile.subarray(0, UPLOAD_PART_BYTES)),
+        "2": zlib.crc32(bigFile.subarray(UPLOAD_PART_BYTES)),
+      });
+      const dlBig = await downloadNativeResource(jar, endpoints, upBig);
+      assert.ok(dlBig.equals(bigFile));
+    } finally {
+      await new Promise<void>((r) => srv.close(() => r()));
+    }
+  });
+
+  it("blocks private/loopback/link-local/IPv4-mapped remote IPs, rejects hardlinked gw.key, and reports accurate QR terminal width", async () => {
+    // 1) SSRF / DNS Rebinding IP classification
+    for (const blocked of [
+      "0.0.0.0",
+      "10.0.0.1",
+      "100.64.0.1",
+      "100.127.255.254",
+      "127.0.0.1",
+      "169.254.169.254",
+      "172.16.0.1",
+      "172.31.255.255",
+      "192.168.1.1",
+      "198.18.0.1",
+      "224.0.0.1",
+      "255.255.255.255",
+      "::",
+      "::1",
+      "fc00::1",
+      "fd12:3456::1",
+      "fe80::1%eth0",
+      "ff02::1",
+      "2001:db8::1",
+      "::ffff:127.0.0.1",
+      "::ffff:10.0.0.1",
+      "::ffff:7f00:1",
+      "::ffff:0:127.0.0.1",
+      "64:ff9b::169.254.169.254",
+      "64:ff9b:1::1",
+      "100::1",
+      "2002:0a00:0001::1",
+      "not-an-ip",
+    ]) {
+      assert.equal(isDisallowedRemoteIp(blocked), true, `expected ${blocked} to be disallowed`);
+    }
+    for (const allowed of [
+      "1.1.1.1",
+      "8.8.8.8",
+      "100.63.255.255",
+      "100.128.0.1",
+      "172.15.0.1",
+      "172.32.0.1",
+      "111.13.101.208",
+      "2606:4700:4700::1111",
+      "::ffff:8.8.8.8",
+      "2002:0808:0808::1",
+    ]) {
+      assert.equal(isDisallowedRemoteIp(allowed), false, `expected ${allowed} to be allowed`);
+    }
+
+    // Production fetchWithJar (!allowInsecureHttp) rejects loopback IP & DNS resolving to loopback
+    const jar = new RecordingCookieJar(["127.0.0.1", "localhost"]);
+    await assert.rejects(
+      () => fetchWithJar(jar, { method: "GET", url: "https://127.0.0.1/test", extraAllowedHosts: ["127.0.0.1"] }),
+      (e: unknown) => e instanceof WebHttpError && e.code === "redirect_rejected",
+    );
+    await assert.rejects(
+      () => fetchWithJar(jar, { method: "GET", url: "https://localhost/test", extraAllowedHosts: ["localhost"] }),
+      (e: unknown) => e instanceof WebHttpError && e.code === "redirect_rejected",
+    );
+
+    // 2) Hardlinked gw.key must be rejected on POSIX
+    if (process.platform !== "win32") {
+      const dir = makeTmp("pa-key-hardlink-");
+      const prevGw = process.env.FEISHU_GW_KEY;
+      const prevPa = process.env.PA_FEISHU_WEB_KEY;
+      const prevCred = process.env.CREDENTIALS_DIRECTORY;
+      delete process.env.FEISHU_GW_KEY;
+      delete process.env.PA_FEISHU_WEB_KEY;
+      delete process.env.CREDENTIALS_DIRECTORY;
+      try {
+        const created = createGatewayKeyFileIfAbsent(dir);
+        assert.equal(inspectEncryptionKey(dir).hasKey, true);
+        const alias = path.join(dir, "gw.key.hardlink");
+        fs.linkSync(created.file, alias);
+        const inspected = inspectEncryptionKey(dir);
+        assert.equal(inspected.hasKey, false);
+        assert.equal(inspected.errorKind, "file_type");
+        assert.match(inspected.error ?? "", /硬链接/);
+      } finally {
+        if (prevGw !== undefined) process.env.FEISHU_GW_KEY = prevGw;
+        if (prevPa !== undefined) process.env.PA_FEISHU_WEB_KEY = prevPa;
+        if (prevCred !== undefined) process.env.CREDENTIALS_DIRECTORY = prevCred;
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }
+
+    // 3) qrTerminalWidth matches rendered terminal line width (excluding ANSI escapes)
+    const sample = JSON.stringify({ qrlogin: { token: "width-check-token" } });
+    const firstLine = renderQrTerminal(sample).split("\n")[0]!.replace(/\x1b\[[0-9;]*m/g, "");
+    assert.equal(qrTerminalWidth(sample), firstLine.length);
   });
 });

@@ -1,4 +1,4 @@
-import { timingSafeEqual } from "node:crypto";
+import { createHmac, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
@@ -6,10 +6,14 @@ import path from "node:path";
 import type { GatewayConfig } from "./config.ts";
 import {
   GatewayHttpError,
+  isLoopbackHostname,
   MAX_EVENTS_LIMIT,
+  MAX_MEDIA_JSON_BODY,
   type GatewayContextRequest,
   type GatewayErrorBody,
   type GatewayEvent,
+  type GatewayMediaSendRequest,
+  type GatewayMessagesListRequest,
   type GatewayReactionRequest,
   type GatewayReplyRequest,
   type GatewayStatus,
@@ -35,6 +39,29 @@ const MAX_SSE_PENDING = 2_000;
 const SSE_DRAIN_TIMEOUT_MS = 10_000;
 const DEFAULT_SSE_HEARTBEAT_MS = 15_000;
 const MIN_TOKEN_LEN = 16;
+const QUERY_TOKEN_KEYS = new Set(["token", "access_token", "read_token", "reply_token", "authorization", "auth"]);
+
+function isAllowedLoopbackHostHeader(rawHost: string | undefined): boolean {
+  if (typeof rawHost !== "string") return false;
+  const trimmed = rawHost.trim();
+  if (!trimmed || /[\s/@?#\x00-\x1f]/.test(trimmed)) return false;
+  try {
+    const parsed = new URL(`http://${trimmed}`);
+    if (parsed.username || parsed.password || parsed.pathname !== "/" || parsed.search || parsed.hash) {
+      return false;
+    }
+    return isLoopbackHostname(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function hasForbiddenQueryToken(params: URLSearchParams): boolean {
+  for (const key of params.keys()) {
+    if (QUERY_TOKEN_KEYS.has(key.toLowerCase())) return true;
+  }
+  return false;
+}
 
 function safeEqual(a: string, b: string): boolean {
   const ba = Buffer.from(a, "utf8");
@@ -55,6 +82,7 @@ function sendJson(res: http.ServerResponse, status: number, body: unknown, close
   res.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
     "cache-control": "no-store",
+    "x-content-type-options": "nosniff",
     "content-length": Buffer.byteLength(data),
     ...(closeAfter ? { connection: "close" } : {}),
   });
@@ -72,7 +100,7 @@ function sendError(res: http.ServerResponse, err: GatewayHttpError): void {
   sendJson(res, err.statusCode, body, err.statusCode === 413);
 }
 
-function readJsonBody<T>(req: http.IncomingMessage): Promise<T> {
+function readJsonBody<T>(req: http.IncomingMessage, maxBytes = MAX_JSON_BODY): Promise<T> {
   return new Promise((resolve, reject) => {
     const ct = String(req.headers["content-type"] ?? "").toLowerCase();
     if (!ct.startsWith("application/json")) {
@@ -84,10 +112,10 @@ function readJsonBody<T>(req: http.IncomingMessage): Promise<T> {
     req.on("data", (chunk: Buffer) => {
       if (settled) return;
       total += chunk.length;
-      if (total > MAX_JSON_BODY) {
+      if (total > maxBytes) {
         settled = true;
         req.pause();
-        reject(new GatewayHttpError(413, "payload_too_large", `请求体超过上限（${MAX_JSON_BODY} 字节）`, true));
+        reject(new GatewayHttpError(413, "payload_too_large", `请求体超过上限（${maxBytes} 字节）`, true));
         return;
       }
       chunks.push(chunk);
@@ -199,6 +227,7 @@ export async function startGatewayServer(
 
   const sseStreams = new Set<{ close(): void }>();
   const heartbeatMs = opts.heartbeatMs ?? DEFAULT_SSE_HEARTBEAT_MS;
+  const cursorSecret = createHmac("sha256", tokens.readToken).update("feishu-gateway-cursor-v1", "utf8").digest();
 
   const authorize = (req: http.IncomingMessage, scope: "read" | "reply"): GatewayHttpError | undefined => {
     const token = bearerToken(req);
@@ -227,6 +256,7 @@ export async function startGatewayServer(
     res.writeHead(200, {
       "content-type": "text/event-stream; charset=utf-8",
       "cache-control": "no-cache, no-transform",
+      "x-content-type-options": "nosniff",
       connection: "keep-alive",
       "x-accel-buffering": "no",
     });
@@ -369,11 +399,23 @@ export async function startGatewayServer(
 
     try {
       const method = req.method ?? "GET";
+      if (!isAllowedLoopbackHostHeader(req.headers.host)) {
+        return sendError(res, new GatewayHttpError(403, "host_rejected", "拒绝非回环 Host 请求头（防 DNS Rebinding）", true));
+      }
+      if (typeof req.headers.origin === "string" && req.headers.origin.trim() !== "") {
+        return sendError(res, new GatewayHttpError(403, "browser_origin_rejected", "拒绝携带浏览器 Origin 头的跨源请求", true));
+      }
       let parsedUrl: URL;
       try {
         parsedUrl = new URL(req.url ?? "/", "http://localhost");
       } catch {
         return sendError(res, new GatewayHttpError(400, "invalid_url", "请求路径格式非法", true));
+      }
+      if (hasForbiddenQueryToken(parsedUrl.searchParams)) {
+        return sendError(
+          res,
+          new GatewayHttpError(400, "query_token_rejected", "禁止在 URL 查询参数中传递鉴权令牌，请改用 Authorization: Bearer 请求头", true),
+        );
       }
       const pathname = parsedUrl.pathname;
 
@@ -414,6 +456,31 @@ export async function startGatewayServer(
         return sendJson(res, 200, out);
       }
 
+      if (method === "GET" && pathname.startsWith("/v1/chats/")) {
+        const authErr = authorize(req, "read");
+        if (authErr) return sendError(res, authErr);
+        const rawSeg = pathname.slice("/v1/chats/".length);
+        let chatId = "";
+        try {
+          chatId = decodeURIComponent(rawSeg);
+        } catch {
+          return sendError(res, new GatewayHttpError(400, "invalid_request", "无效的 chat_id 路径编码", true));
+        }
+        if (!chatId || rawSeg.includes("/")) {
+          return sendError(res, new GatewayHttpError(400, "invalid_request", "无效的 chat_id", true));
+        }
+        const out = await service.getChatDetails(chatId, reqCtrl.signal);
+        return sendJson(res, 200, out);
+      }
+
+      if (method === "POST" && pathname === "/v1/messages/list") {
+        const authErr = authorize(req, "read");
+        if (authErr) return sendError(res, authErr);
+        const body = await readJsonBody<GatewayMessagesListRequest>(req);
+        const out = await service.listChatMessages(body, cursorSecret, reqCtrl.signal);
+        return sendJson(res, 200, out);
+      }
+
       if (method === "POST" && pathname === "/v1/replies") {
         const authErr = authorize(req, "reply");
         if (authErr) return sendError(res, authErr);
@@ -436,6 +503,49 @@ export async function startGatewayServer(
         const body = await readJsonBody<GatewayReactionRequest>(req);
         const result = await service.deleteReaction(body, reqCtrl.signal);
         return sendJson(res, 200, { ok: true, result });
+      }
+
+      if (method === "POST" && pathname === "/v1/media/send") {
+        const authErr = authorize(req, "reply");
+        if (authErr) return sendError(res, authErr);
+        const body = await readJsonBody<GatewayMediaSendRequest>(req, MAX_MEDIA_JSON_BODY);
+        const result = await service.sendMedia(body, reqCtrl.signal);
+        return sendJson(res, 200, { ok: true, result });
+      }
+
+      if (method === "GET" && pathname.startsWith("/v1/media/")) {
+        const authErr = authorize(req, "read");
+        if (authErr) return sendError(res, authErr);
+        const segs = pathname.slice("/v1/media/".length).split("/");
+        if (segs.length !== 2 || !segs[0] || !segs[1]) {
+          return sendError(res, new GatewayHttpError(400, "invalid_request", "无效的媒体下载路径（需为 /v1/media/:chatId/:messageId）", true));
+        }
+        let chatId = "";
+        let messageId = "";
+        try {
+          chatId = decodeURIComponent(segs[0]);
+          messageId = decodeURIComponent(segs[1]);
+        } catch {
+          return sendError(res, new GatewayHttpError(400, "invalid_request", "无效的媒体路径编码", true));
+        }
+        const out = await service.downloadMedia(chatId, messageId, reqCtrl.signal);
+        return sendJson(res, 200, out);
+      }
+
+      if (method === "GET" && pathname.startsWith("/v1/deliveries/")) {
+        const authErr = authorize(req, "read");
+        if (authErr) return sendError(res, authErr);
+        const rawSeg = pathname.slice("/v1/deliveries/".length);
+        let cid = "";
+        try {
+          cid = decodeURIComponent(rawSeg);
+        } catch {
+          return sendError(res, new GatewayHttpError(400, "invalid_request", "无效的 cid 路径编码", true));
+        }
+        if (!cid || rawSeg.includes("/")) {
+          return sendError(res, new GatewayHttpError(400, "invalid_cid", "无效的 cid", true));
+        }
+        return sendJson(res, 200, await service.getDeliveryStatus(cid, reqCtrl.signal));
       }
 
       return sendError(res, new GatewayHttpError(404, "not_found", `未知接口：${method} ${pathname}`, true));

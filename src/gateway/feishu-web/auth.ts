@@ -22,6 +22,12 @@ export interface WebEndpoints {
   accountsOrigin: string;
   accountsReferer: string;
   messengerOrigin: string;
+  /** 可选：Passport CSRF 刷新地址（用于官方注销） */
+  csrfUrl?: string;
+  /** 可选：Passport 官方 Web 注销地址（固定使用 scope="current"） */
+  logoutUrl?: string;
+  /** 可选：原生文件/图片上传与下载基地址 */
+  resourceBaseUrl?: string;
   allowInsecureHttp?: boolean;
   extraAllowedHosts?: string[];
 }
@@ -38,6 +44,9 @@ export const DEFAULT_ENDPOINTS: WebEndpoints = {
   accountsOrigin: "https://accounts.feishu.cn",
   accountsReferer: "https://accounts.feishu.cn/accounts/page/login?app_id=1",
   messengerOrigin: "https://open-dev.feishu.cn",
+  csrfUrl: "https://internal-api-lark-api.feishu.cn/accounts/csrf",
+  logoutUrl: "https://internal-api-lark-api.feishu.cn/accounts/logout/web",
+  resourceBaseUrl: "https://internal-api-lark-file.feishu.cn/uni_api",
 };
 
 export const QR_LOGIN_TIMEOUT_MS = 5 * 60_000;
@@ -135,8 +144,11 @@ export function authenticatedHeaders(
     Referer: endpoints.accountsReferer,
     ...extra,
   };
-  const csrf = jar.cookieValue(new URL(targetUrl), "swp_csrf_token");
-  if (csrf) headers["x-csrf-token"] = csrf;
+  const hasExplicitCsrf = Object.keys(headers).some((k) => k.toLowerCase() === "x-csrf-token");
+  if (!hasExplicitCsrf) {
+    const csrf = jar.cookieValue(new URL(targetUrl), "swp_csrf_token");
+    if (csrf) headers["x-csrf-token"] = csrf;
+  }
   return headers;
 }
 
@@ -534,5 +546,206 @@ export async function pollLogin(
       throw new WebHttpError("credential_denied", "登录二维码已过期，请重新执行扫码");
     }
     await sleep(Math.min(pollIntervalMs, remaining), opts.signal);
+  }
+}
+
+export interface LogoutResult {
+  serverAccepted: boolean;
+  sessionRevoked: boolean;
+  alreadyRevoked?: boolean;
+}
+
+export type LogoutErrorCode =
+  | "owner_mismatch"
+  | "csrf_failed"
+  | "csrf_missing"
+  | "preflight_failed"
+  | "outcome_unknown"
+  | "revocation_unconfirmed";
+
+export class LogoutError extends Error {
+  readonly code: LogoutErrorCode;
+  readonly result: LogoutResult;
+
+  constructor(code: LogoutErrorCode, message: string, result: LogoutResult, cause?: unknown) {
+    super(message, cause !== undefined ? { cause } : undefined);
+    this.name = "LogoutError";
+    this.code = code;
+    this.result = result;
+  }
+}
+
+function hasZeroCodeJson(body: Buffer): boolean {
+  try {
+    const parsed = JSON.parse(body.toString("utf8")) as { code?: unknown };
+    return typeof parsed?.code === "number" && parsed.code === 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 官方服务端个人 Web 会话注销（固定 scope="current"，绝不注销手机/桌面/浏览器等其他会话）：
+ *   1. 核验当前会话仍属于 login.owner_id（若已 401/403 视为服务端早已失效）；
+ *   2. POST /accounts/csrf 获取最新 swp_csrf_token；
+ *   3. 克隆独立的 pre-logout cookie jar 并先探活 preflight（确保旧凭据在注销前有效）；
+ *   4. POST /accounts/logout/web 传 {"scope":"current"} 与 X-Csrf-Token；
+ *   5. 用克隆的旧凭据独立探活 profileUrl，仅当明确返回 401/403 才确认 sessionRevoked=true。
+ */
+export async function logoutWebSession(
+  login: WebLogin,
+  opts: {
+    endpoints?: Partial<WebEndpoints>;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+    /** 在真正发出第 4 步 POST /accounts/logout/web 之前触发（用于落盘 logout_fence = pending，避免前置网络抖动锁死会话） */
+    onBeforeLogout?: () => void;
+  } = {},
+): Promise<LogoutResult> {
+  const ep = resolveEndpoints(opts.endpoints);
+  const csrfUrl = ep.csrfUrl ?? DEFAULT_ENDPOINTS.csrfUrl!;
+  const logoutUrl = ep.logoutUrl ?? DEFAULT_ENDPOINTS.logoutUrl!;
+  const jar = RecordingCookieJar.fromRecords(login.cookies, ep.extraAllowedHosts);
+
+  // 1) 确认当前凭据身份；若服务端已返回 401/403 说明旧会话本已吊销
+  try {
+    const profile = await readNativeProfile(jar, ep, { signal: opts.signal, timeoutMs: opts.timeoutMs });
+    if (profile.id !== login.owner_id) {
+      throw new LogoutError(
+        "owner_mismatch",
+        `当前会话账号（${profile.id}）与本地绑定账号（${login.owner_id}）不一致，拒绝执行注销`,
+        { serverAccepted: false, sessionRevoked: false },
+      );
+    }
+  } catch (err) {
+    if (err instanceof LogoutError) throw err;
+    if (err instanceof WebHttpError && err.code === "credential_denied") {
+      return { serverAccepted: false, sessionRevoked: true, alreadyRevoked: true };
+    }
+    throw new LogoutError(
+      "preflight_failed",
+      `注销前核验会话状态失败：${err instanceof Error ? err.message : String(err)}`,
+      { serverAccepted: false, sessionRevoked: false },
+      err,
+    );
+  }
+
+  // 2) 刷新 CSRF Token
+  let csrfRes: Awaited<ReturnType<typeof fetchWithJar>>;
+  try {
+    csrfRes = await fetchWithJar(jar, {
+      method: "POST",
+      url: csrfUrl,
+      headers: authenticatedHeaders(jar, ep, csrfUrl, { "Content-Type": "application/json" }),
+      body: "{}",
+      signal: opts.signal,
+      timeoutMs: opts.timeoutMs,
+      allowInsecureHttp: ep.allowInsecureHttp,
+      extraAllowedHosts: ep.extraAllowedHosts,
+    });
+  } catch (err) {
+    throw new LogoutError(
+      "csrf_failed",
+      `请求官方注销 CSRF 失败：${err instanceof Error ? err.message : String(err)}`,
+      { serverAccepted: false, sessionRevoked: false },
+      err,
+    );
+  }
+  if (csrfRes.status !== 200 || !hasZeroCodeJson(csrfRes.body)) {
+    throw new LogoutError("csrf_failed", `获取官方注销 CSRF 被拒绝 (HTTP ${csrfRes.status})`, {
+      serverAccepted: false,
+      sessionRevoked: false,
+    });
+  }
+  const csrfToken =
+    jar.cookieValue(new URL(logoutUrl), "swp_csrf_token") ||
+    jar.cookieValue(new URL(csrfUrl), "swp_csrf_token");
+  if (!csrfToken) {
+    throw new LogoutError("csrf_missing", "响应中未返回有效的 swp_csrf_token，无法执行官方注销", {
+      serverAccepted: false,
+      sessionRevoked: false,
+    });
+  }
+
+  // 3) 独立克隆 pre-logout 凭据并做 preflight（避免事后把 live jar 清空 Cookie 误当成服务端吊销）
+  const probeJar = jar.clone();
+  try {
+    const probeProfile = await readNativeProfile(probeJar, ep, { signal: opts.signal, timeoutMs: opts.timeoutMs });
+    if (probeProfile.id !== login.owner_id) {
+      throw new LogoutError("owner_mismatch", "独立预检凭据账号不匹配，拒绝执行注销", {
+        serverAccepted: false,
+        sessionRevoked: false,
+      });
+    }
+  } catch (err) {
+    if (err instanceof LogoutError) throw err;
+    throw new LogoutError(
+      "preflight_failed",
+      `注销前独立凭据预检失败：${err instanceof Error ? err.message : String(err)}`,
+      { serverAccepted: false, sessionRevoked: false },
+      err,
+    );
+  }
+
+  // 4) 官方注销：强制 scope="current"，严禁使用默认 all；真正发送前才落盘 pending 护栏
+  opts.onBeforeLogout?.();
+  let logoutRes: Awaited<ReturnType<typeof fetchWithJar>>;
+  try {
+    logoutRes = await fetchWithJar(jar, {
+      method: "POST",
+      url: logoutUrl,
+      headers: authenticatedHeaders(jar, ep, logoutUrl, {
+        "Content-Type": "application/json",
+        "X-Csrf-Token": csrfToken,
+      }),
+      body: JSON.stringify({ scope: "current" }),
+      signal: opts.signal,
+      timeoutMs: opts.timeoutMs,
+      allowInsecureHttp: ep.allowInsecureHttp,
+      extraAllowedHosts: ep.extraAllowedHosts,
+    });
+  } catch (err) {
+    throw new LogoutError(
+      "outcome_unknown",
+      `官方注销请求传输中断，结果不明确，请勿盲目重试：${err instanceof Error ? err.message : String(err)}`,
+      { serverAccepted: false, sessionRevoked: false },
+      err,
+    );
+  }
+  if (logoutRes.status !== 200 || !hasZeroCodeJson(logoutRes.body)) {
+    throw new LogoutError(
+      "outcome_unknown",
+      `官方注销响应异常 (HTTP ${logoutRes.status})，结果不明确，请勿盲目重试`,
+      { serverAccepted: false, sessionRevoked: false },
+    );
+  }
+
+  // 5) 用独立的 pre-logout 凭据探活，必须收到 401/403 才算确认服务端吊销
+  try {
+    const checkRes = await fetchWithJar(probeJar, {
+      method: "GET",
+      url: ep.profileUrl,
+      headers: authenticatedHeaders(probeJar, ep, ep.profileUrl, { "X-App-Id": "12" }),
+      signal: opts.signal,
+      timeoutMs: opts.timeoutMs,
+      allowInsecureHttp: ep.allowInsecureHttp,
+      extraAllowedHosts: ep.extraAllowedHosts,
+    });
+    if (checkRes.status === 401 || checkRes.status === 403) {
+      return { serverAccepted: true, sessionRevoked: true };
+    }
+    throw new LogoutError(
+      "revocation_unconfirmed",
+      `服务端接受了注销请求，但旧凭据独立探活返回 HTTP ${checkRes.status}（未确认吊销），请勿盲目重试`,
+      { serverAccepted: true, sessionRevoked: false },
+    );
+  } catch (err) {
+    if (err instanceof LogoutError) throw err;
+    throw new LogoutError(
+      "revocation_unconfirmed",
+      `服务端接受了注销请求，但独立探活失败，无法确认吊销状态：${err instanceof Error ? err.message : String(err)}`,
+      { serverAccepted: true, sessionRevoked: false },
+      err,
+    );
   }
 }

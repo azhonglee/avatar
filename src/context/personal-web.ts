@@ -1296,7 +1296,7 @@ export class PersonalWebBridge {
 
   /** 处理单条来自独立网关的事件（仅用于 IM 实时 Agent 触发，绝不写入 ctx_obs / 工作图谱）。 */
   async handleGatewayEvent(ev: GatewayEvent): Promise<void> {
-    if (ev.kind === "delete") return;
+    if (ev.kind !== "message") return;
     this.handleGatewayMessage(ev.message);
   }
 

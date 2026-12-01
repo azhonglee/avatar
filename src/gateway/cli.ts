@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { defaultGatewayConfigPath, loadGatewayConfig } from "./config.ts";
@@ -16,11 +17,132 @@ import {
   type GatewayDaemonMode,
   type GatewayLockHandle,
 } from "./daemon.ts";
-import { beginLogin, pollLogin, renderQrSvg, renderQrTerminal, WebLoginStore, type EncryptionKeyInspection } from "./feishu-web/index.ts";
+import {
+  beginLogin,
+  pollLogin,
+  qrTerminalWidth,
+  renderQrSvg,
+  renderQrTerminal,
+  WebHttpError,
+  WebLoginStore,
+  type EncryptionKeyInspection,
+} from "./feishu-web/index.ts";
 import { initGateway } from "./init.ts";
+import {
+  CID_RE,
+  GatewayHttpError,
+  MAX_CONTEXT_LIMIT,
+  MAX_EVENTS_LIMIT,
+  MAX_MEDIA_BYTES,
+  MAX_RECENT_MESSAGES_LIMIT,
+  MAX_REPLY_TEXT_BYTES,
+} from "./protocol.ts";
 import { startGatewayServer } from "./server.ts";
-import { commitGatewayLogin, FeishuGatewayService } from "./service.ts";
+import { commitGatewayLogin, FeishuGatewayService, performGatewayLogout } from "./service.ts";
 import { GatewayStore } from "./store.ts";
+
+export const GATEWAY_EXIT_CODES = {
+  OK: 0,
+  INVALID_ARGS: 2,
+  UNREACHABLE: 3,
+  AUTH_ERROR: 4,
+  NEEDS_LOGIN: 5,
+  MANUAL_INTERVENTION: 6,
+  TIMEOUT: 7,
+  OUTCOME_UNKNOWN: 8,
+  ERROR: 9,
+  INTERRUPTED: 130,
+} as const;
+
+export class CliError extends Error {
+  readonly exitCode: number;
+  constructor(exitCode: number, message: string) {
+    super(message);
+    this.name = "CliError";
+    this.exitCode = exitCode;
+  }
+}
+
+export function classifyCliExitCode(err: unknown): number {
+  if (err instanceof CliError) return err.exitCode;
+  if (err instanceof GatewayHttpError) {
+    if (err.statusCode === 400) return GATEWAY_EXIT_CODES.INVALID_ARGS;
+    if (err.statusCode === 401 || err.statusCode === 403) return GATEWAY_EXIT_CODES.AUTH_ERROR;
+    if (err.statusCode === 409) {
+      if (err.code === "ambiguous_delivery") return GATEWAY_EXIT_CODES.OUTCOME_UNKNOWN;
+      if (err.code === "logout_fence_active" || err.code.startsWith("credential_")) return GATEWAY_EXIT_CODES.NEEDS_LOGIN;
+      return GATEWAY_EXIT_CODES.MANUAL_INTERVENTION;
+    }
+    if (err.statusCode === 503) {
+      return err.code === "needs_login" ? GATEWAY_EXIT_CODES.NEEDS_LOGIN : GATEWAY_EXIT_CODES.UNREACHABLE;
+    }
+    if (err.statusCode === 504) return GATEWAY_EXIT_CODES.TIMEOUT;
+    return GATEWAY_EXIT_CODES.ERROR;
+  }
+  if (err instanceof WebHttpError) {
+    if (err.code === "aborted") return GATEWAY_EXIT_CODES.INTERRUPTED;
+    if (err.code === "credential_denied") return GATEWAY_EXIT_CODES.NEEDS_LOGIN;
+    if (err.code === "transport") {
+      return /超时|timeout/i.test(err.message) ? GATEWAY_EXIT_CODES.TIMEOUT : GATEWAY_EXIT_CODES.UNREACHABLE;
+    }
+    return GATEWAY_EXIT_CODES.ERROR;
+  }
+  const code = err && typeof err === "object" && "code" in err ? String((err as { code?: unknown }).code ?? "") : "";
+  if (code.startsWith("ERR_PARSE_ARGS")) return GATEWAY_EXIT_CODES.INVALID_ARGS;
+  if (code === "EADDRINUSE" || code === "ECONNREFUSED") return GATEWAY_EXIT_CODES.UNREACHABLE;
+  const msg = errMsg(err);
+  if (/--force-switch-account/.test(msg)) return GATEWAY_EXIT_CODES.MANUAL_INTERVENTION;
+  if (/加密密钥/.test(msg)) return GATEWAY_EXIT_CODES.AUTH_ERROR;
+  if (/超时|已过期/.test(msg)) return GATEWAY_EXIT_CODES.TIMEOUT;
+  if (/已取消|aborted/i.test(msg)) return GATEWAY_EXIT_CODES.INTERRUPTED;
+  return GATEWAY_EXIT_CODES.ERROR;
+}
+
+/** 原子独占写入 0600 文件（拒绝覆盖已有文件、拒绝跟随符号链接），用于 `login --out` 导出二维码。 */
+export function writeExclusive0600(filePath: string, content: string): void {
+  const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0);
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(filePath, flags, 0o600);
+    if (process.platform !== "win32") fs.fchmodSync(fd, 0o600);
+    fs.writeFileSync(fd, content, "utf8");
+    fs.fsyncSync(fd);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "EEXIST") {
+      throw new CliError(GATEWAY_EXIT_CODES.INVALID_ARGS, `目标二维码文件已存在（拒绝覆盖）：${filePath}`);
+    }
+    if (code === "ELOOP") {
+      throw new CliError(GATEWAY_EXIT_CODES.INVALID_ARGS, `目标二维码路径为符号链接（拒绝写入）：${filePath}`);
+    }
+    throw err;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+/**
+ * 校验当前终端列数是否足以无折行渲染登录二维码：
+ *   - 若指定了 `--out`，终端偏窄时跳过终端字符图、仅靠 SVG 扫码（返回 `false`）；
+ *   - 若未指定 `--out` 且终端列数不足，直接中止并提示拉宽终端或加 `--out`。
+ */
+export function assertTerminalWidthForQr(qrText: string, columns: number | undefined, hasOutFile: boolean): boolean {
+  const needed = qrTerminalWidth(qrText);
+  if (typeof columns === "number" && columns > 0 && columns < needed) {
+    if (hasOutFile) return false;
+    throw new CliError(
+      GATEWAY_EXIT_CODES.INVALID_ARGS,
+      `当前终端宽度（${columns} 列）不足以完整显示登录二维码（至少需要 ${needed} 列，折行会导致无法扫码）；请拉宽终端窗口，或使用 \`--out <qr.svg>\` 导出 SVG 后扫码`,
+    );
+  }
+  return true;
+}
 
 const USAGE = `用法：feishu-gateway <命令> [选项]
 
@@ -30,9 +152,11 @@ const USAGE = `用法：feishu-gateway <命令> [选项]
   login [--config <file>] [--out qr.svg] [--force-switch-account]
                                                     扫码登录并保存 AES-256-GCM 加密凭据（自动读取 gw.key / FEISHU_GW_KEY / LoadCredential）
   status [--config <file>] [--verify] [--json]      查看网关凭据、缓存与连接状态（--verify 在线核验飞书会话）
-  logout [--config <file>]                          清除网关本地加密凭据（运行中的网关将在数秒内自动断开）
+  logout [--config <file>] [--local-only] [--json]  官方注销当前飞书 Web 会话（scope=current 并核验吊销）后清除本地凭据；--local-only 仅清本地
   tokens [--config <file>] [--rotate-read] [--rotate-reply] [--force-file]
                                                     查看或轮换读写分离双令牌（read_token / reply_token）
+  capabilities [--config <file>] [--json]           输出网关能力清单、协议上限与语义退出码约定
+  delivery <cid> [--config <file>] [--json]         只读查询单个发送幂等键（gw_deliveries）的脱敏投递状态（不依赖常驻进程）
 `;
 
 function errMsg(e: unknown): string {
@@ -61,7 +185,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  const { values } = parseArgs({
+  const { values, positionals } = parseArgs({
     args: rest,
     options: {
       config: { type: "string" },
@@ -77,6 +201,7 @@ async function main(): Promise<void> {
       "rotate-read": { type: "boolean" },
       "rotate-reply": { type: "boolean" },
       "force-file": { type: "boolean" },
+      "local-only": { type: "boolean" },
     },
     allowPositionals: true,
   });
@@ -128,6 +253,53 @@ async function main(): Promise<void> {
   const forwardRunArgs: string[] = [];
   if (explicitCfg) forwardRunArgs.push("--config", cfgPath);
   if (values["force-file"]) forwardRunArgs.push("--force-file");
+
+  if (cmd === "capabilities") {
+    const info = {
+      service: "feishu-gateway",
+      protocol_version: 1,
+      transport: cfg.socketPath ? "unix_socket" : "loopback_http",
+      allow_reply: cfg.allow_reply,
+      deny_chats_count: cfg.deny_chats.length,
+      capabilities: {
+        events_stream: true,
+        context_read: true,
+        chat_details: true,
+        messages_list: true,
+        owner_reaction_push: true,
+        official_logout: true,
+        replies: cfg.allow_reply,
+        reactions: cfg.allow_reply,
+        media_send: cfg.allow_reply,
+        media_download: true,
+        delivery_inspect: true,
+      },
+      limits: {
+        max_reply_text_bytes: MAX_REPLY_TEXT_BYTES,
+        max_media_bytes: MAX_MEDIA_BYTES,
+        max_context_limit: MAX_CONTEXT_LIMIT,
+        max_recent_messages_limit: MAX_RECENT_MESSAGES_LIMIT,
+        max_events_limit: MAX_EVENTS_LIMIT,
+      },
+      exit_codes: GATEWAY_EXIT_CODES,
+    };
+    if (values.json) {
+      console.log(JSON.stringify(info));
+    } else {
+      console.log(`服务：${info.service} (protocol v${info.protocol_version}, transport=${info.transport})`);
+      console.log(`写权限：allow_reply=${info.allow_reply}，排除规则=${info.deny_chats_count} 条`);
+      console.log(
+        `已启用能力：${Object.entries(info.capabilities)
+          .filter(([, on]) => on)
+          .map(([k]) => k)
+          .join(", ")}`,
+      );
+      console.log(
+        `协议上限：reply<=${MAX_REPLY_TEXT_BYTES}B, media<=${MAX_MEDIA_BYTES}B, context<=${MAX_CONTEXT_LIMIT}, messages_list<=${MAX_RECENT_MESSAGES_LIMIT}`,
+      );
+    }
+    return;
+  }
 
   if (cmd === "stop") {
     const res = await stopGatewayDaemon({ dataDir: cfg.dataDir, cliFile });
@@ -190,11 +362,24 @@ async function main(): Promise<void> {
       mode: fgMode,
     });
     if (acquired.status === "conflict") {
-      throw new Error(
+      throw new CliError(
+        GATEWAY_EXIT_CODES.UNREACHABLE,
         `feishu-gateway 已在运行${acquired.holderPid ? `（PID ${acquired.holderPid}${acquired.holderMode ? `，模式：${acquired.holderMode}` : ""}）` : ""}，拒绝重复启动。${formatRunningModeHint(acquired.holderMode, explicitCfg, cfgPath)}`,
       );
     }
     fgLock = acquired.handle;
+  }
+
+  if (!["run", "login", "logout", "status", "tokens", "delivery"].includes(cmd)) {
+    process.stdout.write(USAGE);
+    process.exitCode = GATEWAY_EXIT_CODES.INVALID_ARGS;
+    return;
+  }
+  if (cmd === "delivery") {
+    const cid = (positionals[0] ?? "").trim();
+    if (!cid || !CID_RE.test(cid)) {
+      throw new CliError(GATEWAY_EXIT_CODES.INVALID_ARGS, "请提供有效的幂等键 <cid>（8-128 位字母/数字/._:-）");
+    }
   }
 
   let store: GatewayStore | undefined;
@@ -250,16 +435,35 @@ async function main(): Promise<void> {
         const keyInfo = loginStore.inspectEncryptionKey();
         if (!keyInfo.hasKey) {
           const reason = keyInfo.error ? `（${keyInfo.error}）` : "";
-          throw new Error(
+          throw new CliError(
+            GATEWAY_EXIT_CODES.AUTH_ERROR,
             `执行 feishu-gateway login 前必须配置加密密钥${reason}：请先运行 \`feishu-gateway init\` 生成 0600 密钥文件，或设置 FEISHU_GW_KEY / systemd LoadCredential=feishu-gw-key:...，拒绝明文写入会话 Cookie`,
           );
         }
+        if (values.out) {
+          try {
+            fs.lstatSync(values.out);
+            throw new CliError(GATEWAY_EXIT_CODES.INVALID_ARGS, `目标二维码文件已存在（拒绝覆盖）：${values.out}`);
+          } catch (err) {
+            if (err instanceof CliError) throw err;
+            if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+          }
+        }
         console.log("正在向飞书申请个人 Web 登录二维码…");
         const challenge = await beginLogin();
-        console.log("\n" + renderQrTerminal(challenge.qrCode) + "\n");
+        const canPrintTerminalQr = assertTerminalWidthForQr(
+          challenge.qrCode,
+          process.stdout.columns,
+          Boolean(values.out),
+        );
         if (values.out) {
-          fs.writeFileSync(values.out, renderQrSvg(challenge.qrCode), "utf8");
-          console.log(`已将二维码写入：${values.out}`);
+          writeExclusive0600(values.out, renderQrSvg(challenge.qrCode));
+          console.log(`已将二维码写入（0600）：${values.out}`);
+        }
+        if (canPrintTerminalQr) {
+          console.log("\n" + renderQrTerminal(challenge.qrCode) + "\n");
+        } else {
+          console.log(`当前终端较窄，已跳过终端字符二维码，请直接打开 ${values.out} 扫码。`);
         }
         const deadline = new Date(challenge.expiresAtMs).toLocaleTimeString("zh-CN", { timeZone: cfg.timezone, hour12: false });
         console.log(`请用本人飞书 App 扫码确认（有效期至 ${deadline}，按 Ctrl+C 取消）…`);
@@ -294,9 +498,27 @@ async function main(): Promise<void> {
 
       case "logout": {
         const loginStore = new WebLoginStore(cfg.dataDir);
-        loginStore.clear();
-        store.deleteKv("state");
-        console.log(`已清除网关个人 Web 登录凭据（${loginStore.file}）。若 feishu-gateway run 正在运行，将在数秒内自动断开。`);
+        const report = await performGatewayLogout(store, loginStore, {
+          localOnly: !!values["local-only"],
+        });
+        if (values.json) {
+          console.log(JSON.stringify(report));
+        } else if (report.ok) {
+          console.log(`✅ ${report.message}`);
+          if (report.mode !== "noop") {
+            console.log("若 feishu-gateway run 正在运行，将在数秒内自动断开。");
+          }
+        } else {
+          console.error(`⚠️ ${report.message}`);
+        }
+        if (!report.ok) {
+          process.exitCode =
+            report.state === "unknown"
+              ? GATEWAY_EXIT_CODES.OUTCOME_UNKNOWN
+              : report.state === "failed"
+                ? GATEWAY_EXIT_CODES.UNREACHABLE
+                : GATEWAY_EXIT_CODES.ERROR;
+        }
         return;
       }
 
@@ -388,9 +610,50 @@ async function main(): Promise<void> {
         return;
       }
 
+      case "delivery": {
+        const cid = (positionals[0] ?? "").trim();
+        const rec = store.getDelivery(cid);
+        if (!rec) {
+          if (values.json) {
+            console.log(JSON.stringify({ ok: false, found: false, code: "delivery_not_found", cid }));
+          } else {
+            console.error(`未找到幂等键 ${cid} 对应的投递记录。`);
+          }
+          process.exitCode = GATEWAY_EXIT_CODES.ERROR;
+          return;
+        }
+        const sanitized = {
+          cid: rec.cid,
+          status: rec.status,
+          reply_id: rec.reply_id,
+          chat_id: rec.chat_id,
+          root_id: rec.root_id,
+          parent_id: rec.parent_id,
+          threaded: rec.threaded,
+          thread_id: rec.thread_id,
+          text_hash: rec.text_hash,
+          ...(rec.resource_key ? { resource_key: rec.resource_key } : {}),
+          updated_at: rec.updated_at,
+        };
+        if (values.json) {
+          console.log(JSON.stringify({ ok: true, found: true, delivery: sanitized }));
+        } else {
+          console.log(`幂等键：${sanitized.cid}`);
+          console.log(`状态：${sanitized.status}`);
+          console.log(`会话：${sanitized.chat_id}`);
+          if (sanitized.reply_id) console.log(`消息 ID：${sanitized.reply_id}`);
+          if (sanitized.parent_id) console.log(`父消息 ID：${sanitized.parent_id}`);
+          if (sanitized.thread_id) console.log(`话题 ID：${sanitized.thread_id}`);
+          if (sanitized.resource_key) console.log(`媒体资源键：${sanitized.resource_key}`);
+          console.log(`摘要：${sanitized.text_hash}`);
+          console.log(`更新时间：${new Date(sanitized.updated_at).toLocaleString("zh-CN", { timeZone: cfg.timezone, hour12: false })}`);
+        }
+        return;
+      }
+
       default:
         process.stdout.write(USAGE);
-        process.exitCode = 2;
+        process.exitCode = GATEWAY_EXIT_CODES.INVALID_ARGS;
     }
   } finally {
     store?.close();
@@ -398,7 +661,19 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((e) => {
-  console.error(`错误：${errMsg(e)}`);
-  process.exit(1);
-});
+function isDirectMain(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return fs.realpathSync(path.resolve(entry)) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return path.resolve(entry) === path.resolve(fileURLToPath(import.meta.url));
+  }
+}
+
+if (isDirectMain()) {
+  main().catch((e) => {
+    console.error(`错误：${errMsg(e)}`);
+    process.exit(classifyCliExitCode(e));
+  });
+}

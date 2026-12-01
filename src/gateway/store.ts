@@ -2,7 +2,13 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { GatewayEvent, GatewayEventsResponse, GatewayListenerState, GatewayMessagePayload } from "./protocol.ts";
+import type {
+  GatewayEvent,
+  GatewayEventsResponse,
+  GatewayListenerState,
+  GatewayMessagePayload,
+  GatewayReactionEventPayload,
+} from "./protocol.ts";
 import { MAX_EVENTS_LIMIT } from "./protocol.ts";
 
 /**
@@ -25,6 +31,7 @@ export interface GatewayDeliveryRecord {
   threaded: boolean;
   thread_id: string;
   text_hash: string;
+  resource_key?: string;
   updated_at: number;
 }
 
@@ -35,6 +42,14 @@ export interface GatewayPersistedState {
   since: number;
   last_message_at: number | null;
   last_error: string;
+}
+
+export interface GatewayLogoutFence {
+  state: "pending" | "unknown" | "confirmed";
+  owner_id: string;
+  session_id: string;
+  updated_at: number;
+  reason?: string;
 }
 
 export interface ResolvedGatewayTokens {
@@ -84,6 +99,25 @@ function generateToken(): string {
   return crypto.randomBytes(32).toString("base64url");
 }
 
+function fsyncDirBestEffort(dir: string): void {
+  if (process.platform === "win32") return;
+  let dfd: number | undefined;
+  try {
+    dfd = fs.openSync(dir, fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0));
+    fs.fsyncSync(dfd);
+  } catch {
+    // ignore on filesystems that do not support directory fsync
+  } finally {
+    if (dfd !== undefined) {
+      try {
+        fs.closeSync(dfd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
 function writeAtomic0600(file: string, content: string): void {
   const dir = path.dirname(file);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -97,6 +131,7 @@ function writeAtomic0600(file: string, content: string): void {
     fd = undefined;
     fs.chmodSync(tmp, 0o600);
     fs.renameSync(tmp, file);
+    fsyncDirBestEffort(dir);
   } catch (e) {
     if (fd !== undefined) {
       try {
@@ -182,10 +217,26 @@ export class GatewayStore {
         threaded INTEGER NOT NULL DEFAULT 0,
         thread_id TEXT NOT NULL DEFAULT '',
         text_hash TEXT NOT NULL,
+        resource_key TEXT NOT NULL DEFAULT '',
         updated_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_gw_deliveries_updated ON gw_deliveries(updated_at);
     `);
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const deliveryCols = this.db.prepare("PRAGMA table_info(gw_deliveries)").all() as Array<{ name: string }>;
+      if (!deliveryCols.some((c) => c.name === "resource_key")) {
+        try {
+          this.db.exec("ALTER TABLE gw_deliveries ADD COLUMN resource_key TEXT NOT NULL DEFAULT ''");
+        } catch (err) {
+          if (!(err instanceof Error && /duplicate column name/i.test(err.message))) throw err;
+        }
+      }
+      this.db.exec("COMMIT");
+    } catch (e) {
+      this.safeRollback();
+      throw e;
+    }
     // 建库时原子初始化 db_epoch（INSERT OR IGNORE 防并发覆盖，且保持后续 status() 纯读）
     this.db.prepare("INSERT OR IGNORE INTO gw_kv(k, v) VALUES ('db_epoch', ?)").run(crypto.randomUUID());
   }
@@ -233,6 +284,7 @@ export class GatewayStore {
       `);
       this.db.prepare("DELETE FROM sqlite_sequence WHERE name = 'gw_events'").run();
       this.deleteKv("state");
+      this.deleteKv("logout_fence");
       this.setKv("db_epoch", nextEpoch);
       this.setKv("bound_owner_id", owner);
       this.db.exec("COMMIT");
@@ -241,6 +293,34 @@ export class GatewayStore {
       this.safeRollback();
       throw e;
     }
+  }
+
+  getLogoutFence(): GatewayLogoutFence | undefined {
+    const raw = this.getKv("logout_fence");
+    if (!raw) return undefined;
+    try {
+      const parsed = JSON.parse(raw) as Partial<GatewayLogoutFence>;
+      if (parsed && (parsed.state === "pending" || parsed.state === "unknown" || parsed.state === "confirmed")) {
+        return {
+          state: parsed.state,
+          owner_id: typeof parsed.owner_id === "string" ? parsed.owner_id : "",
+          session_id: typeof parsed.session_id === "string" ? parsed.session_id : "",
+          updated_at: typeof parsed.updated_at === "number" ? parsed.updated_at : 0,
+          ...(typeof parsed.reason === "string" && parsed.reason ? { reason: parsed.reason } : {}),
+        };
+      }
+      return { state: "unknown", owner_id: "", session_id: "", updated_at: 0, reason: "logout_fence 数据已损坏" };
+    } catch {
+      return { state: "unknown", owner_id: "", session_id: "", updated_at: 0, reason: "logout_fence JSON 解析失败" };
+    }
+  }
+
+  setLogoutFence(fence: GatewayLogoutFence): void {
+    this.setKv("logout_fence", JSON.stringify(fence));
+  }
+
+  clearLogoutFence(): void {
+    this.deleteKv("logout_fence");
   }
 
   loadState(): GatewayPersistedState | undefined {
@@ -318,11 +398,15 @@ export class GatewayStore {
       if (msg.chatName) {
         this.upsertChat(msg.conversationId, msg.chatName, msg.conversationKind);
       }
-      this.db
-        .prepare(
-          "INSERT INTO gw_messages(message_id, chat_id, deleted, updated_at) VALUES (?, ?, 0, ?) ON CONFLICT(message_id) DO UPDATE SET chat_id = excluded.chat_id, deleted = 0, updated_at = excluded.updated_at",
-        )
-        .run(msg.id, msg.conversationId, now);
+      // 仅对含真实正文/资源的正常消息登记 gw_messages；纯本人私聊 unsupported 接管控制信号不写入，
+      // 防止 WS 重投/重连重复推送时被 hasKnownMessage 误判为撤回并擦除载荷。
+      if (!msg.unsupported) {
+        this.db
+          .prepare(
+            "INSERT INTO gw_messages(message_id, chat_id, deleted, updated_at) VALUES (?, ?, 0, ?) ON CONFLICT(message_id) DO UPDATE SET chat_id = excluded.chat_id, deleted = 0, updated_at = excluded.updated_at",
+          )
+          .run(msg.id, msg.conversationId, now);
+      }
       const info = this.db
         .prepare("INSERT INTO gw_events(kind, message_id, chat_id, chat_name, payload, created_at) VALUES ('message', ?, ?, ?, ?, ?)")
         .run(msg.id, msg.conversationId, msg.chatName, JSON.stringify(msg), now);
@@ -381,17 +465,56 @@ export class GatewayStore {
     }
   }
 
-  /** 擦除命中新增 deny_chats 规则的历史消息正文（重启生效，确保已缓存的敏感会话不再被补拉下发）。 */
+  /**
+   * 原子写入一条本人的表情回应变化事件（CMD 27：仅记录本人操作，用于审批/接管等扩展信号）。
+   */
+  appendReaction(reaction: GatewayReactionEventPayload, now?: number): GatewayEvent;
+  appendReaction(reaction: GatewayReactionEventPayload, now: number | undefined, expectedOwnerId: string): GatewayEvent | null;
+  appendReaction(reaction: GatewayReactionEventPayload, now = Date.now(), expectedOwnerId?: string): GatewayEvent | null {
+    const expected = expectedOwnerId?.trim() ?? "";
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (expected) {
+        const bound = (this.getKv("bound_owner_id") ?? "").trim();
+        if (bound && bound !== expected) {
+          this.safeRollback();
+          return null;
+        }
+      }
+      if (reaction.chatName) {
+        this.upsertChat(reaction.conversationId, reaction.chatName);
+      }
+      const info = this.db
+        .prepare("INSERT INTO gw_events(kind, message_id, chat_id, chat_name, payload, created_at) VALUES ('reaction', ?, ?, ?, ?, ?)")
+        .run(reaction.messageId, reaction.conversationId, reaction.chatName, JSON.stringify(reaction), now);
+      this.db.exec("COMMIT");
+      return {
+        seq: Number(info.lastInsertRowid),
+        kind: "reaction",
+        message_id: reaction.messageId,
+        chat_id: reaction.conversationId,
+        created_at: now,
+        reaction,
+      };
+    } catch (e) {
+      this.safeRollback();
+      throw e;
+    }
+  }
+
+  /** 擦除命中新增 deny_chats 规则的历史消息与表情事件载荷（重启生效，确保已缓存的敏感会话不再被补拉下发）。 */
   scrubDeniedMessages(isDenied: (chatId: string, chatName: string) => boolean): number {
     const rows = this.db
-      .prepare("SELECT DISTINCT chat_id, chat_name FROM gw_events WHERE kind = 'message' AND payload IS NOT NULL")
+      .prepare("SELECT DISTINCT chat_id, chat_name FROM gw_events WHERE kind IN ('message', 'reaction') AND payload IS NOT NULL")
       .all() as Array<{ chat_id: string; chat_name: string }>;
     const deniedChats = rows.filter((r) => isDenied(r.chat_id, r.chat_name) || isDenied(r.chat_id, this.getChatName(r.chat_id)));
     if (!deniedChats.length) return 0;
     let scrubbed = 0;
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const stmt = this.db.prepare("UPDATE gw_events SET payload = NULL WHERE kind = 'message' AND chat_id = ? AND payload IS NOT NULL");
+      const stmt = this.db.prepare(
+        "UPDATE gw_events SET payload = NULL WHERE kind IN ('message', 'reaction') AND chat_id = ? AND payload IS NOT NULL",
+      );
       for (const r of deniedChats) {
         scrubbed += Number(stmt.run(r.chat_id).changes);
       }
@@ -464,6 +587,20 @@ export class GatewayStore {
         } catch {
           // skip corrupted row
         }
+      } else if (r.kind === "reaction" && r.payload) {
+        try {
+          const reaction = JSON.parse(r.payload) as GatewayReactionEventPayload;
+          events.push({
+            seq: Number(r.seq),
+            kind: "reaction",
+            message_id: r.message_id,
+            chat_id: r.chat_id,
+            created_at: Number(r.created_at),
+            reaction,
+          });
+        } catch {
+          // skip corrupted row
+        }
       }
     }
 
@@ -485,7 +622,7 @@ export class GatewayStore {
   getDelivery(cid: string): GatewayDeliveryRecord | undefined {
     const row = this.db
       .prepare(
-        "SELECT cid, status, reply_id, chat_id, root_id, parent_id, threaded, thread_id, text_hash, updated_at FROM gw_deliveries WHERE cid = ?",
+        "SELECT cid, status, reply_id, chat_id, root_id, parent_id, threaded, thread_id, text_hash, resource_key, updated_at FROM gw_deliveries WHERE cid = ?",
       )
       .get(cid) as
       | {
@@ -498,18 +635,23 @@ export class GatewayStore {
           threaded: number;
           thread_id: string;
           text_hash: string;
+          resource_key: string;
           updated_at: number;
         }
       | undefined;
     if (!row) return undefined;
-    return { ...row, threaded: row.threaded === 1 };
+    return {
+      ...row,
+      threaded: row.threaded === 1,
+      ...(row.resource_key ? { resource_key: row.resource_key } : {}),
+    };
   }
 
   saveDelivery(rec: GatewayDeliveryRecord): void {
     this.db
       .prepare(
-        `INSERT INTO gw_deliveries(cid, status, reply_id, chat_id, root_id, parent_id, threaded, thread_id, text_hash, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO gw_deliveries(cid, status, reply_id, chat_id, root_id, parent_id, threaded, thread_id, text_hash, resource_key, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(cid) DO UPDATE SET
            status = excluded.status,
            reply_id = excluded.reply_id,
@@ -519,6 +661,7 @@ export class GatewayStore {
            threaded = excluded.threaded,
            thread_id = excluded.thread_id,
            text_hash = excluded.text_hash,
+           resource_key = excluded.resource_key,
            updated_at = excluded.updated_at`,
       )
       .run(
@@ -531,6 +674,7 @@ export class GatewayStore {
         rec.threaded ? 1 : 0,
         rec.thread_id,
         rec.text_hash,
+        rec.resource_key ?? "",
         rec.updated_at,
       );
   }

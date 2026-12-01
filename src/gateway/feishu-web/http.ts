@@ -1,5 +1,7 @@
+import dns from "node:dns";
 import http from "node:http";
 import https from "node:https";
+import net from "node:net";
 import zlib from "node:zlib";
 import { isAllowedFeishuHost, RecordingCookieJar } from "./cookies.ts";
 import { MAX_WIRE_BYTES } from "./proto.ts";
@@ -59,10 +61,160 @@ export function getHeader(headers: Record<string, string | string[] | undefined>
   return v ?? "";
 }
 
+function isDisallowedIpv4(a: number, b: number, c: number): boolean {
+  if (a === 0 || a === 10 || a === 127 || a >= 224) return true; // 0/8, 10/8, 127/8, multicast/reserved
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT)
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local / cloud IMDS)
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true; // 192.0.0.0/24, 192.0.2.0/24
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15
+  if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24
+  if (a === 203 && b === 0 && c === 113) return true; // 203.0.113.0/24
+  return false;
+}
+
+function expandIpv6Words(raw: string): number[] | undefined {
+  let addr = raw.toLowerCase();
+  const zoneIdx = addr.indexOf("%");
+  if (zoneIdx >= 0) addr = addr.slice(0, zoneIdx);
+
+  // Convert trailing embedded IPv4 dotted quad (e.g. ::ffff:127.0.0.1) into two 16-bit hex groups
+  const lastColon = addr.lastIndexOf(":");
+  if (lastColon >= 0 && addr.slice(lastColon + 1).includes(".")) {
+    const v4 = addr.slice(lastColon + 1);
+    if (net.isIP(v4) !== 4) return undefined;
+    const octets = v4.split(".").map((s) => Number.parseInt(s, 10));
+    const hi = ((octets[0]! << 8) | octets[1]!).toString(16);
+    const lo = ((octets[2]! << 8) | octets[3]!).toString(16);
+    addr = `${addr.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+
+  const halves = addr.split("::");
+  if (halves.length > 2) return undefined;
+  const left = halves[0] ? halves[0].split(":") : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  const missing = halves.length === 2 ? 8 - (left.length + right.length) : 0;
+  if (halves.length === 1 && left.length !== 8) return undefined;
+  if (halves.length === 2 && missing < 1) return undefined;
+
+  const groups = [...left, ...Array.from({ length: missing }, () => "0"), ...right];
+  if (groups.length !== 8) return undefined;
+  const words: number[] = [];
+  for (const g of groups) {
+    if (!/^[0-9a-f]{1,4}$/.test(g)) return undefined;
+    words.push(Number.parseInt(g, 16));
+  }
+  return words;
+}
+
+/**
+ * 判定目标 IP 是否属于禁止出网访问的非公网地址（私有网段、回环、链路本地、CGNAT、组播、未指定及 IPv4 映射私有地址）。
+ * 非法 IP 字符串按 fail-closed 返回 true。
+ */
+export function isDisallowedRemoteIp(rawAddress: string): boolean {
+  const clean = rawAddress.trim().replace(/^\[|\]$/g, "");
+  const withoutZone = clean.includes("%") ? clean.slice(0, clean.indexOf("%")) : clean;
+  const family = net.isIP(withoutZone);
+  if (family === 4) {
+    const octets = withoutZone.split(".").map((s) => Number.parseInt(s, 10));
+    if (octets.length !== 4 || octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+    return isDisallowedIpv4(octets[0]!, octets[1]!, octets[2]!);
+  }
+  if (family === 6) {
+    const w = expandIpv6Words(withoutZone);
+    if (!w) return true;
+    const allZero0to4 = w[0] === 0 && w[1] === 0 && w[2] === 0 && w[3] === 0 && w[4] === 0;
+    // :: (unspecified), ::1 (loopback), ::/96 (deprecated IPv4-compatible)
+    if (allZero0to4 && w[5] === 0) return true;
+    // ::ffff:0:0/96 (IPv4-mapped)
+    if (allZero0to4 && w[5] === 0xffff) {
+      return isDisallowedIpv4(w[6]! >> 8, w[6]! & 0xff, w[7]! >> 8);
+    }
+    // ::ffff:0:0:0/96 (IPv4-translated)
+    if (w[0] === 0 && w[1] === 0 && w[2] === 0 && w[3] === 0 && w[4] === 0xffff && w[5] === 0) {
+      return isDisallowedIpv4(w[6]! >> 8, w[6]! & 0xff, w[7]! >> 8);
+    }
+    // 64:ff9b::/96 (NAT64 well-known prefix) & 64:ff9b:1::/48 (local-use NAT64)
+    if (w[0] === 0x0064 && w[1] === 0xff9b) {
+      if (w[2] === 0x0001) return true;
+      if (w[2] === 0 && w[3] === 0 && w[4] === 0 && w[5] === 0) {
+        return isDisallowedIpv4(w[6]! >> 8, w[6]! & 0xff, w[7]! >> 8);
+      }
+    }
+    // 100::/64 (RFC 6666 discard-only)
+    if (w[0] === 0x0100 && w[1] === 0 && w[2] === 0 && w[3] === 0) return true;
+    // 2002::/16 (6to4 embedding IPv4 in w[1..2])
+    if (w[0] === 0x2002) {
+      return isDisallowedIpv4(w[1]! >> 8, w[1]! & 0xff, w[2]! >> 8);
+    }
+    if ((w[0]! & 0xfe00) === 0xfc00) return true; // fc00::/7 (Unique Local)
+    if ((w[0]! & 0xffc0) === 0xfe80) return true; // fe80::/10 (Link-Local)
+    if ((w[0]! & 0xffc0) === 0xfec0) return true; // fec0::/10 (Site-Local)
+    if ((w[0]! & 0xff00) === 0xff00) return true; // ff00::/8 (Multicast)
+    if (w[0] === 0x2001 && w[1] === 0x0db8) return true; // 2001:db8::/32 (Documentation)
+    return false;
+  }
+  return true;
+}
+
+export const publicOnlyLookup: NonNullable<http.RequestOptions["lookup"]> = (hostname, options, callback) => {
+  const wantAll = typeof options === "object" && options !== null && !!options.all;
+  dns.lookup(hostname, { ...options, all: true }, (err, addresses) => {
+    if (err) {
+      if (wantAll) {
+        (callback as (e: NodeJS.ErrnoException | null, addrs: dns.LookupAddress[]) => void)(err, []);
+      } else {
+        (callback as (e: NodeJS.ErrnoException | null, addr: string, family: number) => void)(err, "", 4);
+      }
+      return;
+    }
+    const list = Array.isArray(addresses) ? addresses : [];
+    if (list.length === 0) {
+      const noAddrErr = new WebHttpError("redirect_rejected", `目标主机 ${hostname} 未解析出有效公网 IP 地址`);
+      if (wantAll) {
+        (callback as (e: NodeJS.ErrnoException | null, addrs: dns.LookupAddress[]) => void)(noAddrErr, []);
+      } else {
+        (callback as (e: NodeJS.ErrnoException | null, addr: string, family: number) => void)(noAddrErr, "", 4);
+      }
+      return;
+    }
+    for (const entry of list) {
+      if (isDisallowedRemoteIp(entry.address)) {
+        const blockedErr = new WebHttpError(
+          "redirect_rejected",
+          `拒绝连接到非公网 IP 地址（${hostname} -> ${entry.address}）`,
+        );
+        if (wantAll) {
+          (callback as (e: NodeJS.ErrnoException | null, addrs: dns.LookupAddress[]) => void)(blockedErr, []);
+        } else {
+          (callback as (e: NodeJS.ErrnoException | null, addr: string, family: number) => void)(blockedErr, "", 4);
+        }
+        return;
+      }
+    }
+    if (wantAll) {
+      (callback as (e: NodeJS.ErrnoException | null, addrs: dns.LookupAddress[]) => void)(null, list);
+    } else {
+      (callback as (e: NodeJS.ErrnoException | null, addr: string, family: number) => void)(
+        null,
+        list[0]!.address,
+        list[0]!.family,
+      );
+    }
+  });
+};
+
 function validateTarget(target: URL, allowInsecureHttp: boolean, extraAllowed?: Iterable<string>): void {
   const protocolOk = target.protocol === "https:" || (allowInsecureHttp && target.protocol === "http:");
   if (!protocolOk || !isAllowedFeishuHost(target.hostname, extraAllowed)) {
     throw new WebHttpError("redirect_rejected", `拒绝访问非允许的目标地址：${target.origin}`);
+  }
+  if (!allowInsecureHttp) {
+    const bare = target.hostname.replace(/^\[|\]$/g, "");
+    if (net.isIP(bare) !== 0 && isDisallowedRemoteIp(bare)) {
+      throw new WebHttpError("redirect_rejected", `拒绝访问非公网 IP 目标地址：${target.origin}`);
+    }
   }
 }
 
@@ -73,6 +225,7 @@ function singleRequest(
   body: Buffer | undefined,
   timeoutMs: number,
   maxBytes: number,
+  allowInsecureHttp: boolean,
   signal?: AbortSignal,
 ): Promise<HttpResponse> {
   return new Promise((resolve, reject) => {
@@ -98,6 +251,7 @@ function singleRequest(
       target,
       {
         method,
+        ...(!allowInsecureHttp ? { lookup: publicOnlyLookup } : {}),
         headers: {
           ...headers,
           ...(body ? { "Content-Length": String(body.length) } : {}),
@@ -171,6 +325,10 @@ function singleRequest(
 
     req.on("error", (err) => {
       destroyDecoder(err);
+      if (err instanceof WebHttpError) {
+        done(() => reject(err));
+        return;
+      }
       done(() => reject(new WebHttpError("transport", `网络请求失败：${err.message}`, undefined, err)));
     });
 
@@ -211,7 +369,7 @@ export async function fetchWithJar(jar: RecordingCookieJar, opts: HttpRequestOpt
       if (destCsrf) reqHeaders["x-csrf-token"] = destCsrf;
     }
 
-    const res = await singleRequest(currentUrl, method, reqHeaders, body, timeoutMs, maxBytes, opts.signal);
+    const res = await singleRequest(currentUrl, method, reqHeaders, body, timeoutMs, maxBytes, allowInsecureHttp, opts.signal);
     const rawSetCookie = res.headers["set-cookie"];
     if (rawSetCookie) {
       stagedCookies.push({ url: new URL(currentUrl.toString()), headers: rawSetCookie, nowMs: Date.now() });

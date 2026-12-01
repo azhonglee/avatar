@@ -113,7 +113,7 @@ export function initGateway(opts: InitGatewayOptions = {}): InitGatewayResult {
   } else {
     if (loginStore.exists()) {
       throw new Error(
-        `检测到已有会话凭据文件 ${loginStore.file}，但当前未提供原加密密钥且缺少 ${loginStore.keyFile}；为避免生成不匹配的随机密钥导致旧会话无法解密，已中止初始化。请提供原 FEISHU_GW_KEY（或将原密钥写入 ${loginStore.keyFile} 并设为 0600），或先执行 \`feishu-gateway logout\` 清除旧凭据后再运行 \`feishu-gateway init\`。`,
+        `检测到已有会话凭据文件 ${loginStore.file}，但当前未提供原加密密钥且缺少 ${loginStore.keyFile}；为避免生成不匹配的随机密钥导致旧会话无法解密，已中止初始化。请提供原 FEISHU_GW_KEY（或将原密钥写入 ${loginStore.keyFile} 并设为 0600），或先执行 \`feishu-gateway logout --local-only\` 清除旧凭据后再运行 \`feishu-gateway init\`。`,
       );
     }
     needsKeyFile = true;
