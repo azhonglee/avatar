@@ -14,7 +14,7 @@ import { draftCard, eveningCard, itemCard, KIND_LABEL, morningCard, type CtxRend
 import {
   BRAIN_GLOBAL_SCOPE,
   BRAIN_GLOBAL_TITLE,
-  buildGlobalOverview,
+  buildBrainIndex,
   buildProjectContextPack,
   matchProjectsByText,
   projectScope,
@@ -566,7 +566,7 @@ export class ContextService {
       return { globalOverview: "", projectContext: "", matchedProjectName: "", matchedProjectId: "" };
     }
     const tz = this.cfg.owner.timezone;
-    const globalOverview = buildGlobalOverview(this.store, this.views, tz);
+    const globalOverview = buildBrainIndex(this.store, this.views);
     // 单轮直通路由：提问命中唯一项目 -> 预加载该项目；显式命中 2+ 个顶层项目 -> 保持全局对比，不回退到单一群项目；0 命中 -> 按所在会话归属回退
     const textMatches = matchProjectsByText(this.store, opts.text);
     const matched =
@@ -1151,6 +1151,7 @@ export function registerContext(app: App): ContextService | undefined {
         signal: opts.signal,
         invoke: opts.invoke,
         parse: opts.parse,
+        sessionHashes: opts.sessionHashes,
         canFallback: opts.canFallback,
       }),
     start: () => svc.start(),

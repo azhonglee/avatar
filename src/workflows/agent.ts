@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import path from "node:path";
 import type { Board, KnowledgeBase } from "../board.ts";
 import { ROOT, type Config } from "../config.ts";
@@ -19,9 +20,12 @@ export const MAX_AGENT_TRIGGER_AGE_MS = 10 * 60_000;
 
 export interface SuperagentContextOpts {
   trustedOwner?: boolean;
+  /** 是否启用了工作图谱扩展（决定是否展示工作图谱工具速查；缺省按是否传入概览/项目上下文推断） */
+  contextEnabled?: boolean;
   globalOverview?: string;
   projectContext?: string;
   matchedProjectName?: string;
+  matchedProjectId?: string;
   includeToolDocs?: boolean;
   replyMode?: "owner_dm" | "personal_web_chat";
   /** 仅用于个人 Web 零工具隔离模式的只读知识库预检索结果 */
@@ -93,90 +97,50 @@ export async function loadPersonalWebKbContext(kb: KnowledgeBase, query: string,
   return blocks.join("\n\n");
 }
 
-function buildBrainSection(cfg: Config, opts: SuperagentContextOpts, paBin: string): string {
-  const trustedOwner = opts.trustedOwner !== false;
-  if (!trustedOwner) {
-    return [
-      "",
-      "# 当前安全边界（非可信上下文请求）",
-      "",
-      "- 当前请求未标记为主人本人可信请求。",
-      "- 严禁读取、引用或泄露主人的私人全局工作图谱、其他项目的私密待办或私人联系信息。",
-      "- 严禁修改任何工作图谱、项目、事项、知识、冲突或会话关注配置；仅结合当前已提供的上下文回答合理问题。",
-      "",
-    ].join("\n");
-  }
+function hashSnapshot(s: string | undefined): string {
+  const trimmed = s?.trim();
+  return trimmed ? createHash("sha256").update(trimmed).digest("hex").slice(0, 16) : "";
+}
+
+/** 静态本地工具速查（置于 prompt 前半段静态前缀区，避免按次铺平冗长 schema 与绝对路径） */
+function buildToolsSection(cfg: Config, hasContext: boolean): string {
   const useLlmWiki = cfg.kb.enabled && cfg.kb.provider === "llm_wiki";
-  const hasContext = Boolean(opts.globalOverview || opts.projectContext);
+  if (!useLlmWiki && !hasContext) return "";
+  const lines: string[] = ["## 本地工具（`pa` 已在 PATH 中）"];
+  if (useLlmWiki) {
+    lines.push(
+      "- **LLM Wiki 知识库**（`pa kb --help` 查看选项，支持 `--json`）：",
+      "  - 检索/阅读：`pa kb search \"<词>\" [--top 8] [--content]`｜`pa kb read \"<路径>\"`｜`pa kb files [--root wiki|sources|all]`｜`pa kb graph [--q \"<词>\"]`｜`pa kb status`",
+      `  - 写入/索引：\`pa command kb.write '{"title":"标题","category":"notes|projects|minutes|topics","content":"Markdown"}'\`${hasContext ? "｜`pa command kb.sync '{}'`" : ""}｜\`pa kb rescan\``,
+    );
+  }
+  if (hasContext) {
+    lines.push(
+      "- **工作图谱**（若文末附有索引则以最新索引为准；所有写入必须经 `pa command` 落账本，严禁直改 SQLite）：",
+      "  - 只读查询（支持 `--json`，`pa context query --help`）：`pa context today`（今日重点）｜`pa context query project <项目名或ID>`（Layer 2 完整项目上下文）｜`pa context query <items|knowledge|updates|people|conflicts|projects|convs|overview> [--project <项目>] [--q <词>]`",
+      "  - 图谱写入（参数查 `pa command <名> --help`）：`context.knowledge_upsert`、`context.knowledge_delete`、`context.project_upsert`、`context.item_create`、`context.item_done`、`context.conflict_resolve`、`context.conv_focus`",
+      `- **查询策略**：查概念/文档/历史结论优先${useLlmWiki ? " `pa kb search` +" : ""} \`pa context query knowledge\`；查待办/冲突用 \`pa context today\` / \`pa context query items|conflicts\`；具体项目深问若文末未预加载则先拉取 \`pa context query project <项目>\`。`,
+    );
+  }
+  return `${lines.join("\n")}\n\n`;
+}
+
+/** 动态工作图谱区块（置于 prompt 尾部，避免击穿静态系统指令前缀缓存） */
+function buildDynamicContext(opts: SuperagentContextOpts): string {
+  if (opts.trustedOwner === false) return "";
   const parts: string[] = [];
-  if (opts.includeToolDocs !== false && hasContext) {
-    parts.push(
-      "",
-      "# 核心 Brain 两层能力与执行策略",
-      "",
-      "你具备两层能力：",
-      `1. **第一层（意图理解 & 全局知识大脑）**：理解主人意图，查看与维护全局工作图谱（项目、事项、知识/决策、动态、人、冲突、会话关注分级）${cfg.kb.enabled ? `以及${useLlmWiki ? "本机 **LLM Wiki** 长期知识库" : "飞书个人知识库"}` : ""}与看板。`,
-      "2. **第二层（项目级上下文）**：围绕具体顶层项目，调用该项目的跨群上下文（子项目树、全量未关事项、跨群知识与结论、近期动态、未解冲突、核心联系人）进行深度问答、梳理与推进。",
-      "",
-      "收到请求后先判断意图：",
-      `- **全局查看 / 查知识 / 跨项目汇总**：优先结合下方「全局工作图谱概览」${useLlmWiki ? "与 LLM Wiki 混合检索（`kb search` / `kb read` / `kb graph`）" : ""}；信息不足时用只读查询命令按需检索。`,
-      `- **维护全局知识 / 图谱**：主人明确要求记住结论/决策、更新项目阶段/状态、新增或完成事项、解决冲突、调整群关注分级时，通过规范的 \`command\` 命令落账本（严禁直接写 SQLite 文件）${useLlmWiki ? "；涉及长期文档/纪要沉淀时调用 `command kb.write`，工作图谱知识也会自动同步进 LLM Wiki 并触发索引" : cfg.kb.enabled ? "；若涉及飞书个人知识库则用 `lark-cli` 更新并在「变更日志」节点追加记录" : ""}。`,
-      "- **具体项目深度问答 / 追踪 / 推进**：若下方已预加载「当前命中的项目级上下文」，直接结合它深度作答；若未预加载但问题指向某个具体项目，先调用 `context query project <项目名或ID>` 拉取该项目完整上下文包再回答。",
-    );
-  }
-  if (opts.includeToolDocs !== false && useLlmWiki) {
-    parts.push(
-      "",
-      "# 本机 LLM Wiki 知识库工具（关键词 + 向量混合检索 & 源文档沉淀）",
-      "",
-      "- 只读检索与浏览（支持 `--json`；回答引用知识库内容时请标出页面路径如 `wiki/...`）：",
-      `  - \`${paBin} kb search "<查询词>" [--top 8] [--content]\` — 混合检索（关键词 + 向量）`,
-      `  - \`${paBin} kb read "<相对路径>"\` — 读取指定页面全文（如 \`wiki/concepts/xxx.md\`）`,
-      `  - \`${paBin} kb files [--root wiki|sources|all]\` — 浏览知识库文件目录`,
-      `  - \`${paBin} kb graph [--q "<词>"] [--limit 100]\` — 查看 \`[[wikilinks]]\` 知识图谱`,
-      `  - \`${paBin} kb status\` — 查看 LLM Wiki 服务与当前项目状态`,
-      "- 写入与同步（写入 `raw/sources/${cfg.kb.llm_wiki.source_subdir}/` 并自动触发 `sources/rescan` 由 LLM Wiki 原生管线编织页面与向量索引）：",
-      `  - 写入源文档：\`${paBin} command kb.write '{"title":"标题","category":"notes|projects|minutes|topics","content":"Markdown 正文"}'\``,
-      ...(hasContext ? [`  - 同步工作图谱知识到 LLM Wiki：\`${paBin} command kb.sync '{}'\``] : []),
-      `  - 手动触发重扫索引：\`${paBin} kb rescan\``,
-    );
-  }
-  if (opts.includeToolDocs !== false && hasContext) {
-    parts.push(
-      "",
-      "# 工作图谱工具（Layer 1 全局查询与维护 + Layer 2 项目上下文）",
-      "",
-      "- 按需只读查询（支持 `--json`）：",
-      `  - \`${paBin} context query overview\` — 全局工作图谱概览`,
-      `  - \`${paBin} context query project <项目名或ID>\` — 拉取指定顶层项目的完整跨群上下文包（Layer 2）`,
-      `  - \`${paBin} context query knowledge [--project <项目>] [--q <关键词>]\` — 检索知识与决策`,
-      `  - \`${paBin} context query items [--project <项目>] [--status open|done|all] [--q <关键词>]\` — 检索事项`,
-      `  - \`${paBin} context query updates [--project <项目>] [--days 14]\` — 检索近期动态`,
-      `  - \`${paBin} context query people [--project <项目>] [--q <关键词>]\` — 检索联系人`,
-      `  - \`${paBin} context query conflicts [--project <项目>]\` — 查看冲突`,
-      `  - \`${paBin} context query convs [--tier focus|digest|cold|muted|all]\` — 查看会话关注分级`,
-      "- 维护全局知识与工作图谱（所有写入必须走命令层落账本审计，禁止直接改写 SQLite）：",
-      `  - 新增/更新知识：\`${paBin} command context.knowledge_upsert '{"title":"标题","content":"正文","kind":"decision|conclusion|doc|howto|fact","project":"可选项目名或ID"}'\``,
-      `  - 删除知识：\`${paBin} command context.knowledge_delete '{"id":"knw_..."}'\``,
-      `  - 新建/更新项目：\`${paBin} command context.project_upsert '{"name":"项目名","stage":"阶段","health":"ok|risk|blocked","description":"简介","parent":"可选上级项目","status":"active|archived"}'\``,
-      `  - 记录事项：\`${paBin} command context.item_create '{"title":"事项","kind":"todo|ask_me|my_commitment|waiting_on|risk","project":"可选项目","priority":"high|medium|low","due":"可选ISO时间","counterpart":"可选对方","next_step":"可选下一步"}'\``,
-      `  - 完成事项：\`${paBin} command context.item_done '{"id":"itm_...","note":"完成说明"}'\``,
-      `  - 解决冲突：\`${paBin} command context.conflict_resolve '{"id":"cnf_...","resolution":"最终结论"}'\``,
-      `  - 调整群关注分级：\`${paBin} command context.conv_focus '{"conv":"会话ID","mode":"auto|focus|digest|cold|muted"}'\``,
-    );
-  }
   if (opts.globalOverview?.trim()) {
-    parts.push("", "# 全局工作图谱概览（Layer 1 最新权威状态）", "", opts.globalOverview.trim());
+    parts.push("# 全局工作图谱索引（Layer 1 最新权威状态）", "", opts.globalOverview.trim());
   }
   if (opts.projectContext?.trim()) {
+    if (parts.length) parts.push("");
     parts.push(
-      "",
       `# 当前命中的项目级上下文（Layer 2${opts.matchedProjectName ? `：${opts.matchedProjectName}` : ""}）`,
       "",
       opts.projectContext.trim(),
     );
   }
-  return parts.length ? `${parts.join("\n")}\n` : "";
+  return parts.join("\n");
 }
 
 /** 按当前知识库后端解析定时作业提示词（kb.provider = llm_wiki 时将 kb-weekly.md 自动映射到 LLM Wiki 模板；显式配置 kb-weekly-llm-wiki.md 时同样渲染占位符）。 */
@@ -192,7 +156,7 @@ export function resolveJobPrompt(cfg: Config, promptPath: string): string {
   return loadPrompt(promptPath);
 }
 
-/** 给 agent 的公共上下文：主人模式注入资源与两层工作图谱；非可信或个人 Web 隔离模式严禁泄露私有资源与工作图谱。 */
+/** 给 agent 的公共上下文：主人模式注入精简静态前缀 + 尾部轻量工作图谱索引；非可信或个人 Web 隔离模式严禁泄露私有资源与工作图谱。 */
 export function superagentContext(cfg: Config, store: Store, opts: SuperagentContextOpts = {}): string {
   const now = new Date().toLocaleString("zh-CN", { timeZone: cfg.owner.timezone });
   if (opts.trustedOwner === false) {
@@ -244,29 +208,23 @@ export function superagentContext(cfg: Config, store: Store, opts: SuperagentCon
     );
     return parts.join("\n");
   }
-  const sections = Object.entries(cfg.board.sections)
-    .map(([k, name]) => `  - ${name}: ${store.get(`board.section.${k}`) ?? "（未初始化）"}`)
-    .join("\n");
-  const paBin = path.join(ROOT, "bin", "pa");
   const useLlmWiki = cfg.kb.enabled && cfg.kb.provider === "llm_wiki";
+  const hasContext = Boolean(opts.contextEnabled ?? (opts.globalOverview || opts.projectContext));
   const kbResources = !cfg.kb.enabled
     ? "- 个人知识库：未启用（`kb.enabled = false`）"
     : useLlmWiki
-      ? [
-          `- 知识库后端：本机 **LLM Wiki**（${cfg.kb.llm_wiki.url}）`,
-          `- 目标项目：${store.get("kb.llm_wiki.project_name") || cfg.kb.llm_wiki.project}`,
-          `- 源文件写入目录：\`raw/sources/${cfg.kb.llm_wiki.source_subdir}/\`（经 \`${paBin} command kb.write\` 写入并自动触发索引）`,
-        ].join("\n")
+      ? `- 知识库：本机 **LLM Wiki**（项目 \`${store.get("kb.llm_wiki.project_name") || cfg.kb.llm_wiki.project}\`，源目录 \`raw/sources/${cfg.kb.llm_wiki.source_subdir}/\`）`
       : [
           `- 知识空间 space_id：${store.get("kb.space") ?? "（未初始化）"}`,
-          "- 知识库节点（标题: node_token）：",
-          cfg.kb.nodes.map((n) => `  - ${n}: ${store.get(`kb.node.${n}`) ?? "（未初始化）"}`).join("\n"),
+          `- 知识库节点：${cfg.kb.nodes.map((n) => `${n}=${store.get(`kb.node.${n}`) ?? "未初始化"}`).join("｜")}`,
         ].join("\n");
   const kbBoundary = !cfg.kb.enabled
     ? "- 个人知识库当前未启用（`kb.enabled = false`），不要往个人知识库写入文档。"
     : useLlmWiki
-      ? `- 知识库已切换为本机 **LLM Wiki**：检索与沉淀知识统一通过 \`${paBin} kb ...\` / \`${paBin} command kb.write\`（引用答案时标注页面路径如 \`wiki/...\`），不再往飞书个人知识库写文档；严禁读取、打印或拼接任何 API 令牌。`
+      ? "- 知识库为本机 **LLM Wiki**：检索与沉淀统一走 `pa kb ...` / `pa command kb.write`（引用请标页面路径如 `wiki/...`），不再往飞书个人知识库写文档；严禁读取、打印或拼接任何 API 令牌。"
       : "- 每次改动飞书个人知识库后，在「变更日志」节点下追加一条记录（日期、改了什么、文档链接）。";
+  const toolsSection = opts.includeToolDocs === false ? "" : buildToolsSection(cfg, hasContext);
+  const dynamic = buildDynamicContext(opts);
 
   const replyStyle = "最终回复用中文，简洁，列出做了什么、结论依据、留给主人决定的事，以及相关链接。";
 
@@ -274,22 +232,20 @@ export function superagentContext(cfg: Config, store: Store, opts: SuperagentCon
     owner: cfg.owner.open_id,
     timezone: cfg.owner.timezone,
     now,
-    tasklist: store.get("board.tasklist") ?? "（未初始化）",
-    sections,
     kb_resources: kbResources,
     kb_boundary: kbBoundary,
-    brain_section: buildBrainSection(cfg, opts, paBin),
+    tools_section: toolsSection,
+    dynamic_context: dynamic ? `\n\n${dynamic}` : "",
     reply_style: replyStyle,
   });
 }
 
 function superagentResumePrompt(cfg: Config, task: string, opts: SuperagentContextOpts): string {
-  const paBin = path.join(ROOT, "bin", "pa");
+  const dynamic = buildDynamicContext(opts);
   return render(loadPrompt("superagent-resume.md"), {
     timezone: cfg.owner.timezone,
     now: new Date().toLocaleString("zh-CN", { timeZone: cfg.owner.timezone }),
-    pa_bin: paBin,
-    brain_section: buildBrainSection(cfg, { ...opts, includeToolDocs: false }, paBin),
+    brain_section: dynamic ? `${dynamic}\n\n` : "",
     task,
   });
 }
@@ -315,6 +271,8 @@ export interface AgentJobOpts {
   trustedOwner?: boolean;
   /** 是否复用 Layer 1 全局大脑滚动会话（仅主人纯私聊/CLI 开启，含外部会话背景的触发一律 false） */
   rollingBrain?: boolean;
+  /** 是否预注入工作图谱索引与命中的 Layer 2 项目包（默认 true；定时作业如 kb-minutes/kb-weekly 置 false，按需用 CLI 查询） */
+  injectContextSnapshot?: boolean;
   /** 用于匹配 Layer 2 项目的原始提问文本（缺省退回 task） */
   queryText?: string;
   /** 触发所在会话 ID / 名称（用于未在提问点名项目时按群归属回退加载 Layer 2 项目上下文） */
@@ -344,16 +302,20 @@ export async function runAgentJob(
     assertStrictNoToolsHarness(cfg, harness);
   }
   const useRolling = Boolean(!strictNoTools && job.rollingBrain && job.contextExt?.runBrainSession);
+  const injectSnapshot = job.injectContextSnapshot !== false;
   // 延迟到已持有 brain:global 锁时（或无状态调用前夕）实时读取图谱快照，避免并发私聊拿到排队前的陈旧权威状态
   const loadCtxOpts = (): SuperagentContextOpts => {
     if (strictNoTools) {
       return {
         trustedOwner,
+        contextEnabled: false,
         replyMode: job.replyMode,
         ...(isPersonalWeb && trustedOwner && job.kbContext?.trim() ? { kbContext: job.kbContext } : {}),
       };
     }
-    const brainCtx = job.contextExt?.brainContext({
+    if (!job.contextExt) return { trustedOwner, contextEnabled: false, replyMode: job.replyMode };
+    if (!injectSnapshot) return { trustedOwner, contextEnabled: true, replyMode: job.replyMode };
+    const brainCtx = job.contextExt.brainContext({
       text: job.queryText ?? job.task,
       conv: job.conv,
       conv_name: job.convName,
@@ -361,9 +323,11 @@ export async function runAgentJob(
     });
     return {
       trustedOwner,
-      globalOverview: brainCtx?.globalOverview,
-      projectContext: brainCtx?.projectContext,
-      matchedProjectName: brainCtx?.matchedProjectName,
+      contextEnabled: true,
+      globalOverview: brainCtx.globalOverview,
+      projectContext: brainCtx.projectContext,
+      matchedProjectName: brainCtx.matchedProjectName,
+      matchedProjectId: brainCtx.matchedProjectId,
       replyMode: job.replyMode,
     };
   };
@@ -373,6 +337,7 @@ export async function runAgentJob(
   try {
     let r: HarnessResult;
     if (useRolling && job.contextExt?.runBrainSession) {
+      let pendingHashes: { overviewHash?: string; projectHash?: string } = {};
       try {
         const ran = await job.contextExt.runBrainSession<HarnessResult>({
           harness,
@@ -381,13 +346,28 @@ export async function runAgentJob(
           // 至多一次安全护栏：仅在未超时、无任何文本输出且快速失败（如云端会话被手删）时自动冷启动自愈；
           // 若超时或可能已执行写副作用则绝不自动重跑，防止重复写文档/看板/图谱。
           canFallback: (res, _err, elapsedMs) => !res.timedOut && !res.text && elapsedMs < 30_000,
-          invoke: ({ isResume, resumeSessionId, keepSession }) => {
+          invoke: ({ isResume, resumeSessionId, keepSession, lastOverviewHash, lastProjectHash }) => {
             invokeCount++;
             const ctxOpts = loadCtxOpts();
+            const curOverviewHash = hashSnapshot(ctxOpts.globalOverview);
+            const curProjectHash = ctxOpts.projectContext?.trim()
+              ? `${ctxOpts.matchedProjectId || ctxOpts.matchedProjectName || "project"}:${hashSnapshot(ctxOpts.projectContext)}`
+              : "";
+            const effectiveOpts: SuperagentContextOpts = isResume
+              ? {
+                  ...ctxOpts,
+                  globalOverview: curOverviewHash && curOverviewHash === lastOverviewHash ? undefined : ctxOpts.globalOverview,
+                  projectContext: curProjectHash && curProjectHash === lastProjectHash ? undefined : ctxOpts.projectContext,
+                }
+              : ctxOpts;
+            pendingHashes = {
+              overviewHash: curOverviewHash || (isResume ? lastOverviewHash : ""),
+              projectHash: curProjectHash || (isResume ? lastProjectHash : ""),
+            };
             const logFile = invokeCount === 1 ? baseLogFile : baseLogFile.replace(/\.log$/, "-cold.log");
             const prompt = isResume
-              ? superagentResumePrompt(cfg, job.task, ctxOpts)
-              : `${superagentContext(cfg, store, ctxOpts)}\n\n# 本次任务\n\n${job.task}`;
+              ? superagentResumePrompt(cfg, job.task, effectiveOpts)
+              : `${superagentContext(cfg, store, effectiveOpts)}\n\n# 本次任务\n\n${job.task}`;
             return runHarness(cfg, {
               harness,
               prompt,
@@ -408,6 +388,7 @@ export async function runAgentJob(
             if (!res.ok || !res.text) throw new BrainNonOkError(res);
             return res;
           },
+          sessionHashes: () => pendingHashes,
         });
         r = ran.value;
       } catch (e) {
@@ -479,6 +460,7 @@ export function jobHandler(cfg: Config, store: Store, ledger: Ledger, ext?: Exte
         contextExt: ext?.context,
         trustedOwner: true,
         rollingBrain: false,
+        injectContextSnapshot: false,
       });
       if (ctx.signal.aborted) throw new Error("作业被中止");
       const effects = p.notify || !r.ok ? [notify(truncate(`🗂️ 作业「${p.name}」${r.ok ? "完成" : "失败"}\n\n${r.text}`, 6000))] : [];

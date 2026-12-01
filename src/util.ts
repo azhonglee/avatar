@@ -20,6 +20,13 @@ export function truncate(s: string, max: number): string {
   return s.length <= max ? s : s.slice(0, max) + `\n…（已截断，原长 ${s.length} 字符）`;
 }
 
+/** 单行紧凑截断：压平空白并在超长时仅追加单个省略号，避免列表项折行或短字段越截越长。 */
+export function truncateLine(s: string, max: number): string {
+  const flat = s.replace(/\s+/g, " ").trim();
+  if (max <= 1) return flat.slice(0, Math.max(0, max));
+  return flat.length <= max ? flat : `${flat.slice(0, max - 1)}…`;
+}
+
 /** 把 {{name}} 替换为 vars.name。 */
 export function render(tpl: string, vars: Record<string, string>): string {
   return tpl.replace(/\{\{(\w+)\}\}/g, (_, k: string) => vars[k] ?? "");

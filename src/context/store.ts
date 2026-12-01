@@ -139,6 +139,10 @@ export interface SessionRow {
   turns: number;
   created: number;
   updated: number;
+  /** 上次成功注入该滚动会话的 Layer 1 索引指纹（用于续接去重） */
+  overview_hash?: string;
+  /** 上次成功注入该滚动会话的 Layer 2 项目上下文指纹（用于续接去重） */
+  project_hash?: string;
 }
 
 type Row = Record<string, unknown>;
@@ -280,11 +284,16 @@ export class ContextStore {
       CREATE TABLE IF NOT EXISTS ctx_pw_alias (kind TEXT NOT NULL, native_id TEXT NOT NULL, value TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (kind, native_id));
       CREATE TABLE IF NOT EXISTS ctx_session (
         scope TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', harness TEXT NOT NULL DEFAULT '',
-        session_id TEXT NOT NULL, turns INTEGER NOT NULL DEFAULT 1, created INTEGER NOT NULL, updated INTEGER NOT NULL);
+        session_id TEXT NOT NULL, turns INTEGER NOT NULL DEFAULT 1, created INTEGER NOT NULL, updated INTEGER NOT NULL,
+        overview_hash TEXT NOT NULL DEFAULT '', project_hash TEXT NOT NULL DEFAULT '');
     `);
     // 迁移：子项目
     const cols = new Set((db.prepare("PRAGMA table_info(ctx_project)").all() as { name: string }[]).map((c) => c.name));
     if (!cols.has("parent_id")) db.exec("ALTER TABLE ctx_project ADD COLUMN parent_id TEXT NOT NULL DEFAULT ''");
+    // 迁移：滚动会话上下文指纹（续接去重）
+    const sessionCols = new Set((db.prepare("PRAGMA table_info(ctx_session)").all() as { name: string }[]).map((c) => c.name));
+    if (!sessionCols.has("overview_hash")) db.exec("ALTER TABLE ctx_session ADD COLUMN overview_hash TEXT NOT NULL DEFAULT ''");
+    if (!sessionCols.has("project_hash")) db.exec("ALTER TABLE ctx_session ADD COLUMN project_hash TEXT NOT NULL DEFAULT ''");
     // 迁移：个人 Web 实时通道不再进入工作上下文，将升级前遗留的未处理 pw:* / pw_chat:* 观测标为已处理背景，避免与定时 lark-cli 采集重复理解
     db.exec("UPDATE ctx_obs SET processed = 1 WHERE processed = 0 AND (id LIKE 'pw:%' OR conv LIKE 'pw_chat:%')");
   }
@@ -1002,6 +1011,8 @@ export class ContextStore {
       turns: Number(r.turns ?? 1),
       created: Number(r.created ?? 0),
       updated: Number(r.updated ?? 0),
+      overview_hash: String(r.overview_hash ?? ""),
+      project_hash: String(r.project_hash ?? ""),
     };
   }
 
@@ -1014,18 +1025,23 @@ export class ContextStore {
       turns: Number(r.turns ?? 1),
       created: Number(r.created ?? 0),
       updated: Number(r.updated ?? 0),
+      overview_hash: String(r.overview_hash ?? ""),
+      project_hash: String(r.project_hash ?? ""),
     }));
   }
 
   upsertSession(s: SessionRow): SessionRow {
+    const overviewHash = s.overview_hash ?? "";
+    const projectHash = s.project_hash ?? "";
     this.db
       .prepare(
-        `INSERT INTO ctx_session (scope, title, harness, session_id, turns, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO ctx_session (scope, title, harness, session_id, turns, created, updated, overview_hash, project_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(scope) DO UPDATE SET title = excluded.title, harness = excluded.harness, session_id = excluded.session_id,
-           turns = excluded.turns, created = excluded.created, updated = excluded.updated`,
+           turns = excluded.turns, created = excluded.created, updated = excluded.updated,
+           overview_hash = excluded.overview_hash, project_hash = excluded.project_hash`,
       )
-      .run(s.scope, s.title, s.harness, s.session_id, s.turns, s.created, s.updated);
-    return s;
+      .run(s.scope, s.title, s.harness, s.session_id, s.turns, s.created, s.updated, overviewHash, projectHash);
+    return { ...s, overview_hash: overviewHash, project_hash: projectHash };
   }
 
   deleteSession(scope: string): boolean {

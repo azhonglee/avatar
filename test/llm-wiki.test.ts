@@ -758,11 +758,13 @@ describe("LLM Wiki 知识库集成", () => {
       const noCtxPrompt = superagentContext(app.cfg, app.store, { trustedOwner: true });
       assert.match(noCtxPrompt, /kb search/);
       assert.doesNotMatch(noCtxPrompt, /command kb\.sync/);
-      assert.doesNotMatch(noCtxPrompt, /核心 Brain 两层能力与执行策略/);
+      assert.doesNotMatch(noCtxPrompt, /\*\*工作图谱\*\*/);
+      assert.doesNotMatch(noCtxPrompt, /\$\{cfg\.kb\.llm_wiki\.source_subdir\}/, "不得泄漏未插值的模板占位符");
 
       const withCtxPrompt = superagentContext(app.cfg, app.store, { trustedOwner: true, globalOverview: "概览内容" });
       assert.match(withCtxPrompt, /command kb\.sync/);
-      assert.match(withCtxPrompt, /核心 Brain 两层能力与执行策略/);
+      assert.match(withCtxPrompt, /\*\*工作图谱\*\*/);
+      assert.doesNotMatch(withCtxPrompt, /\$\{cfg\.kb\.llm_wiki\.source_subdir\}/);
 
       app.cfg.kb.enabled = false;
       const disabledPrompt = superagentContext(app.cfg, app.store, { trustedOwner: true });

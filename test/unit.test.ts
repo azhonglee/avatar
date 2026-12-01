@@ -38,7 +38,7 @@ import {
 import type { Board } from "../src/board.ts";
 import { Ledger } from "../src/ledger.ts";
 import { parseVerdicts } from "../src/workflows/triage.ts";
-import { deepFind, findItems, isoWithOffset, render } from "../src/util.ts";
+import { deepFind, findItems, isoWithOffset, render, truncateLine } from "../src/util.ts";
 
 const OWNER = "ou_owner";
 const allow = (argv: string[], p: "none" | "readonly" | "agent" = "agent") => decide(argv, p, OWNER).allow;
@@ -551,7 +551,7 @@ const input = fs.readFileSync(0, "utf8");
 const ri = argv.indexOf("--resume");
 const sid = ri >= 0 ? argv[ri + 1] : "sess_created_1";
 process.stderr.write(JSON.stringify({ type: "session", session_id: sid }) + "\\n");
-process.stdout.write(JSON.stringify({ argv, input, paConfig: process.env.PA_CONFIG ?? null }));
+process.stdout.write(JSON.stringify({ argv, input, paConfig: process.env.PA_CONFIG ?? null, pathEnv: process.env.PATH ?? "" }));
 `,
       { mode: 0o755 },
     );
@@ -575,11 +575,14 @@ process.stdout.write(JSON.stringify({ argv, input, paConfig: process.env.PA_CONF
     const prevKey = process.env.PA_FEISHU_WEB_KEY;
     const prevCfg = process.env.PA_CONFIG;
     const prevSrc = process.env.TEST_SRC_VAL;
+    const prevPath = process.env.PATH;
+    const brainBinDir = path.join(ROOT, "bin", "brain");
     process.env.PA_FEISHU_WEB_KEY = "secret-must-not-leak";
     process.env.PA_CONFIG = "/host/should-not-leak.yaml";
     process.env.TEST_SRC_VAL = "expanded-ok";
+    process.env.PATH = `${brainBinDir}${path.delimiter}${prevPath ?? ""}`;
     try {
-      // 1) keepSession=true 不自动 delete，且默认剥离 PA_CONFIG
+      // 1) keepSession=true 不自动 delete，且默认剥离 PA_CONFIG 与宿主 PATH 中混入的 bin/brain
       const r1 = await runHarness(cfg, {
         harness: "doubao",
         prompt: "turn 1",
@@ -592,10 +595,15 @@ process.stdout.write(JSON.stringify({ argv, input, paConfig: process.env.PA_CONF
       });
       assert.equal(r1.ok, true);
       assert.equal(r1.sessionId, "sess_created_1");
-      assert.equal(JSON.parse(r1.text).paConfig, null, "默认不得透传宿主 PA_CONFIG");
+      const out1 = JSON.parse(r1.text) as { paConfig: string | null; pathEnv: string };
+      assert.equal(out1.paConfig, null, "默认不得透传宿主 PA_CONFIG");
+      assert.ok(
+        !out1.pathEnv.split(path.delimiter).includes(brainBinDir),
+        "exposePaConfig=false 时必须从继承的 PATH 中主动剥离 bin/brain",
+      );
       assert.equal(readMgmt().length, 0, "keepSession=true 不得自动删除云端会话");
 
-      // 2) resumeSessionId + exposePaConfig=true：传 --resume 且暴露当前实例 cfg.file，不自动 delete
+      // 2) resumeSessionId + exposePaConfig=true：传 --resume 且暴露当前实例 cfg.file 与 bin/brain（不重复）
       const r2 = await runHarness(cfg, {
         harness: "doubao",
         prompt: "turn 2",
@@ -610,10 +618,15 @@ process.stdout.write(JSON.stringify({ argv, input, paConfig: process.env.PA_CONF
       });
       assert.equal(r2.ok, true);
       assert.equal(r2.sessionId, "sess_created_1");
-      const out2 = JSON.parse(r2.text) as { argv: string[]; paConfig: string | null };
+      const out2 = JSON.parse(r2.text) as { argv: string[]; paConfig: string | null; pathEnv: string };
       const ri = out2.argv.indexOf("--resume");
       assert.ok(ri >= 0 && out2.argv[ri + 1] === "sess_created_1");
       assert.equal(out2.paConfig, cfgFile);
+      assert.equal(
+        out2.pathEnv.split(path.delimiter).filter((d) => d === brainBinDir).length,
+        1,
+        "exposePaConfig=true 时应注入且仅注入一次 bin/brain",
+      );
       assert.equal(readMgmt().length, 0);
 
       // 3) renameDoubaoSession & deleteDoubaoSession（stdin 非 socket、剥离敏感 env、拒绝非法 ID）
@@ -643,6 +656,8 @@ process.stdout.write(JSON.stringify({ argv, input, paConfig: process.env.PA_CONF
       else process.env.PA_CONFIG = prevCfg;
       if (prevSrc === undefined) delete process.env.TEST_SRC_VAL;
       else process.env.TEST_SRC_VAL = prevSrc;
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
     }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -1475,7 +1490,7 @@ process.stdout.write(JSON.stringify({
       assert.throws(() => assertStrictNoToolsHarness(cfg, bad), Error, `应拒绝 ${bad}`);
     }
 
-    // strictNoTools=true 且 bins.bytedcli 存在时，子进程不得注入 bin/tools 与 PA_BYTEDCLI_REAL
+    // strictNoTools=true 且 bins.bytedcli 存在时，子进程不得注入 bin/tools、bin/brain 与 PA_BYTEDCLI_REAL
     const resIsolated = await runHarness(cfg, {
       harness: "doubaoOk",
       prompt: "hi",
@@ -1491,6 +1506,110 @@ process.stdout.write(JSON.stringify({
     assert.equal(isoEnv.guard, "none");
     assert.equal(isoEnv.byted, null, "strictNoTools 不得注入 PA_BYTEDCLI_REAL");
     assert.equal(isoEnv.path.includes(path.join(ROOT, "bin", "tools")), false, "strictNoTools 不得向 PATH 注入 bin/tools");
+    assert.equal(isoEnv.path.includes(path.join(ROOT, "bin", "brain")), false, "strictNoTools 不得向 PATH 注入 bin/brain");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("truncateLine 单行紧凑截断：压平空白且绝不比原串更长", () => {
+  assert.equal(truncateLine("短文本", 10), "短文本");
+  assert.equal(truncateLine("  多行\n文本\t测试  ", 20), "多行 文本 测试");
+  assert.equal(truncateLine("刚好五个字", 5), "刚好五个字");
+  const cut = truncateLine("这是一段超过十个字符的较长单行文本", 10);
+  assert.equal(cut.length, 10);
+  assert.ok(cut.endsWith("…"));
+  assert.ok(!cut.includes("\n"));
+});
+
+test("CLI 渐进式自文档发现与 bin/brain/pa：pa board / pa command --help / pa context query --help / pa kb --help", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pa-cli-discover-"));
+  try {
+    const cfgFile = path.join(tmp, "config.yaml");
+    fs.writeFileSync(
+      cfgFile,
+      JSON.stringify({
+        data_dir: path.join(tmp, "data"),
+        owner: { open_id: "ou_owner" },
+        bins: { lark: path.resolve("test/stubs/lark-cli"), acpx: path.resolve("test/stubs/acpx") },
+        harnesses: { stub: { type: "acpx", agent: "stub" } },
+        roles: { brain: "stub" },
+        context: { enabled: true },
+        kb: { enabled: true, provider: "llm_wiki" },
+      }),
+    );
+    const app = createApp(loadConfig(cfgFile));
+    app.store.set("board.tasklist", "tl_test_guid_999");
+    app.store.set("board.section.inbox", "sec_inbox_999");
+    app.store.set("board.section.dispatch", "sec_dispatch_999");
+
+    // Commands.list / Commands.describe 离线校验
+    assert.ok(app.commands.list().some((c) => c.name === "context.item_create"));
+    const desc = app.commands.describe("context.item_create");
+    assert.ok(desc);
+    assert.equal(desc.name, "context.item_create");
+    assert.ok(Array.isArray(desc.schema.required) && desc.schema.required.includes("title"));
+    assert.equal(app.commands.describe("nonexistent.cmd"), undefined);
+    app.store.db.close();
+
+    const paBrainBin = path.join(ROOT, "bin", "brain", "pa");
+    const runPa = (args: string[]) =>
+      spawnSync(paBrainBin, args, {
+        env: { ...process.env, PA_CONFIG: cfgFile },
+        encoding: "utf8",
+      });
+
+    // 1) pa board & pa board --json（未知参数报错）
+    const bText = runPa(["board"]);
+    assert.equal(bText.status, 0, bText.stderr);
+    assert.match(bText.stdout, /tl_test_guid_999/);
+    assert.match(bText.stdout, /sec_inbox_999/);
+    const bJson = runPa(["board", "--json"]);
+    assert.equal(bJson.status, 0, bJson.stderr);
+    const parsedBoard = JSON.parse(bJson.stdout) as { tasklist: string; sections: { key: string; guid: string }[] };
+    assert.equal(parsedBoard.tasklist, "tl_test_guid_999");
+    assert.equal(parsedBoard.sections.find((s) => s.key === "dispatch")?.guid, "sec_dispatch_999");
+    const bBad = runPa(["board", "--jsno"]);
+    assert.notEqual(bBad.status, 0, "pa board 拼写错误选项应报错而非静默忽略");
+
+    // 2) pa command --help / help --json & pa command <name> --help（含 enum 默认值与数组格式）
+    const cmdList = runPa(["command", "--help"]);
+    assert.equal(cmdList.status, 0, cmdList.stderr);
+    assert.match(cmdList.stdout, /context\.item_create/);
+    const cmdHelpListJson = runPa(["command", "help", "--json"]);
+    assert.equal(cmdHelpListJson.status, 0, cmdHelpListJson.stderr);
+    assert.ok((JSON.parse(cmdHelpListJson.stdout) as { name: string }[]).some((c) => c.name === "kb.write"));
+    const cmdHelp = runPa(["command", "context.item_create", "--help"]);
+    assert.equal(cmdHelp.status, 0, cmdHelp.stderr);
+    assert.match(cmdHelp.stdout, /title（必填）/);
+    assert.match(cmdHelp.stdout, /"todo" \| "ask_me"/);
+    assert.match(cmdHelp.stdout, /默认="todo"/, "enum 字段的默认值也应输出");
+    const projUpsertHelp = runPa(["command", "context.project_upsert", "--help"]);
+    assert.equal(projUpsertHelp.status, 0, projUpsertHelp.stderr);
+    assert.match(projUpsertHelp.stdout, /\(string，长度 1\.\.80\)\[\]/);
+    const cmdHelpJson = runPa(["command", "kb.write", "--help", "--json"]);
+    assert.equal(cmdHelpJson.status, 0, cmdHelpJson.stderr);
+    assert.equal((JSON.parse(cmdHelpJson.stdout) as { name: string }).name, "kb.write");
+
+    // 3) pa context query --help / pa kb --help，以及 `--` 之后与选项值中的 `--help`/`-h` 不被误劫持
+    const qHelp = runPa(["context", "query", "--help"]);
+    assert.equal(qHelp.status, 0, qHelp.stderr);
+    assert.match(qHelp.stdout, /overview/);
+    assert.match(qHelp.stdout, /project/);
+    const qLitProj = runPa(["context", "query", "project", "--", "--help"]);
+    assert.equal(qLitProj.status, 0, qLitProj.stderr);
+    assert.match(qLitProj.stdout, /未找到项目：--help/, "`--` 之后的 --help 不得被劫持为帮助");
+    const qLitValEq = runPa(["context", "query", "items", "--q=-h"]);
+    assert.equal(qLitValEq.status, 0, qLitValEq.stderr);
+    assert.match(qLitValEq.stdout, /无匹配事项/, "--q=-h 选项值不得被劫持为帮助");
+    const qLitValSep = runPa(["context", "query", "items", "--q", "-h"]);
+    assert.doesNotMatch(qLitValSep.stdout, /用法：pa context query/, "--q 后的 -h 不得被劫持打印帮助");
+    const kbHelp = runPa(["kb", "--help"]);
+    assert.equal(kbHelp.status, 0, kbHelp.stderr);
+    assert.match(kbHelp.stdout, /search/);
+    assert.match(kbHelp.stdout, /command kb\.write/);
+    const kbLitSearch = runPa(["kb", "search", "--", "--help"]);
+    assert.doesNotMatch(kbLitSearch.stdout, /用法：pa kb/, "`pa kb search -- --help` 不得被劫持打印帮助");
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

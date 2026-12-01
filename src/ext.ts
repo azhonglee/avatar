@@ -104,8 +104,15 @@ export interface Extensions {
       harness: string;
       stateless?: boolean;
       signal?: AbortSignal;
-      invoke: (ctx: { isResume: boolean; resumeSessionId?: string; keepSession: boolean }) => Promise<HarnessResult>;
+      invoke: (ctx: {
+        isResume: boolean;
+        resumeSessionId?: string;
+        keepSession: boolean;
+        lastOverviewHash: string;
+        lastProjectHash: string;
+      }) => Promise<HarnessResult>;
       parse: (r: HarnessResult) => T;
+      sessionHashes?: () => { overviewHash?: string; projectHash?: string };
       canFallback?: (r: HarnessResult, err: string, elapsedMs: number) => boolean;
     }): Promise<{ value: T; result: HarnessResult; resumed: boolean; rotated: boolean }>;
     /** 同步工作图谱知识到 LLM Wiki（仅 kb.provider = llm_wiki 时生效） */

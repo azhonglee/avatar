@@ -46,7 +46,7 @@
 
 ```json
 {
-  "projects": [{"ref": "已有项目ID或空", "name": "稳定简短的项目名", "parent": "上级项目名或ID，顶层留空", "status": "active|archived", "aliases": [], "refs": ["meego:123"], "description": "", "my_role": "负责人/开发/支持/旁观", "stage": "当前阶段一句话", "health": "ok|risk|blocked|unknown"}],
+  "projects": [{"ref": "已有项目ID或空", "name": "稳定简短的项目名", "parent": "上级项目名或ID，顶层留空", "status": "active|archived", "aliases": [], "refs": ["meego:123"], "description": "", "my_role": "负责人/开发/支持/旁观", "stage": "简短阶段标签（≤15字，如灰度发布/联调中/回归阻塞）", "health": "ok|risk|blocked|unknown"}],
   "items": [{"ref": "已有事项ID或空", "title": "动宾短语", "kind": "todo|ask_me|my_commitment|waiting_on|meeting_action|risk", "project": "项目名或ID", "status": "open|done", "priority": "high|medium|low", "due": "ISO时间或null", "counterpart": "对方", "next_step": "一句可执行的下一步", "confidence": 0.8, "close_reason": "关闭时写依据", "evidence": [{"obs_id": "观测ID", "quote": "原文关键短句≤60字"}]}],
   "knowledge": [{"project": "", "kind": "decision|conclusion|doc|howto|fact", "title": "", "content": "", "confidence": 0.8, "evidence": [{"obs_id": "", "quote": ""}]}],
   "updates": [{"project": "", "time": "ISO时间", "summary": "项目层面的重要变化", "evidence": [{"obs_id": "", "quote": ""}]}],

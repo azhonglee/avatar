@@ -59,6 +59,23 @@ export class Commands {
     return [...this.defs.keys()] as CommandName[];
   }
 
+  list(): { name: CommandName; title: string }[] {
+    return [...this.defs.values()].map((d) => ({ name: d.name, title: d.title }));
+  }
+
+  /** 返回单个命令的标题与 JSON Schema（供 `pa command <名> --help` 按需自文档发现） */
+  describe(name: string): { name: CommandName; title: string; schema: Record<string, unknown> } | undefined {
+    const def = this.defs.get(name);
+    if (!def) return undefined;
+    let schema: Record<string, unknown> = { type: "object" };
+    try {
+      schema = z.toJSONSchema(def.schema, { unrepresentable: "any", io: "input" }) as Record<string, unknown>;
+    } catch {
+      schema = { type: "object" };
+    }
+    return { name: def.name, title: def.title, schema };
+  }
+
   async exec<N extends CommandName>(name: N | string, rawArgs: unknown, ctx: CommandCtx): Promise<CommandResult> {
     const def = this.defs.get(name);
     if (!def) throw new CommandError("not_found", `未知的命令：${name}（该功能可能未启用）`);

@@ -60,8 +60,9 @@ const USAGE = `用法：pa <命令>
   context web-unbind          解除当前工作区与个人 Web 账号的绑定并重置本地网关游标（切换网关账号时使用）
   context web-logout          删除旧版残留在本机数据目录的个人 Web 会话凭据（feishu-web.json）
   status                      最近 24 小时的派单、作业，以及重试中/失败的事件和飞书写入
+  board [--json]              查看飞书看板任务清单与各分组 GUID（供按需操作看板）
   console [--rotate]          打印控制台登录链接（--rotate 作废旧链接）；常驻进程运行时可用
-  command <名称> [JSON 参数]   执行一条命令（与控制台/卡片按钮相同），如 pa command dispatch.cancel '{"id":"…"}'
+  command <名称> [JSON|--help] 执行命令或查看参数 schema，如 pa command context.item_create --help
   job <名称>                  立即执行 config.yaml 里定义的 agent 作业
   ask <文字>                  让 superagent 处理一句话并打印回复
   publish-doc <file.md>       把 Markdown 发布到知识库（LLM Wiki 源文档或飞书文档；--title 标题，--parent 分类或节点名）
@@ -325,6 +326,32 @@ async function main(): Promise<void> {
       return kbCli(app, rest);
     case "status":
       return void console.log(statusText(app.ledger));
+    case "board": {
+      const { values } = parseArgs({
+        args: rest,
+        options: { help: { type: "boolean", short: "h" }, json: { type: "boolean" } },
+        allowPositionals: false,
+      });
+      if (values.help) {
+        console.log("用法：pa board [--json]\n\n查看已初始化的飞书看板任务清单 guid 及各分组名称与 guid。");
+        return;
+      }
+      const tasklist = app.store.get("board.tasklist") ?? "";
+      const sections = Object.entries(cfg.board.sections).map(([key, name]) => ({
+        key,
+        name,
+        guid: app.store.get(`board.section.${key}`) ?? "",
+      }));
+      if (values.json) {
+        console.log(JSON.stringify({ name: cfg.board.name, tasklist, sections }, null, 2));
+        return;
+      }
+      console.log(`看板名称：${cfg.board.name}`);
+      console.log(`任务清单 guid：${tasklist || "（未初始化）"}`);
+      console.log("看板分组（key｜名称: guid）：");
+      for (const s of sections) console.log(`- ${s.key}｜${s.name}: ${s.guid || "（未初始化）"}`);
+      return;
+    }
     case "console": {
       for (const line of formatConsoleLinkLines(app, { rotate: rest.includes("--rotate") })) {
         console.log(line);
@@ -332,8 +359,35 @@ async function main(): Promise<void> {
       return;
     }
     case "command": {
-      const [name, json] = rest;
-      if (!name) return void console.log(`可用命令：\n${app.commands.names().map((n) => `  ${n}`).join("\n")}`);
+      const [name, ...more] = rest;
+      if (!name || name === "--help" || name === "-h" || name === "help") {
+        const list = app.commands.list();
+        if (more.includes("--json")) {
+          console.log(JSON.stringify(list, null, 2));
+          return;
+        }
+        console.log(
+          [
+            "用法：pa command <名称> '<JSON 参数>'",
+            "查看单个命令参数结构：pa command <名称> --help",
+            "",
+            "可用命令：",
+            ...list.map((c) => `  ${c.name.padEnd(26)} ${c.title}`),
+          ].join("\n"),
+        );
+        return;
+      }
+      if (hasHelpFlag(more)) {
+        const info = app.commands.describe(name);
+        if (!info) throw new Error(`未知的命令：${name}（运行 \`pa command --help\` 查看可用命令）`);
+        if (more.includes("--json")) {
+          console.log(JSON.stringify(info, null, 2));
+          return;
+        }
+        console.log(formatCommandHelp(info));
+        return;
+      }
+      const json = more[0];
       const r = await app.commands.exec(name, json ? JSON.parse(json) : {}, { source: "cli", actor: "owner" });
       console.log(`${r.ok ? "✅" : "❌"} ${r.message}${r.target ? `（${r.target}）` : ""}${r.url ? `\n${r.url}` : ""}`);
       await app.engine.drain(["effect"]);
@@ -552,6 +606,11 @@ async function context(app: ReturnType<typeof createApp>, rest: string[]): Promi
     return;
   }
 
+  if (sub === "query" && (more[0] === "help" || hasHelpFlag(more, CONTEXT_QUERY_VALUE_OPTS))) {
+    console.log(CONTEXT_QUERY_HELP);
+    return;
+  }
+
   const ctx = app.ext.context;
   if (!ctx) throw new Error("工作上下文未启用（config.yaml 里 context.enabled）");
   if (sub === "run") {
@@ -654,6 +713,20 @@ async function context(app: ReturnType<typeof createApp>, rest: string[]): Promi
 
 async function kbCli(app: ReturnType<typeof createApp>, rest: string[]): Promise<void> {
   const [sub, ...more] = rest;
+  if (!sub || sub === "--help" || sub === "-h" || sub === "help" || hasHelpFlag(more, KB_VALUE_OPTS)) {
+    console.log(`用法：pa kb <子命令> [选项]
+
+  status [--json]                                  查看知识库后端健康度与可用项目
+  search <词> [--top 8] [--content] [--project P] [--json]   混合检索（关键词 + 向量）
+  read <路径> [--project P] [--json]               读取指定页面全文（如 wiki/concepts/xxx.md）
+  files [--root wiki|sources|all] [--limit N] [--project P] [--json]  浏览文件目录
+  graph [--q <词>] [--type <类型>] [--limit 100] [--project P] [--json]  查询 [[wikilinks]] 知识图谱
+  rescan [--project P] [--json]                    触发重新扫描源文件并入队索引
+  sync [--project P]                               将工作图谱知识同步到 LLM Wiki 并触发索引
+
+写入源文档：pa command kb.write '{"title":"标题","category":"notes|projects|minutes|topics","content":"Markdown"}'`);
+    return;
+  }
   const cfg = app.cfg;
   if (!cfg.kb.enabled) throw new Error("知识库未启用（config.yaml 里 kb.enabled = false）");
 
@@ -819,6 +892,75 @@ async function kbCli(app: ReturnType<typeof createApp>, rest: string[]): Promise
   }
 
   throw new Error("用法：pa kb status | search <词> | read <路径> | files | graph | rescan | sync");
+}
+
+const CONTEXT_QUERY_VALUE_OPTS = new Set(["--project", "--q", "--status", "--tier", "--days", "--limit"]);
+const KB_VALUE_OPTS = new Set(["--top", "--project", "--root", "--limit", "--q", "--type"]);
+
+const CONTEXT_QUERY_HELP = `用法：pa context query <类型> [项目名或ID] [选项]
+
+类型：
+  overview    完整全局工作图谱概览（含项目树、今日待办、冲突与近期知识）
+  projects    列出项目（--q 过滤，--all 含历史遗留）
+  project     拉取指定顶层项目的完整跨群上下文包（Layer 2），如 pa context query project <项目名或ID>
+  items       检索事项（--project <项目> --status open|done|snoozed|dismissed|all --q <词>）
+  knowledge   检索知识与决策（--project <项目> --q <词>）
+  updates     检索近期动态（--project <项目> --days 14 --q <词>）
+  people      检索联系人（--project <项目> --q <词>）
+  conflicts   查看冲突（--project <项目> --status open|resolved|all）
+  convs       查看会话关注分级（--tier focus|digest|cold|muted|all --q <词>）
+  sessions    查看当前活跃的滚动会话
+
+通用选项：--limit <N>  --json`;
+
+/** 仅扫描 `--` 之前且非带值选项值的参数，避免误把 `--q -h` 或 `-- "--help"` 当成帮助开关。 */
+function hasHelpFlag(args: string[], valueOpts?: Set<string>): boolean {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--") return false;
+    if (a === "--help" || a === "-h") return true;
+    if (valueOpts?.has(a)) i++;
+  }
+  return false;
+}
+
+function formatSchemaType(prop: Record<string, unknown>): string {
+  const parts: string[] = [];
+  if (Array.isArray(prop.enum)) {
+    parts.push(prop.enum.map((v) => JSON.stringify(v)).join(" | "));
+  } else {
+    const t = typeof prop.type === "string" ? prop.type : "any";
+    if (t === "array" && prop.items && typeof prop.items === "object") {
+      const inner = formatSchemaType(prop.items as Record<string, unknown>);
+      parts.push(inner.includes("，") || inner.includes("|") ? `(${inner})[]` : `${inner}[]`);
+    } else {
+      parts.push(t);
+    }
+  }
+  if (prop.default !== undefined) parts.push(`默认=${JSON.stringify(prop.default)}`);
+  if (typeof prop.minLength === "number" || typeof prop.maxLength === "number") {
+    parts.push(`长度 ${prop.minLength ?? 0}..${prop.maxLength ?? "∞"}`);
+  }
+  if (typeof prop.minimum === "number" || typeof prop.maximum === "number") {
+    parts.push(`范围 ${prop.minimum ?? "-∞"}..${prop.maximum ?? "∞"}`);
+  }
+  return parts.join("，");
+}
+
+function formatCommandHelp(info: { name: string; title: string; schema: Record<string, unknown> }): string {
+  const props = (info.schema.properties ?? {}) as Record<string, Record<string, unknown>>;
+  const required = new Set(Array.isArray(info.schema.required) ? (info.schema.required as string[]) : []);
+  const keys = Object.keys(props);
+  const lines = [`命令：${info.name} — ${info.title}`, `用法：pa command ${info.name} '${keys.length ? "{...}" : "{}"}'`];
+  if (!keys.length) {
+    lines.push("参数：（无需参数，传 {} 或省略即可）");
+  } else {
+    lines.push("参数：");
+    for (const k of keys) {
+      lines.push(`  - ${k}（${required.has(k) ? "必填" : "可选"}）：${formatSchemaType(props[k])}`);
+    }
+  }
+  return lines.join("\n");
 }
 
 async function doctor(app: ReturnType<typeof createApp>): Promise<void> {

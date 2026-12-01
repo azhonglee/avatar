@@ -1,7 +1,7 @@
 import type { App } from "../app.ts";
 import type { CtxConvTier, CtxItemStatus, CtxItemView, CtxSessionView } from "../api/types.ts";
 import { deleteDoubaoSession, isDoubaoResumed, renameDoubaoSession, type HarnessResult } from "../harness.ts";
-import { errMsg, log, truncate } from "../util.ts";
+import { errMsg, log, truncate, truncateLine } from "../util.ts";
 import type { FocusManager } from "./focus.ts";
 import { norm, realConvName, type ContextStore, type ItemRow, type ProjectRow, type SessionRow } from "./store.ts";
 import type { ContextViews } from "./views.ts";
@@ -240,6 +240,14 @@ export function scopeForConv(store: ContextStore, focus: FocusManager, conv: str
 
 // ───────── 滚动会话管理器（Layer 1 全局大脑 + Layer 2 项目上下文共用） ─────────
 
+export interface RollingInvokeCtx {
+  isResume: boolean;
+  resumeSessionId?: string;
+  keepSession: boolean;
+  lastOverviewHash: string;
+  lastProjectHash: string;
+}
+
 export interface RollingCallOpts<T> {
   scope: string;
   title: string;
@@ -247,8 +255,10 @@ export interface RollingCallOpts<T> {
   /** true 时强制无状态执行（如他人 /pa、定时 job、或非滚动路径），绝不复用/写入 ctx_session */
   stateless?: boolean;
   signal?: AbortSignal;
-  invoke: (ctx: { isResume: boolean; resumeSessionId?: string; keepSession: boolean }) => Promise<HarnessResult>;
+  invoke: (ctx: RollingInvokeCtx) => Promise<HarnessResult>;
   parse: (r: HarnessResult) => T;
+  /** 本次调用成功落盘后要持久化到 ctx_session 的上下文指纹（仅在 parse 成功后读取，失败不推进） */
+  sessionHashes?: () => { overviewHash?: string; projectHash?: string };
   /** 续接失败时是否允许自动冷启动重跑（超时绝不重跑；写能力对话需显式收紧以保证至多一次） */
   canFallback?: (r: HarnessResult, err: string, elapsedMs: number) => boolean;
   onFallback?: (reason: string) => void;
@@ -340,7 +350,13 @@ export class SessionManager {
   /** 在指定作用域的滚动会话中执行一次模型调用（自动处理续接、轮转、手删自愈与失败孤儿清理） */
   async run<T>(opts: RollingCallOpts<T>): Promise<RollingCallResult<T>> {
     if (opts.stateless || !this.isRollingEnabled(opts.harness)) {
-      const result = await opts.invoke({ isResume: false, resumeSessionId: undefined, keepSession: false });
+      const result = await opts.invoke({
+        isResume: false,
+        resumeSessionId: undefined,
+        keepSession: false,
+        lastOverviewHash: "",
+        lastProjectHash: "",
+      });
       const value = opts.parse(result);
       return { value, result, resumed: false, rotated: false };
     }
@@ -360,7 +376,13 @@ export class SessionManager {
       // 1) 续接既有会话
       if (existing && !needsRotate) {
         const resumeStart = Date.now();
-        const r = await opts.invoke({ isResume: true, resumeSessionId: existing.session_id, keepSession: true });
+        const r = await opts.invoke({
+          isResume: true,
+          resumeSessionId: existing.session_id,
+          keepSession: true,
+          lastOverviewHash: existing.overview_hash ?? "",
+          lastProjectHash: existing.project_hash ?? "",
+        });
         const elapsedMs = Date.now() - resumeStart;
         if (opts.signal?.aborted || r.aborted) {
           throw new Error("aborted");
@@ -373,6 +395,7 @@ export class SessionManager {
             const sid = r.sessionId || existing.session_id;
             const titleChanged = existing.title !== opts.title;
             const updatedAt = Date.now();
+            const hashes = opts.sessionHashes?.();
             this.store.upsertSession({
               scope: opts.scope,
               title: opts.title,
@@ -381,6 +404,8 @@ export class SessionManager {
               turns: existing.turns + 1,
               created: existing.created,
               updated: updatedAt,
+              overview_hash: hashes?.overviewHash ?? existing.overview_hash ?? "",
+              project_hash: hashes?.projectHash ?? existing.project_hash ?? "",
             });
             if (titleChanged) {
               await renameDoubaoSession(this.cfg, opts.harness, sid, opts.title);
@@ -423,7 +448,13 @@ export class SessionManager {
       }
 
       // 2) 冷启动新建会话（首次 / 轮转 / 续接失败自愈）
-      const cold = await opts.invoke({ isResume: false, resumeSessionId: undefined, keepSession: true });
+      const cold = await opts.invoke({
+        isResume: false,
+        resumeSessionId: undefined,
+        keepSession: true,
+        lastOverviewHash: "",
+        lastProjectHash: "",
+      });
       const cleanupColdOrphan = async (timeoutMs?: number) => {
         if (cold.sessionId) {
           await deleteDoubaoSession(this.cfg, opts.harness, cold.sessionId, timeoutMs ? { timeoutMs } : {});
@@ -445,6 +476,7 @@ export class SessionManager {
 
       const persistedAt = Date.now();
       if (cold.sessionId) {
+        const hashes = opts.sessionHashes?.();
         this.store.upsertSession({
           scope: opts.scope,
           title: opts.title,
@@ -453,6 +485,8 @@ export class SessionManager {
           turns: 1,
           created: persistedAt,
           updated: persistedAt,
+          overview_hash: hashes?.overviewHash ?? "",
+          project_hash: hashes?.projectHash ?? "",
         });
         await renameDoubaoSession(this.cfg, opts.harness, cold.sessionId, opts.title);
         if (oldToDeleteAfterColdStart && oldToDeleteAfterColdStart.session_id !== cold.sessionId && sCfg.delete_rotated) {
@@ -537,7 +571,55 @@ const HEALTH_ZH: Record<string, string> = {
   unknown: "未知",
 };
 
-/** Layer 1：精简全局工作图谱概览（注入全局大脑提示词，控制在 ~4000 字内） */
+/**
+ * Layer 1（提示词轻量索引）：仅注入 1 行全局统计 + 紧凑活跃项目目录（无冗长 stage、无盲塞待办/冲突/近期知识），
+ * 让 Brain 具备全局地图并按需通过 `pa context query` / `pa kb search` 拉取完整、未截断的相关数据。
+ */
+export function buildBrainIndex(store: ContextStore, views: ContextViews): string {
+  const tops = activeTopProjects(store);
+  const openAll = views.openItems();
+  const openConflicts = store.conflicts("open").length;
+  const totals = store.totals();
+
+  const openByProj = new Map<string, number>();
+  for (const it of openAll) {
+    if (!it.project_id) continue;
+    openByProj.set(it.project_id, (openByProj.get(it.project_id) ?? 0) + 1);
+  }
+
+  const projLines: string[] = [];
+  for (const t of tops.slice(0, 15)) {
+    const kids = store.children(t.id).filter((c) => c.status === "active" && !c.muted);
+    let famOpen = openByProj.get(t.id) ?? 0;
+    for (const c of kids) famOpen += openByProj.get(c.id) ?? 0;
+    const meta = [
+      t.aliases.length ? `别名:${t.aliases.slice(0, 3).join("/")}` : "",
+      HEALTH_ZH[t.health] ?? t.health,
+      `${famOpen}待办`,
+    ]
+      .filter(Boolean)
+      .join("｜");
+    const kidsText = kids.length
+      ? `｜子项目：${kids
+          .slice(0, 10)
+          .map((c) => `${c.name}(${openByProj.get(c.id) ?? 0})`)
+          .join("、")}${kids.length > 10 ? ` 等${kids.length}个` : ""}`
+      : "";
+    projLines.push(`- [${t.id}] ${t.name}（${meta}）${kidsText}`);
+  }
+  if (tops.length > 15) {
+    projLines.push(`- …其余 ${tops.length - 15} 个活跃顶层项目，可用 \`pa context query projects\` 查看`);
+  }
+
+  const parts = [
+    `统计：活跃项目 ${totals.projects}｜未关事项 ${totals.open_items}｜知识 ${totals.knowledge}｜联系人 ${totals.people}｜未解冲突 ${openConflicts}`,
+    "活跃项目：",
+    projLines.length ? projLines.join("\n") : "（暂无活跃项目）",
+  ];
+  return truncate(parts.join("\n"), 1600);
+}
+
+/** Layer 1（完整全局工作图谱概览）：供 CLI `pa context query overview` 按需查看 */
 export function buildGlobalOverview(store: ContextStore, views: ContextViews, tz: string): string {
   const tops = activeTopProjects(store);
   const openAll = views.openItems();
@@ -551,11 +633,11 @@ export function buildGlobalOverview(store: ContextStore, views: ContextViews, tz
     const famIds = new Set([t.id, ...kids.map((c) => c.id)]);
     const famOpen = openAll.filter((i) => famIds.has(i.project_id)).length;
     projLines.push(
-      `- [${t.id}] ${t.name}｜状态:${HEALTH_ZH[t.health] ?? t.health}｜未关事项:${famOpen}${t.stage ? `｜阶段:${truncate(t.stage, 50)}` : ""}${t.aliases.length ? `（别名:${t.aliases.slice(0, 3).join("、")}）` : ""}`,
+      `- [${t.id}] ${t.name}｜状态:${HEALTH_ZH[t.health] ?? t.health}｜未关事项:${famOpen}${t.stage ? `｜阶段:${truncateLine(t.stage, 50)}` : ""}${t.aliases.length ? `（别名:${t.aliases.slice(0, 3).join("、")}）` : ""}`,
     );
     for (const c of kids.slice(0, 12)) {
       const cOpen = openAll.filter((i) => i.project_id === c.id).length;
-      projLines.push(`  - [${c.id}] ${c.name}｜未关:${cOpen}${c.stage ? `｜${truncate(c.stage, 40)}` : ""}`);
+      projLines.push(`  - [${c.id}] ${c.name}｜未关:${cOpen}${c.stage ? `｜${truncateLine(c.stage, 40)}` : ""}`);
     }
   }
 
@@ -564,16 +646,16 @@ export function buildGlobalOverview(store: ContextStore, views: ContextViews, tz
     .slice(0, 8)
     .map(
       (i) =>
-        `- [${i.id}] 【${KIND_ZH[i.kind] ?? i.kind}】${truncate(i.title, 70)}${i.project_name ? `｜项目:${i.project_name}` : ""}${i.counterpart ? `｜对方:${i.counterpart}` : ""}${i.due ? `｜截止:${fmtDate(i.due, tz)}` : ""}`,
+        `- [${i.id}] 【${KIND_ZH[i.kind] ?? i.kind}】${truncateLine(i.title, 70)}${i.project_name ? `｜项目:${i.project_name}` : ""}${i.counterpart ? `｜对方:${i.counterpart}` : ""}${i.due ? `｜截止:${fmtDate(i.due, tz)}` : ""}`,
     );
 
   const conflictLines = conflicts
     .slice(0, 8)
-    .map((c) => `- [${c.id}] ${truncate(c.topic, 60)}（${store.project(c.project_id)?.name ?? "全局"}）`);
+    .map((c) => `- [${c.id}] ${truncateLine(c.topic, 60)}（${store.project(c.project_id)?.name ?? "全局"}）`);
 
   const knwLines = knowledge.slice(0, 12).map((k) => {
     const pName = store.project(k.project_id)?.name ?? "全局";
-    return `- [${k.id}] 【${KNW_ZH[k.kind] ?? k.kind}】${truncate(k.title, 60)}（${pName}）${k.content ? `：${truncate(k.content.replace(/\s+/g, " "), 90)}` : ""}`;
+    return `- [${k.id}] 【${KNW_ZH[k.kind] ?? k.kind}】${truncateLine(k.title, 60)}（${pName}）${k.content ? `：${truncateLine(k.content, 90)}` : ""}`;
   });
 
   const parts = [
@@ -666,19 +748,19 @@ export function buildProjectContextPack(
     [
       `健康度：${HEALTH_ZH[top.health] ?? top.health}`,
       top.my_role && `我的角色：${top.my_role}`,
-      top.stage && `当前阶段：${top.stage}`,
+      top.stage && `当前阶段：${truncateLine(top.stage, 120)}`,
       top.aliases.length && `别名：${top.aliases.join("、")}`,
     ]
       .filter(Boolean)
       .join(" ｜ "),
   ];
-  if (top.description) parts.push(`简介：${truncate(top.description, 300)}`);
+  if (top.description) parts.push(`简介：${truncateLine(top.description, 300)}`);
 
   if (kids.length) {
     parts.push(
       "",
       "### 子项目",
-      ...kids.map((c) => `- [${c.id}] ${c.name}｜${HEALTH_ZH[c.health] ?? c.health}${c.stage ? `｜${truncate(c.stage, 60)}` : ""}`),
+      ...kids.map((c) => `- [${c.id}] ${c.name}｜${HEALTH_ZH[c.health] ?? c.health}${c.stage ? `｜${truncateLine(c.stage, 60)}` : ""}`),
     );
   }
 
@@ -688,7 +770,7 @@ export function buildProjectContextPack(
     ...(items.length
       ? items.map(
           (i) =>
-            `- [${i.id}] 【${KIND_ZH[i.kind] ?? i.kind}｜${i.priority}】${truncate(i.title, 80)}｜归属:${projName(i.project_id)}${i.counterpart ? `｜对方:${i.counterpart}` : ""}${i.due ? `｜截止:${fmtDate(i.due, tz)}` : ""}${i.next_step ? `｜下一步:${truncate(i.next_step, 50)}` : ""}`,
+            `- [${i.id}] 【${KIND_ZH[i.kind] ?? i.kind}｜${i.priority}】${truncateLine(i.title, 80)}｜归属:${projName(i.project_id)}${i.counterpart ? `｜对方:${i.counterpart}` : ""}${i.due ? `｜截止:${fmtDate(i.due, tz)}` : ""}${i.next_step ? `｜下一步:${truncateLine(i.next_step, 50)}` : ""}`,
         )
       : ["（无）"]),
   );
@@ -699,7 +781,7 @@ export function buildProjectContextPack(
     ...(knowledge.length
       ? knowledge.map(
           (k) =>
-            `- [${k.id}] 【${KNW_ZH[k.kind] ?? k.kind}】${truncate(k.title, 70)}（${projName(k.project_id)}，${fmtDate(k.updated, tz)}）${k.content ? `：${truncate(k.content.replace(/\s+/g, " "), 160)}` : ""}`,
+            `- [${k.id}] 【${KNW_ZH[k.kind] ?? k.kind}】${truncateLine(k.title, 70)}（${projName(k.project_id)}，${fmtDate(k.updated, tz)}）${k.content ? `：${truncateLine(k.content, 160)}` : ""}`,
         )
       : ["（暂无）"]),
   );
@@ -708,7 +790,7 @@ export function buildProjectContextPack(
     parts.push(
       "",
       `### 近 ${days} 天项目动态（${updates.length} 条）`,
-      ...updates.map((u) => `- ${fmtShort(u.time, tz)}（${projName(u.project_id)}）：${truncate(u.summary, 140)}`),
+      ...updates.map((u) => `- ${fmtShort(u.time, tz)}（${projName(u.project_id)}）：${truncateLine(u.summary, 140)}`),
     );
   }
 
@@ -717,7 +799,7 @@ export function buildProjectContextPack(
       "",
       `### 未解决冲突（${conflicts.length} 项）`,
       ...conflicts.map((c) => {
-        const claims = c.claims.slice(0, 3).map((cl, idx) => `说法${idx + 1}: ${truncate(cl.claim, 60)}`).join("；");
+        const claims = c.claims.slice(0, 3).map((cl, idx) => `说法${idx + 1}: ${truncateLine(cl.claim, 60)}`).join("；");
         return `- [${c.id}] ${c.topic}（${projName(c.project_id)}）— ${claims}`;
       }),
     );
@@ -740,7 +822,7 @@ export function buildProjectContextPack(
       seenObs.add(ev.obs_id);
       const o = store.obs(ev.obs_id);
       if (!o) continue;
-      quotes.push(`- ${fmtShort(o.time, tz)} ${o.conv_name || o.conv} · ${o.is_me ? "我" : o.actor_name || o.actor_id}：${truncate(ev.quote || o.text, 100)}`);
+      quotes.push(`- ${fmtShort(o.time, tz)} ${o.conv_name || o.conv} · ${o.is_me ? "我" : o.actor_name || o.actor_id}：${truncateLine(ev.quote || o.text, 100)}`);
     }
     if (quotes.length) {
       parts.push("", "### 近期关键跨群证据摘录", ...quotes.slice(0, 8));
@@ -767,17 +849,17 @@ export function buildUnderstandProjectMemory(store: ContextStore, rootProjectId:
     .sort((a, b) => b.time - a.time)
     .slice(0, 10);
 
-  const lines: string[] = [`当前聚焦顶层项目：${top.name} [${top.id}]${top.stage ? `（${top.stage}）` : ""}`];
+  const lines: string[] = [`当前聚焦顶层项目：${top.name} [${top.id}]${top.stage ? `（${truncateLine(top.stage, 40)}）` : ""}`];
   if (knowledge.length) {
     lines.push("已有跨群知识/结论：");
     for (const k of knowledge) {
-      lines.push(`- 【${KNW_ZH[k.kind] ?? k.kind}】${truncate(k.title, 60)}（${projName(k.project_id)}）${k.content ? `：${truncate(k.content.replace(/\s+/g, " "), 100)}` : ""}`);
+      lines.push(`- 【${KNW_ZH[k.kind] ?? k.kind}】${truncateLine(k.title, 60)}（${projName(k.project_id)}）${k.content ? `：${truncateLine(k.content, 100)}` : ""}`);
     }
   }
   if (updates.length) {
     lines.push("近 14 天重要动态：");
     for (const u of updates) {
-      lines.push(`- ${fmtShort(u.time, tz)}（${projName(u.project_id)}）：${truncate(u.summary, 100)}`);
+      lines.push(`- ${fmtShort(u.time, tz)}（${projName(u.project_id)}）：${truncateLine(u.summary, 100)}`);
     }
   }
   if (lines.length === 1) lines.push("（暂无历史跨群知识或近期动态）");
@@ -893,7 +975,7 @@ export function runContextQuery(
         ? sliced
             .map(
               (k) =>
-                `- [${k.id}] 【${KNW_ZH[k.kind] ?? k.kind}】${k.title}（${k.project_name || "全局"}，${fmtDate(k.updated, tz)}）${k.content ? `\n  ${truncate(k.content.replace(/\s+/g, " "), 240)}` : ""}`,
+                `- [${k.id}] 【${KNW_ZH[k.kind] ?? k.kind}】${k.title}（${k.project_name || "全局"}，${fmtDate(k.updated, tz)}）${k.content ? `\n  ${truncateLine(k.content, 240)}` : ""}`,
             )
             .join("\n")
         : "（无匹配知识）";

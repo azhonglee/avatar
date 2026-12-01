@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import YAML from "yaml";
 import { createApp } from "../src/app.ts";
@@ -9,6 +10,8 @@ import { loadConfig } from "../src/config.ts";
 import {
   BRAIN_GLOBAL_SCOPE,
   BRAIN_GLOBAL_TITLE,
+  buildBrainIndex,
+  buildGlobalOverview,
   buildProjectContextPack,
   matchUniqueProjectByText,
   projectScope,
@@ -16,9 +19,10 @@ import {
   scopeForConv,
 } from "../src/context/brain.ts";
 import { ContextService } from "../src/context/index.ts";
+import { ContextStore } from "../src/context/store.ts";
 import { UnderstandParseError } from "../src/context/understand.ts";
 import { isHotPath } from "../src/settings.ts";
-import { runAgentJob, superagentContext } from "../src/workflows/agent.ts";
+import { enqueueJob, runAgentJob, superagentContext } from "../src/workflows/agent.ts";
 
 function makeTmp(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -31,6 +35,7 @@ interface RecordedCall {
   sessionId: string;
   prompt?: string;
   paConfig?: string | null;
+  pathEnv?: string;
   guard?: string;
   ts: number;
 }
@@ -75,12 +80,12 @@ if (st.delayMs > 0) {
 }
 const guard = process.env.PA_GUARD_PROFILE ?? "";
 if (resumeId && (st.failResumeWithOutput || []).includes(resumeId)) {
-  record({ cmd: "prompt", argv, resumeId, sessionId: resumeId, prompt, paConfig: process.env.PA_CONFIG ?? null, guard });
+  record({ cmd: "prompt", argv, resumeId, sessionId: resumeId, prompt, paConfig: process.env.PA_CONFIG ?? null, pathEnv: process.env.PATH ?? "", guard });
   process.stdout.write("partial write done before error");
   process.exit(1);
 }
 if (resumeId && (st.failResumeIds || []).includes(resumeId)) {
-  record({ cmd: "prompt", argv, resumeId, sessionId: "", prompt, paConfig: process.env.PA_CONFIG ?? null, guard });
+  record({ cmd: "prompt", argv, resumeId, sessionId: "", prompt, paConfig: process.env.PA_CONFIG ?? null, pathEnv: process.env.PATH ?? "", guard });
   process.stderr.write("session not found\\n");
   process.exit(1);
 }
@@ -91,7 +96,7 @@ if (!sid) {
   writeState(st);
 }
 process.stderr.write(JSON.stringify({ type: "session", session_id: sid }) + "\\n");
-record({ cmd: "prompt", argv, resumeId, sessionId: sid, prompt, paConfig: process.env.PA_CONFIG ?? null, guard });
+record({ cmd: "prompt", argv, resumeId, sessionId: sid, prompt, paConfig: process.env.PA_CONFIG ?? null, pathEnv: process.env.PATH ?? "", guard });
 
 if (st.failWithStdoutOnce) {
   st.failWithStdoutOnce = false;
@@ -436,8 +441,9 @@ describe("核心 Brain 两层能力与项目级滚动会话", () => {
       const calls1 = stub.readCalls();
       const prompt1 = calls1.find((c) => c.cmd === "prompt")!;
       assert.equal(prompt1.resumeId, "");
-      assert.equal(prompt1.paConfig, cfgPath, "主人私聊应暴露当前实例 PA_CONFIG 以调用 bin/pa");
-      assert.match(prompt1.prompt!, /全局工作图谱概览（Layer 1 最新权威状态）/);
+      assert.equal(prompt1.paConfig, cfgPath, "主人私聊应暴露当前实例 PA_CONFIG 以调用 pa");
+      assert.ok(prompt1.pathEnv?.includes(path.join("bin", "brain")), "主人私聊应将 bin/brain 注入 PATH 以直接调用 pa");
+      assert.match(prompt1.prompt!, /全局工作图谱索引（Layer 1 最新权威状态）/);
       assert.match(prompt1.prompt!, /当前命中的项目级上下文（Layer 2：方舟 Managed Agents）/);
       assert.match(prompt1.prompt!, /沙箱隔离采用独立 VPC/);
       assert.match(prompt1.prompt!, /context\.knowledge_upsert/);
@@ -484,8 +490,9 @@ describe("核心 Brain 两层能力与项目级滚动会话", () => {
       assert.equal(promptSelf.paConfig, null, "群聊 @自己 不得暴露 PA_CONFIG");
       assert.equal(promptSelf.guard, "none", "群聊 @自己 必须锁定 lark-cli none 守卫");
       assert.ok(promptSelf.argv.includes("ask_always"), "群聊 @自己 必须强制 tools=none（ask_always）");
+      assert.ok(!promptSelf.pathEnv?.includes(path.join("bin", "brain")), "群聊 @自己 不得注入 bin/brain 到 PATH");
       assert.doesNotMatch(promptSelf.prompt!, /当前命中的项目级上下文/, "群聊 @自己 不得注入 Layer 2 项目上下文包");
-      assert.doesNotMatch(promptSelf.prompt!, /全局工作图谱概览/, "群聊 @自己 不得注入 Layer 1 全局概览");
+      assert.doesNotMatch(promptSelf.prompt!, /全局工作图谱(?:概览|索引)/, "群聊 @自己 不得注入 Layer 1 全局概览/索引");
       assert.doesNotMatch(promptSelf.prompt!, /完成沙箱压测报告/, "群聊 @自己 不得把私有待办带进会公开发送的提示词");
       assert.doesNotMatch(promptSelf.prompt!, /lark-cli|context\.knowledge_upsert/, "群聊 @自己 不得包含任何工具命令文档");
       assert.equal(ctxSvc.store.session(BRAIN_GLOBAL_SCOPE)?.turns, 2, "brain:global 轮数不受群聊无状态调用影响");
@@ -527,7 +534,8 @@ describe("核心 Brain 两层能力与项目级滚动会话", () => {
       assert.equal(promptOther.paConfig, null, "非可信调用绝不得暴露 PA_CONFIG");
       assert.equal(promptOther.guard, "none", "非可信调用必须锁定 lark-cli none 守卫");
       assert.ok(promptOther.argv.includes("ask_always"), "非可信调用必须降级为 tools=none（ask_always）");
-      assert.doesNotMatch(promptOther.prompt!, /全局工作图谱概览/);
+      assert.ok(!promptOther.pathEnv?.includes(path.join("bin", "brain")), "非可信调用绝不得注入 bin/brain 到 PATH");
+      assert.doesNotMatch(promptOther.prompt!, /全局工作图谱(?:概览|索引)/);
       assert.doesNotMatch(promptOther.prompt!, /沙箱隔离采用独立 VPC/, "非可信调用绝不得泄露主人私有知识");
       assert.doesNotMatch(promptOther.prompt!, /完成沙箱压测报告/, "非可信调用绝不得泄露主人私有待办");
       assert.doesNotMatch(promptOther.prompt!, /context\.knowledge_upsert/, "非可信调用绝不得提供图谱写入指令");
@@ -571,8 +579,9 @@ describe("核心 Brain 两层能力与项目级滚动会话", () => {
       assert.equal(promptSelfDm.paConfig, null, "个人 Web DM 触发不得暴露 PA_CONFIG");
       assert.equal(promptSelfDm.guard, "none", "个人 Web DM 触发必须锁定 lark-cli none 守卫");
       assert.ok(promptSelfDm.argv.includes("ask_always"), "个人 Web DM 触发必须强制 tools=none（ask_always）");
+      assert.ok(!promptSelfDm.pathEnv?.includes(path.join("bin", "brain")), "个人 Web DM 触发不得注入 bin/brain 到 PATH");
       assert.doesNotMatch(promptSelfDm.prompt!, /当前命中的项目级上下文/, "个人 Web DM 触发不得注入 Layer 2 项目上下文包");
-      assert.doesNotMatch(promptSelfDm.prompt!, /全局工作图谱概览/, "个人 Web DM 触发不得注入 Layer 1 全局概览");
+      assert.doesNotMatch(promptSelfDm.prompt!, /全局工作图谱(?:概览|索引)/, "个人 Web DM 触发不得注入 Layer 1 全局概览/索引");
       assert.doesNotMatch(promptSelfDm.prompt!, /完成沙箱压测报告/, "个人 Web DM 触发不得注入私有待办或 DM 对话");
       assert.match(promptSelfDm.prompt!, /<knowledge_base>[\s\S]*沙箱采用独立 VPC 强隔离/, "个人 Web 允许注入只读知识库参考");
     } finally {
@@ -713,8 +722,9 @@ describe("核心 Brain 两层能力与项目级滚动会话", () => {
         trustedOwner: true,
         rollingBrain: true,
       });
-      // 第 1 条运行期间写入一条新知识，第 2 条排队等锁释放后才组装 prompt，必须包含该新知识
+      // 第 1 条运行期间写入新项目与新知识，第 2 条排队等锁释放后才组装 prompt，必须读取到最新索引
       await new Promise((r) => setTimeout(r, 20));
+      await app.commands.exec("context.project_upsert", { name: "锁后新建项目", status: "active" }, { source: "cli", actor: "owner" });
       await app.commands.exec(
         "context.knowledge_upsert",
         { kind: "fact", title: "锁后新写入的知识标记", content: "fresh-after-lock" },
@@ -723,7 +733,8 @@ describe("核心 Brain 两层能力与项目级滚动会话", () => {
       await Promise.all([pJob1, pJob2]);
       stub.patchState({ delayMs: 0 });
       const latestPrompts = stub.readCalls().filter((c) => c.cmd === "prompt");
-      assert.match(latestPrompts.at(-1)!.prompt!, /锁后新写入的知识标记/, "排队后的第 2 条私聊必须读取最新图谱快照");
+      assert.match(latestPrompts.at(-1)!.prompt!, /锁后新建项目/, "排队后的第 2 条私聊必须读取最新图谱索引");
+      assert.match(latestPrompts.at(-1)!.prompt!, /知识 2/, "排队后的第 2 条私聊统计数必须反映锁后新增知识");
 
       // M3：Understander 非 0 退出带 stdout 报错文本时，抛普通 Error 而非 UnderstandParseError（防误触发 3 次永久 skipConv）
       svc.store.addObs([
@@ -771,6 +782,187 @@ describe("核心 Brain 两层能力与项目级滚动会话", () => {
         trustedOwner: true,
       });
       assert.equal(multiCtx.matchedProjectId, "", "显式跨多项目提问不得误锁单一群项目");
+    } finally {
+      app.store.db.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("提示词瘦身与续接去重：Layer 1 仅注入轻量索引、静态前缀置顶、无截断尾巴、续接指纹去重且失败不推进、定时作业不注入对话快照", async () => {
+    const dir = makeTmp("pa-brain-slim-");
+    const stub = makeDoubaoStub(dir);
+    const { app, svc } = makeBrainApp(dir, stub.script, { max_turns: 10 });
+    try {
+      app.store.set("board.tasklist", "tl_board_uuid_123456");
+      app.store.set("board.section.inbox", "sec_inbox_uuid_111");
+      app.store.set("board.section.dispatch", "sec_dispatch_uuid_222");
+
+      const longStage = "赛事相关后端已获完成回执；但全量回归结果、压测指标、镜像预热与灰发步骤仍需逐项核实确认后再放量上线";
+      const ma = await app.commands.exec(
+        "context.project_upsert",
+        { name: "方舟 Managed Agents", aliases: ["MA"], stage: longStage, health: "risk" },
+        { source: "cli", actor: "owner" },
+      );
+      const sub = await app.commands.exec(
+        "context.project_upsert",
+        { name: "E2B 网关", parent: "方舟 Managed Agents", stage: longStage, health: "ok" },
+        { source: "cli", actor: "owner" },
+      );
+      assert.ok(ma.target && sub.target);
+
+      const distinctItems = [
+        "核对灰度集群限流配额",
+        "排查镜像预热失败原因",
+        "确认压测基线指标报告",
+        "跟进生产域名证书续期",
+        "补齐告警路由回调测试",
+        "核实跨区域网络延迟抖动",
+      ];
+      const distinctKnowledge = [
+        "灰度集群默认启用独立配额池",
+        "批量预热单个失败不影响其余镜像",
+        "压测环境统一走独立监控大盘",
+        "证书续期提前三十天触发审批",
+        "告警回调超时后自动降级私信通知",
+        "跨区域链路优先复用长连接隧道",
+      ];
+      for (let i = 0; i < distinctItems.length; i++) {
+        await app.commands.exec(
+          "context.item_create",
+          { title: distinctItems[i], kind: "todo", project: "E2B 网关", priority: "high" },
+          { source: "cli", actor: "owner" },
+        );
+        await app.commands.exec(
+          "context.knowledge_upsert",
+          {
+            project: "E2B 网关",
+            kind: "conclusion",
+            title: distinctKnowledge[i],
+            content: `结论详情（${distinctKnowledge[i]}）：这是用于验证 Layer 1 轻量索引不会按时间盲塞近期知识明细，同时验证完整 overview 行内截断不产生换行尾巴的较长正文。`.repeat(2),
+          },
+          { source: "cli", actor: "owner" },
+        );
+      }
+      svc.store.addConflict({
+        project_id: sub.target!,
+        topic: "测试冲突话题_验证不盲塞进首轮提示词",
+        claims: [{ claim: "说法甲很长很长很长".repeat(10), obs_id: "", quote: "", time: Date.now() }],
+      });
+
+      // 1) buildBrainIndex（提示词用） vs buildGlobalOverview（CLI overview 用）
+      const slim = buildBrainIndex(svc.store, svc.views);
+      const full = buildGlobalOverview(svc.store, svc.views, "Asia/Shanghai");
+      assert.match(slim, /方舟 Managed Agents/);
+      assert.match(slim, /别名:MA/);
+      assert.match(slim, /E2B 网关\(6\)/);
+      assert.doesNotMatch(slim, /核对灰度集群限流配额/, "Layer 1 提示词索引不应盲塞待办明细");
+      assert.doesNotMatch(slim, /灰度集群默认启用独立配额池/, "Layer 1 提示词索引不应盲塞近期知识明细");
+      assert.doesNotMatch(slim, /测试冲突话题_验证/, "Layer 1 提示词索引不应盲塞冲突明细");
+      assert.doesNotMatch(slim, /赛事相关后端已获完成回执/, "Layer 1 提示词索引不应盲塞冗长 stage");
+      assert.ok(slim.length < 600, `轻量索引应极紧凑，实际 ${slim.length} 字符`);
+      assert.match(full, /核对灰度集群限流配额/, "CLI context query overview 仍保留完整概览");
+      assert.match(full, /灰度集群默认启用独立配额池/);
+      assert.doesNotMatch(full, /\n…（已截断，原长/, "单行字段应使用单字符省略号而非折行截断尾巴");
+
+      // 2) 静态前缀置顶（当前时间在回复要求与分隔线之后），且无重复长路径与常驻看板分组 UUID
+      const coldPrompt = superagentContext(app.cfg, app.store, { trustedOwner: true, globalOverview: slim });
+      const replyIdx = coldPrompt.indexOf("## 回复要求");
+      const nowIdx = coldPrompt.indexOf("当前时间：");
+      assert.ok(replyIdx > 0 && nowIdx > replyIdx, "动态当前时间必须位于静态系统指令之后以命中前缀缓存");
+      assert.doesNotMatch(coldPrompt, /sec_inbox_uuid_111|sec_dispatch_uuid_222|tl_board_uuid_123456/, "看板分组 GUID 应改为 pa board 按需查");
+      assert.match(coldPrompt, /pa board/);
+      assert.doesNotMatch(coldPrompt, /\/bin\/pa\b/, "不应在 prompt 中重复拼接绝对路径 bin/pa");
+      assert.ok(coldPrompt.length < 2200, `冷启动基础上下文 + 轻量索引应 < 2200 字，实际 ${coldPrompt.length} 字`);
+
+      // 3) 滚动会话指纹去重（Layer 1 & Layer 2）+ 失败不推进指纹
+      const r1 = await app.bot.handle("E2B 网关最近进展如何？", { signal: new AbortController().signal, attempt: 1, messageId: "slim-1" });
+      assert.equal(r1, "大脑回复：s_1");
+      const sAfter1 = svc.store.session(BRAIN_GLOBAL_SCOPE)!;
+      assert.ok(sAfter1.overview_hash && sAfter1.project_hash, "首轮成功后必须持久化上下文指纹");
+
+      // Turn 2：图谱未变 + 普通提问 -> 跳过重注 Layer 1 索引
+      await app.bot.handle("分子逆合成大赛是什么", { signal: new AbortController().signal, attempt: 1, messageId: "slim-2" });
+      const prompts = () => stub.readCalls().filter((c) => c.cmd === "prompt");
+      const p2 = prompts()[1];
+      assert.equal(p2.resumeId, "s_1");
+      assert.doesNotMatch(p2.prompt!, /# 全局工作图谱索引/, "图谱索引未变化时续接轮次不得重复注入");
+      assert.doesNotMatch(p2.prompt!, /# 当前命中的项目级上下文/);
+      assert.ok(p2.prompt!.length < 450, `无变更续接轮次应极轻，实际 ${p2.prompt!.length} 字`);
+
+      // Turn 3：追问同一项目（未变）-> 跳过重注 Layer 2 项目上下文包
+      await app.bot.handle("E2B 网关的下一步是什么？", { signal: new AbortController().signal, attempt: 1, messageId: "slim-3" });
+      const p3 = prompts()[2];
+      assert.doesNotMatch(p3.prompt!, /# 当前命中的项目级上下文/, "同一项目上下文未变时续接不得重复塞 6000 字项目包");
+      assert.doesNotMatch(p3.prompt!, /# 全局工作图谱索引/);
+
+      // Turn 4：图谱变更（新增项目）-> 续接应重新注入最新轻量索引
+      await app.commands.exec("context.project_upsert", { name: "分子逆合成大赛", status: "active" }, { source: "cli", actor: "owner" });
+      await app.bot.handle("现在有哪些活跃项目？", { signal: new AbortController().signal, attempt: 1, messageId: "slim-4" });
+      const p4 = prompts()[3];
+      assert.match(p4.prompt!, /# 全局工作图谱索引/);
+      assert.match(p4.prompt!, /分子逆合成大赛/);
+
+      // Turn 5：图谱再次变更但续接失败（有部分输出，不冷启动回退）-> 指纹绝不得推进；Turn 6 必须再次注入该变更
+      await app.commands.exec("context.project_upsert", { name: "失败后待补注项目", status: "active" }, { source: "cli", actor: "owner" });
+      const hashBeforeFail = svc.store.session(BRAIN_GLOBAL_SCOPE)!.overview_hash;
+      stub.patchState({ failResumeWithOutput: ["s_1"] });
+      const failedRun = await runAgentJob(app.cfg, app.store, app.ledger, {
+        name: "chat",
+        task: "触发一次失败",
+        contextExt: app.ext.context,
+        trustedOwner: true,
+        rollingBrain: true,
+      });
+      assert.equal(failedRun.ok, false);
+      assert.equal(svc.store.session(BRAIN_GLOBAL_SCOPE)!.overview_hash, hashBeforeFail, "续接失败不得推进已见指纹");
+      stub.patchState({ failResumeWithOutput: [] });
+      await app.bot.handle("再查一次项目", { signal: new AbortController().signal, attempt: 1, messageId: "slim-6" });
+      const p6 = prompts().at(-1)!;
+      assert.match(p6.prompt!, /失败后待补注项目/, "上次失败未推进指纹，本轮必须补注变更后的索引");
+
+      // 4) 续接失败自动冷启动自愈（如云端会话被手删）：即使此前指纹相同，冷启动仍须完整重注 Layer 1 + Layer 2 并重置指纹
+      stub.patchState({ failResumeIds: ["s_1"] });
+      const healed = await app.bot.handle("E2B 网关状态核对", { signal: new AbortController().signal, attempt: 1, messageId: "slim-heal" });
+      assert.equal(healed, "大脑回复：s_2");
+      const pColdHeal = prompts().at(-1)!;
+      assert.equal(pColdHeal.resumeId, "");
+      assert.match(pColdHeal.prompt!, /# 全局工作图谱索引/, "冷启动自愈必须重新注入 Layer 1 索引");
+      assert.match(pColdHeal.prompt!, /# 当前命中的项目级上下文（Layer 2：方舟 Managed Agents）/, "冷启动自愈必须重新注入 Layer 2 项目包");
+      assert.ok(svc.store.session(BRAIN_GLOBAL_SCOPE)?.overview_hash && svc.store.session(BRAIN_GLOBAL_SCOPE)?.project_hash);
+      stub.patchState({ failResumeIds: [] });
+
+      // 5) 定时作业（jobHandler）不预注入对话级工作图谱快照，但保留 pa context 工具速查
+      enqueueJob(app.ledger, "slim-job-1", { name: "kb-minutes", task: "整理关于 E2B 网关 的会议纪要", notify: false });
+      await app.engine.drain(["job"]);
+      const pJob = prompts().at(-1)!;
+      assert.match(pJob.prompt!, /pa context query/, "定时作业应保留工作图谱工具速查");
+      assert.doesNotMatch(pJob.prompt!, /# 全局工作图谱索引/, "定时作业不应预注入对话级全局图谱快照");
+      assert.doesNotMatch(pJob.prompt!, /# 当前命中的项目级上下文/, "定时作业不应自动预注入 Layer 2 项目包");
+
+      // 6) feishu 知识库模式保留 space_id / 节点单行展示且不输出 pa kb 命令
+      app.cfg.kb.enabled = true;
+      app.cfg.kb.provider = "feishu";
+      app.store.set("kb.space", "sp_feishu_1");
+      app.store.set("kb.node.项目", "nd_proj_1");
+      const feishuPrompt = superagentContext(app.cfg, app.store, { trustedOwner: true, contextEnabled: true });
+      assert.match(feishuPrompt, /知识空间 space_id：sp_feishu_1/);
+      assert.match(feishuPrompt, /项目=nd_proj_1/);
+      assert.doesNotMatch(feishuPrompt, /pa kb search/);
+
+      // 7) 旧版 ctx_session 表（无 overview_hash/project_hash 列）幂等增量迁移
+      const migDb = new DatabaseSync(":memory:");
+      try {
+        migDb.exec(`CREATE TABLE ctx_session (scope TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', harness TEXT NOT NULL DEFAULT '', session_id TEXT NOT NULL, turns INTEGER NOT NULL DEFAULT 1, created INTEGER NOT NULL, updated INTEGER NOT NULL);`);
+        migDb.prepare("INSERT INTO ctx_session (scope, title, harness, session_id, turns, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?)").run("brain:global", "old", "doubao", "s_old", 2, 100, 200);
+        const cs1 = new ContextStore(migDb);
+        const cs2 = new ContextStore(migDb); // 二次构造验证幂等
+        assert.equal(cs1.session("brain:global")?.overview_hash, "");
+        cs2.upsertSession({ scope: "brain:global", title: "old", harness: "doubao", session_id: "s_old", turns: 3, created: 100, updated: 300, overview_hash: "h_ov", project_hash: "h_pr" });
+        assert.equal(cs2.session("brain:global")?.overview_hash, "h_ov");
+        assert.equal(cs2.session("brain:global")?.project_hash, "h_pr");
+      } finally {
+        migDb.close();
+      }
     } finally {
       app.store.db.close();
       fs.rmSync(dir, { recursive: true, force: true });

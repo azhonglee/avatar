@@ -65,6 +65,7 @@ export { scrubPersonalWebEnv } from "./util.ts";
 
 const GUARD_DIR = path.join(ROOT, "bin", "guard");
 const TOOLS_DIR = path.join(ROOT, "bin", "tools");
+const BRAIN_BIN_DIR = path.join(ROOT, "bin", "brain");
 
 function canonicalDir(dir: string): string {
   const resolved = path.resolve(dir);
@@ -83,9 +84,9 @@ function isExecutableFile(p: string): boolean {
   }
 }
 
-/** 目标文件或其软链终点是否落在 bin/guard 或 bin/tools 中（防止自递归调用）。 */
+/** 目标文件或其软链终点是否落在 bin/guard、bin/tools 或 bin/brain 中（防止自递归调用）。 */
 function isWrapperBin(p: string): boolean {
-  const skipDirs = new Set([canonicalDir(GUARD_DIR), canonicalDir(TOOLS_DIR)]);
+  const skipDirs = new Set([canonicalDir(GUARD_DIR), canonicalDir(TOOLS_DIR), canonicalDir(BRAIN_BIN_DIR)]);
   if (skipDirs.has(canonicalDir(path.dirname(p)))) return true;
   try {
     return skipDirs.has(canonicalDir(path.dirname(fs.realpathSync(p))));
@@ -227,14 +228,19 @@ function buildHarnessEnv(cfg: Config, run: HarnessRun, h: Config["harnesses"][st
     log("warn", "未找到真实 lark-cli，agent 调用飞书将被守卫拒绝", { harness: run.harness, bin: cfg.bins.lark });
   }
 
+  const wrapperDirs = new Set([canonicalDir(GUARD_DIR), canonicalDir(TOOLS_DIR), canonicalDir(BRAIN_BIN_DIR)]);
+  const cleanedBaseParts = basePath.split(path.delimiter).filter((d) => d && !wrapperDirs.has(canonicalDir(d)));
   const pathParts: string[] = [GUARD_DIR];
+  if (run.exposePaConfig && allowExternalTools) pathParts.push(BRAIN_BIN_DIR);
   if (allowExternalTools && realBytedcli) pathParts.push(TOOLS_DIR);
-  if (basePath) pathParts.push(basePath);
+  pathParts.push(...cleanedBaseParts);
   // 正常经 PA_BYTEDCLI_REAL 直接 exec；仅在子进程剥离 PA_* 时由末尾的 bytedDir 兜底，避免遮蔽 basePath 原有工具链
   if (allowExternalTools && realBytedcli) {
     const bytedDir = path.dirname(realBytedcli);
-    const existingDirs = new Set(basePath.split(path.delimiter).filter(Boolean).map(canonicalDir));
-    if (!existingDirs.has(canonicalDir(bytedDir))) pathParts.push(bytedDir);
+    const existingDirs = new Set(cleanedBaseParts.map(canonicalDir));
+    if (!existingDirs.has(canonicalDir(bytedDir)) && !wrapperDirs.has(canonicalDir(bytedDir))) {
+      pathParts.push(bytedDir);
+    }
   }
 
   const env: NodeJS.ProcessEnv = {
@@ -441,7 +447,7 @@ export async function runHarness(cfg: Config, run: HarnessRun): Promise<HarnessR
 export function resolveBin(bin: string, searchPath = process.env.PATH ?? ""): string {
   if (path.isAbsolute(bin)) return bin;
   if (bin.includes(path.sep)) return path.resolve(bin);
-  const skipDirs = new Set([canonicalDir(GUARD_DIR), canonicalDir(TOOLS_DIR)]);
+  const skipDirs = new Set([canonicalDir(GUARD_DIR), canonicalDir(TOOLS_DIR), canonicalDir(BRAIN_BIN_DIR)]);
   for (const dir of searchPath.split(path.delimiter)) {
     if (!dir || skipDirs.has(canonicalDir(dir))) continue;
     const p = path.join(dir, bin);
