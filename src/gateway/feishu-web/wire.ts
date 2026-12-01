@@ -12,6 +12,7 @@ export const CMD_HEARTBEAT = 4;
 export const CMD_SEND_MESSAGE = 5;
 export const CMD_PUSH_PACKET = 6;
 export const CMD_READ_MESSAGE = 8;
+export const CMD_PUT_REACTION = 25;
 export const CMD_HISTORY = 43;
 export const CMD_CHAT_MODE = 64;
 
@@ -368,6 +369,11 @@ export function encodeReplyPacket(
   req.str(6, cid).uint(7, 1).uint(9, 1);
   if (inThread && rootId) req.uint(12, 1);
   return encodePacket(CMD_SEND_MESSAGE, req.finish(), cid);
+}
+
+/** Encode a reactions.PutReactionRequest payload (command 25: field 1 = messageId, field 2 = reactionType). */
+export function encodePutReactionPayload(messageId: string, reactionType: string): Buffer {
+  return new ProtoWriter().str(1, messageId).str(2, reactionType).finish();
 }
 
 /** Encode a command 43 history-window request for positions [next .. position - 1]. */

@@ -1537,6 +1537,37 @@ export class PersonalWebBridge {
       throw err;
     }
   }
+
+  /**
+   * 个人 Web 触发 Agent 开始处理前，经独立网关给原消息添加确认表情（如 OnIt）：
+   *   - 与 sendVerifiedReply 共用相同的开关、排除/静音与账号绑定门禁；
+   *   - 仅当开启 context.enabled + personal_web.enabled + send_replies 且会话未被排除/静音时才发起 POST /v1/reactions。
+   */
+  async sendReaction(
+    args: { chat_id: string; message_id: string; reaction_type: string; conv_name?: string },
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (!this.cfg.context.enabled || !this.cfg.context.personal_web.enabled || !this.cfg.context.personal_web.send_replies) {
+      return;
+    }
+    if (this.isChatDeniedWithKnownName(args.chat_id, args.conv_name ?? "")) {
+      return;
+    }
+    const client = this.getClient();
+    const expectedOwner = (this.app.store.get(BOUND_OWNER_KV_KEY) ?? "").trim() || undefined;
+    const deny = this.clientDenyRules();
+    await client.sendReaction(
+      {
+        chat_id: args.chat_id,
+        message_id: args.message_id,
+        reaction_type: args.reaction_type,
+        ...(expectedOwner ? { expected_owner_id: expectedOwner } : {}),
+        client_deny: deny.rules,
+        ...(deny.exactNames.length ? { client_deny_exact: deny.exactNames } : {}),
+      },
+      signal,
+    );
+  }
 }
 
 const PRE_SEND_GATEWAY_ERROR_CODES = new Set([

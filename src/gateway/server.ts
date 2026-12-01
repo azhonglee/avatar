@@ -10,6 +10,7 @@ import {
   type GatewayContextRequest,
   type GatewayErrorBody,
   type GatewayEvent,
+  type GatewayReactionRequest,
   type GatewayReplyRequest,
   type GatewayStatus,
 } from "./protocol.ts";
@@ -22,7 +23,7 @@ import type { ResolvedGatewayTokens } from "./store.ts";
  * 安全设计：
  *   - 默认监听 Unix Domain Socket（bind 前临时收紧 umask(0177) 消除权限窗口，再按需放宽至 0660 供同组连接）；
  *   - 可选回环 TCP（仅 127.0.0.1 / localhost / ::1，拒绝通配地址）；
- *   - 严格读写分离鉴权：read_token 仅能访问只读接口，reply_token 仅能访问 POST /v1/replies；
+ *   - 严格读写分离鉴权：read_token 仅能访问只读接口，reply_token 仅能访问写接口（POST /v1/replies、POST /v1/reactions）；
  *   - 仅当明确收到 ECONNREFUSED 时才清理 stale Unix Socket，绝不误删存活实例或其他错误状态下的 socket；
  *   - SSE 具备慢消费者背压上限保护（超限主动断开，事件保留在 SQLite 供重连按游标无损续传）。
  */
@@ -213,7 +214,7 @@ export async function startGatewayServer(
       return new GatewayHttpError(403, "insufficient_scope", "reply_token 无权访问只读接口，请使用 read_token", true);
     }
     if (scope === "reply" && !isReply) {
-      return new GatewayHttpError(403, "insufficient_scope", "read_token 无权发送回复，请使用独立的 reply_token", true);
+      return new GatewayHttpError(403, "insufficient_scope", "read_token 无权执行回复或表情回应等写操作，请使用独立的 reply_token", true);
     }
     return undefined;
   };
@@ -418,6 +419,14 @@ export async function startGatewayServer(
         if (authErr) return sendError(res, authErr);
         const body = await readJsonBody<GatewayReplyRequest>(req);
         const result = await service.sendReply(body, reqCtrl.signal);
+        return sendJson(res, 200, { ok: true, result });
+      }
+
+      if (method === "POST" && pathname === "/v1/reactions") {
+        const authErr = authorize(req, "reply");
+        if (authErr) return sendError(res, authErr);
+        const body = await readJsonBody<GatewayReactionRequest>(req);
+        const result = await service.sendReaction(body, reqCtrl.signal);
         return sendJson(res, 200, { ok: true, result });
       }
 

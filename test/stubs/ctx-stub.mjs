@@ -77,6 +77,8 @@ if (role === "lark") {
     case "im +messages-reply":
     case "im +messages-send":
       ok({ message_id: `om_sent_${Date.now()}` });
+    case "im reactions":
+      ok({ reaction_id: `rx_${Date.now()}` });
     case "docs +create":
       ok({ document: { url: "https://example.feishu.cn/docx/weekly123" } });
     case "task +create":

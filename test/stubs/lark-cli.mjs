@@ -191,6 +191,17 @@ if (key.startsWith("event consume")) {
       m.patches++;
       ok({});
     }
+    case "im reactions create": {
+      state.reactions ??= [];
+      const reaction_id = nextId("rx");
+      state.reactions.push({
+        reaction_id,
+        message_id: params.message_id,
+        emoji_type: data.reaction_type?.emoji_type,
+        as: flag("--as") ?? "user",
+      });
+      ok({ reaction_id, reaction_type: data.reaction_type });
+    }
     case "drive +batch-query-comments":
       ok({ items: [{ comment_id: flag("--comment-ids"), reply_list: { replies: [{ content: "@主人 这里请补充一下数据来源" }] } }] });
     case "minutes +detail":
