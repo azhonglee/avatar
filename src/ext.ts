@@ -137,9 +137,14 @@ export interface Extensions {
       signal?: AbortSignal,
     ): Promise<string>;
     /** 为个人 Web 触发的消息经网关添加确认表情 */
-    personalWebReact?(
-      args: { chat_id: string; message_id: string; reaction_type: string; conv_name?: string },
-      signal?: AbortSignal,
-    ): Promise<void>;
+    personalWebReact?(args: PersonalWebReactArgs, signal?: AbortSignal): Promise<void>;
   };
+}
+
+/** 个人 Web 确认表情请求参数（ext 接口、BotHandler hooks 与 PersonalWebBridge 共用） */
+export interface PersonalWebReactArgs {
+  chat_id: string;
+  message_id: string;
+  reaction_type: string;
+  conv_name?: string;
 }

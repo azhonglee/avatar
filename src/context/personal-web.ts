@@ -5,6 +5,7 @@ import type { App } from "../app.ts";
 import type { CtxPersonalWebStatus } from "../api/types.ts";
 import type { Config } from "../config.ts";
 import { PermanentEffectError } from "../effects.ts";
+import type { PersonalWebReactArgs } from "../ext.ts";
 import { FeishuGatewayClient } from "../gateway/client.ts";
 import {
   ENV_NAME_RE,
@@ -1543,10 +1544,7 @@ export class PersonalWebBridge {
    *   - 与 sendVerifiedReply 共用相同的开关、排除/静音与账号绑定门禁；
    *   - 仅当开启 context.enabled + personal_web.enabled + send_replies 且会话未被排除/静音时才发起 POST /v1/reactions。
    */
-  async sendReaction(
-    args: { chat_id: string; message_id: string; reaction_type: string; conv_name?: string },
-    signal?: AbortSignal,
-  ): Promise<void> {
+  async sendReaction(args: PersonalWebReactArgs, signal?: AbortSignal): Promise<void> {
     if (!this.cfg.context.enabled || !this.cfg.context.personal_web.enabled || !this.cfg.context.personal_web.send_replies) {
       return;
     }

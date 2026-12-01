@@ -335,7 +335,9 @@ test("run：常驻进程处理主人私信指令和文档评论事件，并能�
       const replied = added.some((m) => !m.msg_type);
       const commentTask = Object.values(s.tasks).some((t) => (t as { description: string }).description.includes("comment:c1"));
       const candidateCard = added.some((m) => m.msg_type === "interactive" && JSON.stringify(m.card).includes("候选任务"));
-      return replied && commentTask && candidateCard;
+      // 确认表情与回答并行发出（不阻塞回复），需单独等待其落盘
+      const reacted = (s.reactions ?? []).some((r: { message_id: string }) => r.message_id === "om_cmd");
+      return replied && commentTask && candidateCard && reacted;
     };
     while (!done() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 200));
     assert.ok(done(), `常驻进程未按预期处理事件。输出：\n${output}`);

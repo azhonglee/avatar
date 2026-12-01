@@ -42,6 +42,15 @@ function makeTmp(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
+/** 确认表情与回答并行发出（调用方不等待），断言前轮询等待其完成。 */
+async function waitFor(cond: () => boolean, timeoutMs = 5_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!cond()) {
+    if (Date.now() > deadline) throw new Error("waitFor 超时");
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
 function buildMessageBytes(opts: {
   id: string;
   chatId: string;
@@ -586,15 +595,26 @@ describe("ack reaction before answering (Bot DM + Personal Web)", () => {
         abortCtrl.abort();
         if (opts?.signal?.aborted) throw new Error("aborted during reaction");
       };
-      await assert.rejects(
-        () =>
-          app.bot.onMessage(
-            { sender_id: "ou_owner", chat_type: "p2p", message_id: "om_abort_rx", content: "/help" },
-            { signal: abortCtrl.signal, attempt: 1 },
-          ),
-        /aborted during reaction/,
+      await assert.rejects(() =>
+        app.bot.onMessage(
+          { sender_id: "ou_owner", chat_type: "p2p", message_id: "om_abort_rx", content: "/help" },
+          { signal: abortCtrl.signal, attempt: 1 },
+        ),
       );
       assert.equal(app.store.get("op.bot.reply.om_abort_rx"), undefined, "中止时不得在 store.once 中缓存半截回复");
+
+      // 8) Slow / hanging reaction never delays the answer
+      let releaseSlow!: () => void;
+      const slowDone = new Promise<void>((r) => (releaseSlow = r));
+      app.lark.addReaction = async () => slowDone;
+      const sentBeforeSlow = sent.length;
+      await app.bot.onMessage(
+        { sender_id: "ou_owner", chat_type: "p2p", message_id: "om_slow_rx", content: "/help" },
+        { signal: new AbortController().signal, attempt: 1 },
+      );
+      assert.equal(sent.length, sentBeforeSlow + 1, "表情请求未完成时也必须立即回复");
+      assert.equal(sent.at(-1)?.idem, "reply-om_slow_rx");
+      releaseSlow();
       app.lark.addReaction = origAdd;
     } finally {
       app.store.db.close();
@@ -714,15 +734,16 @@ describe("ack reaction before answering (Bot DM + Personal Web)", () => {
       });
       await app.engine.drain(["chat", "effect"]);
 
+      // 表情与回答并行（不阻塞），这里只断言最终贴上且回复正常发出，不再断言先后
+      await waitFor(() => mock.reactions.length >= 1);
       const harnessTimes1 = fs.readFileSync(calledFile, "utf8").trim().split("\n").map(Number);
+      assert.equal(harnessTimes1.length, 1);
       assert.equal(mock.reactions.length, 1);
       assert.deepEqual(
         { messageId: mock.reactions[0].messageId, reactionType: mock.reactions[0].reactionType },
         { messageId: "msg-100", reactionType: "OnIt" },
       );
       assert.equal(mock.replies.length, 1);
-      assert.ok(mock.reactions[0].at <= harnessTimes1[0], "群聊确认表情必须在启动模型前添加");
-      assert.ok(mock.reactions[0].at <= mock.replies[0].at, "群聊确认表情必须在回复消息发出前添加");
       assert.match(mock.replies[0].text, /进度一切正常，今晚发布。/);
 
       // 2) Full end-to-end DM happy path: reaction succeeds BEFORE harness invocation AND BEFORE reply
@@ -756,15 +777,15 @@ describe("ack reaction before answering (Bot DM + Personal Web)", () => {
       });
       await app.engine.drain(["chat", "effect"]);
 
+      await waitFor(() => mock.reactions.length >= 2);
       const harnessTimes2 = fs.readFileSync(calledFile, "utf8").trim().split("\n").map(Number);
+      assert.equal(harnessTimes2.length, 2);
       assert.equal(mock.reactions.length, 2);
       assert.deepEqual(
         { messageId: mock.reactions[1].messageId, reactionType: mock.reactions[1].reactionType },
         { messageId: "msg-dm-1", reactionType: "OnIt" },
       );
       assert.equal(mock.replies.length, 2);
-      assert.ok(mock.reactions[1].at <= harnessTimes2[1], "DM 确认表情必须在启动模型前添加");
-      assert.ok(mock.reactions[1].at <= mock.replies[1].at, "DM 确认表情必须在回复发出前添加");
 
       // 3) All rejected triggers MUST NOT call hooks.react at all (explicit spy counter + valid registered message IDs)
       let reactCalls = 0;
@@ -827,27 +848,35 @@ describe("ack reaction before answering (Bot DM + Personal Web)", () => {
       assert.equal(badHarnessFx[0].op, "notify");
       assert.match((badHarnessFx[0] as { args: { markdown: string } }).args.markdown, /处理失败/);
 
-      // 3d) Chat discovered as denied during loadRecentContext aborts BEFORE react
+      assert.equal(reactCalls, 0, "所有被拒触发路径绝不能调用 hooks.react");
+      assert.equal(mock.reactions.length, beforeRejects, "所有被拒触发路径绝不能向网关发送确认表情");
+
+      // 3d) OnIt 在 loadRecentContext 之前并行发出；背景加载中发现命中排除时仍中止回答（实时名单由 sendReaction 与网关再核验）
       let lateDenied = false;
+      let lateReactCalls = 0;
+      let reactCallsAtContextLoad = -1;
       const lateDeniedFx = await app.bot.onPersonalWebTrigger(
         { ...baseEv, message_id: "msg-late-denied" },
         { signal: new AbortController().signal, attempt: 1 },
         {
           isChatDenied: () => lateDenied,
           loadRecentContext: async () => {
+            reactCallsAtContextLoad = lateReactCalls;
             lateDenied = true;
             return "";
           },
-          react: countedReact,
+          react: async () => {
+            lateReactCalls++;
+          },
         },
       );
       assert.deepEqual(lateDeniedFx, []);
-
-      assert.equal(reactCalls, 0, "所有被拒触发路径绝不能调用 hooks.react");
-      assert.equal(mock.reactions.length, beforeRejects, "所有被拒触发路径绝不能向网关发送确认表情");
+      assert.equal(reactCallsAtContextLoad, 1, "确认表情必须在加载会话背景前发起");
+      assert.equal(lateReactCalls, 1);
 
       // 4) Upstream reaction failure (status=500 -> 502) degrades gracefully and still replies
       mock.setReactionFailStatus(500);
+      let degradedReact: Promise<void> | undefined;
       const degradedFx = await app.bot.onPersonalWebTrigger(
         {
           ...baseEv,
@@ -861,9 +890,15 @@ describe("ack reaction before answering (Bot DM + Personal Web)", () => {
           anchor: { id: "msg-dm-degraded", conversationId: "chat-dm", rootId: "", parentId: "", threadId: "", position: 6, createdAtMs: Date.now() },
         },
         { signal: new AbortController().signal, attempt: 1 },
-        hooks,
+        {
+          ...hooks,
+          react: (args, signal) => (degradedReact = countedReact(args, signal)),
+        },
       );
+      // 表情不阻塞回答：等这次失败的表情请求收尾后再恢复 mock，确认它确实失败且未贴上
+      await assert.rejects(() => degradedReact ?? Promise.resolve());
       mock.setReactionFailStatus(0);
+      assert.equal(mock.reactions.length, beforeRejects);
       assert.equal(degradedFx.length, 1);
       assert.equal(degradedFx[0].op, "pw.reply");
 
@@ -884,23 +919,33 @@ describe("ack reaction before answering (Bot DM + Personal Web)", () => {
       // 6) Abort during hooks.react propagates cleanly and does not cache reply in store.once
       assert.ok(app.store.get("op.pw.agent.reply.msg-100"), "成功回复的个人 Web 消息应写入 op.pw.agent.reply.<id>");
       const pwAbortCtrl = new AbortController();
-      await assert.rejects(
-        () =>
-          app.bot.onPersonalWebTrigger(
-            { ...baseEv, message_id: "msg-pw-abort" },
-            { signal: pwAbortCtrl.signal, attempt: 1 },
-            {
-              isChatDenied: () => false,
-              react: async (_args, sig) => {
-                pwAbortCtrl.abort();
-                if (sig?.aborted) throw new Error("aborted during pw react");
-              },
+      await assert.rejects(() =>
+        app.bot.onPersonalWebTrigger(
+          { ...baseEv, message_id: "msg-pw-abort" },
+          { signal: pwAbortCtrl.signal, attempt: 1 },
+          {
+            isChatDenied: () => false,
+            react: async (_args, sig) => {
+              pwAbortCtrl.abort();
+              if (sig?.aborted) throw new Error("aborted during pw react");
             },
-          ),
-        /aborted during pw react/,
+          },
+        ),
       );
       assert.equal(app.store.get("op.pw.agent.reply.msg-pw-abort"), undefined, "个人 Web 贴表情期间中止不得缓存回复");
       assert.equal(notified.length, 0);
+
+      // 7) Slow / hanging gateway reaction never delays the answer
+      let releasePwSlow!: () => void;
+      const pwSlowDone = new Promise<void>((r) => (releasePwSlow = r));
+      const slowFx = await app.bot.onPersonalWebTrigger(
+        { ...baseEv, message_id: "msg-pw-slow" },
+        { signal: new AbortController().signal, attempt: 1 },
+        { isChatDenied: () => false, react: async () => pwSlowDone },
+      );
+      assert.equal(slowFx.length, 1);
+      assert.equal(slowFx[0].op, "pw.reply", "表情请求未完成时也必须正常产出回复");
+      releasePwSlow();
     } finally {
       app.store.db.close();
       await server.stop();
