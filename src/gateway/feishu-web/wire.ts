@@ -13,6 +13,7 @@ export const CMD_SEND_MESSAGE = 5;
 export const CMD_PUSH_PACKET = 6;
 export const CMD_READ_MESSAGE = 8;
 export const CMD_PUT_REACTION = 25;
+export const CMD_DELETE_REACTION = 26;
 export const CMD_HISTORY = 43;
 export const CMD_CHAT_MODE = 64;
 
@@ -373,6 +374,11 @@ export function encodeReplyPacket(
 
 /** Encode a reactions.PutReactionRequest payload (command 25: field 1 = messageId, field 2 = reactionType). */
 export function encodePutReactionPayload(messageId: string, reactionType: string): Buffer {
+  return new ProtoWriter().str(1, messageId).str(2, reactionType).finish();
+}
+
+/** Encode a reactions.DeleteReactionRequest payload (command 26: field 1 = messageId, field 2 = reactionType). */
+export function encodeDeleteReactionPayload(messageId: string, reactionType: string): Buffer {
   return new ProtoWriter().str(1, messageId).str(2, reactionType).finish();
 }
 

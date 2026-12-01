@@ -115,7 +115,7 @@ export class FeishuGatewayClient {
   }
 
   private requestJson<T>(
-    method: "GET" | "POST",
+    method: "GET" | "POST" | "DELETE",
     reqPath: string,
     scope: "read" | "reply",
     body?: unknown,
@@ -244,6 +244,14 @@ export class FeishuGatewayClient {
 
   async sendReaction(req: GatewayReactionRequest, signal?: AbortSignal): Promise<GatewayReactionResult> {
     const res = await this.requestJson<GatewayReactionResponse>("POST", "/v1/reactions", "reply", req, {
+      signal,
+      timeoutMs: DEFAULT_REACTION_TIMEOUT_MS,
+    });
+    return res.result;
+  }
+
+  async deleteReaction(req: GatewayReactionRequest, signal?: AbortSignal): Promise<GatewayReactionResult> {
+    const res = await this.requestJson<GatewayReactionResponse>("DELETE", "/v1/reactions", "reply", req, {
       signal,
       timeoutMs: DEFAULT_REACTION_TIMEOUT_MS,
     });

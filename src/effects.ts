@@ -33,12 +33,23 @@ export interface EffectHooks {
    */
   pwReply?: (args: { chat_id: string; message_id: string; root_id?: string; text: string; cid: string }) => Promise<void>;
   /**
+   * 个人 Web 回复投递完成或永久失败后，异步撤回触发消息上的 OnIt 确认表情（best-effort，不阻塞投递）。
+   */
+  pwClearReaction?: (args: { chat_id: string; message_id: string }) => Promise<void>;
+  /**
    * 自定义文档写入器（当 kb.provider === "llm_wiki" 时由 createApp 注册，将周报等确认草稿落盘到 LLM Wiki 并触发 rescan）。
    */
   createDoc?: (args: { title: string; markdown: string; category?: string }) => Promise<string>;
 }
 
 export function effectHandler(cfg: Config, ledger: Ledger, board: Board, lark: Lark, store: Store, hooks: EffectHooks = {}): Handler<Effect> {
+  const clearPwReaction = (chatId: string, messageId: string) => {
+    try {
+      void hooks.pwClearReaction?.({ chat_id: chatId, message_id: messageId })?.catch(() => undefined);
+    } catch {
+      // best-effort 撤回确认表情，绝不因自定义 hook 抛错影响主流程
+    }
+  };
   return {
     kind: "effect",
     concurrency: 1,
@@ -101,10 +112,12 @@ export function effectHandler(cfg: Config, ledger: Ledger, board: Board, lark: L
           } catch (err) {
             if (err instanceof PermanentEffectError) {
               ledger.transition(item, { state: "dead", terminal: true, error: errMsg(err) });
+              clearPwReaction(e.args.chat_id, e.args.message_id);
               return;
             }
             throw err;
           }
+          clearPwReaction(e.args.chat_id, e.args.message_id);
           break;
         }
         case "meego.comment": {
@@ -142,7 +155,12 @@ export function effectHandler(cfg: Config, ledger: Ledger, board: Board, lark: L
       }
       ledger.transition(item, { state: "done", terminal: true });
     },
-    onExhausted: () => ({ patch: { state: "dead" } }),
+    onExhausted: (item) => {
+      if (item.payload.op === "pw.reply") {
+        clearPwReaction(item.payload.args.chat_id, item.payload.args.message_id);
+      }
+      return { patch: { state: "dead" } };
+    },
   };
 }
 

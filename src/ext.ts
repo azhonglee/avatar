@@ -143,8 +143,10 @@ export interface Extensions {
       opts: { conv: string; conv_name: string; exclude_obs_id?: string; anchor?: GatewayAnchor },
       signal?: AbortSignal,
     ): Promise<string>;
-    /** 为个人 Web 触发的消息经网关添加确认表情 */
-    personalWebReact?(args: PersonalWebReactArgs, signal?: AbortSignal): Promise<void>;
+    /** 为个人 Web 触发的消息经网关添加确认表情（返回 false 表示被本地门禁跳过） */
+    personalWebReact?(args: PersonalWebReactArgs, signal?: AbortSignal): Promise<boolean | void>;
+    /** 回答发出或收尾后，为个人 Web 触发的消息经网关撤回确认表情 */
+    personalWebClearReact?(args: PersonalWebReactArgs, signal?: AbortSignal): Promise<void>;
   };
 }
 
