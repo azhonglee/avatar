@@ -63,7 +63,12 @@ export function registerDispatchCommands(app: App, dispatcher: Dispatcher): void
     target: (a) => a.summary,
     run: async (a) => {
       const id = dispatcher.create({ summary: a.summary, description: a.description, harness: a.harness, repo: a.repo });
-      return { ok: true, message: "已创建派单，进度会通过飞书卡片实时更新", target: id };
+      const cardsOn = Boolean(app.ext.cards && cfg.cards.enabled);
+      return {
+        ok: true,
+        message: cardsOn ? "已创建派单，进度会通过飞书卡片实时更新" : "已创建派单，进度与结果会通过飞书私信通知",
+        target: id,
+      };
     },
   });
 

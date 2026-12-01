@@ -183,6 +183,8 @@ export class BotHandler {
   sync?: DomainSync;
   /** /do 不带参数时发派单表单卡片（由卡片模块提供）；返回 false 表示没有发 */
   doForm?: (messageId: string) => boolean;
+  /** 可选：判断交互卡片服务是否已启动且启用（与 Dispatcher.cardsEnabled 保持一致） */
+  cardsEnabled?: () => boolean;
   /** 跟踪在途的确认表情添加与撤回请求：防止并发重入与「先删后贴」竞态，并供优雅停机排空 */
   private readonly pendingBotAcks = new Map<string, Promise<string | undefined>>();
   private readonly pendingPwAcks = new Map<string, Promise<boolean>>();
@@ -765,12 +767,24 @@ export class BotHandler {
             ref: `local:bot_${ctx.messageId.replace(/[^A-Za-z0-9_-]/g, "").slice(-10) || Date.now()}`,
           });
           this.kick();
-          return { ok: true, text: `已创建派单（${id}），进度与验收结果将通过飞书交互卡片实时更新。` };
+          const cardsOn = this.cardsEnabled ? this.cardsEnabled() : this.cfg.cards.enabled;
+          return {
+            ok: true,
+            text: cardsOn
+              ? `已创建派单（${id}），进度与验收结果将通过飞书交互卡片实时更新。`
+              : `已创建派单（${id}），进度与验收结果将通过飞书私信通知。`,
+          };
         }
         case "/remember": {
           const rawArg = text.trim().slice(cmd.length).trim();
           if (!rawArg) {
-            return { ok: true, text: "用法：/remember <标题> | <结论正文>（或直接写结论正文，系统会生成待确认的知识沉淀草稿卡片）" };
+            const cardsOn = this.cardsEnabled ? this.cardsEnabled() : this.cfg.cards.enabled;
+            return {
+              ok: true,
+              text: cardsOn
+                ? "用法：/remember <标题> | <结论正文>（或直接写结论正文，系统会生成待确认的知识沉淀草稿卡片）"
+                : "用法：/remember <标题> | <结论正文>（或直接写结论正文，系统会生成待确认的知识沉淀草稿）",
+            };
           }
           if (!this.sync) {
             return { ok: true, text: "当前未连接工作上下文同步契约，无法提交知识沉淀草稿。" };

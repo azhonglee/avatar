@@ -35,6 +35,7 @@ import {
   evaluateLocalGatewayDenyChats,
   getPersonalWebBridge,
   inspectPersonalWebBoundary,
+  inspectPersonalWebDenyChats,
   inspectPersonalWebGateway,
   legacyPersonalWebArtifacts,
   migratePersonalWebKv,
@@ -209,6 +210,11 @@ export function registerDelivery(app: App): void {
       title: "个人 Web 令牌隔离边界",
       run: async () => inspectPersonalWebBoundary(app, env),
     },
+    {
+      id: "personal_web_deny_chats",
+      title: "个人 Web 排除群规则",
+      run: async () => inspectPersonalWebDenyChats(app, { timeoutMs: Math.min(cmdTimeout, 3_000) }),
+    },
   ]);
 
   // 升级兼容：将 v1 遗留的 ctx.personal_web.* / ctx.pw_gateway.* kv 键幂等迁入 pw.*（保留账号绑定与网关游标）
@@ -230,6 +236,7 @@ export function registerDelivery(app: App): void {
 
   const bot = new BotHandler(cfg, app.lark, app.store, ledger, dispatcher, () => engine.kick());
   bot.sync = app.sync;
+  bot.cardsEnabled = () => Boolean(app.ext.cards && cfg.cards.enabled);
   setDeliveryBot(app, bot);
 
   const todayIso = () => new Intl.DateTimeFormat("en-CA", { timeZone: cfg.owner.timezone }).format(new Date());
@@ -356,11 +363,16 @@ export function registerDelivery(app: App): void {
         source_ref: { ...req.source_ref, item_id: req.source_ref.item_id.trim() },
       });
       engine.kick();
+      const cardsOn = Boolean(app.ext.cards && cfg.cards.enabled);
       return {
         ok: true,
         dispatchId: res.id,
         reused: res.reused,
-        message: res.reused ? "该事项已有进行中的派单，已直接复用" : "已创建派单，进度与验收将通过飞书卡片更新",
+        message: res.reused
+          ? "该事项已有进行中的派单，已直接复用"
+          : cardsOn
+            ? "已创建派单，进度与验收将通过飞书卡片更新"
+            : "已创建派单，进度与验收将通过飞书私信通知",
       };
     },
     statusOf: (dispatchId) => buildDeliveryLifecycleEvent(ledger, dispatchId),
@@ -515,7 +527,12 @@ export function registerDelivery(app: App): void {
       const p = resolveProvider(cfg, repoOf(cfg, w.payload)!);
       if ("error" in p) throw new CommandError("conflict", p.error);
       enqueue(w, "create_pr", { title: a.title || undefined, draft: a.draft ?? cfg.delivery.draft_pr, provider: p.name });
-      return { ok: true, message: `正在推送分支并创建${(a.draft ?? cfg.delivery.draft_pr) ? "草稿 " : " "}${prLabel(p.cfg.type)}，完成后会更新派单卡片`, target: w.id };
+      const cardsOn = Boolean(app.ext.cards && cfg.cards.enabled);
+      return {
+        ok: true,
+        message: `正在推送分支并创建${(a.draft ?? cfg.delivery.draft_pr) ? "草稿 " : " "}${prLabel(p.cfg.type)}，完成后会${cardsOn ? "更新派单卡片" : "通过飞书私信通知"}`,
+        target: w.id,
+      };
     },
   });
 

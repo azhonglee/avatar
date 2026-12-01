@@ -32,6 +32,7 @@ import {
   CURSOR_KV_KEY,
   EPOCH_KV_KEY,
   getPersonalWebBridge,
+  inspectPersonalWebDenyChats,
   migratePersonalWebKv,
   OPEN_GROUP_CACHE_TTL_MS,
   PersonalWebBridge,
@@ -217,6 +218,8 @@ describe("PR #23 审查发现项回归测试", () => {
       );
       try {
         const created = await appOff.commands.exec("dispatch.create", { summary: "无卡片通知测试", repo: "demo", harness: "codex" }, { source: "cli", actor: "owner" });
+        assert.match(created.message, /飞书私信通知/, "cards.enabled=false 时 dispatch.create 文案应提示私信通知而非卡片");
+        assert.doesNotMatch(created.message, /卡片/);
         const dispatchId = created.target!;
         appOff.engine.start();
         try {
@@ -232,6 +235,13 @@ describe("PR #23 审查发现项回归测试", () => {
         } finally {
           await appOff.engine.stop();
         }
+        const botDoOff = await getDeliveryBot(appOff)!.handle("/do [codex] 无卡片私聊派单文案验证 repo: demo", {
+          signal: new AbortController().signal,
+          attempt: 1,
+          messageId: "om_do_off_copy",
+        });
+        assert.match(botDoOff, /飞书私信通知/, "cards.enabled=false 时 /do 回复文案应提示私信通知而非卡片");
+        assert.doesNotMatch(botDoOff, /卡片/);
 
         const effects = appOff.ledger.list<{ op?: string; args?: { markdown?: string; kind?: string; filename?: string } }>({ kinds: ["effect"] });
         const startNotify = effects.find((e) => e.ref === dispatchId && e.payload.op === "notify" && e.payload.args?.kind === "progress");
@@ -266,6 +276,7 @@ describe("PR #23 审查发现项回归测试", () => {
       );
       try {
         const created = await appOn.commands.exec("dispatch.create", { summary: "有卡片不重复通知", repo: "demo", harness: "codex" }, { source: "cli", actor: "owner" });
+        assert.match(created.message, /飞书卡片/, "cards.enabled=true 时 dispatch.create 文案应提示飞书卡片更新");
         const dispatchId = created.target!;
         appOn.engine.start();
         try {
@@ -273,6 +284,12 @@ describe("PR #23 审查发现项回归测试", () => {
         } finally {
           await appOn.engine.stop();
         }
+        const botDoOn = await getDeliveryBot(appOn)!.handle("/do [codex] 有卡片私聊派单文案验证 repo: demo", {
+          signal: new AbortController().signal,
+          attempt: 1,
+          messageId: "om_do_on_copy",
+        });
+        assert.match(botDoOn, /飞书交互卡片/, "cards.enabled=true 时 /do 回复文案应提示飞书交互卡片更新");
         const dispNotifies = appOn.ledger
           .list<{ op?: string }>({ kinds: ["effect"] })
           .filter((e) => e.ref === dispatchId && e.payload.op === "notify");
@@ -524,10 +541,28 @@ describe("PR #23 审查发现项回归测试", () => {
         assert.equal(readCachedOpenGroup(app2.store, "oc_secret_m2")?.name, "模式二新保密群", "TTL 到期后应刷新改名后的新群名");
         assert.equal(app2.ledger.list({ kinds: ["chat"] }).length, 1, "改名后的保密群必须继续被拦截，不得永久绕过");
 
-        // 无法解析的 oc_ 规则（lark-cli 查不到且无 native->oc_ 映射）必须 fail-closed 拦截，绝不放行代答
+        // 全部 oc_ 规则可解析时 doctor 检查应返回 ok
+        const doctorOk = await inspectPersonalWebDenyChats(app2);
+        assert.equal(doctorOk.status, "ok");
+
+        // 无法解析的 oc_ 规则（lark-cli 查不到且无 native->oc_ 映射）必须 fail-closed 拦截，且发出按天去重告警 + doctor warn
         app2.cfg.delivery.gateway.deny_chats = ["oc_unknown_unresolvable"];
         await bridge2.handleGatewayEvent(makePwEvent(4, { id: "m-m2-failclosed", conversationId: "7382920003", chatName: "任意群" }));
         assert.equal(app2.ledger.list({ kinds: ["chat"] }).length, 1, "无法解析的 oc_ 规则必须 fail-closed 拒绝，不得静默失效");
+        // 过 61 秒冷却再次触发，同一天内告警私信必须去重，仅 1 条
+        fakeNow += 61_000;
+        await bridge2.handleGatewayEvent(makePwEvent(5, { id: "m-m2-failclosed-2", conversationId: "7382920003", chatName: "任意群" }));
+        const ocAlerts = app2.ledger
+          .list<{ op?: string; args?: { kind?: string; markdown?: string } }>({ kinds: ["effect"] })
+          .filter((e) => e.ref === "pw.deny_oc_unresolved:oc_unknown_unresolvable" && e.payload.op === "notify");
+        assert.equal(ocAlerts.length, 1, "无法解析的 oc_ 规则进入 fail-closed 拦截时应按天去重发出 1 条 failure 私信告警");
+        assert.equal(ocAlerts[0]!.payload.args?.kind, "failure");
+        assert.match(ocAlerts[0]!.payload.args?.markdown ?? "", /oc_unknown_unresolvable/);
+
+        const doctorWarn = await inspectPersonalWebDenyChats(app2);
+        assert.equal(doctorWarn.status, "warn", "doctor 必须报告无法解析的 oc_ 排除规则");
+        assert.match(doctorWarn.detail, /oc_unknown_unresolvable/);
+        assert.ok(doctorWarn.fix.length > 0);
       } finally {
         app2.store.db.close();
       }

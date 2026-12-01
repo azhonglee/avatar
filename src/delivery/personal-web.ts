@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { App } from "../app.ts";
 import type { Config } from "../config.ts";
-import { PermanentEffectError } from "../effects.ts";
+import { notify, PermanentEffectError } from "../effects.ts";
 import { FeishuGatewayClient } from "../gateway/client.ts";
 import {
   ENV_NAME_RE,
@@ -797,6 +797,42 @@ function formatEnvFileFixHint(resolved: ResolvedGatewayClientConfig, envFileLabe
   return `检查或重新生成 ${backtick(envFileLabel)}`;
 }
 
+/** 检查 `delivery.gateway.deny_chats` 中的 `oc_*` 开放平台群规则是否均可解析群名，避免静默 fail-closed 暂停代答。 */
+export async function inspectPersonalWebDenyChats(
+  app: App,
+  opts: { timeoutMs?: number } = {},
+): Promise<PersonalWebCheckResult> {
+  const { cfg } = app;
+  const gwCfg = cfg.delivery.gateway;
+  if (!cfg.delivery.enabled || !gwCfg.enabled) {
+    return { status: "skip", detail: "个人 Web 通道未启用", fix: "" };
+  }
+  const ocRules = [...new Set(gwCfg.deny_chats.map((r) => r.trim()).filter((r) => r.startsWith("oc_")))];
+  if (!ocRules.length) {
+    return { status: "skip", detail: "未配置 oc_ 形式的排除群规则", fix: "" };
+  }
+  const timeoutMs = opts.timeoutMs ?? 3_000;
+  const unresolved: string[] = [];
+  for (const ocId of ocRules) {
+    const known = resolveOpenGroupNames(app.store, (id) => app.sync.lookupConvAlias("open_group_name", id), ocId);
+    if (known.length) continue;
+    const live = realConvName(await app.lark.getChatName(ocId, { timeoutMs }).catch(() => ""));
+    if (live) {
+      app.store.set(`${ALIAS_OPEN_GROUP_PREFIX}${ocId}`, JSON.stringify({ name: live, at: Date.now() }));
+      continue;
+    }
+    unresolved.push(ocId);
+  }
+  if (unresolved.length) {
+    return {
+      status: "warn",
+      detail: `${backtick("delivery.gateway.deny_chats")} 中有 ${unresolved.length} 条 ${backtick("oc_")} 规则无法解析群名（${unresolved.join("、")}），当前已按 fail-closed 拦截个人 Web 代答`,
+      fix: `核对群 ID 是否拼写正确、确认本人或机器人仍在群内且 ${backtick("lark-cli")} 具备 ${backtick("im chats get")} 权限，或改用群名称关键字写入 ${backtick("delivery.gateway.deny_chats")}`,
+    };
+  }
+  return { status: "ok", detail: `已解析全部 ${ocRules.length} 条 oc_ 排除群规则`, fix: "" };
+}
+
 /** 个人 Web 令牌隔离边界同步检查（独立于网络探测，供 `pa doctor` 与 `inspectPersonalWebGateway` 共用）。 */
 export function inspectPersonalWebBoundary(
   app: App,
@@ -1418,6 +1454,19 @@ export class PersonalWebBridge {
                 log("warn", "无法解析 delivery.gateway.deny_chats 中的 oc_ 群名，已按 fail-closed 拦截个人 Web 代答", {
                   open_chat_id: ocId,
                 });
+                const day = new Intl.DateTimeFormat("en-CA", { timeZone: this.cfg.owner.timezone }).format(new Date(doneAt));
+                const ocHash = crypto.createHash("sha256").update(ocId).digest("hex").slice(0, 12);
+                this.app.ledger.emit(
+                  `pw.deny_oc_unresolved:${ocId}`,
+                  [
+                    notify(
+                      `⚠️ \`delivery.gateway.deny_chats\` 中的群 ID \`${ocId}\` 无法解析群名，为防误答敏感群当前已按 fail-closed 暂停个人 Web 代答。\n请核对群 ID 是否有效、确认账号或机器人仍在群内且 \`lark-cli\` 具备 \`im chats get\` 权限，或改用群名称关键字写入配置；可运行 \`pa doctor\` 查看详情。`,
+                      "failure",
+                    ),
+                  ],
+                  `pw-deny-oc:${day}:${ocHash}`,
+                );
+                this.app.engine.kick();
               }
             }
           } catch {
