@@ -3,7 +3,7 @@ import type { Board, KnowledgeBase } from "../board.ts";
 import { ROOT, type Config } from "../config.ts";
 import { notify } from "../effects.ts";
 import { checkpoint, type Ctx, type Handler } from "../engine.ts";
-import type { Extensions } from "../ext.ts";
+import type { Extensions, PersonalWebReactArgs } from "../ext.ts";
 import { MAX_REPLY_TEXT_BYTES, type GatewayAnchor } from "../gateway/protocol.ts";
 import { assertStrictNoToolsHarness, loadPrompt, runHarness, type HarnessResult } from "../harness.ts";
 import type { Effect, Ledger } from "../ledger.ts";
@@ -573,6 +573,8 @@ export function truncateUtf8Bytes(text: string, maxBytes = PW_REPLY_MAX_BYTES, t
   return body + PW_REPLY_TRUNC_SUFFIX + tailSuffix;
 }
 
+export const ACK_REACTION_EMOJI = "OnIt";
+
 export interface PersonalWebTriggerHooks {
   workId?: string;
   isChatDenied?: (chatId: string, convName?: string) => boolean;
@@ -582,6 +584,8 @@ export interface PersonalWebTriggerHooks {
   ) => Promise<string>;
   /** 仅按主人提问做只读知识库预检索（缺省在绑定 this.kb 且启用 llm_wiki 时自动调用 loadPersonalWebKbContext） */
   loadKbContext?: (query: string, signal?: AbortSignal) => Promise<string>;
+  /** 在原消息上添加确认表情（best-effort，与回答并行、不等待，失败只记日志） */
+  react?: (args: PersonalWebReactArgs, signal?: AbortSignal) => Promise<void>;
   /** 覆盖执行期新鲜度上限（毫秒），缺省使用 MAX_AGENT_TRIGGER_AGE_MS */
   maxAgeMs?: number;
 }
@@ -642,6 +646,59 @@ export class BotHandler {
     this.kick = kick;
   }
 
+  /**
+   * 确认表情（best-effort）：调用方不 await，与回答并行，慢请求不拖慢回答；本方法永不 reject，
+   * 中止交由主流程 checkpoint 处理，其他失败只记告警。
+   */
+  private async ackBotMessage(messageId: string, ctx: Ctx): Promise<void> {
+    const mid = messageId.trim();
+    if (!mid || ctx.attempt > 1 || ctx.signal.aborted) return;
+    try {
+      const ackKey = `bot.ack.${mid}`;
+      if (this.store.get(ackKey)) return;
+      this.store.set(ackKey, "1");
+      await this.lark.addReaction(mid, ACK_REACTION_EMOJI, { as: "bot", timeoutMs: 5_000, signal: ctx.signal });
+    } catch (e) {
+      if (ctx.signal.aborted) return;
+      log("warn", "机器人私聊添加确认表情失败（忽略并继续回答）", {
+        message_id: mid,
+        emoji: ACK_REACTION_EMOJI,
+        err: errMsg(e),
+      });
+    }
+  }
+
+  /** 语义同 ackBotMessage：调用方不 await，永不 reject。 */
+  private async ackPersonalWebMessage(
+    args: { chatId: string; messageId: string; convName: string },
+    ctx: Ctx,
+    react?: PersonalWebTriggerHooks["react"],
+  ): Promise<void> {
+    if (!react || ctx.attempt > 1 || ctx.signal.aborted) return;
+    try {
+      const ackKey = `pw.agent.ack.${args.messageId}`;
+      if (this.store.get(ackKey)) return;
+      this.store.set(ackKey, "1");
+      await react(
+        {
+          chat_id: args.chatId,
+          message_id: args.messageId,
+          reaction_type: ACK_REACTION_EMOJI,
+          conv_name: args.convName,
+        },
+        ctx.signal,
+      );
+    } catch (e) {
+      if (ctx.signal.aborted) return;
+      log("warn", "个人 Web 会话添加确认表情失败（忽略并继续回答）", {
+        chat_id: args.chatId,
+        message_id: args.messageId,
+        emoji: ACK_REACTION_EMOJI,
+        err: errMsg(e),
+      });
+    }
+  }
+
   async onMessage(ev: Record<string, unknown>, ctx: Ctx, workId?: string): Promise<void> {
     if (ev.sender_id !== this.cfg.owner.open_id || ev.chat_type !== "p2p") {
       log("warn", "忽略非主人的机器人消息", { sender: ev.sender_id, chat_type: ev.chat_type });
@@ -650,6 +707,8 @@ export class BotHandler {
     const messageId = String(ev.message_id ?? "");
     const text = String(ev.content ?? "").trim();
     const reply = await this.store.once(`bot.reply.${messageId}`, async () => {
+      void this.ackBotMessage(messageId, ctx);
+      checkpoint(ctx);
       try {
         return await this.handle(text, { ...ctx, messageId, workId });
       } catch (e) {
@@ -749,6 +808,25 @@ export class BotHandler {
             markdown: `⚠️ 个人会话（${convName || chatId}）已禁用内置指令 \`${cmd}\`（未向原会话发送任何内容）；请改在飞书机器人私聊中使用。`,
           } satisfies PwReplyOutcome);
         }
+        // 4) 先校验个人 Web 零工具隔离 harness 合法性：违规配置绝不向原会话贴 OnIt 表情，直接私信主人
+        try {
+          assertStrictNoToolsHarness(this.cfg, this.cfg.roles.brain);
+        } catch (e) {
+          log("error", "个人 Web 零工具隔离校验拒绝当前 brain harness", {
+            err: errMsg(e),
+            chat_id: chatId,
+            message_id: messageId,
+          });
+          return JSON.stringify({
+            kind: "notify_failure",
+            markdown: `⚠️ 个人会话（${convName || chatId}）的 @自己 请求处理失败：${truncate(errMsg(e), 500)}\n（未向原会话发送错误文案）`,
+          } satisfies PwReplyOutcome);
+        }
+        // 通过新鲜度、禁用指令与零工具校验后立即贴 OnIt（不等待，与背景加载、检索、模型并行）；
+        // Avatar 侧 sendReaction 与网关仍会用已知/实时会话名核验排除与静音规则。
+        // 预期行为：贴上后若后续中止或失败（命中排除/静音、模型失败、空回复、开关被关），表情保留、原会话不回复，仅私信主人。
+        void this.ackPersonalWebMessage({ chatId, messageId, convName }, ctx, hooks.react);
+        checkpoint(ctx);
         let recentContext = "";
         if (hooks.loadRecentContext && conv) {
           try {
@@ -766,7 +844,7 @@ export class BotHandler {
             throw PW_ABORT_BEFORE_HANDLE;
           }
         }
-        // 4) 仅按主人本次提问做只读知识库预检索（绝不把 <recent_messages> 拼入检索词，防外部消息诱导套库）
+        // 5) 仅按主人本次提问做只读知识库预检索（绝不把 <recent_messages> 拼入检索词，防外部消息诱导套库）
         let kbContext = "";
         const loadKb =
           hooks.loadKbContext ??

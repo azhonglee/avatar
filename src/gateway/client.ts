@@ -9,6 +9,9 @@ import {
   type GatewayEventsResponse,
   type GatewayGapEvent,
   type GatewayHealth,
+  type GatewayReactionRequest,
+  type GatewayReactionResponse,
+  type GatewayReactionResult,
   type GatewayReplyRequest,
   type GatewayReplyResponse,
   type GatewayReplyResult,
@@ -44,6 +47,7 @@ export interface StreamEventsOptions {
 
 const DEFAULT_READ_TIMEOUT_MS = 15_000;
 const DEFAULT_REPLY_TIMEOUT_MS = 45_000;
+const DEFAULT_REACTION_TIMEOUT_MS = 10_000;
 const DEFAULT_SSE_IDLE_MS = 45_000;
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 
@@ -234,6 +238,14 @@ export class FeishuGatewayClient {
     const res = await this.requestJson<GatewayReplyResponse>("POST", "/v1/replies", "reply", req, {
       signal,
       timeoutMs: DEFAULT_REPLY_TIMEOUT_MS,
+    });
+    return res.result;
+  }
+
+  async sendReaction(req: GatewayReactionRequest, signal?: AbortSignal): Promise<GatewayReactionResult> {
+    const res = await this.requestJson<GatewayReactionResponse>("POST", "/v1/reactions", "reply", req, {
+      signal,
+      timeoutMs: DEFAULT_REACTION_TIMEOUT_MS,
     });
     return res.result;
   }

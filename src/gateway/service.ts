@@ -23,6 +23,7 @@ import {
   MAX_CLIENT_DENY_RULES,
   MAX_CONTEXT_LIMIT,
   MAX_REPLY_TEXT_BYTES,
+  REACTION_TYPE_RE,
   type GatewayAnchor,
   type GatewayContextRequest,
   type GatewayContextResponse,
@@ -31,6 +32,8 @@ import {
   type GatewayHealth,
   type GatewayMention,
   type GatewayMessagePayload,
+  type GatewayReactionRequest,
+  type GatewayReactionResult,
   type GatewayReplyRequest,
   type GatewayStatus,
 } from "./protocol.ts";
@@ -780,6 +783,115 @@ export class FeishuGatewayService {
     };
   }
 
+  private validateClientDenyRules(req: { client_deny?: unknown; client_deny_exact?: unknown }): {
+    clientDeny: string[];
+    clientDenyExact: string[];
+  } {
+    if (
+      req.client_deny !== undefined &&
+      (!Array.isArray(req.client_deny) ||
+        req.client_deny.length > MAX_CLIENT_DENY_RULES ||
+        req.client_deny.some((r) => typeof r !== "string" || r.length > MAX_CLIENT_DENY_RULE_LEN))
+    ) {
+      throw new GatewayHttpError(
+        400,
+        "invalid_request",
+        `client_deny 必须是不超过 ${MAX_CLIENT_DENY_RULES} 条、每条不超过 ${MAX_CLIENT_DENY_RULE_LEN} 字符的字符串数组`,
+        true,
+      );
+    }
+    if (
+      req.client_deny_exact !== undefined &&
+      (!Array.isArray(req.client_deny_exact) ||
+        req.client_deny_exact.length > MAX_CLIENT_DENY_RULES ||
+        req.client_deny_exact.some((r) => typeof r !== "string" || r.length > MAX_CLIENT_DENY_RULE_LEN))
+    ) {
+      throw new GatewayHttpError(
+        400,
+        "invalid_request",
+        `client_deny_exact 必须是不超过 ${MAX_CLIENT_DENY_RULES} 条、每条不超过 ${MAX_CLIENT_DENY_RULE_LEN} 字符的字符串数组`,
+        true,
+      );
+    }
+    return {
+      clientDeny: (req.client_deny as string[] | undefined) ?? [],
+      clientDenyExact: (req.client_deny_exact as string[] | undefined) ?? [],
+    };
+  }
+
+  private assertExpectedOwnerEarly(expectedOwner: string, actionLabel: string): void {
+    if (!expectedOwner) return;
+    const currentOwner =
+      (this.store.getKv(GATEWAY_BOUND_OWNER_KEY) ?? "").trim() ||
+      this.getActiveClient()?.owner().id ||
+      this.loginStore.load()?.owner_id ||
+      "";
+    if (currentOwner && currentOwner !== expectedOwner) {
+      throw new GatewayHttpError(
+        409,
+        "account_mismatch",
+        `网关当前账号 ${currentOwner} 与客户端期望绑定账号 ${expectedOwner} 不一致，拒绝${actionLabel}`,
+        true,
+      );
+    }
+  }
+
+  private async ensureWriteClient(expectedOwner: string, actionLabel: string, signal?: AbortSignal): Promise<FeishuWebClient> {
+    let client = this.getActiveClient();
+    if (!client) {
+      const inspected = this.loginStore.inspect();
+      if (inspected.status !== "ok") {
+        const msg =
+          inspected.status === "missing_key"
+            ? inspected.keyError
+              ? `网关凭据解密密钥不可用：${inspected.keyError}`
+              : "网关缺少凭据解密密钥（请运行 feishu-gateway init，或配置 FEISHU_GW_KEY / PA_FEISHU_WEB_KEY / LoadCredential）"
+            : inspected.status === "invalid"
+              ? "网关凭据解密失败或已损坏，请核对密钥或重新执行 feishu-gateway login"
+              : "网关尚未登录个人 Web，请先在网关侧执行 feishu-gateway login";
+        throw new GatewayHttpError(503, "needs_login", msg, true);
+      }
+      try {
+        verifyLoginForGateway(this.store, inspected.login);
+      } catch (e) {
+        throw new GatewayHttpError(409, "account_mismatch", errMsg(e), true);
+      }
+      if (expectedOwner && inspected.login.owner_id !== expectedOwner) {
+        throw new GatewayHttpError(
+          409,
+          "account_mismatch",
+          `网关登录账号 ${inspected.login.owner_id} 与客户端期望绑定账号 ${expectedOwner} 不一致，拒绝${actionLabel}`,
+          true,
+        );
+      }
+      try {
+        client = await FeishuWebClient.connect(
+          inspected.login,
+          {
+            ...this.opts.clientOptions,
+            onSessionConfirmed: (updated) => this.loginStore.saveIfSessionMatches(updated) ?? false,
+          },
+          signal,
+        );
+      } catch (e) {
+        if (isCredentialDeniedError(e)) {
+          throw new GatewayHttpError(503, "needs_login", errMsg(e), true);
+        }
+        throw new GatewayHttpError(502, "gateway_connect_failed", errMsg(e), false);
+      }
+    }
+
+    if (expectedOwner && client.owner().id !== expectedOwner) {
+      throw new GatewayHttpError(
+        409,
+        "account_mismatch",
+        `网关在线账号 ${client.owner().id} 与客户端期望绑定账号 ${expectedOwner} 不一致，拒绝${actionLabel}`,
+        true,
+      );
+    }
+    return client;
+  }
+
   /**
    * 受控个人 Web 回复（仅允许经独立 reply_token 调用）：
    *   - 先检查 inFlightCids 并发锁，避免同一 cid 并发重试被误杀为永久 ambiguous_delivery；
@@ -815,29 +927,7 @@ export class FeishuGatewayService {
     if (req.readback_only !== undefined && typeof req.readback_only !== "boolean") {
       throw new GatewayHttpError(400, "invalid_request", "readback_only 必须是布尔值", true);
     }
-    if (
-      req.client_deny !== undefined &&
-      (!Array.isArray(req.client_deny) ||
-        req.client_deny.length > MAX_CLIENT_DENY_RULES ||
-        req.client_deny.some((r) => typeof r !== "string" || r.length > MAX_CLIENT_DENY_RULE_LEN))
-    ) {
-      throw new GatewayHttpError(400, "invalid_request", `client_deny 必须是不超过 ${MAX_CLIENT_DENY_RULES} 条、每条不超过 ${MAX_CLIENT_DENY_RULE_LEN} 字符的字符串数组`, true);
-    }
-    if (
-      req.client_deny_exact !== undefined &&
-      (!Array.isArray(req.client_deny_exact) ||
-        req.client_deny_exact.length > MAX_CLIENT_DENY_RULES ||
-        req.client_deny_exact.some((r) => typeof r !== "string" || r.length > MAX_CLIENT_DENY_RULE_LEN))
-    ) {
-      throw new GatewayHttpError(
-        400,
-        "invalid_request",
-        `client_deny_exact 必须是不超过 ${MAX_CLIENT_DENY_RULES} 条、每条不超过 ${MAX_CLIENT_DENY_RULE_LEN} 字符的字符串数组`,
-        true,
-      );
-    }
-    const clientDeny = req.client_deny ?? [];
-    const clientDenyExact = req.client_deny_exact ?? [];
+    const { clientDeny, clientDenyExact } = this.validateClientDenyRules(req);
 
     const expectedOwner = req.expected_owner_id?.trim() ?? "";
     const textHash = hashReplyText(req.text);
@@ -849,21 +939,7 @@ export class FeishuGatewayService {
     this.inFlightCids.add(req.cid);
 
     try {
-      if (expectedOwner) {
-        const currentOwner =
-          (this.store.getKv(GATEWAY_BOUND_OWNER_KEY) ?? "").trim() ||
-          this.getActiveClient()?.owner().id ||
-          this.loginStore.load()?.owner_id ||
-          "";
-        if (currentOwner && currentOwner !== expectedOwner) {
-          throw new GatewayHttpError(
-            409,
-            "account_mismatch",
-            `网关当前账号 ${currentOwner} 与客户端期望绑定账号 ${expectedOwner} 不一致，拒绝发送回复`,
-            true,
-          );
-        }
-      }
+      this.assertExpectedOwnerEarly(expectedOwner, "发送回复");
 
       const prev = this.store.getDelivery(req.cid);
       if (prev) {
@@ -900,58 +976,7 @@ export class FeishuGatewayService {
         throw new GatewayHttpError(403, "chat_denied", `目标会话 ${req.chat_id} 已被网关排除，拒绝发送个人 Web 回复`, true);
       }
 
-      let client = this.getActiveClient();
-      if (!client) {
-        const inspected = this.loginStore.inspect();
-        if (inspected.status !== "ok") {
-          const msg =
-            inspected.status === "missing_key"
-              ? inspected.keyError
-                ? `网关凭据解密密钥不可用：${inspected.keyError}`
-                : "网关缺少凭据解密密钥（请运行 feishu-gateway init，或配置 FEISHU_GW_KEY / PA_FEISHU_WEB_KEY / LoadCredential）"
-              : inspected.status === "invalid"
-                ? "网关凭据解密失败或已损坏，请核对密钥或重新执行 feishu-gateway login"
-                : "网关尚未登录个人 Web，请先在网关侧执行 feishu-gateway login";
-          throw new GatewayHttpError(503, "needs_login", msg, true);
-        }
-        try {
-          verifyLoginForGateway(this.store, inspected.login);
-        } catch (e) {
-          throw new GatewayHttpError(409, "account_mismatch", errMsg(e), true);
-        }
-        if (expectedOwner && inspected.login.owner_id !== expectedOwner) {
-          throw new GatewayHttpError(
-            409,
-            "account_mismatch",
-            `网关登录账号 ${inspected.login.owner_id} 与客户端期望绑定账号 ${expectedOwner} 不一致，拒绝发送回复`,
-            true,
-          );
-        }
-        try {
-          client = await FeishuWebClient.connect(
-            inspected.login,
-            {
-              ...this.opts.clientOptions,
-              onSessionConfirmed: (updated) => this.loginStore.saveIfSessionMatches(updated) ?? false,
-            },
-            signal,
-          );
-        } catch (e) {
-          if (isCredentialDeniedError(e)) {
-            throw new GatewayHttpError(503, "needs_login", errMsg(e), true);
-          }
-          throw new GatewayHttpError(502, "gateway_connect_failed", errMsg(e), false);
-        }
-      }
-
-      if (expectedOwner && client.owner().id !== expectedOwner) {
-        throw new GatewayHttpError(
-          409,
-          "account_mismatch",
-          `网关在线账号 ${client.owner().id} 与客户端期望绑定账号 ${expectedOwner} 不一致，拒绝发送回复`,
-          true,
-        );
-      }
+      const client = await this.ensureWriteClient(expectedOwner, "发送回复", signal);
 
       if (readbackOnly && prev) {
         try {
@@ -1076,6 +1101,84 @@ export class FeishuGatewayService {
       return res;
     } finally {
       this.inFlightCids.delete(req.cid);
+    }
+  }
+
+  /**
+   * 受控个人 Web 表情回应（仅允许经独立 reply_token 调用，受与 sendReply 相同的写门禁与黑名单保护）：
+   *   - 强制校验 allow_reply 开关、expected_owner_id 绑定与网关/客户端 deny_chats；
+   *   - 发送前实时回读原消息（确认存在、属于 chat_id 且可用）并强制刷新会话名核验黑名单；
+   *   - 通过原生协议命令 25（reactions.PutReactionRequest）添加表情回应。
+   */
+  async sendReaction(req: GatewayReactionRequest, signal?: AbortSignal): Promise<GatewayReactionResult> {
+    if (!req || typeof req !== "object") {
+      throw new GatewayHttpError(400, "invalid_request", "请求体必须是 JSON 对象", true);
+    }
+    const chatId = typeof req.chat_id === "string" ? req.chat_id.trim() : "";
+    if (!chatId) {
+      throw new GatewayHttpError(400, "invalid_request", "缺少有效的 chat_id", true);
+    }
+    const messageId = typeof req.message_id === "string" ? req.message_id.trim() : "";
+    if (!messageId) {
+      throw new GatewayHttpError(400, "invalid_request", "缺少有效的 message_id", true);
+    }
+    const reactionType = typeof req.reaction_type === "string" ? req.reaction_type.trim() : "";
+    if (!reactionType || !REACTION_TYPE_RE.test(reactionType)) {
+      throw new GatewayHttpError(400, "invalid_reaction_type", "reaction_type 格式无效（需 1-64 位字母/数字/下划线）", true);
+    }
+    if (req.expected_owner_id !== undefined && typeof req.expected_owner_id !== "string") {
+      throw new GatewayHttpError(400, "invalid_request", "expected_owner_id 必须是字符串", true);
+    }
+    const { clientDeny, clientDenyExact } = this.validateClientDenyRules(req);
+    const expectedOwner = req.expected_owner_id?.trim() ?? "";
+
+    this.assertExpectedOwnerEarly(expectedOwner, "添加表情回应");
+    if (!this.cfg.allow_reply) {
+      throw new GatewayHttpError(403, "reply_disabled", "网关未开启回复权限（需在 gateway.yaml 中设置 allow_reply: true）", true);
+    }
+    if (this.isDeniedChat(chatId, "") || this.matchesRules(clientDeny, chatId, "")) {
+      throw new GatewayHttpError(403, "chat_denied", `目标会话 ${chatId} 已被网关排除，拒绝添加表情回应`, true);
+    }
+
+    const client = await this.ensureWriteClient(expectedOwner, "添加表情回应", signal);
+    try {
+      return await client.sendVerifiedReaction(
+        { chatId, messageId, reactionType, signal },
+        {
+          onBeforeSend: ({ chat }) => {
+            const boundNow = (this.store.getKv(GATEWAY_BOUND_OWNER_KEY) ?? "").trim();
+            if (boundNow && boundNow !== client.owner().id) {
+              throw new GatewayHttpError(
+                409,
+                "account_mismatch",
+                `网关绑定账号已切换为 ${boundNow}，拒绝使用旧账号 ${client.owner().id} 添加表情回应`,
+                true,
+              );
+            }
+            if (
+              this.isDeniedChat(chatId, chat.name) ||
+              this.matchesRules(clientDeny, chatId, chat.name) ||
+              this.matchesExactNameRules(clientDenyExact, chat.name)
+            ) {
+              throw new GatewayHttpError(
+                403,
+                "chat_denied",
+                `目标会话「${chat.name || chatId}」已被网关排除，拒绝添加表情回应`,
+                true,
+              );
+            }
+          },
+        },
+      );
+    } catch (err) {
+      if (err instanceof GatewayHttpError) throw err;
+      if (err instanceof UnusableOriginalMessageError || err instanceof MessageNotFoundError) {
+        throw new GatewayHttpError(422, "unusable_original", errMsg(err), true);
+      }
+      if (isCredentialDeniedError(err)) {
+        throw new GatewayHttpError(503, "needs_login", errMsg(err), true);
+      }
+      throw new GatewayHttpError(502, "reaction_failed", errMsg(err), false);
     }
   }
 }

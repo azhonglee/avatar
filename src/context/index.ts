@@ -1160,6 +1160,7 @@ export function registerContext(app: App): ContextService | undefined {
     sendDigest: (mode) => svc.sendDigest(mode),
     isPersonalWebChatDenied: (chatId, convName = "") => svc.personalWeb.isChatDeniedWithKnownName(chatId, convName),
     personalWebRecentContext: (opts, signal) => svc.personalWebRecentContext(opts, signal),
+    personalWebReact: (args, signal) => svc.personalWeb.sendReaction(args, signal),
   };
   return svc;
 }

@@ -102,6 +102,7 @@ function chatHandler(app: Pick<App, "cfg" | "ledger" | "bot" | "ext">): Handler<
             workId: item.id,
             isChatDenied: app.ext.context?.isPersonalWebChatDenied,
             loadRecentContext: app.ext.context?.personalWebRecentContext,
+            react: app.ext.context?.personalWebReact,
           });
           ledger.transition(item, { state: "done", terminal: true }, effects);
           return;

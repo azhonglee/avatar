@@ -156,6 +156,27 @@ export interface GatewayReplyResponse {
   result: GatewayReplyResult;
 }
 
+export interface GatewayReactionRequest {
+  chat_id: string;
+  message_id: string;
+  reaction_type: string;
+  /** 可选：调用方期望网关当前绑定的个人账号 ID，不匹配时原子拒绝（防跨账号误操作） */
+  expected_owner_id?: string;
+  /** 客户端侧的排除规则（会话 ID 或子串关键字），网关在发送前用实时会话名一并核对 */
+  client_deny?: string[];
+  /** 客户端侧的精确会话名排除规则（如静音会话名、oc_ 反查群名），网关仅做精确/规范化私聊名匹配，不做子串误拦 */
+  client_deny_exact?: string[];
+}
+
+export interface GatewayReactionResult {
+  count: number;
+}
+
+export interface GatewayReactionResponse {
+  ok: true;
+  result: GatewayReactionResult;
+}
+
 export interface GatewayErrorBody {
   ok: false;
   code: string;
@@ -192,6 +213,7 @@ export const MAX_CONTEXT_LIMIT = 30;
 export const MAX_EVENTS_LIMIT = 500;
 export const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 export const CID_RE = /^[A-Za-z0-9._:-]{8,128}$/;
+export const REACTION_TYPE_RE = /^[A-Za-z0-9_]{1,64}$/;
 export const MAX_CLIENT_DENY_RULES = 500;
 export const MAX_CLIENT_DENY_RULE_LEN = 200;
 

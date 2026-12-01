@@ -32,12 +32,13 @@ export class Lark {
    * 执行一条 lark-cli 命令并返回信封里的 data。
    * 长文本内容请放到 input（配合命令里的 `-` 参数走 stdin），lark-cli 只接受相对路径的 @file。
    */
-  async run(args: string[], opts: { as?: Identity; input?: string; timeoutMs?: number } = {}): Promise<unknown> {
+  async run(args: string[], opts: { as?: Identity; input?: string; timeoutMs?: number; signal?: AbortSignal } = {}): Promise<unknown> {
     const full = opts.as ? [...args, "--as", opts.as] : args;
     const r = await runProcess(this.cfg.bins.lark, full, {
       cwd: this.cfg.dataDir,
       input: opts.input,
       timeoutMs: opts.timeoutMs ?? 120_000,
+      signal: opts.signal,
     });
     const env = parseEnvelope(r.stdout) ?? parseEnvelope(r.stderr);
     if (r.code === 0 && env?.ok === true) return env.data ?? env;
@@ -76,6 +77,29 @@ export class Lark {
     const args = ["im", "+messages-send", "--user-id", this.cfg.owner.open_id, "--markdown", "-"];
     if (idempotencyKey) args.push("--idempotency-key", idempotencyKey.slice(0, 50));
     await this.run(args, { as: "bot", input: markdown });
+  }
+
+  /** 给指定消息添加飞书表情回应（默认以机器人身份调用开放平台 im.reactions.create）。 */
+  async addReaction(
+    messageId: string,
+    emojiType: string,
+    opts: { as?: Identity; timeoutMs?: number; signal?: AbortSignal } = {},
+  ): Promise<void> {
+    const mid = messageId.trim();
+    const emoji = emojiType.trim();
+    if (!mid || !emoji) return;
+    await this.run(
+      [
+        "im",
+        "reactions",
+        "create",
+        "--params",
+        JSON.stringify({ message_id: mid }),
+        "--data",
+        JSON.stringify({ reaction_type: { emoji_type: emoji } }),
+      ],
+      { as: opts.as ?? "bot", timeoutMs: opts.timeoutMs ?? 10_000, signal: opts.signal },
+    );
   }
 }
 

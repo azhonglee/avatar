@@ -335,7 +335,9 @@ test("run：常驻进程处理主人私信指令和文档评论事件，并能�
       const replied = added.some((m) => !m.msg_type);
       const commentTask = Object.values(s.tasks).some((t) => (t as { description: string }).description.includes("comment:c1"));
       const candidateCard = added.some((m) => m.msg_type === "interactive" && JSON.stringify(m.card).includes("候选任务"));
-      return replied && commentTask && candidateCard;
+      // 确认表情与回答并行发出（不阻塞回复），需单独等待其落盘
+      const reacted = (s.reactions ?? []).some((r: { message_id: string }) => r.message_id === "om_cmd");
+      return replied && commentTask && candidateCard && reacted;
     };
     while (!done() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 200));
     assert.ok(done(), `常驻进程未按预期处理事件。输出：\n${output}`);
@@ -346,6 +348,15 @@ test("run：常驻进程处理主人私信指令和文档评论事件，并能�
     const cards = added.filter((m) => m.msg_type === "interactive");
     assert.equal(replies.length, 1, "重复事件只处理一次，陌生人的消息被忽略");
     assert.match(replies[0].markdown ?? "", /worker|job|dispatch|✅|❌/);
+    assert.deepEqual(
+      (s.reactions ?? []).map((r: { message_id: string; emoji_type: string; as: string }) => ({
+        message_id: r.message_id,
+        emoji_type: r.emoji_type,
+        as: r.as,
+      })),
+      [{ message_id: "om_cmd", emoji_type: "OnIt", as: "bot" }],
+      "主人私信指令回答前应贴一次 OnIt 确认表情，重复事件与陌生人消息不得贴表情",
+    );
     assert.ok(cards.some((c) => JSON.stringify(c.card).includes("候选任务")), "文档评论识别出的候选任务同步发出了交互卡片");
     assert.match(output, /忽略非主人的机器人消息/);
     assert.match(output, /工作失败，稍后重试[\s\S]*注入的临时故障/, "第一次拉评论失败后被重试");

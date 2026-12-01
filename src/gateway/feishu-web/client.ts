@@ -16,6 +16,7 @@ import {
   CMD_HEARTBEAT,
   CMD_HISTORY,
   CMD_PUSH_PACKET,
+  CMD_PUT_REACTION,
   CMD_READ_MESSAGE,
   CMD_SEND_MESSAGE,
   decodeChatRecord,
@@ -25,6 +26,7 @@ import {
   encodeFrame,
   encodeHistoryWindowPayload,
   encodePacket,
+  encodePutReactionPayload,
   encodeReplyPacket,
   GatewayError,
   isGroupChat,
@@ -129,6 +131,17 @@ export interface VerifiedReplyResult {
   parentId: string;
   threadId: string;
   verified: boolean;
+}
+
+export interface VerifiedReactionInput {
+  chatId: string;
+  messageId: string;
+  reactionType: string;
+  signal?: AbortSignal;
+}
+
+export interface VerifiedReactionResult {
+  count: number;
 }
 
 function randomRequestId(): string {
@@ -704,6 +717,47 @@ export class FeishuWebClient {
       threaded,
       signal: input.signal,
     });
+  }
+
+  /** Add an emoji reaction to a native message (command 25: reactions.PutReactionRequest). */
+  async putReaction(messageId: string, reactionType: string, signal?: AbortSignal): Promise<VerifiedReactionResult> {
+    const req = encodePutReactionPayload(messageId, reactionType);
+    const data = await this.gateway(CMD_PUT_REACTION, req, { signal, allowEmptyPayload: true });
+    const count = data.length > 0 ? parseProto(data, MAX_WIRE_BYTES).int32(1) : 0;
+    return { count };
+  }
+
+  /**
+   * Verified personal reaction:
+   *   1. Pre-send check: reads the original message to confirm it still exists, belongs to chatId, and is usable.
+   *   2. Reads live chat metadata (`force: true`) so caller can enforce deny/mute rules against the latest chat name.
+   *   3. Sends command 25 (`reactions.PutReactionRequest`).
+   */
+  async sendVerifiedReaction(
+    input: VerifiedReactionInput,
+    hooks?: {
+      onBeforeSend?: (meta: { original: WebMessage; chat: ChatMeta }) => Promise<void> | void;
+    },
+  ): Promise<VerifiedReactionResult> {
+    const reactionType = input.reactionType.trim();
+    if (!reactionType) throw new Error("表情类型不能为空");
+
+    const original = await this.readMessage(input.messageId, input.signal);
+    if (original.conversationId !== input.chatId) {
+      throw new Error("原消息所属会话与目标不一致，拒绝添加表情回应");
+    }
+    if (!isUsableWebMessage(original)) {
+      throw new UnusableOriginalMessageError("实时回读原消息已不可用（可能已被撤回、编辑为空或转为不支持类型），已中止添加表情回应");
+    }
+
+    const chat = await this.readChat(input.chatId, { signal: input.signal, force: true });
+    const group = isGroupChat(chat.kind);
+    if (!group && chat.kind !== CHAT_KIND_P2P) {
+      throw new Error(`不支持的个人会话类型：${chat.kind}`);
+    }
+
+    await hooks?.onBeforeSend?.({ original, chat });
+    return this.putReaction(input.messageId, reactionType, input.signal);
   }
 
   // ───────── Frontier WSS Push Listener ─────────
