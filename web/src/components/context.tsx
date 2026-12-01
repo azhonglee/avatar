@@ -1,6 +1,16 @@
 import { useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
-import type { CtxConflictView, CtxDraftView, CtxEvidenceView, CtxItemKind, CtxItemView, CtxProjectSummary } from "../api/types.ts";
+import type {
+  CtxConflictView,
+  CtxDelegationRecord,
+  CtxDraftView,
+  CtxEvidenceView,
+  CtxItemKind,
+  CtxItemView,
+  CtxProjectSummary,
+  DeliveryStatus,
+  DispatchState,
+} from "../api/types.ts";
 import { useCommand } from "../lib/command.ts";
 import type { Tone } from "../lib/format.ts";
 import { ConfirmDialog, Empty, ExternalLink, Pill, RelTime } from "./ui.tsx";
@@ -17,13 +27,45 @@ export const KIND_LABEL: Record<CtxItemKind, string> = {
 };
 const KIND_TONE: Record<CtxItemKind, Tone> = { ask_me: "warn", my_commitment: "info", waiting_on: "neutral", risk: "danger", meeting_action: "info", todo: "neutral" };
 const SOURCE_LABEL: Record<string, string> = { meego: "Meego", im: "飞书消息", minutes: "妙记", task: "飞书任务", tasks: "飞书任务", calendar: "日历", doc: "文档评论", docs: "文档评论", manual: "手动" };
-export const DRAFT_LABEL: Record<string, string> = { reply: "回复", followup: "跟进", meego_comment: "Meego 评论", weekly_report: "周报" };
+export const DRAFT_LABEL: Record<string, string> = { reply: "回复", followup: "跟进", meego_comment: "Meego 评论", weekly_report: "周报", kb_entry: "知识沉淀" };
 export const HEALTH: Record<string, { label: string; tone: Tone }> = {
   ok: { label: "正常", tone: "success" },
   risk: { label: "有风险", tone: "warn" },
   blocked: { label: "受阻", tone: "danger" },
   unknown: { label: "未知", tone: "muted" },
 };
+
+export const DISPATCH_STATE_META: Record<DispatchState, { label: string; tone: Tone }> = {
+  queued: { label: "已排队", tone: "neutral" },
+  executing: { label: "执行中", tone: "info" },
+  verifying: { label: "验证中", tone: "info" },
+  accepted: { label: "待交付", tone: "success" },
+  unverified: { label: "验证未过", tone: "warn" },
+  needs_human: { label: "待人工介入", tone: "warn" },
+  errored: { label: "执行失败", tone: "danger" },
+  cancelled: { label: "已取消", tone: "muted" },
+};
+
+export const DELIVERY_STATUS_META: Record<DeliveryStatus, { label: string; tone: Tone }> = {
+  none: { label: "未交付", tone: "muted" },
+  pending: { label: "交付中", tone: "info" },
+  pr_open: { label: "已提 PR", tone: "success" },
+  merged_local: { label: "已本地合入", tone: "success" },
+  discarded: { label: "已放弃", tone: "muted" },
+  failed: { label: "交付失败", tone: "danger" },
+};
+
+export function DelegationBadge({ d }: { d: CtxDelegationRecord }) {
+  const showDelivery = d.delivery && d.delivery !== "none";
+  const badge = showDelivery ? DELIVERY_STATUS_META[d.delivery] : DISPATCH_STATE_META[d.state];
+  const hasPrUrl = Boolean(d.delivery_url && /^https?:\/\//i.test(d.delivery_url));
+  return (
+    <span className="row-gap">
+      <Pill tone={badge.tone}>Agent · {badge.label}</Pill>
+      {hasPrUrl && <ExternalLink href={d.delivery_url}>查看 PR</ExternalLink>}
+    </span>
+  );
+}
 
 export const itemHref = (id: string) => `/items/${encodeURIComponent(id)}`;
 export const projectHref = (id: string) => `/projects/${encodeURIComponent(id)}`;
@@ -104,6 +146,7 @@ export function ItemQuickActions({ it, compact }: { it: CtxItemView; compact?: b
 /** 一件事（列表行） */
 export function ItemRow({ it, index, showProject = true, actions = true }: { it: CtxItemView; index?: number; showProject?: boolean; actions?: boolean }) {
   const due = dueText(it.due);
+  const latestDelegation = it.delegations?.[0];
   return (
     <li className="attn-item ctx-item">
       <div className="attn-head">
@@ -113,6 +156,7 @@ export function ItemRow({ it, index, showProject = true, actions = true }: { it:
           {it.title}
         </Link>
         {it.needs_review && <Pill tone="warn">待确认</Pill>}
+        {latestDelegation && <DelegationBadge d={latestDelegation} />}
         {it.status !== "open" && <Pill tone="muted">{it.status === "done" ? "已完成" : it.status === "snoozed" ? "稍后" : "已忽略"}</Pill>}
       </div>
       <div className="attn-meta muted small">
@@ -172,24 +216,38 @@ export function EvidenceList({ ev, empty = "没有证据" }: { ev: CtxEvidenceVi
   );
 }
 
-/** 草稿：可编辑，确认后以你本人身份发送（二次确认写明发到哪里）。 */
+/** 草稿：可编辑，确认后以你本人身份发送或写入知识库（二次确认写明目标）。 */
 export function DraftEditor({ d }: { d: CtxDraftView }) {
   const cmd = useCommand();
   const [text, setText] = useState(d.content);
   const [confirm, setConfirm] = useState(false);
   const editable = d.status === "proposed" || d.status === "failed";
   const k = (n: string) => `${n}:${d.id}`;
+  const isKb = d.kind === "kb_entry";
   const status: Record<CtxDraftView["status"], { label: string; tone: Tone }> = {
     proposed: { label: "待你确认", tone: "warn" },
-    approved: { label: "发送中", tone: "info" },
-    sent: { label: "已发送", tone: "success" },
-    failed: { label: "发送失败", tone: "danger" },
+    approved: { label: isKb ? "写入中" : "发送中", tone: "info" },
+    sent: { label: isKb ? "已写入" : "已发送", tone: "success" },
+    failed: { label: isKb ? "写入失败" : "发送失败", tone: "danger" },
     discarded: { label: "已丢弃", tone: "muted" },
   };
+  const primaryLabel =
+    d.status === "failed"
+      ? isKb
+        ? "重新写入"
+        : "重新发送"
+      : d.kind === "weekly_report"
+        ? "新建文档"
+        : isKb
+          ? "确认写入知识库"
+          : "以我的身份发送";
+  const confirmTitle = d.kind === "weekly_report" ? "新建周报文档？" : isKb ? "确认写入知识库？" : "以你本人的身份发送？";
+  const confirmAction = d.kind === "weekly_report" ? "新建" : isKb ? "写入" : "发送";
+  const confirmPrefix = d.kind === "weekly_report" ? "将新建文档：" : isKb ? "将写入知识库：" : "将发到：";
   return (
     <div className="draft">
       <div className="draft-head">
-        <Pill tone="neutral">{DRAFT_LABEL[d.kind]}</Pill>
+        <Pill tone="neutral">{DRAFT_LABEL[d.kind] ?? d.kind}</Pill>
         <span className="draft-target">{d.target_label}</span>
         <Pill tone={status[d.status].tone}>{status[d.status].label}</Pill>
         <span className="spacer" />
@@ -213,7 +271,7 @@ export function DraftEditor({ d }: { d: CtxDraftView }) {
           <textarea className="input textarea draft-text" aria-label="草稿内容" value={text} onChange={(e) => setText(e.target.value)} rows={Math.min(14, Math.max(3, text.split("\n").length + 1))} />
           <div className="row-gap">
             <button className="btn btn-sm btn-primary" disabled={!text.trim() || cmd.isPending(k("send"))} onClick={() => setConfirm(true)}>
-              {d.status === "failed" ? "重新发送" : d.kind === "weekly_report" ? "新建文档" : "以我的身份发送"}
+              {primaryLabel}
             </button>
             {text !== d.content && (
               <button className="btn btn-sm btn-ghost" onClick={() => setText(d.content)}>
@@ -233,8 +291,8 @@ export function DraftEditor({ d }: { d: CtxDraftView }) {
       )}
       <ConfirmDialog
         open={confirm}
-        title={d.kind === "weekly_report" ? "新建周报文档？" : "以你本人的身份发送？"}
-        confirmLabel={d.kind === "weekly_report" ? "新建" : "发送"}
+        title={confirmTitle}
+        confirmLabel={confirmAction}
         danger={false}
         onClose={() => setConfirm(false)}
         onConfirm={() => {
@@ -243,7 +301,7 @@ export function DraftEditor({ d }: { d: CtxDraftView }) {
         }}
       >
         <p>
-          {d.kind === "weekly_report" ? "将新建文档：" : "将发到："}
+          {confirmPrefix}
           <strong>{d.target_label}</strong>
         </p>
         <pre className="draft-sent wrap">{text}</pre>

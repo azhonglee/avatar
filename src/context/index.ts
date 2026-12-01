@@ -12,7 +12,14 @@ import { loadPrompt } from "../harness.ts";
 import type { Effect, NotifyKind } from "../ledger.ts";
 import { localMinutes, parseHHMM } from "../notify-prefs.ts";
 import type { CommandResult } from "../platform-types.ts";
-import type { AccessContext, ConvDenyRules, RecordConvAliasRequest } from "../sync.ts";
+import type {
+  AccessContext,
+  ConvDenyRules,
+  DeliveryLifecycleEvent,
+  ProposeKbEntryRequest,
+  ProposeKbEntryResult,
+  RecordConvAliasRequest,
+} from "../sync.ts";
 import { deepFind, errMsg, log, realConvName, render, runProcess, truncate } from "../util.ts";
 import { draftCard, eveningCard, itemCard, KIND_LABEL, morningCard, type CtxRenderCtx } from "./cards.ts";
 import {
@@ -36,12 +43,13 @@ import { defaultDraftKind, Drafter } from "./drafts.ts";
 import { FocusManager } from "./focus.ts";
 import { getContextKb, KnowledgeBase, setContextKb } from "./kb.ts";
 import { bestEffortSyncKnowledgeToLlmWiki, hasDueLlmWikiSync, syncContextKnowledgeToLlmWiki } from "./kb-sync.ts";
-import { ContextStore, norm, type ItemRow, type ProjectRow } from "./store.ts";
+import { ContextStore, norm, type ItemRow, type KnowledgeRow, type ProjectRow } from "./store.ts";
 import type {
   CtxConflictView,
   CtxConvFocusView,
   CtxConvTier,
   CtxCycleReport,
+  CtxDelegationRecord,
   CtxDraftKind,
   CtxDraftView,
   CtxItemDetail,
@@ -57,7 +65,7 @@ import type {
   CtxUpdateView,
 } from "./types.ts";
 import { splitProject, Understander, UnderstandParseError, type SplitResult } from "./understand.ts";
-import { ContextViews, startOfDay } from "./views.ts";
+import { ContextViews, parseItemDelegations, startOfDay } from "./views.ts";
 
 /**
  * 工作上下文模块：
@@ -269,6 +277,7 @@ export class ContextService {
       this.store.mergeConflicts();
       this.markNotImportant();
       this.syncDrafts();
+      this.reconcileDelegations();
       rep.nudged = this.nudge(created);
       this.autonomy(created);
       if (
@@ -427,6 +436,155 @@ export class ContextService {
   clearConvAliases(): void {
     this.store.db.exec("DELETE FROM ctx_pw_alias");
     this.app.store.db.prepare("DELETE FROM kv WHERE k = ?").run("ctx.personal_web.spoken_groups");
+  }
+
+  /**
+   * 响应任务交付域推送的生命周期事件（或重启后 cycle() 主动对账结果）：
+   *   - 单调 rev 严格防乱序：仅当 incoming.rev > existing.rev 时更新对应委托记录；
+   *   - `ctx_item.meta.delegations[]` 数组追加保留历史重派记录（不再覆盖旧派单）；
+   *   - 终态派单 / 交付里程碑按确定性主键 `dlv:<dispatchId>:<milestone>` 幂等写入 `ctx_update`。
+   */
+  applyDeliveryLifecycle(ev: DeliveryLifecycleEvent): boolean {
+    if (!ev.dispatchId || !ev.sourceRef || ev.sourceRef.domain !== "context" || !ev.sourceRef.item_id) {
+      return false;
+    }
+    const it = this.store.item(ev.sourceRef.item_id);
+    if (!it) return false;
+
+    const delegations = parseItemDelegations(it.meta);
+    const idx = delegations.findIndex((d) => d.dispatch_id === ev.dispatchId);
+    if (idx >= 0 && ev.rev <= delegations[idx].rev) {
+      return false;
+    }
+
+    const nextRec: CtxDelegationRecord = {
+      dispatch_id: ev.dispatchId,
+      rev: ev.rev,
+      state: ev.state,
+      delivery: ev.delivery,
+      delivery_url: ev.deliveryUrl,
+      summary: ev.summary,
+      updated: ev.updated || Date.now(),
+    };
+    if (idx >= 0) delegations[idx] = nextRec;
+    else delegations.unshift(nextRec);
+    delegations.sort((a, b) => b.updated - a.updated || b.rev - a.rev);
+    const trimmed = delegations.slice(0, 20);
+    this.store.setItemField(it.id, {
+      meta: {
+        delegations: trimmed,
+        delegated: trimmed[0]?.dispatch_id ?? "",
+      },
+    });
+
+    const projectId = it.project_id || ev.sourceRef.project_id || "";
+    const title = truncate(it.title || ev.summary || ev.dispatchId, 80);
+    const when = ev.updated || Date.now();
+
+    const stateMilestone: Partial<Record<DeliveryLifecycleEvent["state"], string>> = {
+      accepted: `Agent 派单已通过验收：${title}`,
+      unverified: `Agent 派单已完成（未验证）：${title}`,
+      needs_human: `Agent 派单需要你介入：${title}`,
+      errored: `Agent 派单执行出错：${title}`,
+      cancelled: `Agent 派单已取消：${title}`,
+    };
+    const stateSummary = stateMilestone[ev.state];
+    if (stateSummary) {
+      this.store.addDedupUpdate(`dlv:${ev.dispatchId}:state:${ev.state}`, {
+        project_id: projectId,
+        time: when,
+        summary: stateSummary,
+      });
+    }
+
+    const deliveryMilestone: Partial<Record<DeliveryLifecycleEvent["delivery"], string>> = {
+      pr_open: `Agent 交付已创建 PR：${title}${ev.deliveryUrl ? ` (${ev.deliveryUrl})` : ""}`,
+      merged_local: `Agent 交付已快进合并到本地分支：${title}`,
+      discarded: `Agent 派单结果已放弃：${title}`,
+      failed: `Agent 交付执行失败：${title}`,
+    };
+    const delSummary = deliveryMilestone[ev.delivery];
+    if (delSummary) {
+      this.store.addDedupUpdate(`dlv:${ev.dispatchId}:delivery:${ev.delivery}`, {
+        project_id: projectId,
+        time: when,
+        summary: delSummary,
+      });
+    }
+
+    return true;
+  }
+
+  /** 在采集周期中对未完全收尾的委托向交付域主动对账（防进程重启或事件丢失导致状态滞后，受 rev 防乱序保护）。 */
+  reconcileDelegations(): number {
+    let updated = 0;
+    const settledStates = new Set(["errored", "cancelled"]);
+    const settledDeliveries = new Set(["pr_open", "merged_local", "discarded"]);
+    for (const it of this.store.itemsWithDelegations()) {
+      for (const rec of parseItemDelegations(it.meta)) {
+        const isSettled = settledStates.has(rec.state) || settledDeliveries.has(rec.delivery);
+        if (isSettled) continue;
+        const latest = this.app.sync.deliveryStatusOf(rec.dispatch_id);
+        if (!latest || latest.rev <= rec.rev) continue;
+        const ev: DeliveryLifecycleEvent = latest.sourceRef
+          ? latest
+          : { ...latest, sourceRef: { domain: "context", item_id: it.id, ...(it.project_id ? { project_id: it.project_id } : {}) } };
+        if (this.applyDeliveryLifecycle(ev)) updated++;
+      }
+    }
+    return updated;
+  }
+
+  /**
+   * 响应 DomainSync.proposeKbEntry（防提示注入写回通道）：
+   *   - personal_web 路径硬拒绝；
+   *   - owner_dm 仅校验主人 open_id 放行；
+   *   - 绝不静默写入 ctx_knowledge，一律生成 `ctx_draft(kind="kb_entry")` 并记录来源 provenance，
+   *     同时推飞书卡片待主人显式确认后才落入知识库。
+   */
+  async proposeKbEntry(access: AccessContext, req: ProposeKbEntryRequest): Promise<ProposeKbEntryResult> {
+    if (access.channel === "personal_web") {
+      return { ok: false, code: "forbidden", message: "个人 Web 代答路径禁止写回知识库（防提示注入）" };
+    }
+    if (access.channel === "owner_dm" && this.cfg.owner.open_id && access.actorId !== this.cfg.owner.open_id) {
+      return { ok: false, code: "forbidden", message: "仅主人本人可发起知识沉淀提案" };
+    }
+    const title = req.title.trim();
+    const content = req.content.trim();
+    if (!title || !content) {
+      return { ok: false, code: "invalid", message: "知识标题与内容不能为空" };
+    }
+    const proj = req.project_id ? this.store.findProject(req.project_id) : undefined;
+    const projectId = proj?.id ?? "";
+    const kbKind: KnowledgeRow["kind"] = req.kind ?? "conclusion";
+    const provSource = req.provenance.source === "dispatch" ? "派单" : "私聊";
+    const provText = `来源：${provSource} ${req.provenance.refId}${req.provenance.harness ? `（${req.provenance.harness}）` : ""}`;
+    const targetLabel = `${proj ? `${proj.name} · ` : ""}${truncate(title, 60)}（${provText}）`;
+
+    const existing = this.store.findProposedKbDraft(req.provenance.refId, title);
+    if (existing) {
+      this.store.setDraft(existing.id, { content, target_label: targetLabel });
+      this.renderDraft(existing.id);
+      return { ok: true, draftId: existing.id, message: "已更新待确认的知识沉淀草稿，请在飞书卡片或看板确认后写入知识库" };
+    }
+
+    const draft = this.store.addDraft({
+      item_id: "",
+      project_id: projectId,
+      kind: "kb_entry",
+      target: {
+        title,
+        kb_kind: kbKind,
+        project_id: projectId,
+        provenance_source: req.provenance.source,
+        provenance_ref: req.provenance.refId,
+        provenance_harness: req.provenance.harness ?? "",
+      },
+      target_label: targetLabel,
+      content,
+    });
+    this.renderDraft(draft.id);
+    return { ok: true, draftId: draft.id, message: "已生成知识沉淀草稿，请在飞书卡片或看板确认后写入知识库" };
   }
 
   private async ensureOwnerName(): Promise<void> {
@@ -759,7 +917,7 @@ export class ContextService {
     if (!it) return [];
     const a: string[] = it.status === "open" ? ["context.item_done", "context.item_snooze", "context.feedback"] : ["context.item_reopen"];
     if (it.status === "open" && this.draftable(it)) a.push("context.draft_create");
-    if (it.status === "open" && this.app.commands.has("dispatch.create")) a.push("context.item_delegate");
+    if (it.status === "open" && this.app.sync.deliveryCapabilities().enabled) a.push("context.item_delegate");
     return a;
   }
 }
@@ -1106,12 +1264,12 @@ export function registerContext(app: App): ContextService | undefined {
 
   commands.register({
     name: "context.item_delegate",
-    title: "把事项交给 Agent 执行（新建派单）",
+    title: "把事项交给 Agent 执行（经 DomainSync 幂等委托派单）",
     schema: z.object({ id, harness: z.string().optional(), repo: z.string().optional() }),
     target: (a) => a.id,
-    run: async (a, ctx) => {
+    run: async (a) => {
       const it = needItem(a.id);
-      if (!commands.has("dispatch.create")) throw new CommandError("unavailable", "派单功能未启用");
+      if (!app.sync.deliveryCapabilities().enabled) throw new CommandError("unavailable", "任务交付域未启用");
       const ev = svc.views.evidence("item", it.id, 5);
       const description = [
         it.next_step ? `目标：${it.next_step}` : "",
@@ -1120,9 +1278,29 @@ export function registerContext(app: App): ContextService | undefined {
       ]
         .filter(Boolean)
         .join("\n\n");
-      const r = await commands.exec("dispatch.create", { summary: it.title.slice(0, 120), description, harness: a.harness, repo: a.repo }, ctx);
-      svc.store.setItemField(it.id, { meta: { delegated: r.target ?? "" } });
-      return { ...r, message: `已交给 Agent：${r.message}` };
+      const r = await app.sync.delegateItem({
+        summary: it.title.slice(0, 120),
+        description,
+        harness: a.harness,
+        repo: a.repo,
+        source_ref: { domain: "context", item_id: it.id, ...(it.project_id ? { project_id: it.project_id } : {}) },
+      });
+      if (!r.ok) {
+        throw new CommandError(r.code ?? "internal", r.message);
+      }
+      if (r.dispatchId) {
+        const snap = app.sync.deliveryStatusOf(r.dispatchId);
+        if (snap) {
+          svc.applyDeliveryLifecycle(
+            snap.sourceRef ? snap : { ...snap, sourceRef: { domain: "context", item_id: it.id, ...(it.project_id ? { project_id: it.project_id } : {}) } },
+          );
+        }
+      }
+      return {
+        ok: true,
+        message: r.reused ? `该事项已有进行中的派单（${r.dispatchId}），未重复创建` : `已交给 Agent：${r.message}`,
+        target: r.dispatchId ?? it.id,
+      };
     },
   });
 
@@ -1280,7 +1458,7 @@ export function registerContext(app: App): ContextService | undefined {
 
   commands.register({
     name: "context.draft_approve",
-    title: "确认草稿并以你本人身份发送",
+    title: "确认草稿并以你本人身份发送或写入知识库",
     schema: z.object({ id, content: z.string().max(8000).optional() }),
     target: (a) => a.id,
     run: async (a) => {
@@ -1288,6 +1466,30 @@ export function registerContext(app: App): ContextService | undefined {
       if (!d) throw new CommandError("not_found", "没有这份草稿");
       const content = a.content?.trim() || d.content;
       if (!content.trim()) throw new CommandError("invalid", "内容不能为空");
+      if (d.kind === "kb_entry") {
+        if (!svc.store.casDraft(d.id, ["proposed", "failed"], "approved", content)) {
+          throw new CommandError("conflict", d.status === "sent" ? "已经写入知识库" : d.status === "discarded" ? "草稿已丢弃" : "正在写入中");
+        }
+        try {
+          const validKinds = new Set<KnowledgeRow["kind"]>(["decision", "conclusion", "doc", "howto", "fact"]);
+          const rawKind = d.target.kb_kind as KnowledgeRow["kind"] | undefined;
+          const kbKind: KnowledgeRow["kind"] = rawKind && validKinds.has(rawKind) ? rawKind : "conclusion";
+          const row = svc.store.upsertKnowledge({
+            project_id: d.project_id || d.target.project_id || "",
+            kind: kbKind,
+            title: d.target.title || "未命名知识",
+            content,
+            confidence: 1,
+          });
+          svc.store.setDraft(d.id, { status: "sent", error: "", target: { ...d.target, knowledge_id: row.id } });
+          await bestEffortSyncKnowledgeToLlmWiki(app, svc.store);
+          svc.renderDraft(d.id, "✅ 已确认写入知识库");
+          return ok(`已写入知识库「${truncate(row.title, 50)}」`, row.id);
+        } catch (e) {
+          svc.store.setDraft(d.id, { status: "failed", error: errMsg(e) });
+          throw e;
+        }
+      }
       let effect: Effect;
       try {
         effect = svc.drafter.effectFor(d, content);
@@ -1623,6 +1825,8 @@ export function registerContext(app: App): ContextService | undefined {
         return { body: api.sessions() };
       case "status":
         return { body: api.status() };
+      case "capabilities":
+        return { body: app.sync.deliveryCapabilities() };
       default:
         return undefined;
     }
@@ -1644,6 +1848,11 @@ export function registerContext(app: App): ContextService | undefined {
   const isTrustedAccess = (access: AccessContext): boolean =>
     access.channel === "cli" ||
     (access.channel === "owner_dm" && (!app.cfg.owner.open_id || access.actorId === app.cfg.owner.open_id));
+
+  // 订阅任务交付域的反向生命周期事件（仅由工作上下文自己写入 ctx_item.meta.delegations[] 与 ctx_update）
+  app.sync.onDeliveryLifecycle((ev) => {
+    svc.applyDeliveryLifecycle(ev);
+  });
 
   app.sync.registerContextProvider({
     kbSearch: (access, query, opts) =>
@@ -1672,6 +1881,7 @@ export function registerContext(app: App): ContextService | undefined {
       }),
     isConvDenied: (convIds, convName, chatNameResolved) => svc.isConvDenied(convIds, convName, chatNameResolved),
     convDenyRules: () => svc.convDenyRules(),
+    proposeKbEntry: (access, req) => svc.proposeKbEntry(access, req),
     recordConvAlias: (req) => svc.recordConvAlias(req),
     lookupConvAlias: (kind, nativeId) => svc.lookupConvAlias(kind, nativeId),
     clearConvAliases: () => svc.clearConvAliases(),

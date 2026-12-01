@@ -701,7 +701,7 @@ export async function probeEnvironment(deps: SetupDeps, bins = { lark: "lark-cli
 export function buildHarnessCandidates(
   probe: EnvironmentProbe,
   existingHarnesses: Record<string, Harness> = {},
-  opts: { mode?: "full" | "deterministic" | "dispatch_only"; isBinExecutable?: (bin: string) => boolean } = {},
+  opts: { mode?: "full" | "context_only" | "deterministic" | "dispatch_only"; isBinExecutable?: (bin: string) => boolean } = {},
 ): DetectedHarnessOption[] {
   const options: DetectedHarnessOption[] = [];
   const seen = new Set<string>();
@@ -932,7 +932,7 @@ function isValidHarnessEntry(raw: unknown): boolean {
 }
 
 export interface CoreConfigSelection {
-  mode: "full" | "deterministic" | "dispatch_only";
+  mode: "full" | "context_only" | "deterministic" | "dispatch_only";
   brain: DetectedHarnessOption;
   reviewer?: DetectedHarnessOption;
   larkWeb: string;
@@ -952,6 +952,7 @@ interface ConfigHint {
   roles?: { brain?: string; reviewer?: string };
   server?: { enabled: boolean; host: string; port: number };
   context?: { enabled?: boolean; understand?: boolean };
+  delivery?: { enabled?: boolean };
 }
 
 function asPlainObject(v: unknown): Record<string, unknown> | undefined {
@@ -999,13 +1000,16 @@ function extractConfigHint(rawObj: Record<string, unknown>): ConfigHint {
 
   // 若受损配置中声明了自定义个人 Web 令牌环境变量名，提前注册剥离清单，与正常路径 loadConfig 保持一致
   const rawDelivery = asPlainObject(rawObj.delivery);
+  const delivery = rawDelivery
+    ? { enabled: typeof rawDelivery.enabled === "boolean" ? rawDelivery.enabled : undefined }
+    : undefined;
   const rawGw = asPlainObject(rawDelivery?.gateway) ?? asPlainObject(rawCtx?.personal_web);
   const customEnvKeys = [rawGw?.read_token_env, rawGw?.reply_token_env].filter(
     (k): k is string => typeof k === "string" && ENV_NAME_RE.test(k.trim()),
   );
   if (customEnvKeys.length) registerScrubbedEnvKeys(customEnvKeys);
 
-  return { bins, lark_web: larkWeb, harnesses, roles, server, context };
+  return { bins, lark_web: larkWeb, harnesses, roles, server, context, delivery };
 }
 
 /**
@@ -1086,9 +1090,11 @@ export function buildRecommendedSelection(
   const mode: CoreConfigSelection["mode"] =
     cfgHint?.context?.enabled === false
       ? "dispatch_only"
-      : cfgHint?.context?.understand === false
-        ? "deterministic"
-        : "full";
+      : cfgHint?.delivery?.enabled === false
+        ? "context_only"
+        : cfgHint?.context?.understand === false
+          ? "deterministic"
+          : "full";
 
   const harnessCandidates = buildHarnessCandidates(probe, cfgHint?.harnesses, {
     mode,
@@ -1238,7 +1244,7 @@ function saveCoreConfig(
 
   const contextPatch: Record<string, unknown> = {
     enabled: selection.mode !== "dispatch_only",
-    understand: selection.mode === "full",
+    understand: selection.mode === "full" || selection.mode === "context_only",
     harness: nextContextHarness,
   };
   if (typeof rawContext.schedule === "string") {
@@ -1253,6 +1259,7 @@ function saveCoreConfig(
       reviewer: selection.reviewer?.name ?? "",
     },
     delivery: {
+      enabled: selection.mode !== "context_only",
       dispatch: {
         default_harness: nextDispatchDefault,
       },
@@ -1406,19 +1413,22 @@ function validateHttpUrl(v: string): string | undefined {
 // ───────── 文案与预览卡片格式化 ─────────
 
 function modeLabelOf(mode: CoreConfigSelection["mode"]): string {
-  if (mode === "dispatch_only") return "仅派单模式（关闭工作上下文，只做看板派单与交付）";
+  if (mode === "context_only") return "仅工作上下文（信息拉取、主动服务、知识库与 Web 看板，不启任务交付）";
+  if (mode === "dispatch_only") return "仅任务交付（关闭工作上下文，只启机器人交付与 Gateway 代答）";
   if (mode === "deterministic") return "仅确定性采集（采集 Meego / 飞书任务 / 日历，不发消息给模型）";
-  return "完整模式（自动整理工作上下文 + 看板派单）";
+  return "完整模式（工作上下文 + 任务交付，双向同步）";
 }
 
 function modeShortName(mode: CoreConfigSelection["mode"]): string {
-  if (mode === "dispatch_only") return "仅派单模式";
+  if (mode === "context_only") return "仅工作上下文";
+  if (mode === "dispatch_only") return "仅任务交付";
   if (mode === "deterministic") return "仅确定性采集";
   return "完整模式";
 }
 
 function modeShortLabel(cfg: Config): string {
-  if (!cfg.context.enabled) return "仅派单模式";
+  if (!cfg.context.enabled) return "仅任务交付";
+  if (!cfg.delivery.enabled) return "仅工作上下文";
   return cfg.context.understand ? "完整模式" : "仅确定性采集";
 }
 
@@ -1447,9 +1457,11 @@ function formatSelectionDiffLines(sel: CoreConfigSelection, prev: Config): strin
   const diffs: string[] = [];
   const prevMode: CoreConfigSelection["mode"] = !prev.context.enabled
     ? "dispatch_only"
-    : prev.context.understand
-      ? "full"
-      : "deterministic";
+    : !prev.delivery.enabled
+      ? "context_only"
+      : prev.context.understand
+        ? "full"
+        : "deterministic";
   if (prevMode !== sel.mode) diffs.push(`工作模式    ${modeShortName(prevMode)} → ${modeShortName(sel.mode)}`);
   if (prev.roles.brain !== sel.brain.name) diffs.push(`主力 AI     ${prev.roles.brain} → ${sel.brain.name}`);
   const nextRev = sel.reviewer?.name ?? "";
@@ -1685,9 +1697,11 @@ async function runCustomCoreForm(
   let mode: CoreConfigSelection["mode"] =
     cfgHint?.context?.enabled === false
       ? "dispatch_only"
-      : cfgHint?.context?.understand === false
-        ? "deterministic"
-        : "full";
+      : cfgHint?.delivery?.enabled === false
+        ? "context_only"
+        : cfgHint?.context?.understand === false
+          ? "deterministic"
+          : "full";
   let brainName = cfgHint?.roles?.brain ?? "";
   let reviewerName = cfgHint?.roles?.reviewer ?? "";
   let larkWeb = cfgHint?.lark_web ?? "https://feishu.cn";
@@ -1723,9 +1737,10 @@ async function runCustomCoreForm(
         mode = await io.choose<CoreConfigSelection["mode"]>(
           "选择工作模式",
           [
-            { value: "full", label: "完整模式（工作上下文 + 派单）", hint: "自动识别事项/冲突/草稿，并支持派单" },
+            { value: "full", label: "完整模式（工作上下文 + 任务交付）", hint: "两侧全部启用并双向同步（推荐）" },
+            { value: "context_only", label: "仅工作上下文（信息整理与 Web 看板）", hint: "只做拉取/主动服务/知识库/看板，不启派单与 Gateway" },
+            { value: "dispatch_only", label: "仅任务交付（机器人交付与 Gateway 代答）", hint: "关闭工作上下文，只做飞书卡片交付与代码派单" },
             { value: "deterministic", label: "仅确定性采集（不发消息给模型）", hint: "只采集 Meego / 飞书任务 / 日历" },
-            { value: "dispatch_only", label: "仅派单模式", hint: "关闭工作上下文，只做看板派单与交付" },
           ],
           mode,
           { allowBack: true, summaryLabel: "工作模式" },
@@ -1752,7 +1767,7 @@ async function runCustomCoreForm(
           { allowBack: true, summaryLabel: "主力 AI" },
         );
         brainOpt = harnessCandidates.find((c) => c.name === brainName) ?? harnessCandidates[0];
-        if (!brainOpt.supportsDispatch && mode !== "deterministic") {
+        if (!brainOpt.supportsDispatch && mode !== "deterministic" && mode !== "context_only") {
           const sbHint =
             brainOpt.harness.type === "codex-exec" && inspectCodexSandbox(brainOpt.harness).explicitInArgs
               ? "如需派单与完整工具请移除 extraArgs 中的只读沙箱参数并设置 sandbox: danger-full-access"
@@ -1764,7 +1779,7 @@ async function runCustomCoreForm(
         const reviewerCandidates = harnessCandidates.filter(
           (c) => c.name !== brainOpt.name && (c.detected || !c.requiresAcpx || probe.acpxInstalled || c.name === reviewerName),
         );
-        if (reviewerCandidates.length === 0) {
+        if (mode === "context_only" || reviewerCandidates.length === 0) {
           reviewerOpt = undefined;
           skippedReviewer = true;
           stepIdx = 3;

@@ -32,6 +32,7 @@ export function meta(app: App, version: string): Meta {
       doctor: !!app.ext.doctor,
       context: app.daemon.hasFeature("context"),
     },
+    delivery_capabilities: app.sync.deliveryCapabilities(),
     lark_web: cfg.lark_web,
   };
 }

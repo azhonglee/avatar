@@ -1,7 +1,18 @@
 import { useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
-import type { CtxItemDetail, CtxItemKind, CtxItemView } from "../api/types.ts";
-import { DraftList, EvidenceList, ItemList, ItemQuickActions, KIND_LABEL, KindPill, projectHref, sourceLabel } from "../components/context.tsx";
+import type { CtxItemDetail, CtxItemKind, CtxItemView, DeliveryCapabilities } from "../api/types.ts";
+import {
+  DELIVERY_STATUS_META,
+  DISPATCH_STATE_META,
+  DraftList,
+  EvidenceList,
+  ItemList,
+  ItemQuickActions,
+  KIND_LABEL,
+  KindPill,
+  projectHref,
+  sourceLabel,
+} from "../components/context.tsx";
 import { Card, Dialog, Empty, ExternalLink, Field, PageHeader, Pill, QueryView, RelTime, Tabs } from "../components/ui.tsx";
 import { useCommand } from "../lib/command.ts";
 import { absTime, pct } from "../lib/format.ts";
@@ -69,10 +80,20 @@ export function ItemsPage() {
   );
 }
 
-function DelegateDialog({ it, open, onClose }: { it: CtxItemDetail; open: boolean; onClose: () => void }) {
-  const meta = useMeta();
+function resolveDeliveryCapabilities(meta: ReturnType<typeof useMeta>): DeliveryCapabilities {
+  return (
+    meta.delivery_capabilities ?? {
+      enabled: meta.features.delivery,
+      harnesses: meta.harnesses,
+      defaultHarness: meta.roles.default_harness,
+      repos: meta.repos.map((r) => ({ alias: r.alias, hasVerify: Boolean(r.verify), provider: r.provider })),
+    }
+  );
+}
+
+function DelegateDialog({ it, caps, open, onClose }: { it: CtxItemDetail; caps: DeliveryCapabilities; open: boolean; onClose: () => void }) {
   const cmd = useCommand();
-  const [harness, setHarness] = useState(meta.roles.default_harness || "");
+  const [harness, setHarness] = useState(caps.defaultHarness || "");
   const [repo, setRepo] = useState("");
   return (
     <Dialog
@@ -86,7 +107,7 @@ function DelegateDialog({ it, open, onClose }: { it: CtxItemDetail; open: boolea
           </button>
           <button
             className="btn btn-primary"
-            disabled={cmd.isPending("delegate")}
+            disabled={!caps.enabled || cmd.isPending("delegate")}
             onClick={async () => {
               const r = await cmd.run("context.item_delegate", { id: it.id, harness: harness || undefined, repo: repo || undefined }, { key: "delegate" });
               if (r?.ok) onClose();
@@ -97,11 +118,11 @@ function DelegateDialog({ it, open, onClose }: { it: CtxItemDetail; open: boolea
         </>
       }
     >
-      <p className="small">会新建一个派单，标题是这件事，描述里附上来自工作上下文的背景和原文链接。执行结果在「派单」里验收。</p>
+      <p className="small">会幂等委托给任务交付域执行，附带来自工作上下文的背景与原文链接。进度、patch 与提 PR 在飞书卡片闭环，状态与 PR 链接会自动同步回本事项。</p>
       <Field label="执行者" htmlFor="dl-h">
         <select id="dl-h" className="input" value={harness} onChange={(e) => setHarness(e.target.value)} data-autofocus>
-          <option value="">默认</option>
-          {meta.harnesses.map((h) => (
+          <option value="">默认{caps.defaultHarness ? `（${caps.defaultHarness}）` : ""}</option>
+          {caps.harnesses.map((h) => (
             <option key={h} value={h}>
               {h}
             </option>
@@ -111,11 +132,14 @@ function DelegateDialog({ it, open, onClose }: { it: CtxItemDetail; open: boolea
       <Field label="仓库" htmlFor="dl-r" hint="代码类任务选择仓库；其他任务可不选">
         <select id="dl-r" className="input" value={repo} onChange={(e) => setRepo(e.target.value)}>
           <option value="">不指定</option>
-          {meta.repos.map((r) => (
-            <option key={r.alias} value={r.alias}>
-              {r.alias}
-            </option>
-          ))}
+          {caps.repos.map((r) => {
+            const tags = [r.provider, r.hasVerify ? "含验收" : ""].filter(Boolean).join(" · ");
+            return (
+              <option key={r.alias} value={r.alias}>
+                {tags ? `${r.alias}（${tags}）` : r.alias}
+              </option>
+            );
+          })}
         </select>
       </Field>
     </Dialog>
@@ -124,6 +148,8 @@ function DelegateDialog({ it, open, onClose }: { it: CtxItemDetail; open: boolea
 
 export function ItemDetailPage() {
   const { id = "" } = useParams();
+  const meta = useMeta();
+  const caps = resolveDeliveryCapabilities(meta);
   const q = useQuery<CtxItemDetail>(`/api/context/items/${encodeURIComponent(id)}`, { tags: ["context"] });
   const [delegate, setDelegate] = useState(false);
   return (
@@ -147,6 +173,32 @@ export function ItemDetailPage() {
                 <Card title="原始消息与依据">
                   <EvidenceList ev={it.evidence} />
                 </Card>
+                {it.delegations && it.delegations.length > 0 && (
+                  <Card title="Agent 委托记录">
+                    <ul className="attn-list">
+                      {it.delegations.map((d) => {
+                        const st = DISPATCH_STATE_META[d.state];
+                        const dlv = DELIVERY_STATUS_META[d.delivery];
+                        const hasPrUrl = Boolean(d.delivery_url && /^https?:\/\//i.test(d.delivery_url));
+                        return (
+                          <li key={d.dispatch_id} className="attn-item">
+                            <div className="attn-head">
+                              <Pill tone={st.tone}>{st.label}</Pill>
+                              {d.delivery !== "none" && <Pill tone={dlv.tone}>{dlv.label}</Pill>}
+                              <code className="small">{d.dispatch_id}</code>
+                              {hasPrUrl && <ExternalLink href={d.delivery_url}>查看 PR</ExternalLink>}
+                              <span className="spacer" />
+                              <span className="muted small">
+                                rev {d.rev} · <RelTime ts={d.updated} />
+                              </span>
+                            </div>
+                            {d.summary && <div className="attn-reason">{d.summary}</div>}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </Card>
+                )}
                 {(it.drafts.length > 0 || it.draft_kind) && (
                   <Card title="草稿">
                     <DraftList drafts={it.drafts} empty={<p className="muted small">还没有草稿。点「起草」让我按上下文帮你写一版，确认后才会发出。</p>} />
@@ -156,7 +208,7 @@ export function ItemDetailPage() {
               <div className="col-side">
                 <Card title="操作">
                   <ItemQuickActions it={it} />
-                  {it.actions.includes("context.item_delegate") && (
+                  {caps.enabled && it.actions.includes("context.item_delegate") && (
                     <button className="btn btn-sm" onClick={() => setDelegate(true)}>
                       交给 Agent…
                     </button>
@@ -212,7 +264,7 @@ export function ItemDetailPage() {
                 </Card>
               </div>
             </div>
-            <DelegateDialog it={it} open={delegate} onClose={() => setDelegate(false)} />
+            <DelegateDialog it={it} caps={caps} open={delegate} onClose={() => setDelegate(false)} />
           </>
         )}
       </QueryView>

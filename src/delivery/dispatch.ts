@@ -9,6 +9,7 @@ import { checkpoint, type Ctx, type Handler } from "../engine.ts";
 import { loadPrompt, runHarness } from "../harness.ts";
 import type { Effect, Ledger, WorkItem } from "../ledger.ts";
 import type { Store } from "../store.ts";
+import type { SourceRef } from "../sync.ts";
 import { errMsg, log, render, runProcess, truncate } from "../util.ts";
 import { buildDispatchPatchAttachment, buildOverflowCheckEffects, readDispatchDiffStat } from "./attachments.ts";
 
@@ -143,6 +144,18 @@ export interface DispatchPayload {
   initial_feedback?: string;
   /** 由哪一项派单重新派出（返工 / 换执行者 / 重试） */
   redispatch_of?: string;
+  /** 跨领域来源引用（例如来自工作上下文事项委托） */
+  source_ref?: SourceRef;
+  /** 事务内单调递增修订号（源自 kv['delivery.rev']，防反向同步乱序覆盖） */
+  delivery_rev?: number;
+}
+
+/** 在当前 SQLite 事务内原子递增并返回 `kv['delivery.rev']` 单调修订号。 */
+export function nextDeliveryRevInTx(store: Store): number {
+  const row = store.db.prepare("SELECT v FROM kv WHERE k = 'delivery.rev'").get() as { v: string } | undefined;
+  const next = (Number(row?.v ?? 0) || 0) + 1;
+  store.db.prepare("INSERT OR REPLACE INTO kv (k, v) VALUES ('delivery.rev', ?)").run(String(next));
+  return next;
 }
 
 type Item = WorkItem<DispatchPayload>;
@@ -179,35 +192,60 @@ export class Dispatcher {
   }
 
   /**
+   * 强幂等创建本地派单：在同一事务内检查活跃派单并递增单调修订号（受 work_one_active_dispatch 部分唯一索引兜底）。
+   * 同一 ref 已有未终结派单时直接返回 `{ id, reused: true }`，绝不重复建单。
+   */
+  createIdempotent(o: {
+    summary: string;
+    description?: string;
+    harness?: string;
+    repo?: string;
+    ref?: string;
+    source_ref?: SourceRef;
+  }): { id: string; reused: boolean } {
+    const ref = o.ref?.trim() || `local:${randomUUID().replace(/-/g, "").slice(0, 10)}`;
+    const summary = `${o.harness ? `[${o.harness}] ` : ""}${o.summary.trim()}`;
+    const description = [o.description?.trim() ?? "", o.repo ? `repo: ${o.repo}` : ""].filter(Boolean).join("\n");
+    const res = this.ledger.tx(() => {
+      const existing = this.ledger.latest<DispatchPayload>("dispatch", ref);
+      if (existing && !existing.terminal) return { id: existing.id, reused: true };
+      const rev = nextDeliveryRevInTx(this.store);
+      let id = `dispatch:${ref}:${Date.now()}`;
+      if (this.ledger.get(id)) id = `${id}-${randomUUID().slice(0, 4)}`;
+      const added = this.ledger.enqueueInTx({
+        id,
+        kind: "dispatch",
+        ref,
+        state: "queued",
+        payload: {
+          guid: ref,
+          summary,
+          description,
+          harness_override: o.harness || undefined,
+          ...(o.source_ref ? { source_ref: o.source_ref } : {}),
+          delivery_rev: rev,
+        },
+      });
+      if (!added) {
+        const active = this.ledger.latest<DispatchPayload>("dispatch", ref);
+        if (active) return { id: active.id, reused: true };
+        throw new Error("派单入队失败");
+      }
+      return { id, reused: false };
+    });
+    if (!res.reused) {
+      this.ledger.notifyChanged(res.id);
+      log("info", "新派单入队", { task: summary, ref, id: res.id });
+    }
+    return res;
+  }
+
+  /**
    * 创建本地派单并入队账本（无飞书任务看板依赖）。
    * 若传入固定 ref（如 ctx:<item_id>），同一 ref 已有未终结派单时直接返回该活跃派单 ID（幂等）。
    */
-  create(o: { summary: string; description?: string; harness?: string; repo?: string; ref?: string }): string {
-    const ref = o.ref?.trim() || `local:${randomUUID().replace(/-/g, "").slice(0, 10)}`;
-    const existing = this.ledger.latest<DispatchPayload>("dispatch", ref);
-    if (existing && !existing.terminal) return existing.id;
-    const summary = `${o.harness ? `[${o.harness}] ` : ""}${o.summary.trim()}`;
-    const description = [o.description?.trim() ?? "", o.repo ? `repo: ${o.repo}` : ""].filter(Boolean).join("\n");
-    const id = `dispatch:${ref}:${Date.now()}`;
-    const added = this.ledger.enqueue({
-      id,
-      kind: "dispatch",
-      ref,
-      state: "queued",
-      payload: {
-        guid: ref,
-        summary,
-        description,
-        harness_override: o.harness || undefined,
-      },
-    });
-    if (!added) {
-      const active = this.ledger.latest<DispatchPayload>("dispatch", ref);
-      if (active) return active.id;
-      throw new Error("派单入队失败");
-    }
-    log("info", "新派单入队", { task: summary, ref, id });
-    return id;
+  create(o: { summary: string; description?: string; harness?: string; repo?: string; ref?: string; source_ref?: SourceRef }): string {
+    return this.createIdempotent(o).id;
   }
 
   /**
@@ -215,21 +253,29 @@ export class Dispatcher {
    * 已有未终结派单时抛错（同一任务 ref 至多一项）。
    */
   redispatch(ref: string, o: { reason: string; feedback?: string; harness?: string; from?: string }): string {
-    const last = this.ledger.latest<DispatchPayload>("dispatch", ref);
-    if (last && !last.terminal) throw new Error("该任务已有进行中的派单，请先取消或等它结束");
-    const id = `dispatch:${ref}:${Date.now()}`;
-    const p = last?.payload;
-    const payload: Partial<DispatchPayload> = {
-      guid: ref,
-      summary: p?.summary ?? "",
-      description: p?.description ?? "",
-      harness_override: o.harness,
-      initial_feedback: o.feedback,
-      redispatch_of: o.from ?? last?.id,
-    };
-    const added = this.ledger.enqueue({ id, kind: "dispatch", ref, state: "queued", payload });
-    if (!added) throw new Error("该任务已有进行中的派单");
-    log("info", "重新派单", { task: ref, reason: o.reason, harness: o.harness });
+    const id = this.ledger.tx(() => {
+      const last = this.ledger.latest<DispatchPayload>("dispatch", ref);
+      if (last && !last.terminal) throw new Error("该任务已有进行中的派单，请先取消或等它结束");
+      const rev = nextDeliveryRevInTx(this.store);
+      let nextId = `dispatch:${ref}:${Date.now()}`;
+      if (this.ledger.get(nextId)) nextId = `${nextId}-${randomUUID().slice(0, 4)}`;
+      const p = last?.payload;
+      const payload: Partial<DispatchPayload> = {
+        guid: ref,
+        summary: p?.summary ?? "",
+        description: p?.description ?? "",
+        harness_override: o.harness,
+        initial_feedback: o.feedback,
+        redispatch_of: o.from ?? last?.id,
+        ...(p?.source_ref ? { source_ref: p.source_ref } : {}),
+        delivery_rev: rev,
+      };
+      const added = this.ledger.enqueueInTx({ id: nextId, kind: "dispatch", ref, state: "queued", payload });
+      if (!added) throw new Error("该任务已有进行中的派单");
+      return nextId;
+    });
+    this.ledger.notifyChanged(id);
+    log("info", "重新派单", { task: ref, reason: o.reason, harness: o.harness, id });
     return id;
   }
 
@@ -239,8 +285,13 @@ export class Dispatcher {
       concurrency: this.cfg.delivery.dispatch.max_parallel,
       maxAttempts: this.cfg.delivery.dispatch.max_attempts,
       run: (item, ctx) => this.advance(item, ctx),
-      onExhausted: () => ({
-        patch: { state: "errored", outcome: "errored", reason: "errored" },
+      onExhausted: (item) => ({
+        patch: {
+          state: "errored",
+          outcome: "errored",
+          reason: "errored",
+          payload: { ...item.payload, delivery_rev: nextDeliveryRevInTx(this.store) },
+        },
         effects: [],
       }),
     };
@@ -274,7 +325,16 @@ export class Dispatcher {
   }
 
   private finish(it: Item, state: string, reason: string, effects: Effect[], payload?: DispatchPayload): void {
-    this.ledger.transition(it, { state, terminal: true, outcome: state, reason, payload }, effects);
+    this.ledger.transitionWith(it, () => ({
+      patch: {
+        state,
+        terminal: true,
+        outcome: state,
+        reason,
+        payload: { ...(payload ?? it.payload), delivery_rev: nextDeliveryRevInTx(this.store) },
+      },
+      effects,
+    }));
     log(state === "accepted" ? "info" : "warn", "派单结束", { task: it.payload.summary, state, reason });
   }
 
@@ -290,7 +350,7 @@ export class Dispatcher {
     const reviewer = pickReviewer(this.cfg.roles, harness);
     const ws = await this.prepareWorkspace(t);
     fs.mkdirSync(this.logDir(t.guid), { recursive: true });
-    const payload: DispatchPayload = {
+    const basePayload: DispatchPayload = {
       guid: t.guid,
       summary: t.summary,
       description: t.description,
@@ -309,8 +369,11 @@ export class Dispatcher {
       harness_override: override,
       initial_feedback: it.payload.initial_feedback,
       redispatch_of: it.payload.redispatch_of,
+      ...(it.payload.source_ref ? { source_ref: it.payload.source_ref } : {}),
     };
-    return this.ledger.transition(it, { state: "executing", payload }, []);
+    return this.ledger.transitionWith(it, () => ({
+      patch: { state: "executing", payload: { ...basePayload, delivery_rev: nextDeliveryRevInTx(this.store) } },
+    }));
   }
 
   /** executing：在本轮检查点上运行 worker；成功则提交本轮改动，进入 verifying。 */
@@ -369,7 +432,9 @@ export class Dispatcher {
       checkpoints = { ...p.checkpoints, [`verified:${round}`]: (await git(p.cwd, ["rev-parse", "HEAD"])).trim() };
     }
     this.ledger.endStep(step, "ok", truncate(report, 500));
-    return this.ledger.transition(it, { state: "verifying", payload: { ...p, checkpoints, report } });
+    return this.ledger.transitionWith(it, () => ({
+      patch: { state: "verifying", payload: { ...p, checkpoints, report, delivery_rev: nextDeliveryRevInTx(this.store) } },
+    }));
   }
 
   /** verifying：先确保 worktree 回到本轮已提交的干净基线（防止崩溃前审查或校验残留）→ 确定性校验 → LLM 审查 → 验收关卡决定下一步。 */
@@ -405,7 +470,9 @@ export class Dispatcher {
 
     if (d.next === "rework") {
       const feedback = checks.filter((c) => c.status === "fail").map((c) => `### ${c.name}\n${c.detail}`).join("\n\n");
-      return this.ledger.transition(it, { state: "executing", payload: { ...p, history, round: p.round + 1, feedback } }, []);
+      return this.ledger.transitionWith(it, () => ({
+        patch: { state: "executing", payload: { ...p, history, round: p.round + 1, feedback, delivery_rev: nextDeliveryRevInTx(this.store) } },
+      }));
     }
 
     // 终态前采集 diff --stat 并原子生成 .patch 与超长报告文件发送副作用（同事务落库，绝不漏发）

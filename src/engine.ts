@@ -189,9 +189,13 @@ export class Engine {
 
   private exhaust(h: Handler<never>, item: WorkItem, lastError: string): void {
     try {
-      const r = h.onExhausted(item as never, lastError);
-      this.ledger.transition(item, { ...r.patch, terminal: true, error: lastError }, r.effects ?? []);
-      log("error", "工作重试耗尽", { work: item.id, state: r.patch.state, err: lastError });
+      let finalState = "";
+      this.ledger.transitionWith(item, () => {
+        const r = h.onExhausted(item as never, lastError);
+        finalState = r.patch.state ?? "";
+        return { patch: { ...r.patch, terminal: true, error: lastError }, effects: r.effects ?? [] };
+      });
+      log("error", "工作重试耗尽", { work: item.id, state: finalState, err: lastError });
     } catch (e) {
       log("error", "处理重试耗尽失败", { work: item.id, err: errMsg(e) });
     }

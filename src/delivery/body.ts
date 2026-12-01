@@ -31,6 +31,8 @@ export interface DeliveryPayload {
   url?: string;
   /** 结果说明 / 失败原因（中文） */
   message?: string;
+  /** 事务内单调递增修订号（源自 kv['delivery.rev']，防反向同步乱序覆盖） */
+  delivery_rev?: number;
 }
 
 const DELIVERABLE = ["accepted", "unverified", "needs_human"];

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
+import path from "node:path";
 import { z } from "zod";
 import type { App } from "../app.ts";
 import { CommandError } from "../commands.ts";
@@ -7,14 +8,14 @@ import { repoSpec, type Config, type RepoSpec } from "../config.ts";
 import { notify, PermanentEffectError } from "../effects.ts";
 import type { Handler } from "../engine.ts";
 import type { Effect, Ledger, WorkItem } from "../ledger.ts";
-import type { DeliveryStatus } from "../sync.ts";
-import { errMsg, log, truncate } from "../util.ts";
+import type { DeliveryLifecycleEvent, DeliveryStatus, DispatchState, SourceRef } from "../sync.ts";
+import { errMsg, expandHome, log, truncate } from "../util.ts";
 import { denyReason, prBody, prTitle, retentionText, type DeliveryAction, type DeliveryPayload } from "./body.ts";
 import { BotHandler, getDeliveryBot, setDeliveryBot } from "./bot.ts";
 import { bindDeliveryCards } from "./cards.ts";
 import { runDeliveryCli, runDispatchOnce } from "./cli.ts";
 import { availableActions, registerDispatchCommands } from "./commands.ts";
-import { Dispatcher, getDeliveryDispatcher, parseRepo, setDeliveryDispatcher, type DispatchPayload } from "./dispatch.ts";
+import { Dispatcher, getDeliveryDispatcher, nextDeliveryRevInTx, parseRepo, setDeliveryDispatcher, type DispatchPayload } from "./dispatch.ts";
 import {
   branchExists,
   commitAll,
@@ -89,6 +90,27 @@ export function deliveryStatusOfLedger(ledger: Ledger, dispatchId: string): { st
     default:
       return { status: "none", url };
   }
+}
+
+/** 构造供 DomainSync 实时推送与重启对账共用的 DeliveryLifecycleEvent（单调 rev 取派单与最新交付修订号最大值）。 */
+export function buildDeliveryLifecycleEvent(ledger: Ledger, dispatchId: string): DeliveryLifecycleEvent | undefined {
+  const w = ledger.get<DispatchPayload>(dispatchId);
+  if (!w || w.kind !== "dispatch") return undefined;
+  const d = latestDelivery(ledger, dispatchId);
+  const del = deliveryStatusOfLedger(ledger, dispatchId);
+  const rev = Math.max(w.payload.delivery_rev ?? 0, d?.payload.delivery_rev ?? 0) || w.seq;
+  const sourceRef: SourceRef | undefined =
+    w.payload.source_ref ?? (w.ref.startsWith("ctx:") ? { domain: "context", item_id: w.ref.slice(4) } : undefined);
+  return {
+    rev,
+    dispatchId: w.id,
+    ...(sourceRef ? { sourceRef } : {}),
+    state: w.state as DispatchState,
+    delivery: del.status,
+    deliveryUrl: del.url,
+    summary: (w.payload.summary ?? "").replace(/^\s*\[[\w-]+\]\s*/, "") || w.ref,
+    updated: Math.max(w.updated, d?.updated ?? 0),
+  };
 }
 
 function dispatchTaskUrl(cfg: Config, ref: string): string {
@@ -293,6 +315,61 @@ export function registerDelivery(app: App): void {
   // 注册派单命令（dispatch.{create,cancel,retry,rework,switch_harness,send_patch}）
   registerDispatchCommands(app, dispatcher);
 
+  // 注册唯一右 → 左 DomainSync 提供者（能力查询、强幂等 ctx:<item_id> 委托、重启对账查询）
+  app.sync.registerDeliveryProvider({
+    capabilities: () => ({
+      enabled: true,
+      harnesses: Object.keys(cfg.harnesses),
+      defaultHarness: cfg.delivery.dispatch.default_harness || cfg.roles.brain,
+      repos: Object.entries(cfg.delivery.dispatch.repos).map(([alias, v]) =>
+        typeof v === "string"
+          ? { alias, hasVerify: false }
+          : { alias, hasVerify: Boolean(v.verify?.trim()), ...(v.provider ? { provider: v.provider } : {}) },
+      ),
+    }),
+    delegateItem: async (req) => {
+      const summary = req.summary.trim();
+      if (!summary) return { ok: false, code: "invalid", message: "请填写任务描述" };
+      if (!req.source_ref?.item_id?.trim()) return { ok: false, code: "invalid", message: "缺少工作上下文事项 ID" };
+      if (req.harness && !cfg.harnesses[req.harness]) {
+        return { ok: false, code: "invalid", message: `未定义的执行者：${req.harness}` };
+      }
+      if (req.repo && !cfg.delivery.dispatch.repos[req.repo] && !fs.existsSync(path.resolve(expandHome(req.repo)))) {
+        return { ok: false, code: "invalid", message: `未配置的仓库别名，且路径不存在：${req.repo}` };
+      }
+      const ref = `ctx:${req.source_ref.item_id.trim()}`;
+      const res = dispatcher.createIdempotent({
+        summary,
+        description: req.description,
+        harness: req.harness,
+        repo: req.repo,
+        ref,
+        source_ref: { ...req.source_ref, item_id: req.source_ref.item_id.trim() },
+      });
+      engine.kick();
+      return {
+        ok: true,
+        dispatchId: res.id,
+        reused: res.reused,
+        message: res.reused ? "该事项已有进行中的派单，已直接复用" : "已创建派单，进度与验收将通过飞书卡片更新",
+      };
+    },
+    statusOf: (dispatchId) => buildDeliveryLifecycleEvent(ledger, dispatchId),
+  });
+
+  // 账本每次提交 dispatch / delivery 变更后，向 DomainSync 推送带单调 rev 的生命周期事件
+  app.bus.on("work.changed", (e) => {
+    if (e.kind === "dispatch") {
+      const ev = buildDeliveryLifecycleEvent(ledger, e.id);
+      if (ev) app.sync.emitDeliveryLifecycle(ev);
+    } else if (e.kind === "delivery") {
+      const d = ledger.get<DeliveryPayload>(e.id);
+      if (d?.payload.action === "cleanup") return;
+      const ev = buildDeliveryLifecycleEvent(ledger, e.ref);
+      if (ev) app.sync.emitDeliveryLifecycle(ev);
+    }
+  });
+
   // 启动前检查：发现升级前遗留的旧看板未终结派单时给出清晰手工处理指引
   daemon.addPreflight(() => {
     const legacy = findLegacyBoardDispatches(ledger);
@@ -407,8 +484,13 @@ export function registerDelivery(app: App): void {
 
   function enqueue(w: Dispatch, action: DeliveryAction, extra: Partial<DeliveryPayload> = {}): string {
     const id = `delivery:${w.id}:${action}:${Date.now()}`;
-    const payload: DeliveryPayload = { action, dispatch_id: w.id, guid: w.ref || w.payload.guid || "", ...extra };
-    if (!ledger.enqueue({ id, kind: "delivery", ref: w.id, state: "pending", payload })) throw new CommandError("conflict", "操作太频繁，请稍后再试");
+    const added = ledger.tx(() => {
+      const rev = nextDeliveryRevInTx(app.store);
+      const payload: DeliveryPayload = { action, dispatch_id: w.id, guid: w.ref || w.payload.guid || "", ...extra, delivery_rev: rev };
+      return ledger.enqueueInTx({ id, kind: "delivery", ref: w.id, state: "pending", payload });
+    });
+    if (!added) throw new CommandError("conflict", "操作太频繁，请稍后再试");
+    ledger.notifyChanged(id);
     return id;
   }
 
@@ -496,7 +578,15 @@ export function registerDelivery(app: App): void {
   const say = (_guid: string, _text: string): Effect[] => [];
 
   function finish(item: Item, payload: DeliveryPayload, fx: Effect[], state = "done"): void {
-    ledger.transition(item, { state, terminal: true, outcome: state, payload }, fx);
+    ledger.transitionWith(item, () => ({
+      patch: {
+        state,
+        terminal: true,
+        outcome: state,
+        payload: payload.action === "cleanup" ? payload : { ...payload, delivery_rev: nextDeliveryRevInTx(app.store) },
+      },
+      effects: fx,
+    }));
     log("info", "交付完成", { work: item.id, action: payload.action, state });
   }
 
@@ -650,12 +740,28 @@ export function registerDelivery(app: App): void {
       } catch (e) {
         if (!isPermanent(e)) throw e;
         const msg = maskUrl(errMsg(e));
-        ledger.transition(item, { state: "errored", terminal: true, outcome: "errored", error: msg, payload: { ...p, message: msg } }, say(p.guid, `❌ ${ACTION_TEXT[p.action] ?? "交付"}失败：${msg}`));
+        ledger.transitionWith(item, () => ({
+          patch: {
+            state: "errored",
+            terminal: true,
+            outcome: "errored",
+            error: msg,
+            payload: p.action === "cleanup" ? { ...p, message: msg } : { ...p, message: msg, delivery_rev: nextDeliveryRevInTx(app.store) },
+          },
+          effects: say(p.guid, `❌ ${ACTION_TEXT[p.action] ?? "交付"}失败：${msg}`),
+        }));
         log("warn", "交付失败", { work: item.id, action: p.action, err: msg });
       }
     },
     onExhausted: (item, err) => ({
-      patch: { state: "errored", outcome: "errored", payload: { ...item.payload, message: maskUrl(err) } },
+      patch: {
+        state: "errored",
+        outcome: "errored",
+        payload:
+          item.payload.action === "cleanup"
+            ? { ...item.payload, message: maskUrl(err) }
+            : { ...item.payload, message: maskUrl(err), delivery_rev: nextDeliveryRevInTx(app.store) },
+      },
       effects: say(item.payload.guid, `❌ ${ACTION_TEXT[item.payload.action] ?? "交付"}失败（已尝试 ${MAX_ATTEMPTS} 次）：${maskUrl(err)}`),
     }),
   };

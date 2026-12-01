@@ -213,6 +213,11 @@ export class Ledger {
     if (w) this.bus.emit("work.changed", { id: w.id, kind: w.kind, ref: w.ref, state: w.state, terminal: w.terminal });
   }
 
+  /** 在外部事务提交后显式触发 work.changed（配合 enqueueInTx 使用）。 */
+  notifyChanged(id: string): void {
+    this.changed(id);
+  }
+
   tx<T>(fn: () => T): T {
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -225,19 +230,24 @@ export class Ledger {
     }
   }
 
+  /** 在调用方已开启的 tx() 事务内幂等入队（不自动发 bus，调用方须在提交后按需调用 notifyChanged）。 */
+  enqueueInTx(
+    w: { id: string; kind: WorkKind; ref?: string; state?: string; payload?: unknown; next_at?: number },
+    effects: Effect[] = [],
+  ): boolean {
+    const now = Date.now();
+    const r = this.db
+      .prepare(
+        "INSERT OR IGNORE INTO work (id, kind, ref, state, payload, next_at, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      )
+      .run(w.id, w.kind, w.ref ?? "", w.state ?? "pending", JSON.stringify(w.payload ?? {}), w.next_at ?? 0, now, now);
+    if (r.changes > 0) this.insertEffects(w.id, effects, now);
+    return r.changes > 0;
+  }
+
   /** 幂等入队：同一 id 只会插入一次（事件去重、作业按时间槽去重都靠它）。返回是否新插入。 */
   enqueue(w: { id: string; kind: WorkKind; ref?: string; state?: string; payload?: unknown; next_at?: number }, effects: Effect[] = []): boolean {
-    const now = Date.now();
-    const added = this.tx(() => {
-      const r = this.db
-        .prepare(
-          "INSERT OR IGNORE INTO work (id, kind, ref, state, payload, next_at, created, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .run(w.id, w.kind, w.ref ?? "", w.state ?? "pending", JSON.stringify(w.payload ?? {}), w.next_at ?? 0, now, now);
-      // 副作用只在真正入队时一起提交（与入队原子）
-      if (r.changes > 0) this.insertEffects(w.id, effects, now);
-      return r.changes > 0;
-    });
+    const added = this.tx(() => this.enqueueInTx(w, effects));
     if (added && w.kind !== "effect") this.changed(w.id);
     return added;
   }
@@ -291,9 +301,18 @@ export class Ledger {
    * 进入新状态时 attempts 重置为 1（当前这次就是新状态的第 1 次尝试）；进入终态时同时释放租约。
    */
   transition<P>(item: WorkItem<P>, patch: Patch<P>, effects: Effect[] = []): WorkItem<P> {
+    return this.transitionWith(item, () => ({ patch, effects }));
+  }
+
+  /**
+   * 在同一事务内执行 build()（例如原子递增 kv 单调修订号），随后持租约提交状态迁移与副作用；
+   * 事务提交之后再触发总线事件。
+   */
+  transitionWith<P>(item: WorkItem<P>, build: () => { patch: Patch<P>; effects?: Effect[] }): WorkItem<P> {
     const w = this.tx(() => {
       const cur = this.db.prepare("SELECT * FROM work WHERE id = ?").get(item.id) as Row | undefined;
       if (!cur || cur.lease_owner !== this.owner || Number(cur.terminal)) throw new LeaseLost(item.id);
+      const { patch, effects = [] } = build();
       const now = Date.now();
       const terminal = patch.terminal ?? false;
       const stateChanged = patch.state !== undefined && patch.state !== cur.state;

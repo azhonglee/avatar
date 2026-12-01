@@ -4,6 +4,8 @@
  * 避免业务域与内核互相引用 src/api/types.ts。
  */
 
+import type { DeliveryCapabilities } from "./sync-types.ts";
+
 export interface ApiError {
   error: { code: "unauthorized" | "not_found" | "invalid" | "conflict" | "forbidden" | "unavailable" | "internal"; message: string };
 }
@@ -16,6 +18,8 @@ export interface Meta {
   repos: { alias: string; path: string; verify?: string; provider?: string }[];
   providers: { name: string; type: "github" | "gitlab" | "codebase" }[];
   features: { cards: boolean; delivery: boolean; usage: boolean; settings: boolean; doctor: boolean; context: boolean };
+  /** 任务交付域当前可用能力（经 DomainSync 只读查询，用于看板「交给 Agent」按钮显隐与仓库/执行者下拉） */
+  delivery_capabilities?: DeliveryCapabilities;
   /** 飞书网页域名，拼任务链接用 */
   lark_web: string;
 }
