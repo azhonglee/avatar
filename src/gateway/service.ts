@@ -1105,12 +1105,28 @@ export class FeishuGatewayService {
   }
 
   /**
-   * 受控个人 Web 表情回应（仅允许经独立 reply_token 调用，受与 sendReply 相同的写门禁与黑名单保护）：
+   * 受控个人 Web 添加表情回应（仅允许经独立 reply_token 调用，受与 sendReply 相同的写门禁与黑名单保护）：
    *   - 强制校验 allow_reply 开关、expected_owner_id 绑定与网关/客户端 deny_chats；
    *   - 发送前实时回读原消息（确认存在、属于 chat_id 且可用）并强制刷新会话名核验黑名单；
    *   - 通过原生协议命令 25（reactions.PutReactionRequest）添加表情回应。
    */
   async sendReaction(req: GatewayReactionRequest, signal?: AbortSignal): Promise<GatewayReactionResult> {
+    return this.executeReaction(req, "put", signal);
+  }
+
+  /**
+   * 受控个人 Web 撤回表情回应（同 sendReaction 的写门禁与实时会话校验，发送原生协议命令 26 reactions.DeleteReactionRequest）。
+   */
+  async deleteReaction(req: GatewayReactionRequest, signal?: AbortSignal): Promise<GatewayReactionResult> {
+    return this.executeReaction(req, "delete", signal);
+  }
+
+  private async executeReaction(
+    req: GatewayReactionRequest,
+    mode: "put" | "delete",
+    signal?: AbortSignal,
+  ): Promise<GatewayReactionResult> {
+    const actionLabel = mode === "put" ? "添加表情回应" : "撤回表情回应";
     if (!req || typeof req !== "object") {
       throw new GatewayHttpError(400, "invalid_request", "请求体必须是 JSON 对象", true);
     }
@@ -1132,44 +1148,44 @@ export class FeishuGatewayService {
     const { clientDeny, clientDenyExact } = this.validateClientDenyRules(req);
     const expectedOwner = req.expected_owner_id?.trim() ?? "";
 
-    this.assertExpectedOwnerEarly(expectedOwner, "添加表情回应");
+    this.assertExpectedOwnerEarly(expectedOwner, actionLabel);
     if (!this.cfg.allow_reply) {
       throw new GatewayHttpError(403, "reply_disabled", "网关未开启回复权限（需在 gateway.yaml 中设置 allow_reply: true）", true);
     }
     if (this.isDeniedChat(chatId, "") || this.matchesRules(clientDeny, chatId, "")) {
-      throw new GatewayHttpError(403, "chat_denied", `目标会话 ${chatId} 已被网关排除，拒绝添加表情回应`, true);
+      throw new GatewayHttpError(403, "chat_denied", `目标会话 ${chatId} 已被网关排除，拒绝${actionLabel}`, true);
     }
 
-    const client = await this.ensureWriteClient(expectedOwner, "添加表情回应", signal);
+    const client = await this.ensureWriteClient(expectedOwner, actionLabel, signal);
+    const hooks = {
+      onBeforeSend: ({ chat }: { chat: { name: string } }) => {
+        const boundNow = (this.store.getKv(GATEWAY_BOUND_OWNER_KEY) ?? "").trim();
+        if (boundNow && boundNow !== client.owner().id) {
+          throw new GatewayHttpError(
+            409,
+            "account_mismatch",
+            `网关绑定账号已切换为 ${boundNow}，拒绝使用旧账号 ${client.owner().id} ${actionLabel}`,
+            true,
+          );
+        }
+        if (
+          this.isDeniedChat(chatId, chat.name) ||
+          this.matchesRules(clientDeny, chatId, chat.name) ||
+          this.matchesExactNameRules(clientDenyExact, chat.name)
+        ) {
+          throw new GatewayHttpError(
+            403,
+            "chat_denied",
+            `目标会话「${chat.name || chatId}」已被网关排除，拒绝${actionLabel}`,
+            true,
+          );
+        }
+      },
+    };
     try {
-      return await client.sendVerifiedReaction(
-        { chatId, messageId, reactionType, signal },
-        {
-          onBeforeSend: ({ chat }) => {
-            const boundNow = (this.store.getKv(GATEWAY_BOUND_OWNER_KEY) ?? "").trim();
-            if (boundNow && boundNow !== client.owner().id) {
-              throw new GatewayHttpError(
-                409,
-                "account_mismatch",
-                `网关绑定账号已切换为 ${boundNow}，拒绝使用旧账号 ${client.owner().id} 添加表情回应`,
-                true,
-              );
-            }
-            if (
-              this.isDeniedChat(chatId, chat.name) ||
-              this.matchesRules(clientDeny, chatId, chat.name) ||
-              this.matchesExactNameRules(clientDenyExact, chat.name)
-            ) {
-              throw new GatewayHttpError(
-                403,
-                "chat_denied",
-                `目标会话「${chat.name || chatId}」已被网关排除，拒绝添加表情回应`,
-                true,
-              );
-            }
-          },
-        },
-      );
+      return mode === "put"
+        ? await client.sendVerifiedReaction({ chatId, messageId, reactionType, signal }, hooks)
+        : await client.deleteVerifiedReaction({ chatId, messageId, reactionType, signal }, hooks);
     } catch (err) {
       if (err instanceof GatewayHttpError) throw err;
       if (err instanceof UnusableOriginalMessageError || err instanceof MessageNotFoundError) {

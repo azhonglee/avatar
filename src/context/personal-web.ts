@@ -18,6 +18,7 @@ import {
   type GatewayListenerState,
   type GatewayMention,
   type GatewayMessagePayload,
+  type GatewayReactionRequest,
   type GatewayReplyResult,
   type GatewayStatus,
 } from "../gateway/protocol.ts";
@@ -1539,23 +1540,22 @@ export class PersonalWebBridge {
     }
   }
 
-  /**
-   * 个人 Web 触发 Agent 开始处理前，经独立网关给原消息添加确认表情（如 OnIt）：
-   *   - 与 sendVerifiedReply 共用相同的开关、排除/静音与账号绑定门禁；
-   *   - 仅当开启 context.enabled + personal_web.enabled + send_replies 且会话未被排除/静音时才发起 POST /v1/reactions。
-   */
-  async sendReaction(args: PersonalWebReactArgs, signal?: AbortSignal): Promise<void> {
+  /** 共用本地开关、排除/静音门禁与网关表情请求组装，避免增删两侧条件漂移。 */
+  private prepareReactionCall(
+    args: PersonalWebReactArgs,
+  ): { client: FeishuGatewayClient; req: GatewayReactionRequest } | undefined {
     if (!this.cfg.context.enabled || !this.cfg.context.personal_web.enabled || !this.cfg.context.personal_web.send_replies) {
-      return;
+      return undefined;
     }
     if (this.isChatDeniedWithKnownName(args.chat_id, args.conv_name ?? "")) {
-      return;
+      return undefined;
     }
     const client = this.getClient();
     const expectedOwner = (this.app.store.get(BOUND_OWNER_KV_KEY) ?? "").trim() || undefined;
     const deny = this.clientDenyRules();
-    await client.sendReaction(
-      {
+    return {
+      client,
+      req: {
         chat_id: args.chat_id,
         message_id: args.message_id,
         reaction_type: args.reaction_type,
@@ -1563,8 +1563,30 @@ export class PersonalWebBridge {
         client_deny: deny.rules,
         ...(deny.exactNames.length ? { client_deny_exact: deny.exactNames } : {}),
       },
-      signal,
-    );
+    };
+  }
+
+  /**
+   * 个人 Web 触发 Agent 开始处理前，经独立网关给原消息添加确认表情（如 OnIt）：
+   *   - 与 sendVerifiedReply 共用相同的开关、排除/静音与账号绑定门禁；
+   *   - 仅当开启 context.enabled + personal_web.enabled + send_replies 且会话未被排除/静音时才发起 POST /v1/reactions；
+   *   - 返回 true 表示网关确认贴上，false 表示被本地门禁跳过。
+   */
+  async sendReaction(args: PersonalWebReactArgs, signal?: AbortSignal): Promise<boolean> {
+    const call = this.prepareReactionCall(args);
+    if (!call) return false;
+    await call.client.sendReaction(call.req, signal);
+    return true;
+  }
+
+  /**
+   * 回答发出后（或失败/中止收尾时），经独立网关撤回原消息上的确认表情（DELETE /v1/reactions）：
+   *   - 遵守同样的开关、排除/静音与账号绑定门禁，不在已关闭或被排除的会话发起写请求。
+   */
+  async deleteReaction(args: PersonalWebReactArgs, signal?: AbortSignal): Promise<void> {
+    const call = this.prepareReactionCall(args);
+    if (!call) return;
+    await call.client.deleteReaction(call.req, signal);
   }
 }
 

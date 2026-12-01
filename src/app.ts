@@ -61,7 +61,14 @@ export function createApp(cfg: Config) {
   const ext: Extensions = {};
   bot.ext = ext;
   bot.kb = kb;
-  const effectHooks: EffectHooks = {};
+  const effectHooks: EffectHooks = {
+    pwClearReaction: async (args) => {
+      await bot.clearPersonalWebAck(
+        { chatId: args.chat_id, messageId: args.message_id },
+        ext.context?.personalWebClearReact,
+      );
+    },
+  };
   if (kb.isLlmWiki()) {
     effectHooks.createDoc = (a) => kb.createDoc(a.category ?? "weekly", a.title, a.markdown);
   }
@@ -103,6 +110,7 @@ function chatHandler(app: Pick<App, "cfg" | "ledger" | "bot" | "ext">): Handler<
             isChatDenied: app.ext.context?.isPersonalWebChatDenied,
             loadRecentContext: app.ext.context?.personalWebRecentContext,
             react: app.ext.context?.personalWebReact,
+            clearReact: app.ext.context?.personalWebClearReact,
           });
           ledger.transition(item, { state: "done", terminal: true }, effects);
           return;
@@ -112,10 +120,24 @@ function chatHandler(app: Pick<App, "cfg" | "ledger" | "bot" | "ext">): Handler<
           ledger.transition(item, { state: "done", terminal: true });
       }
     },
-    onExhausted: (item, err) => ({
-      patch: { state: "dead" },
-      effects: [notify(`⚠️ 对话处理失败（${item.ref}），已重试 ${cfg.engine.event_attempts} 次：${truncate(err, 500)}`, "failure")],
-    }),
+    onExhausted: (item, err) => {
+      if (item.ref === "im.message.receive_v1") {
+        void bot.clearBotAck(String(item.payload.message_id ?? ""));
+      } else if (item.ref === "personal_web.agent_trigger") {
+        void bot.clearPersonalWebAck(
+          {
+            chatId: String(item.payload.chat_id ?? ""),
+            messageId: String(item.payload.message_id ?? ""),
+            convName: String(item.payload.conv_name ?? ""),
+          },
+          app.ext.context?.personalWebClearReact,
+        );
+      }
+      return {
+        patch: { state: "dead" },
+        effects: [notify(`⚠️ 对话处理失败（${item.ref}），已重试 ${cfg.engine.event_attempts} 次：${truncate(err, 500)}`, "failure")],
+      };
+    },
   };
 }
 
@@ -349,6 +371,8 @@ export async function runDaemon(app: App, daemonOpts: { watchParentDeath?: boole
       clearInterval(heartbeat);
       // 并行停止控制台、事件订阅与工作引擎，收到退出信号即刻中止进行中的 harness（不再串行等待事件订阅超时）
       await Promise.allSettled([server?.close(), events.stop(), engine.stop()]);
+      // 排空在途的确认表情贴/撤回（有界超时），避免提前关闭 store.db 或停网关导致漏删 OnIt
+      await app.bot.drainPendingAcks(3_000);
       resolve();
     };
 

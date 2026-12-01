@@ -193,14 +193,30 @@ if (key.startsWith("event consume")) {
     }
     case "im reactions create": {
       state.reactions ??= [];
+      state.reactionEvents ??= [];
       const reaction_id = nextId("rx");
-      state.reactions.push({
+      const entry = {
         reaction_id,
         message_id: params.message_id,
         emoji_type: data.reaction_type?.emoji_type,
         as: flag("--as") ?? "user",
-      });
+      };
+      state.reactions.push(entry);
+      state.reactionEvents.push({ op: "create", ...entry });
       ok({ reaction_id, reaction_type: data.reaction_type });
+    }
+    case "im reactions delete": {
+      state.reactions ??= [];
+      state.reactionEvents ??= [];
+      const idx = state.reactions.findIndex((r) => r.message_id === params.message_id && r.reaction_id === params.reaction_id);
+      if (idx >= 0) state.reactions.splice(idx, 1);
+      state.reactionEvents.push({
+        op: "delete",
+        reaction_id: params.reaction_id,
+        message_id: params.message_id,
+        as: flag("--as") ?? "user",
+      });
+      ok({ reaction_id: params.reaction_id });
     }
     case "drive +batch-query-comments":
       ok({ items: [{ comment_id: flag("--comment-ids"), reply_list: { replies: [{ content: "@主人 这里请补充一下数据来源" }] } }] });

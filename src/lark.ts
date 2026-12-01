@@ -79,16 +79,16 @@ export class Lark {
     await this.run(args, { as: "bot", input: markdown });
   }
 
-  /** 给指定消息添加飞书表情回应（默认以机器人身份调用开放平台 im.reactions.create）。 */
+  /** 给指定消息添加飞书表情回应（默认以机器人身份调用开放平台 im.reactions.create），返回 reaction_id（若有）。 */
   async addReaction(
     messageId: string,
     emojiType: string,
     opts: { as?: Identity; timeoutMs?: number; signal?: AbortSignal } = {},
-  ): Promise<void> {
+  ): Promise<string | undefined> {
     const mid = messageId.trim();
     const emoji = emojiType.trim();
-    if (!mid || !emoji) return;
-    await this.run(
+    if (!mid || !emoji) return undefined;
+    const out = await this.run(
       [
         "im",
         "reactions",
@@ -97,6 +97,29 @@ export class Lark {
         JSON.stringify({ message_id: mid }),
         "--data",
         JSON.stringify({ reaction_type: { emoji_type: emoji } }),
+      ],
+      { as: opts.as ?? "bot", timeoutMs: opts.timeoutMs ?? 10_000, signal: opts.signal },
+    );
+    const id = deepFind(out, "reaction_id");
+    return typeof id === "string" && id.trim() ? id.trim() : undefined;
+  }
+
+  /** 撤回本身份在指定消息上添加的飞书表情回应（调用开放平台 im.reactions.delete）。 */
+  async deleteReaction(
+    messageId: string,
+    reactionId: string,
+    opts: { as?: Identity; timeoutMs?: number; signal?: AbortSignal } = {},
+  ): Promise<void> {
+    const mid = messageId.trim();
+    const rid = reactionId.trim();
+    if (!mid || !rid) return;
+    await this.run(
+      [
+        "im",
+        "reactions",
+        "delete",
+        "--params",
+        JSON.stringify({ message_id: mid, reaction_id: rid }),
       ],
       { as: opts.as ?? "bot", timeoutMs: opts.timeoutMs ?? 10_000, signal: opts.signal },
     );
