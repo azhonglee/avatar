@@ -468,7 +468,7 @@ export class ContextService {
     };
     if (idx >= 0) delegations[idx] = nextRec;
     else delegations.unshift(nextRec);
-    delegations.sort((a, b) => b.updated - a.updated || b.rev - a.rev);
+    delegations.sort((a, b) => b.rev - a.rev || b.updated - a.updated);
     const trimmed = delegations.slice(0, 20);
     this.store.setItemField(it.id, {
       meta: {
@@ -519,7 +519,8 @@ export class ContextService {
   reconcileDelegations(): number {
     let updated = 0;
     const settledStates = new Set(["errored", "cancelled"]);
-    const settledDeliveries = new Set(["pr_open", "merged_local", "discarded"]);
+    // pr_open 可继续 discard、discarded 可在保留期内 restore，仅 merged_local 属于不可逆交付终态
+    const settledDeliveries = new Set(["merged_local"]);
     for (const it of this.store.itemsWithDelegations()) {
       for (const rec of parseItemDelegations(it.meta)) {
         const isSettled = settledStates.has(rec.state) || settledDeliveries.has(rec.delivery);
@@ -546,7 +547,7 @@ export class ContextService {
     if (access.channel === "personal_web") {
       return { ok: false, code: "forbidden", message: "个人 Web 代答路径禁止写回知识库（防提示注入）" };
     }
-    if (access.channel === "owner_dm" && this.cfg.owner.open_id && access.actorId !== this.cfg.owner.open_id) {
+    if (access.channel === "owner_dm" && (!this.cfg.owner.open_id || access.actorId !== this.cfg.owner.open_id)) {
       return { ok: false, code: "forbidden", message: "仅主人本人可发起知识沉淀提案" };
     }
     const title = req.title.trim();
@@ -1847,7 +1848,7 @@ export function registerContext(app: App): ContextService | undefined {
   // 注册唯一跨域同步提供者（传事实 AccessContext，由工作上下文自主验权与按跨项目隔离/同项目共享过滤）
   const isTrustedAccess = (access: AccessContext): boolean =>
     access.channel === "cli" ||
-    (access.channel === "owner_dm" && (!app.cfg.owner.open_id || access.actorId === app.cfg.owner.open_id));
+    (access.channel === "owner_dm" && Boolean(app.cfg.owner.open_id) && access.actorId === app.cfg.owner.open_id);
 
   // 订阅任务交付域的反向生命周期事件（仅由工作上下文自己写入 ctx_item.meta.delegations[] 与 ctx_update）
   app.sync.onDeliveryLifecycle((ev) => {
@@ -1857,7 +1858,8 @@ export function registerContext(app: App): ContextService | undefined {
   app.sync.registerContextProvider({
     kbSearch: (access, query, opts) =>
       kb.searchForAccess(access, query, opts, (pwAccess) => {
-        const projects = resolveConvProjects(svc.store, svc.focus, `pw_chat:${pwAccess.chatId}`, pwAccess.chatName ?? "");
+        const convKey = pwAccess.chatId.startsWith("pw_chat:") ? pwAccess.chatId : `pw_chat:${pwAccess.chatId}`;
+        const projects = resolveConvProjects(svc.store, svc.focus, convKey, pwAccess.chatName ?? "");
         return new Set(projects.map((p) => p.id));
       }),
     brainSnapshot: (access, req) =>

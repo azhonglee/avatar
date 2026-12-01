@@ -28,6 +28,7 @@ export function registerCoreCommands(commands: Commands, d: CoreDeps): void {
       const w = ledger.get(a.id);
       if (!w) throw new CommandError("not_found", `没有这项工作：${a.id}`);
       if (w.kind === "dispatch") throw new CommandError("invalid", "派单请用“重试”或“返工”");
+      if (w.kind === "delivery") throw new CommandError("invalid", "交付失败请在派单卡片重新操作（创建 PR / 合并 / 放弃）");
       if (!ledger.revive(a.id)) throw new CommandError("conflict", "只有失败落定的工作可以重试");
       return { ok: true, message: "已重新排队", target: a.id };
     },

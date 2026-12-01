@@ -1972,7 +1972,11 @@ async function runLarkAuthAndInitFlow(
   const app = deps.createApp(cfg);
   try {
     const hasOwner = Boolean(app.cfg.owner.open_id);
-    const hasKb = !app.cfg.context.kb.enabled || app.cfg.context.kb.provider === "llm_wiki" || Boolean(app.store.get("kb.space"));
+    const hasKb =
+      !app.cfg.context.enabled ||
+      !app.cfg.context.kb.enabled ||
+      app.cfg.context.kb.provider === "llm_wiki" ||
+      Boolean(app.store.get("kb.space"));
     if (hasOwner && hasKb) {
       initialized = true;
       tuiStep(io, "ok", "主人身份与知识库已就绪", `主人 ${app.cfg.owner.open_id}`);
@@ -2564,7 +2568,11 @@ async function collectExistingStatusSnapshot(
   const personalWebEnabled = Boolean(cfg.delivery.enabled && cfg.delivery.gateway.enabled);
   try {
     const hasOwner = Boolean(app.cfg.owner.open_id);
-    const hasKb = !app.cfg.context.kb.enabled || app.cfg.context.kb.provider === "llm_wiki" || Boolean(app.store.get("kb.space"));
+    const hasKb =
+      !app.cfg.context.enabled ||
+      !app.cfg.context.kb.enabled ||
+      app.cfg.context.kb.provider === "llm_wiki" ||
+      Boolean(app.store.get("kb.space"));
     initialized = hasOwner && hasKb;
 
     const [larkAuth, pwInspected] = await Promise.all([
@@ -2749,10 +2757,10 @@ export async function runPaSetup(opts: PaSetupOptions = {}): Promise<PaSetupResu
         const larkLine = !probe.larkInstalled
           ? "✕ 飞书开放平台  未安装 lark-cli"
           : snap.larkLoggedIn
-            ? `${snap.initialized ? "●" : "▲"} 飞书开放平台  ${snap.larkAuth?.detail ?? "已登录"} · ${snap.initialized ? "看板与知识库就绪" : "看板/知识库尚未初始化"}`
+            ? `${snap.initialized ? "●" : "▲"} 飞书开放平台  ${snap.larkAuth?.detail ?? "已登录"} · ${snap.initialized ? "已初始化" : "尚未初始化"}`
             : `✕ 飞书开放平台  未登录（${snap.larkAuth?.detail ?? "需授权"}）`;
-        const pwLine = !cfg.context.enabled
-          ? "○ 个人 Web 网关 未启用工作上下文"
+        const pwLine = !cfg.delivery.enabled
+          ? "○ 个人 Web 网关 未启用任务交付"
           : snap.personalWebEnabled
             ? `${snap.personalWebHealthy ? "●" : "▲"} 个人 Web 网关 ${snap.personalWebDetail}`
             : "○ 个人 Web 网关 未启用（可选增强）";
@@ -2805,6 +2813,7 @@ export async function runPaSetup(opts: PaSetupOptions = {}): Promise<PaSetupResu
               roles: cfg.roles,
               server: cfg.server,
               context: { enabled: cfg.context.enabled, understand: cfg.context.understand },
+              delivery: { enabled: cfg.delivery.enabled },
             });
             const diffs = formatSelectionDiffLines(nextSel, cfg);
             if (diffs.length) {

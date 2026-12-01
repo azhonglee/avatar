@@ -161,7 +161,13 @@ export function formatDeliveryLog(app: App, idOrRef: string, opts: { step?: stri
   if (!full.startsWith(root + path.sep) || !fs.existsSync(full)) {
     return `${headerLines.join("\n")}\n\n（步骤 #${target.id} ${target.name} 无可读日志文件）`;
   }
-  let text = fs.readFileSync(full, "utf8");
+  const lst = fs.lstatSync(full);
+  const realRoot = fs.realpathSync(root);
+  const realFull = fs.realpathSync(full);
+  if (lst.isSymbolicLink() || !lst.isFile() || !realFull.startsWith(realRoot + path.sep)) {
+    return `${headerLines.join("\n")}\n\n（步骤 #${target.id} ${target.name} 日志路径受限，已拒绝读取）`;
+  }
+  let text = fs.readFileSync(realFull, "utf8");
   if (opts.tail && opts.tail > 0) {
     const trimmed = text.endsWith("\n") ? text.slice(0, -1) : text;
     const lines = trimmed.split("\n");

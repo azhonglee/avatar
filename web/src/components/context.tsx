@@ -40,7 +40,7 @@ export const DISPATCH_STATE_META: Record<DispatchState, { label: string; tone: T
   executing: { label: "执行中", tone: "info" },
   verifying: { label: "验证中", tone: "info" },
   accepted: { label: "待交付", tone: "success" },
-  unverified: { label: "验证未过", tone: "warn" },
+  unverified: { label: "已完成 · 未验证", tone: "warn" },
   needs_human: { label: "待人工介入", tone: "warn" },
   errored: { label: "执行失败", tone: "danger" },
   cancelled: { label: "已取消", tone: "muted" },
@@ -55,9 +55,17 @@ export const DELIVERY_STATUS_META: Record<DeliveryStatus, { label: string; tone:
   failed: { label: "交付失败", tone: "danger" },
 };
 
+export function dispatchStateMeta(state: DispatchState): { label: string; tone: Tone } {
+  return DISPATCH_STATE_META[state] ?? { label: String(state || "未知"), tone: "muted" };
+}
+
+export function deliveryStatusMeta(delivery: DeliveryStatus): { label: string; tone: Tone } {
+  return DELIVERY_STATUS_META[delivery] ?? { label: String(delivery || "未知"), tone: "muted" };
+}
+
 export function DelegationBadge({ d }: { d: CtxDelegationRecord }) {
   const showDelivery = d.delivery && d.delivery !== "none";
-  const badge = showDelivery ? DELIVERY_STATUS_META[d.delivery] : DISPATCH_STATE_META[d.state];
+  const badge = showDelivery ? deliveryStatusMeta(d.delivery) : dispatchStateMeta(d.state);
   const hasPrUrl = Boolean(d.delivery_url && /^https?:\/\//i.test(d.delivery_url));
   return (
     <span className="row-gap">

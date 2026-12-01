@@ -2,8 +2,8 @@ import { useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import type { CtxItemDetail, CtxItemKind, CtxItemView, DeliveryCapabilities } from "../api/types.ts";
 import {
-  DELIVERY_STATUS_META,
-  DISPATCH_STATE_META,
+  deliveryStatusMeta,
+  dispatchStateMeta,
   DraftList,
   EvidenceList,
   ItemList,
@@ -177,8 +177,8 @@ export function ItemDetailPage() {
                   <Card title="Agent 委托记录">
                     <ul className="attn-list">
                       {it.delegations.map((d) => {
-                        const st = DISPATCH_STATE_META[d.state];
-                        const dlv = DELIVERY_STATUS_META[d.delivery];
+                        const st = dispatchStateMeta(d.state);
+                        const dlv = deliveryStatusMeta(d.delivery);
                         const hasPrUrl = Boolean(d.delivery_url && /^https?:\/\//i.test(d.delivery_url));
                         return (
                           <li key={d.dispatch_id} className="attn-item">

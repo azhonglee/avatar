@@ -146,7 +146,7 @@ export function extractOwnerOpenId(status: Record<string, unknown>): string {
   return String(id);
 }
 
-/** 校验并规范化相对 dataDir 的附件路径（拒绝绝对路径、.. 与越界路径）。 */
+/** 校验并规范化相对 dataDir 的附件路径（拒绝绝对路径、..、符号链接与 realpath 越界）。 */
 export function resolveSafeDataRelPath(dataDir: string, relPath: string): { relPosix: string; fullPath: string } {
   const raw = relPath.trim().replace(/\\/g, "/");
   if (!raw || raw.startsWith("/") || raw.split("/").some((seg) => seg === "" || seg === "." || seg === "..")) {
@@ -157,18 +157,35 @@ export function resolveSafeDataRelPath(dataDir: string, relPath: string): { relP
   if (!fullPath.startsWith(root + path.sep)) {
     throw new Error(`附件路径越界：${relPath}`);
   }
-  if (!fs.existsSync(fullPath) || !fs.statSync(fullPath).isFile()) {
+  if (!fs.existsSync(fullPath)) {
     throw new Error(`附件文件不存在：${raw}`);
   }
-  return { relPosix: path.relative(root, fullPath).split(path.sep).join("/"), fullPath };
+  const lst = fs.lstatSync(fullPath);
+  if (lst.isSymbolicLink() || !lst.isFile()) {
+    throw new Error(`附件文件非法或不允许符号链接：${raw}`);
+  }
+  const realRoot = fs.realpathSync(root);
+  const realFull = fs.realpathSync(fullPath);
+  if (!realFull.startsWith(realRoot + path.sep)) {
+    throw new Error(`附件路径越界（符号链接逃逸）：${relPath}`);
+  }
+  return { relPosix: path.relative(realRoot, realFull).split(path.sep).join("/"), fullPath: realFull };
 }
 
 /** 将内容写入 `<dataDir>/attachments/<safeName>`，返回供 `file.send` / `lark-cli --file` 使用的相对路径。 */
 export function writeAttachmentFile(dataDir: string, filename: string, content: string): string {
   const safe = path.basename(filename).replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^\.+/, "") || `file-${Date.now()}.txt`;
-  const dir = path.join(path.resolve(dataDir), "attachments");
+  const root = path.resolve(dataDir);
+  fs.mkdirSync(root, { recursive: true });
+  const dir = path.join(root, "attachments");
+  if (fs.existsSync(dir) && fs.lstatSync(dir).isSymbolicLink()) {
+    throw new Error(`附件目录不允许符号链接：${dir}`);
+  }
   fs.mkdirSync(dir, { recursive: true });
   const full = path.join(dir, safe);
+  if (fs.existsSync(full) && fs.lstatSync(full).isSymbolicLink()) {
+    fs.unlinkSync(full);
+  }
   fs.writeFileSync(full, content, "utf8");
   return `attachments/${safe}`;
 }

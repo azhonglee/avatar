@@ -66,7 +66,7 @@ export function notifyGate(app: Pick<App, "cfg" | "store">, now: () => number = 
     if (e.op === "card.upsert" && e.args.key.startsWith("setup:")) return undefined;
     const n = app.cfg.notify;
     if (k && n.types[k] === false) return false;
-    if (!k && e.op === "notify") return undefined;
+    if (!k && (e.op === "notify" || e.op === "file.send")) return undefined;
     try {
       return quietUntil(now(), n, app.cfg.owner.timezone);
     } catch {

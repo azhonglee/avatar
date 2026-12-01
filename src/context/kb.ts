@@ -225,7 +225,7 @@ export class KnowledgeBase {
 
     const isTrustedOwner =
       access.channel === "cli" ||
-      (access.channel === "owner_dm" && (!this.cfg.owner.open_id || access.actorId === this.cfg.owner.open_id));
+      (access.channel === "owner_dm" && Boolean(this.cfg.owner.open_id) && access.actorId === this.cfg.owner.open_id);
 
     const externalScope = this.kbCfg.external_scope;
     if (!isTrustedOwner && externalScope === "off") {
@@ -248,7 +248,8 @@ export class KnowledgeBase {
     try {
       res = await this.llmWiki.search(q, {
         topK: fetchTop,
-        includeContent: opts.includeContent ?? true,
+        // 非主人可信通道强制拉取正文，确保 frontmatter 归属与作用域隔离绝不被 includeContent=false 绕过
+        includeContent: isTrustedOwner ? (opts.includeContent ?? true) : true,
         timeoutMs: 5_000,
       });
     } catch (e) {
@@ -273,6 +274,8 @@ export class KnowledgeBase {
       const fm = hasContent ? parseFrontmatter(rawContent) : {};
 
       if (!isTrustedOwner) {
+        // fail-closed：非主人通道缺少正文时无法核验 frontmatter 归属与范围，一律丢弃
+        if (!hasContent) continue;
         if ((updatesPrefix && hitPath.startsWith(updatesPrefix)) || fm.avatar_scope === "updates") continue;
         if ((globalPath && hitPath === globalPath) || fm.avatar_scope === "global") continue;
 
@@ -284,7 +287,6 @@ export class KnowledgeBase {
         );
         if (isProjectScopedDoc) {
           if (externalScope !== "shared_projects_and_manual") continue;
-          if (!hasContent) continue;
           const rootId = fm.avatar_root_project_id;
           if (!rootId || !allowedProjects.has(rootId)) continue;
         }

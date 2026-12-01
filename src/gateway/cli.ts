@@ -244,7 +244,7 @@ async function main(): Promise<void> {
     console.log("\n下一步：");
     if (!res.loggedIn) console.log("  1. bin/feishu-gateway login      # 扫码登录本人飞书网页会话");
     console.log(`  ${res.loggedIn ? "1" : "2"}. bin/feishu-gateway run        # 后台常驻启动网关（前台调试加 -v，停止用 stop）`);
-    console.log(`  ${res.loggedIn ? "2" : "3"}. bin/pa context web-setup      # 自动接入 Avatar 并同步只读令牌`);
+    console.log(`  ${res.loggedIn ? "2" : "3"}. bin/pa delivery web-setup     # 自动接入 Avatar 并同步只读令牌`);
     return;
   }
 
@@ -485,7 +485,7 @@ async function main(): Promise<void> {
           console.log(`✅ 网关个人 Web 登录成功：${saved.owner_name || "(无昵称)"}（ID: ${saved.owner_id}）`);
           if (switched) {
             console.log(`⚠️ 已强制切换绑定账号（${previousOwnerId} -> ${saved.owner_id}）：已清空旧账号的事件日志、会话缓存与投递账本，并轮换 db_epoch=${dbEpoch}。`);
-            console.log("提示：如 Avatar 工作区此前绑定了旧账号，请在 Avatar 侧执行 `pa context web-unbind` 解除绑定后再重新同步。");
+            console.log("提示：如 Avatar 工作区此前绑定了旧账号，请在 Avatar 侧执行 `pa delivery web-unbind` 解除绑定后再重新同步。");
           }
           console.log(`加密凭据（AES-256-GCM, 0600）已保存到：${loginStore.file}`);
           console.log("提示：若 `feishu-gateway run` 正在运行，将在数秒内自动加载新凭据并建立长连接。");

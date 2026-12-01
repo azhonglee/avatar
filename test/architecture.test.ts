@@ -363,7 +363,7 @@ test("架构边界 #9：SQLite 表归属（ctx_* 表仅限 src/context/**、零 
   const ctxViolations: string[] = [];
   const signalsViolations: string[] = [];
   const removedRouteViolations: string[] = [];
-  const CTX_TABLE_RE = /\bctx_(?:obs|project|item|evidence|knowledge|update|person|conflict|draft|feedback|mute_conv|conv_pref|pw_alias|session)\b/g;
+  const CTX_TABLE_RE = /\bctx_[a-z][a-z0-9_]*\b/g;
   const SIGNALS_SQL_RE = /\b(?:FROM|INTO|UPDATE|DELETE\s+FROM|CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?|DROP\s+TABLE)\s+signals\b/gi;
   const REMOVED_WEB_LITERALS = ["/api/overview", "/api/dispatches", "/api/steps/", "/api/candidates", "DispatchesPage", "CandidatesPage"] as const;
 
