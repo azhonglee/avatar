@@ -24,6 +24,7 @@ import {
   encodeRichText,
   encodeQrMatrix,
   fetchWithJar,
+  formatReplyRichText,
   GATEWAY_KEY_FILENAME,
   GatewayError,
   gatewayKeyFilePath,
@@ -539,5 +540,216 @@ describe("feishu-web protobuf & wire codec", () => {
     assert.equal(decodedMsg.mentions.length, 1);
     assert.equal(decodedMsg.mentions[0]?.id, "7001");
     assert.ok(decodedMsg.text.includes("看下这个问题"));
+  });
+
+  it("encodeRichText encodes bold, italic, muted color, fontSize (12/14/16), and links into Feishu v2 style tables", () => {
+    const plainBuf = encodeRichText([{ text: "纯文本" }]);
+    const plainDict = parseProto(parseProto(plainBuf).bytes(3));
+    assert.equal(plainDict.allBytes(2).length, 0, "无样式片段不应写入 style_refs");
+    assert.equal(plainDict.allBytes(3).length, 0, "无样式片段不应写入 STYLE_DEFS");
+
+    const styledBuf = encodeRichText([
+      { text: "标题", bold: true, fontSize: 16 },
+      { text: "\n" },
+      { text: "斜体", italic: true, fontSize: 14 },
+      { text: " " },
+      { text: "飞书文档", url: "https://open.feishu.cn/doc", bold: true },
+      { text: "\n──────────────────\nAI 代答，未经本人确认，仅供参考。", muted: true, fontSize: 12 },
+    ]);
+    assert.equal(
+      decodeRichText(styledBuf).text,
+      "标题\n斜体 飞书文档\n──────────────────\nAI 代答，未经本人确认，仅供参考。",
+    );
+
+    const rich = parseProto(styledBuf);
+    assert.equal(rich.uint(13), 2);
+    assert.deepEqual(
+      rich.allBytes(7).map((b) => b.toString("utf8")),
+      ["dt-4"],
+      "链接元素必须登记在 anchor_ids (field 7)",
+    );
+
+    const dict = parseProto(rich.bytes(3));
+    const styleDefs = dict.allBytes(3).map((b) => {
+      const s = parseProto(b);
+      return [s.str(1), s.str(2)];
+    });
+    assert.deepEqual(styleDefs, [
+      ["fontWeight", "bold"],
+      ["fontStyle", "italic"],
+      ["fontSize", "14"],
+      ["fontSize", "12"],
+      ["color", "#646a73"],
+      ["fontSize", "16"],
+    ]);
+
+    const refs = new Map<string, number[]>();
+    for (const entry of dict.allBytes(2)) {
+      const p = parseProto(entry);
+      const idxs = parseProto(p.bytes(2)).allUints(1).map(Number);
+      refs.set(p.str(1), idxs);
+    }
+    assert.deepEqual(refs.get("dt-0"), [0, 5]);
+    assert.equal(refs.has("dt-1"), false);
+    assert.deepEqual(refs.get("dt-2"), [1, 2]);
+    assert.deepEqual(refs.get("dt-4"), [0]);
+    assert.deepEqual(refs.get("dt-5"), [3, 4]);
+
+    const elems = new Map<string, ReturnType<typeof parseProto>>();
+    for (const entry of dict.allBytes(1)) {
+      const p = parseProto(entry);
+      elems.set(p.str(1), parseProto(p.bytes(2)));
+    }
+    const footerElem = elems.get("dt-5")!;
+    const footerStyles = footerElem.allBytes(2).map((b) => {
+      const kv = parseProto(b);
+      return [kv.str(1), kv.str(2)];
+    });
+    assert.deepEqual(footerStyles, [
+      ["fontSize", "12"],
+      ["color", "#646a73"],
+    ]);
+    assert.deepEqual(
+      footerElem.allBytes(5).map((b) => b.toString("utf8")),
+      ["fontSize", "color"],
+    );
+    const linkElem = elems.get("dt-4")!;
+    assert.equal(linkElem.uint(1), 6);
+    const linkProp = parseProto(linkElem.bytes(3));
+    assert.equal(linkProp.str(1), "https://open.feishu.cn/doc");
+    assert.equal(linkProp.str(2), "飞书文档");
+  });
+
+  it("formatReplyRichText renders common Markdown and muted AI footer with deterministic readback parity", () => {
+    const sample = [
+      "简单说，就是弄清楚飞书通信协议：",
+      "",
+      "- **排查问题**：分析消息延迟与断线重连。",
+      "  - 子项包含 *斜体*、***粗斜体*** 与 [官方文档](https://open.feishu.cn/wiki_(v2))。",
+      "- 保留 `**行内代码**` 与 snake_case、__dunder__、2 * 3 * 4、2*3*4 原样。",
+      "",
+      "### C# 与标题 ###",
+      "#123 不是标题",
+      "> 引用：**重点**提示",
+      "---",
+      "```ts",
+      "const raw = **not_bold**;",
+      "- not_a_bullet",
+      "```",
+      "但**理解协议不等于获得权限**，也跳过 [危险](javascript:alert(1)) 与 [本地](file:///etc/passwd)。",
+      "──────────────────",
+      "AI 代答，未经本人确认，仅供参考。",
+    ].join("\n");
+
+    const formatted = formatReplyRichText(sample);
+    assert.equal(
+      formatted.segments.map((s) => s.text).join(""),
+      formatted.plainText,
+      "segments 拼接结果必须严格等于 plainText",
+    );
+    assert.equal(
+      decodeRichText(encodeRichText(formatted.segments)).text,
+      formatted.plainText,
+      "encodeRichText -> decodeRichText 回读必须与 plainText 一致",
+    );
+
+    // 列表转换与加粗
+    assert.ok(formatted.segments.some((s) => s.text === "排查问题" && s.bold === true));
+    assert.ok(formatted.segments.some((s) => s.text.includes("• ") && !s.text.includes("- **")));
+    assert.ok(formatted.segments.some((s) => s.text.includes("  ◦ ")));
+    assert.ok(formatted.segments.some((s) => s.text === "斜体" && s.italic === true && !s.bold));
+    assert.ok(formatted.segments.some((s) => s.text === "粗斜体" && s.bold === true && s.italic === true));
+    assert.ok(formatted.segments.some((s) => s.text === "官方文档" && s.url === "https://open.feishu.cn/wiki_(v2)"));
+
+    // 行内代码、下划线、乘法与危险协议保护
+    assert.ok(formatted.plainText.includes("`**行内代码**`"));
+    assert.ok(formatted.plainText.includes("snake_case、__dunder__、2 * 3 * 4、2*3*4"));
+    assert.ok(!formatted.segments.some((s) => s.url?.startsWith("javascript:") || s.url?.startsWith("file:")));
+    assert.ok(formatted.plainText.includes("[危险](javascript:alert(1))"));
+
+    // 标题、引用、分隔线与代码块
+    assert.ok(formatted.segments.some((s) => s.text === "C# 与标题" && s.bold === true));
+    assert.ok(formatted.plainText.includes("#123 不是标题"));
+    assert.ok(formatted.segments.some((s) => s.text.includes("▎ 引用：") && s.muted === true));
+    assert.ok(formatted.segments.some((s) => s.text === "重点" && s.bold === true && s.muted === true));
+    assert.ok(formatted.segments.some((s) => s.text === "──────────────────" && s.muted === true && s.fontSize === 12));
+    assert.ok(formatted.plainText.includes("const raw = **not_bold**;\n- not_a_bullet"));
+    assert.ok(!formatted.plainText.includes("```"));
+    assert.ok(formatted.segments.some((s) => s.text === "理解协议不等于获得权限" && s.bold === true));
+
+    // 末尾浅灰 12px 分隔线与免责尾标
+    const last = formatted.segments[formatted.segments.length - 1];
+    assert.deepEqual(last, {
+      text: "──────────────────\nAI 代答，未经本人确认，仅供参考。",
+      muted: true,
+      fontSize: 12,
+    });
+
+    // 嵌套与边界：斜体内含链接带 *、单行三反引号、反斜杠转义、空围栏退化、未闭合截断围栏、超多段截断
+    const nested = formatReplyRichText("*看 [链接](https://example.com/a*b) 和 **粗体*** 与 \\*字面\\* 和 C:\\Users\\a");
+    assert.ok(nested.segments.some((s) => s.text === "链接" && s.url === "https://example.com/a*b" && s.italic === true));
+    assert.ok(nested.segments.some((s) => s.text === "粗体" && s.bold === true && s.italic === true));
+    assert.ok(nested.plainText.includes("*字面* 和 C:\\Users\\a"));
+
+    const inlineTriple = formatReplyRichText("请运行 ```echo **ok**``` 即可");
+    assert.equal(inlineTriple.plainText, "请运行 ```echo **ok**``` 即可");
+
+    const emptyFence = formatReplyRichText("```\n```");
+    assert.equal(emptyFence.plainText, "```\n```");
+
+    const truncatedFence = formatReplyRichText("```py\nprint(1)\n…（回复过长已截断）\n──────────────────\nAI 代答，未经本人确认，仅供参考。");
+    assert.equal(truncatedFence.plainText, "print(1)\n…（回复过长已截断）\n──────────────────\nAI 代答，未经本人确认，仅供参考。");
+    assert.equal(truncatedFence.segments[truncatedFence.segments.length - 1]?.muted, true);
+    assert.equal(truncatedFence.segments[truncatedFence.segments.length - 1]?.fontSize, 12);
+
+    const huge = `${Array.from({ length: 400 }, (_, i) => `**k${i}**=v${i}`).join(" ")}\n──────────────────\nAI 代答，未经本人确认，仅供参考。`;
+    const hugeFormatted = formatReplyRichText(huge);
+    assert.ok(hugeFormatted.segments.length <= 512, "段数必须受上限保护，远低于 MAX_RICH_ELEMENTS");
+    assert.equal(hugeFormatted.segments[hugeFormatted.segments.length - 1]?.muted, true, "触发段数上限时仍应保留尾标样式");
+    assert.equal(decodeRichText(encodeRichText(hugeFormatted.segments)).text, hugeFormatted.plainText);
+
+    // 回归：普通箱线表格/小计不应被误判为 AI 尾标
+    const tableLike = formatReplyRichText("字段    值\n────────────\n**状态**  正常");
+    assert.ok(tableLike.segments.some((s) => s.text === "状态" && s.bold === true && !s.muted));
+    assert.equal(tableLike.segments[tableLike.segments.length - 1]?.muted, undefined);
+
+    // 回归：波浪线 info string 含 ~ 时不应误开代码围栏
+    const tildeInline = formatReplyRichText("~~~旧方案~~~ 已废弃\n\n请查看 **新方案**。");
+    assert.ok(tildeInline.plainText.includes("~~~旧方案~~~ 已废弃"));
+    assert.ok(tildeInline.segments.some((s) => s.text === "新方案" && s.bold === true));
+
+    // 回归：未闭合多反引号串原子跳过（CommonMark §6.1），不拆成单反引号误吞加粗
+    const atomicTicks = formatReplyRichText("`` **bold** `");
+    assert.ok(atomicTicks.segments.some((s) => s.text === "bold" && s.bold === true));
+    assert.equal(atomicTicks.plainText, "`` bold `");
+
+    // 回归：严格拒绝无 //、反斜杠主机、DEL/C1 控制字符的畸形 URL
+    const malformedUrls = formatReplyRichText(
+      "[a](http:example.com) [b](https:\\\\evil.com/path) [c](https://example.com/a\x7fb) [d](https://example.com/a\u0085b)",
+    );
+    assert.equal(malformedUrls.segments.some((s) => Boolean(s.url)), false);
+
+    // 回归：嵌套 *** 内部完整配对时不误闭合外层 **；全空白标题不产生粗体空格
+    const nestedTriple = formatReplyRichText("**a ***b*** c**");
+    assert.ok(nestedTriple.segments.some((s) => s.text === "a " && s.bold === true && !s.italic));
+    assert.ok(nestedTriple.segments.some((s) => s.text === "b" && s.bold === true && s.italic === true));
+    assert.ok(nestedTriple.segments.some((s) => s.text === " c" && s.bold === true && !s.italic));
+    const blankHeading = formatReplyRichText("###   \n正文");
+    assert.equal(blankHeading.segments.some((s) => s.bold === true), false);
+
+    // 回归：大量 --- 分隔线膨胀超过 MAX_RICH_OUTPUT_CHARS 时回退原文单段，保障回读校验一致
+    const expandedHr = `${"---\n".repeat(3600)}ok`;
+    const hrFormatted = formatReplyRichText(expandedHr);
+    assert.equal(hrFormatted.plainText, expandedHr);
+    assert.equal(decodeRichText(encodeRichText(hrFormatted.segments)).text, hrFormatted.plainText);
+
+    // 回归：对抗性 16KB 恶意输入必须线性完成，不得出现 O(n²)/O(n³) 阻塞事件循环
+    const t0 = performance.now();
+    formatReplyRichText("*a ".repeat(2000) + "[x](y".repeat(2000));
+    formatReplyRichText(`# a${" ".repeat(15000)}#b`);
+    formatReplyRichText("*a ".repeat(5000));
+    formatReplyRichText("**a ***b*** ".repeat(1000));
+    const elapsedMs = performance.now() - t0;
+    assert.ok(elapsedMs < 500, `对抗性 16KB 输入格式化耗时过长（${elapsedMs.toFixed(1)}ms），存在复杂度退化风险`);
   });
 });

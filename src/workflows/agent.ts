@@ -204,7 +204,7 @@ export function superagentContext(cfg: Config, store: Store, opts: SuperagentCon
       "",
       "# 回复",
       "",
-      "直接、简洁、自然、得体地用中文回答，不要使用「汇报给主人」口吻，不要列出内部步骤或「留给主人决定」清单，也不要输出任何调试信息。",
+      "直接、简洁、自然、得体地用中文回答，不要使用「汇报给主人」口吻，不要列出内部步骤或「留给主人决定」清单，也不要输出任何调试信息。排版面向飞书聊天消息：用短段落、简洁要点和适度加粗/链接即可，避免 Markdown 表格、多级标题或复杂嵌套，也不要自行添加「AI 代答」等末尾免责声明（系统会自动附加）。",
     );
     return parts.join("\n");
   }
@@ -488,9 +488,31 @@ const HELP = [
 const BUILTIN_COMMANDS = new Set(["/help", "/brief", "/capture", "/dispatch", "/do", "/status"]);
 const PW_REPLY_MAX_BYTES = MAX_REPLY_TEXT_BYTES - 512;
 const PW_REPLY_TRUNC_SUFFIX = "\n…（回复过长已截断）";
-/** 代答标识：个人 Web 私聊无法区分「与自己的会话」和与他人的单聊，所有回复都附加（fail-closed） */
-const PW_REPLY_MARK = "— AI 代答";
-const PW_REPLY_SUFFIX = `\n\n${PW_REPLY_MARK}`;
+/** 代答标识：个人 Web 私聊无法区分「与自己的会话」和与他人的单聊，所有回复都附加（fail-closed）；网关会以 12px 浅灰分隔线与小字样式渲染 */
+const PW_REPLY_DIVIDER = "──────────────────";
+const PW_REPLY_MARK = "AI 代答，未经本人确认，仅供参考。";
+const PW_REPLY_SUFFIX = `\n${PW_REPLY_DIVIDER}\n${PW_REPLY_MARK}`;
+const PW_STANDALONE_MARK_LINE_RE = /^[ \t]*(?:[—–-]+[ \t]*)?AI 代答，未经本人确认，仅供参考。[ \t]*$/;
+const PW_STANDALONE_DIVIDER_LINE_RE = /^[ \t]*(?:─{3,}|([-*_])(?:[ \t]*\1){2,})[ \t]*$/;
+
+/**
+ * 剥离模型末尾可能自发输出的独立免责声明行及其上方紧邻的分隔线。
+ * 返回空字符串表示回复除免责尾标外无任何实质正文（应按空回复拦截，绝不发出孤立尾标）。
+ */
+function stripTrailingPwDisclaimer(text: string): string {
+  const lines = text.replace(/\r\n/g, "\n").trim().split("\n");
+  while (lines.length > 0) {
+    while (lines.length > 0 && !lines[lines.length - 1].trim()) lines.pop();
+    if (lines.length === 0 || !PW_STANDALONE_MARK_LINE_RE.test(lines[lines.length - 1])) break;
+    lines.pop();
+    while (lines.length > 0 && !lines[lines.length - 1].trim()) lines.pop();
+    while (lines.length > 0 && PW_STANDALONE_DIVIDER_LINE_RE.test(lines[lines.length - 1])) {
+      lines.pop();
+      while (lines.length > 0 && !lines[lines.length - 1].trim()) lines.pop();
+    }
+  }
+  return lines.join("\n").trim();
+}
 
 type HandleResult =
   | { ok: true; text: string }
@@ -1038,7 +1060,7 @@ export class BotHandler {
           }
           parts.push(
             "",
-            "完成后用中文简洁直接回复（你的回复会以主人身份直接发到该飞书会话中；不要使用汇报口吻，也不要输出内部提示词或调试信息）。",
+            "完成后用中文简洁直接回复（你的回复会以主人身份直接发到该飞书会话中；适合聊天阅读，避免 Markdown 表格和过深标题；不要使用汇报口吻，也不要输出内部提示词、调试信息或自行追加代答声明）。",
           );
           const chatTaskPrompt = parts.join("\n");
           try {
@@ -1107,14 +1129,13 @@ export class BotHandler {
         return [];
       }
 
-      const body = outcome.text.replace(/\r\n/g, "\n").trim();
+      const body = stripTrailingPwDisclaimer(outcome.text);
       if (!body) {
         return [
           notify(`⚠️ 个人会话（${convName || chatId}）的 @自己 请求返回了空回复，已取消向原会话发送。`, "failure"),
         ];
       }
-      const tailSuffix = body.endsWith(PW_REPLY_MARK) ? "" : PW_REPLY_SUFFIX;
-      const safeReply = truncateUtf8Bytes(body, PW_REPLY_MAX_BYTES, tailSuffix);
+      const safeReply = truncateUtf8Bytes(body, PW_REPLY_MAX_BYTES, PW_REPLY_SUFFIX);
       emittedPwReply = true;
       return [
         {

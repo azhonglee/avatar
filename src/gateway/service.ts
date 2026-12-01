@@ -988,6 +988,7 @@ export class FeishuGatewayService {
             cid: req.cid,
             text: req.text,
             threaded: prev.threaded,
+            allowRawTextFallback: true,
           });
           this.store.saveDelivery({
             ...prev,

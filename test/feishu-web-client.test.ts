@@ -79,6 +79,7 @@ interface MockServer {
   chats: Map<string, Buffer>;
   wsClients: Set<WsSocket>;
   acks: string[];
+  getLastSentRichText: () => Buffer | undefined;
   getEmptyHistoryPages: () => number;
   setPollSequence: (seq: { status?: number; headers?: Record<string, string>; body: string }[]) => void;
   setProfileStatus: (status: number) => void;
@@ -98,6 +99,7 @@ async function startMockFeishu(): Promise<MockServer> {
   let nextProfileCookie = "";
   let replySeq = 1;
   let emptyHistoryPages = 0;
+  let lastSentRichText: Buffer | undefined;
 
   const srv = http.createServer(async (req, res) => {
     const chunks: Buffer[] = [];
@@ -203,7 +205,9 @@ async function startMockFeishu(): Promise<MockServer> {
         const msgCid = reqFields.str(6);
         const inThread = reqFields.uint(12) === 1;
         const contentFields = parseProto(reqFields.bytes(2));
-        const sentText = decodeRichText(contentFields.bytes(14)).text;
+        const sentRich = Buffer.from(contentFields.bytes(14));
+        lastSentRichText = sentRich;
+        const sentText = decodeRichText(sentRich).text;
         const replyId = `reply-${replySeq++}`;
         const replyBuf = buildMessageBytes({
           id: replyId,
@@ -267,6 +271,7 @@ async function startMockFeishu(): Promise<MockServer> {
     chats,
     wsClients,
     acks,
+    getLastSentRichText: () => lastSentRichText,
     getEmptyHistoryPages: () => emptyHistoryPages,
     setPollSequence: (seq) => {
       pollSeq = [...seq];
@@ -479,6 +484,84 @@ describe("feishu-web client end-to-end (mock Feishu HTTP + ws server)", () => {
       assert.equal(reply.verified, true);
       assert.equal(reply.rootId, "msg-orig-1");
       assert.equal(reply.parentId, "msg-orig-1");
+
+      // sendVerifiedReply renders Markdown + muted AI footer as native Feishu RichText and passes readback
+      const richMarkdownReply = [
+        "- **排查问题**：查看 [飞书文档](https://open.feishu.cn/doc)。",
+        "但**理解协议不等于获得权限**。",
+        "──────────────────",
+        "AI 代答，未经本人确认，仅供参考。",
+      ].join("\n");
+      const richReply = await client.sendVerifiedReply({
+        chatId: "chat-100",
+        messageId: "msg-orig-1",
+        text: richMarkdownReply,
+        cid: "cid-rich-1",
+        requireMentionOwnerId: login.owner_id,
+      });
+      assert.equal(richReply.verified, true);
+      const sentRichBuf = mock.getLastSentRichText();
+      assert.ok(sentRichBuf && sentRichBuf.length > 0, "CMD_SEND_MESSAGE must send RichText payload");
+      const sentRichProto = parseProto(sentRichBuf);
+      assert.equal(sentRichProto.allBytes(7).length, 1, "Markdown link must be encoded as TAG_LINK anchor");
+      const sentDict = parseProto(sentRichProto.bytes(3));
+      assert.ok(sentDict.allBytes(2).length >= 3, "bold + muted footer must emit style_refs");
+      assert.equal(
+        decodeRichText(sentRichBuf).text,
+        "• 排查问题：查看 飞书文档。\n但理解协议不等于获得权限。\n──────────────────\nAI 代答，未经本人确认，仅供参考。",
+      );
+
+      // readbackOnly (raw Markdown text against formatted stored reply) passes directly
+      const readbackOnlyRes = await client.verifyReplyReadback({
+        replyId: richReply.replyId,
+        chatId: "chat-100",
+        rootId: "msg-orig-1",
+        parentId: "msg-orig-1",
+        cid: "cid-rich-1",
+        text: richMarkdownReply,
+        threaded: true,
+      });
+      assert.equal(readbackOnlyRes.verified, true);
+
+      // Pre-upgrade compatibility: allowRawTextFallback accepts legacy literal Markdown reply, strict mode rejects it
+      mock.messages.set(
+        "reply-legacy-raw",
+        buildMessageBytes({
+          id: "reply-legacy-raw",
+          chatId: "chat-100",
+          actorId: login.owner_id,
+          text: "**旧版原样发送**",
+          rootId: "msg-orig-1",
+          parentId: "msg-orig-1",
+          threadId: "th-msg-orig-1",
+          cid: "cid-legacy-raw",
+          position: 100,
+        }),
+      );
+      await assert.rejects(
+        () =>
+          client.verifyReplyReadback({
+            replyId: "reply-legacy-raw",
+            chatId: "chat-100",
+            rootId: "msg-orig-1",
+            parentId: "msg-orig-1",
+            cid: "cid-legacy-raw",
+            text: "**旧版原样发送**",
+            threaded: true,
+          }),
+        /回读校验未通过/,
+      );
+      const legacyOk = await client.verifyReplyReadback({
+        replyId: "reply-legacy-raw",
+        chatId: "chat-100",
+        rootId: "msg-orig-1",
+        parentId: "msg-orig-1",
+        cid: "cid-legacy-raw",
+        text: "**旧版原样发送**",
+        threaded: true,
+        allowRawTextFallback: true,
+      });
+      assert.equal(legacyOk.verified, true);
 
       // Missing message fails with MessageNotFoundError before sending
       await assert.rejects(

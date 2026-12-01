@@ -30,6 +30,7 @@ import {
   encodePacket,
   encodePutReactionPayload,
   encodeReplyPacket,
+  formatReplyRichText,
   GatewayError,
   isGroupChat,
   replyInThread,
@@ -628,11 +629,16 @@ export class FeishuWebClient {
     cid: string;
     text: string;
     threaded: boolean;
+    /** 仅用于网关升级期间对旧版已发出（纯文本）回复的 readbackOnly 兼容核验 */
+    allowRawTextFallback?: boolean;
     signal?: AbortSignal;
   }): Promise<VerifiedReplyResult> {
     const normalizeText = (s: string) => s.replace(/\r\n/g, "\n").trim();
-    const expectedText = normalizeText(params.text);
+    const expectedFormatted = normalizeText(formatReplyRichText(params.text).plainText);
+    const expectedRaw = normalizeText(params.text);
     const readback = await this.readMessage(params.replyId, params.signal);
+    const actualText = normalizeText(readback.text);
+    const textMatches = actualText === expectedFormatted || (Boolean(params.allowRawTextFallback) && actualText === expectedRaw);
     const verified =
       readback.id === params.replyId &&
       readback.senderType === USER_SENDER_TYPE &&
@@ -642,7 +648,7 @@ export class FeishuWebClient {
       readback.parentId === params.parentId &&
       readback.cid === params.cid &&
       (!params.threaded || (!!readback.threadId && !readback.sendToChat)) &&
-      normalizeText(readback.text) === expectedText;
+      textMatches;
     if (!verified) {
       throw new Error("个人 Web 回复回读校验未通过（消息身份、父消息或正文不一致）");
     }
@@ -701,9 +707,10 @@ export class FeishuWebClient {
     }
     const inThread = replyInThread(chat.kind, chat.mode);
     const threaded = group || inThread;
+    const formatted = formatReplyRichText(text);
 
     await hooks?.onBeforeSend?.({ rootId: actualRoot, parentId: actualParent, threaded, original, chat });
-    const created = await this.sendReply(input.chatId, actualRoot, input.cid, [{ text }], inThread, input.signal, actualParent, {
+    const created = await this.sendReply(input.chatId, actualRoot, input.cid, formatted.segments, inThread, input.signal, actualParent, {
       deferCookiePersist: true,
     });
     hooks?.onCreated?.({ replyId: created.id, rootId: actualRoot, parentId: actualParent, threaded });

@@ -273,11 +273,12 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
 
   it("truncateUtf8Bytes respects UTF-8 byte ceiling and optional tail suffix without splitting multibyte chars or surrogate pairs", () => {
     const plain = "简短回复";
-    assert.equal(truncateUtf8Bytes(plain, 100), plain);
-    assert.equal(truncateUtf8Bytes(plain, 100, "\n\n— AI 代答"), "简短回复\n\n— AI 代答");
+    const tail = "\n──────────────────\nAI 代答，未经本人确认，仅供参考。";
+    const tailBytes = Buffer.byteLength(tail, "utf8");
+    assert.equal(truncateUtf8Bytes(plain, 200), plain);
+    assert.equal(truncateUtf8Bytes(plain, 200, tail), `${plain}${tail}`);
 
     const longChinese = "测".repeat(7000) + "🚀".repeat(200);
-    const tail = "\n\n— AI 代答";
     const cut = truncateUtf8Bytes(longChinese, MAX_REPLY_TEXT_BYTES - 512, tail);
     assert.ok(Buffer.byteLength(cut, "utf8") <= MAX_REPLY_TEXT_BYTES - 512);
     assert.ok(!cut.includes("\uFFFD"), "不应产生非法 UTF-8 替换字符");
@@ -289,11 +290,12 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
     const smallChinese = truncateUtf8Bytes("测".repeat(10), 10, "");
     assert.ok(Buffer.byteLength(smallChinese, "utf8") <= 10);
     assert.equal(smallChinese, "测测测");
-    const tightWithTail = truncateUtf8Bytes("a".repeat(50), 40, tail);
-    assert.ok(Buffer.byteLength(tightWithTail, "utf8") <= 40);
+    const tightBudget = tailBytes + 25;
+    const tightWithTail = truncateUtf8Bytes("a".repeat(50), tightBudget, tail);
+    assert.ok(Buffer.byteLength(tightWithTail, "utf8") <= tightBudget);
     assert.ok(tightWithTail.endsWith(tail), "预算足够放后缀时应保留后缀，避免硬塞截断提示导致越界");
-    assert.equal(truncateUtf8Bytes("你好世界", 15, tail), tail);
-    assert.ok(Buffer.byteLength(truncateUtf8Bytes("你好世界", 14, tail), "utf8") <= 14);
+    assert.equal(truncateUtf8Bytes("你好世界", tailBytes, tail), tail);
+    assert.ok(Buffer.byteLength(truncateUtf8Bytes("你好世界", tailBytes - 1, tail), "utf8") <= tailBytes - 1);
   });
 
   it("PersonalWebBridge enforces agent_trigger toggle, rules, zero ctx_obs writes, anti-loop, deny, and freshness", () => {
@@ -655,7 +657,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
         assert.equal(directMeta.paConfig, null);
         assert.ok(directMeta.argv.includes("ask_always"));
 
-        // 2) 本人 DM 自由对话 -> 零工具隔离执行并附加「— AI 代答」
+        // 2) 本人 DM 自由对话 -> 零工具隔离执行并附加浅灰分隔线与免责尾标
         fs.rmSync(promptFile, { force: true });
         app.ledger.enqueue({
           id: "event:personal_web.agent_trigger:msg-dm-free",
@@ -680,7 +682,10 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
         assert.equal(sentReplies.length, 1);
         assert.equal(sentReplies[0].chat_id, "dm-self");
         assert.equal(sentReplies[0].root_id, "root-10");
-        assert.equal(sentReplies[0].text, "今天有 2 件待办：评审设计文档、完成发布检查。\n\n— AI 代答");
+        assert.equal(
+          sentReplies[0].text,
+          "今天有 2 件待办：评审设计文档、完成发布检查。\n──────────────────\nAI 代答，未经本人确认，仅供参考。",
+        );
         const dmMeta = JSON.parse(fs.readFileSync(metaFile, "utf8")) as { argv: string[]; guard: string | null; paConfig: string | null };
         assert.equal(dmMeta.guard, "none", "个人 Web DM 必须锁定 lark-cli none 守卫");
         assert.equal(dmMeta.paConfig, null, "个人 Web DM 绝不得暴露 PA_CONFIG");
@@ -821,7 +826,10 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
       assert.equal(sentReplies.length, 2);
       assert.equal(sentReplies[1].chat_id, "grp-chat");
       assert.equal(sentReplies[1].message_id, "msg-free");
-      assert.equal(sentReplies[1].text, "今天有 2 件待办：评审设计文档、完成发布检查。\n\n— AI 代答");
+      assert.equal(
+        sentReplies[1].text,
+        "今天有 2 件待办：评审设计文档、完成发布检查。\n──────────────────\nAI 代答，未经本人确认，仅供参考。",
+      );
       assert.equal(ctxSvc.store.obs("pw:bg-quoted-old"), undefined, "按需拉取的会话背景不得写入 ctx_obs");
       const capturedPrompt = fs.readFileSync(promptFile, "utf8");
       assert.match(capturedPrompt, /项目协作群/);
@@ -1642,7 +1650,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
         );
         assert.equal(fx.length, 1);
         assert.equal(fx[0].op, "pw.reply");
-        assert.ok((fx[0] as { args: { text: string } }).args.text.endsWith("\n\n— AI 代答"));
+        assert.ok((fx[0] as { args: { text: string } }).args.text.endsWith("\n──────────────────\nAI 代答，未经本人确认，仅供参考。"));
 
         const prompt = fs.readFileSync(promptFile, "utf8");
         const meta = JSON.parse(fs.readFileSync(metaFile, "utf8")) as {
@@ -1768,6 +1776,123 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
       for (const m of notified) {
         assert.match(m, /处理失败/);
       }
+    } finally {
+      app.store.db.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("normalizes and deduplicates model-emitted AI disclaimer so footer divider appears once", async () => {
+    const dir = makeTmp("pa-pw-footer-dedup-");
+    const outFile = path.join(dir, "mock-reply.txt");
+    const script = path.join(dir, "mock-agent-footer.sh");
+    fs.writeFileSync(script, `#!/usr/bin/env bash\ncat "${outFile}"\n`);
+    fs.chmodSync(script, 0o755);
+
+    const app = makeApp(dir, { agent_trigger: true, send_replies: true, harnessCmd: script });
+    const expectedFooter = "\n──────────────────\nAI 代答，未经本人确认，仅供参考。";
+    try {
+      // Case 1: 模型自己末尾带了无分隔线免责声明 -> 规范化为带分隔线的单一尾标
+      fs.writeFileSync(outFile, "结论如下。\n\nAI 代答，未经本人确认，仅供参考。");
+      const fx1 = await app.bot.onPersonalWebTrigger(
+        {
+          trigger_kind: "self_mention",
+          prompt: "总结一下",
+          raw_text: "@李迎忠 总结一下",
+          conv: "pw_chat:grp-fmt",
+          conv_name: "格式测试群",
+          conversation_kind: "group",
+          chat_id: "grp-fmt",
+          message_id: "msg-fmt-1",
+          root_id: "msg-fmt-1",
+          actor_id: "owner-1",
+          actor_name: "李迎忠",
+          is_me: true,
+        },
+        { signal: new AbortController().signal, attempt: 1 },
+      );
+      assert.equal(fx1.length, 1);
+      assert.equal((fx1[0] as { args: { text: string } }).args.text, `结论如下。${expectedFooter}`);
+
+      // Case 2: 模型自己末尾带了分隔线 + 免责声明 -> 不重复拼接
+      fs.writeFileSync(outFile, `已经确认。\n\n──────────────────\nAI 代答，未经本人确认，仅供参考。`);
+      const fx2 = await app.bot.onPersonalWebTrigger(
+        {
+          trigger_kind: "self_mention",
+          prompt: "再确认下",
+          raw_text: "@李迎忠 再确认下",
+          conv: "pw_chat:grp-fmt",
+          conv_name: "格式测试群",
+          conversation_kind: "group",
+          chat_id: "grp-fmt",
+          message_id: "msg-fmt-2",
+          root_id: "msg-fmt-2",
+          actor_id: "owner-1",
+          actor_name: "李迎忠",
+          is_me: true,
+        },
+        { signal: new AbortController().signal, attempt: 1 },
+      );
+      assert.equal(fx2.length, 1);
+      assert.equal((fx2[0] as { args: { text: string } }).args.text, `已经确认。${expectedFooter}`);
+
+      const runCase = (msgId: string, content: string) => {
+        fs.writeFileSync(outFile, content);
+        return app.bot.onPersonalWebTrigger(
+          {
+            trigger_kind: "self_mention",
+            prompt: "测试边界",
+            raw_text: "@李迎忠 测试边界",
+            conv: "pw_chat:grp-fmt",
+            conv_name: "格式测试群",
+            conversation_kind: "group",
+            chat_id: "grp-fmt",
+            message_id: msgId,
+            root_id: msgId,
+            actor_id: "owner-1",
+            actor_name: "李迎忠",
+            is_me: true,
+          },
+          { signal: new AbortController().signal, attempt: 1 },
+        );
+      };
+
+      // Case 3: 模型输出带缩进的免责声明或 Markdown --- 分隔线 -> 规范化为单一标准分隔线尾标
+      const fx3 = await runCase("msg-fmt-3", "结论如下。\n  AI 代答，未经本人确认，仅供参考。");
+      assert.equal(fx3.length, 1);
+      assert.equal((fx3[0] as { args: { text: string } }).args.text, `结论如下。${expectedFooter}`);
+
+      const fx4 = await runCase("msg-fmt-4", "结论如下。\n---\nAI 代答，未经本人确认，仅供参考。");
+      assert.equal(fx4.length, 1);
+      assert.equal((fx4[0] as { args: { text: string } }).args.text, `结论如下。${expectedFooter}`);
+
+      // Case 4: 超长多字节正文（<6000 字符但 >PW_REPLY_MAX_BYTES 字节）末尾带缩进或同行免责声明 -> 截断后仍 fail-closed 保留标准分隔线与免责尾标
+      const fx5 = await runCase("msg-fmt-5", `${"测".repeat(5800)}\n  AI 代答，未经本人确认，仅供参考。`);
+      assert.equal(fx5.length, 1);
+      assert.ok((fx5[0] as { args: { text: string } }).args.text.endsWith(`\n…（回复过长已截断）${expectedFooter}`));
+      assert.ok(Buffer.byteLength((fx5[0] as { args: { text: string } }).args.text, "utf8") <= MAX_REPLY_TEXT_BYTES - 512);
+
+      const fx6 = await runCase("msg-fmt-6", `${"测".repeat(5800)} AI 代答，未经本人确认，仅供参考。`);
+      assert.equal(fx6.length, 1);
+      assert.ok((fx6[0] as { args: { text: string } }).args.text.endsWith(`\n…（回复过长已截断）${expectedFooter}`));
+      assert.ok(Buffer.byteLength((fx6[0] as { args: { text: string } }).args.text, "utf8") <= MAX_REPLY_TEXT_BYTES - 512);
+
+      // Case 5: 正文同行含免责文案 -> 仍附加标准尾标，避免正文行被吞进浅灰尾标
+      const fx7 = await runCase("msg-fmt-7", "结果如下：\n──────────────────\n重要正文 AI 代答，未经本人确认，仅供参考。");
+      assert.equal(fx7.length, 1);
+      assert.equal(
+        (fx7[0] as { args: { text: string } }).args.text,
+        `结果如下：\n──────────────────\n重要正文 AI 代答，未经本人确认，仅供参考。${expectedFooter}`,
+      );
+
+      // Case 6: 仅含分隔线/免责声明（零实质正文）-> 按空回复拦截并仅私信通知主人，绝不发往原会话
+      const fx8 = await runCase("msg-fmt-8", "──────────────────\nAI 代答，未经本人确认，仅供参考。");
+      assert.equal(fx8.length, 1);
+      assert.equal(fx8[0].op, "notify");
+
+      const fx9 = await runCase("msg-fmt-9", "AI 代答，未经本人确认，仅供参考。");
+      assert.equal(fx9.length, 1);
+      assert.equal(fx9[0].op, "notify");
     } finally {
       app.store.db.close();
       fs.rmSync(dir, { recursive: true, force: true });

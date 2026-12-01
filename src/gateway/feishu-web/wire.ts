@@ -149,6 +149,8 @@ export interface RichSegment {
   url?: string;
   bold?: boolean;
   italic?: boolean;
+  muted?: boolean;
+  fontSize?: 12 | 14 | 16;
 }
 
 export class GatewayError extends Error {
@@ -310,14 +312,17 @@ export function encodeRichText(segments: RichSegment[]): Buffer {
 
     const elem = new ProtoWriter().uint(1, tag);
     const styleIndices: number[] = [];
-    if (seg.bold) {
-      elem.bytes(2, new ProtoWriter().str(1, "fontWeight").str(2, "bold").finish()).str(5, "fontWeight");
-      styleIndices.push(0);
-    }
-    if (seg.italic) {
-      elem.bytes(2, new ProtoWriter().str(1, "fontStyle").str(2, "italic").finish()).str(5, "fontStyle");
-      styleIndices.push(1);
-    }
+    const addStyle = (idx: number): void => {
+      const [k, v] = STYLE_DEFS[idx];
+      elem.bytes(2, new ProtoWriter().str(1, k).str(2, v).finish()).str(5, k);
+      styleIndices.push(idx);
+    };
+    if (seg.bold) addStyle(0);
+    if (seg.italic) addStyle(1);
+    if (seg.fontSize === 14) addStyle(2);
+    else if (seg.fontSize === 12) addStyle(3);
+    if (seg.muted) addStyle(4);
+    if (seg.fontSize === 16) addStyle(5);
     elem.bytes(3, prop.finish());
 
     dict.bytes(1, new ProtoWriter().str(1, id).bytes(2, elem.finish()).finish());
@@ -348,6 +353,525 @@ export function encodeRichText(segments: RichSegment[]): Buffer {
   for (const id of linkIds) out.str(7, id);
   out.uint(13, NATIVE_RICH_VERSION);
   return out.finish();
+}
+
+export interface FormattedRichText {
+  segments: RichSegment[];
+  plainText: string;
+}
+
+type SegmentStyle = Pick<RichSegment, "bold" | "italic" | "muted" | "fontSize">;
+type EmphasisMarker = "***" | "**" | "*";
+
+interface ParsedLink {
+  end: number;
+  label: string;
+  url: string;
+}
+
+interface LineIndex {
+  matchingParen: Int32Array;
+  backtickRunLen: Map<number, number>;
+  backtickPositionsByLen: Map<number, number[]>;
+  linkCache: Map<number, ParsedLink | null>;
+}
+
+const REPLY_HR_DIVIDER = "──────────────────";
+const MAX_FORMATTED_BODY_SEGMENTS = 510;
+const MAX_INLINE_DEPTH = 3;
+const MAX_LINK_URL_CHARS = 2048;
+const ESCAPABLE_MD_CHARS = new Set(["*", "[", "]", "`"]);
+const FENCE_OPEN_RE = /^[ \t]{0,3}(`{3,}|~{3,})([^\n]*)$/;
+const HR_LINE_RE = /^[ \t]{0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/;
+const HEADING_PREFIX_RE = /^[ \t]{0,3}#{1,6}[ \t]+/;
+const UL_LINE_RE = /^([ \t]*)[-*][ \t]+(.*)$/;
+const QUOTE_LINE_RE = /^[ \t]{0,3}(?:>[ \t]?)+(.*)$/;
+const AI_FOOTER_PREFIX = "AI 代答";
+
+function makeSegment(text: string, style: SegmentStyle, url?: string): RichSegment {
+  const seg: RichSegment = { text };
+  if (url) seg.url = url;
+  if (style.bold) seg.bold = true;
+  if (style.italic) seg.italic = true;
+  if (style.muted) seg.muted = true;
+  if (style.fontSize !== undefined) seg.fontSize = style.fontSize;
+  return seg;
+}
+
+function samePlainStyle(a: RichSegment, b: RichSegment): boolean {
+  return (
+    !a.url &&
+    !b.url &&
+    !a.mentionId &&
+    !b.mentionId &&
+    Boolean(a.bold) === Boolean(b.bold) &&
+    Boolean(a.italic) === Boolean(b.italic) &&
+    Boolean(a.muted) === Boolean(b.muted) &&
+    a.fontSize === b.fontSize
+  );
+}
+
+function mergeSegments(list: RichSegment[]): RichSegment[] {
+  const merged: RichSegment[] = [];
+  for (const seg of list) {
+    if (!seg.text) continue;
+    const prev = merged[merged.length - 1];
+    if (prev && samePlainStyle(prev, seg)) {
+      prev.text += seg.text;
+    } else {
+      merged.push({ ...seg });
+    }
+  }
+  return merged;
+}
+
+function isSafeHttpUrl(raw: string): boolean {
+  if (!raw || raw.length > MAX_LINK_URL_CHARS) return false;
+  if (!/^https?:\/\//i.test(raw)) return false;
+  if (/[\s\u0000-\u001f\u007f-\u009f<>\\]/.test(raw)) return false;
+  try {
+    const parsed = new URL(raw);
+    return (parsed.protocol === "http:" || parsed.protocol === "https:") && Boolean(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function buildLineIndex(line: string): LineIndex {
+  const matchingParen = new Int32Array(line.length).fill(-1);
+  const parenStack: number[] = [];
+  const backtickRunLen = new Map<number, number>();
+  const backtickPositionsByLen = new Map<number, number[]>();
+
+  let k = 0;
+  while (k < line.length) {
+    const ch = line[k];
+    if (ch === "`") {
+      let run = 0;
+      while (k + run < line.length && line[k + run] === "`") run++;
+      backtickRunLen.set(k, run);
+      let list = backtickPositionsByLen.get(run);
+      if (!list) {
+        list = [];
+        backtickPositionsByLen.set(run, list);
+      }
+      list.push(k);
+      k += run;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      parenStack.length = 0;
+    } else if (ch === "(") {
+      parenStack.push(k);
+    } else if (ch === ")" && parenStack.length > 0) {
+      matchingParen[parenStack.pop()!] = k;
+    }
+    k++;
+  }
+
+  return {
+    matchingParen,
+    backtickRunLen,
+    backtickPositionsByLen,
+    linkCache: new Map<number, ParsedLink | null>(),
+  };
+}
+
+function findInlineCodeEnd(lineIdx: LineIndex, start: number, rangeEnd: number): { end: number; ticks: number } | undefined {
+  const ticks = lineIdx.backtickRunLen.get(start) ?? 0;
+  if (ticks === 0) return undefined;
+  const positions = lineIdx.backtickPositionsByLen.get(ticks);
+  if (!positions || positions.length < 2) return undefined;
+
+  // Binary search for the smallest closing backtick run strictly after start + ticks (non-empty body)
+  const minClose = start + ticks + 1;
+  let lo = 0;
+  let hi = positions.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (positions[mid] < minClose) lo = mid + 1;
+    else hi = mid;
+  }
+  if (lo >= positions.length) return undefined;
+  const closePos = positions[lo];
+  const end = closePos + ticks;
+  if (end > rangeEnd) return undefined;
+  return { end, ticks };
+}
+
+function getLinkAt(line: string, start: number, rangeEnd: number, lineIdx: LineIndex): ParsedLink | undefined {
+  let cached = lineIdx.linkCache.get(start);
+  if (cached === undefined) {
+    cached = parseLinkUncached(line, start, lineIdx) ?? null;
+    lineIdx.linkCache.set(start, cached);
+  }
+  if (!cached || cached.end > rangeEnd) return undefined;
+  return cached;
+}
+
+function parseLinkUncached(line: string, start: number, lineIdx: LineIndex): ParsedLink | undefined {
+  if (line[start] !== "[") return undefined;
+  let label = "";
+  let j = start + 1;
+  let closeBracket = -1;
+  while (j < line.length) {
+    const ch = line[j];
+    if (ch === "\\" && j + 1 < line.length && (line[j + 1] === "]" || line[j + 1] === "[")) {
+      label += line[j + 1];
+      j += 2;
+      continue;
+    }
+    if (ch === "[") return undefined;
+    if (ch === "]") {
+      closeBracket = j;
+      break;
+    }
+    label += ch;
+    j++;
+  }
+  if (closeBracket < 0 || line[closeBracket + 1] !== "(") return undefined;
+  if (!label.trim()) return undefined;
+
+  const openParen = closeBracket + 1;
+  const closeParen = lineIdx.matchingParen[openParen];
+  if (closeParen < 0 || closeParen - openParen - 1 > MAX_LINK_URL_CHARS) return undefined;
+  const url = line.slice(openParen + 1, closeParen);
+  if (!isSafeHttpUrl(url)) return undefined;
+  return { end: closeParen + 1, label, url };
+}
+
+function findClosingMarker(
+  line: string,
+  from: number,
+  rangeEnd: number,
+  marker: EmphasisMarker,
+  lineIdx: LineIndex,
+  noCloseFrom: Record<EmphasisMarker, number>,
+): number {
+  if (from >= noCloseFrom[marker]) return -1;
+  let j = from;
+  let openTriple = 0;
+  while (j < rangeEnd) {
+    const ch = line[j];
+    if (ch === "\\" && j + 1 < rangeEnd && ESCAPABLE_MD_CHARS.has(line[j + 1])) {
+      j += 2;
+      continue;
+    }
+    if (ch === "`") {
+      const code = findInlineCodeEnd(lineIdx, j, rangeEnd);
+      if (code) {
+        j = code.end;
+      } else {
+        j += lineIdx.backtickRunLen.get(j) ?? 1;
+      }
+      continue;
+    }
+    if (ch === "[") {
+      const link = getLinkAt(line, j, rangeEnd, lineIdx);
+      if (link) {
+        j = link.end;
+        continue;
+      }
+      j++;
+      continue;
+    }
+    if (ch === "*") {
+      let run = 0;
+      while (j + run < rangeEnd && line[j + run] === "*") run++;
+      const hasPrevNonSpace = j > from && !/\s/.test(line[j - 1]);
+      if (marker === "***") {
+        if (run === 3 && hasPrevNonSpace) return j;
+      } else if (marker === "**") {
+        if (run === 2 && hasPrevNonSpace) return j;
+        if (run === 3) {
+          if (!hasPrevNonSpace && j + 3 < rangeEnd && !/[\s*]/.test(line[j + 3])) {
+            openTriple++;
+          } else if (hasPrevNonSpace) {
+            if (openTriple > 0) openTriple--;
+            else return j + 1;
+          }
+        }
+      } else {
+        if (run === 1 && hasPrevNonSpace) return j;
+        if (run === 3) {
+          if (!hasPrevNonSpace && j + 3 < rangeEnd && !/[\s*]/.test(line[j + 3])) {
+            openTriple++;
+          } else if (hasPrevNonSpace) {
+            if (openTriple > 0) openTriple--;
+            else return j + 2;
+          }
+        }
+      }
+      j += run;
+      continue;
+    }
+    j++;
+  }
+  if (from < noCloseFrom[marker]) noCloseFrom[marker] = from;
+  return -1;
+}
+
+function parseInlineRange(
+  line: string,
+  start: number,
+  rangeEnd: number,
+  baseStyle: SegmentStyle,
+  depth: number,
+  lineIdx: LineIndex,
+): RichSegment[] {
+  if (start >= rangeEnd) return [];
+  if (depth >= MAX_INLINE_DEPTH) return [makeSegment(line.slice(start, rangeEnd), baseStyle)];
+
+  const noCloseFrom: Record<EmphasisMarker, number> = { "***": rangeEnd, "**": rangeEnd, "*": rangeEnd };
+  const out: RichSegment[] = [];
+  let buf = "";
+  const flush = (): void => {
+    if (buf) {
+      out.push(makeSegment(buf, baseStyle));
+      buf = "";
+    }
+  };
+
+  let i = start;
+  while (i < rangeEnd) {
+    const ch = line[i];
+
+    // Backslash escape for Markdown punctuation
+    if (ch === "\\" && i + 1 < rangeEnd && ESCAPABLE_MD_CHARS.has(line[i + 1])) {
+      buf += line[i + 1];
+      i += 2;
+      continue;
+    }
+
+    // Inline code: keep backticks verbatim and protect inner text from Markdown parsing (CommonMark §6.1 atomic runs)
+    if (ch === "`") {
+      const code = findInlineCodeEnd(lineIdx, i, rangeEnd);
+      if (code) {
+        buf += line.slice(i, code.end);
+        i = code.end;
+      } else {
+        const ticks = Math.min(lineIdx.backtickRunLen.get(i) ?? 1, rangeEnd - i);
+        buf += line.slice(i, i + ticks);
+        i += ticks;
+      }
+      continue;
+    }
+
+    // Markdown link: [label](https://...)
+    if (ch === "[") {
+      const link = getLinkAt(line, i, rangeEnd, lineIdx);
+      if (link) {
+        flush();
+        const boldLabel = link.label.match(/^\*\*([^*]+)\*\*$/);
+        const italicLabel = !boldLabel ? link.label.match(/^\*([^*]+)\*$/) : null;
+        if (boldLabel && boldLabel[1].trim()) {
+          out.push(makeSegment(boldLabel[1], { ...baseStyle, bold: true }, link.url));
+        } else if (italicLabel && italicLabel[1].trim()) {
+          out.push(makeSegment(italicLabel[1], { ...baseStyle, italic: true }, link.url));
+        } else {
+          out.push(makeSegment(link.label, baseStyle, link.url));
+        }
+        i = link.end;
+        continue;
+      }
+      buf += ch;
+      i++;
+      continue;
+    }
+
+    // Emphasis: ***bold+italic***, **bold**, *italic* (underscores intentionally untouched to protect snake_case)
+    if (ch === "*") {
+      let run = 0;
+      while (i + run < rangeEnd && line[i + run] === "*") run++;
+
+      if (run === 3 && i + 3 < rangeEnd && !/[\s*]/.test(line[i + 3])) {
+        const close = findClosingMarker(line, i + 3, rangeEnd, "***", lineIdx, noCloseFrom);
+        if (close > i + 3) {
+          flush();
+          out.push(...parseInlineRange(line, i + 3, close, { ...baseStyle, bold: true, italic: true }, depth + 1, lineIdx));
+          i = close + 3;
+          continue;
+        }
+      } else if (run === 2 && i + 2 < rangeEnd && !/[\s*]/.test(line[i + 2])) {
+        const close = findClosingMarker(line, i + 2, rangeEnd, "**", lineIdx, noCloseFrom);
+        if (close > i + 2) {
+          flush();
+          out.push(...parseInlineRange(line, i + 2, close, { ...baseStyle, bold: true }, depth + 1, lineIdx));
+          i = close + 2;
+          continue;
+        }
+      } else if (run === 1 && i + 1 < rangeEnd && !/[\s*]/.test(line[i + 1])) {
+        const digitMultiply = i > start && /[0-9]/.test(line[i - 1]) && /[0-9]/.test(line[i + 1]);
+        if (!digitMultiply) {
+          const close = findClosingMarker(line, i + 1, rangeEnd, "*", lineIdx, noCloseFrom);
+          if (close > i + 1) {
+            flush();
+            out.push(...parseInlineRange(line, i + 1, close, { ...baseStyle, italic: true }, depth + 1, lineIdx));
+            i = close + 1;
+            continue;
+          }
+        }
+      }
+
+      buf += line.slice(i, i + run);
+      i += run;
+      continue;
+    }
+
+    buf += ch;
+    i++;
+  }
+
+  flush();
+  return out;
+}
+
+function parseInlineMarkdown(line: string, baseStyle: SegmentStyle): RichSegment[] {
+  if (!line) return [];
+  return parseInlineRange(line, 0, line.length, baseStyle, 0, buildLineIndex(line));
+}
+
+function formatBulletPrefix(indent: string): string {
+  let width = 0;
+  for (const ch of indent) width += ch === "\t" ? 2 : 1;
+  if (width < 2) return "• ";
+  const depth = Math.min(2, Math.floor(width / 2));
+  return `${"  ".repeat(depth)}◦ `;
+}
+
+function formatMarkdownLine(line: string, baseStyle: SegmentStyle): RichSegment[] {
+  if (!line) return [];
+  if (HR_LINE_RE.test(line)) {
+    return [makeSegment(REPLY_HR_DIVIDER, { muted: true, fontSize: 12 })];
+  }
+  const headingPrefix = line.match(HEADING_PREFIX_RE);
+  if (headingPrefix) {
+    let content = line.slice(headingPrefix[0].length).trimEnd();
+    let end = content.length;
+    while (end > 0 && content[end - 1] === "#") end--;
+    if (end < content.length && end > 0 && (content[end - 1] === " " || content[end - 1] === "\t")) {
+      content = content.slice(0, end).trimEnd();
+    }
+    if (content) {
+      return parseInlineMarkdown(content, { ...baseStyle, bold: true });
+    }
+    return [makeSegment(line, baseStyle)];
+  }
+  const ul = line.match(UL_LINE_RE);
+  if (ul) {
+    return [makeSegment(formatBulletPrefix(ul[1]), baseStyle), ...parseInlineMarkdown(ul[2], baseStyle)];
+  }
+  return parseInlineMarkdown(line, baseStyle);
+}
+
+function formatMarkdownBody(bodyRaw: string): RichSegment[] {
+  const lines = bodyRaw.split("\n");
+  const emittedLines: RichSegment[][] = [];
+  let fenceChar = "";
+  let fenceLen = 0;
+
+  for (const line of lines) {
+    if (fenceChar) {
+      const trimmed = line.replace(/^[ \t]{0,3}/, "").replace(/[ \t]+$/, "");
+      if (trimmed.length >= fenceLen && trimmed === fenceChar.repeat(trimmed.length)) {
+        fenceChar = "";
+        fenceLen = 0;
+        continue;
+      }
+      emittedLines.push(line ? [{ text: line }] : []);
+      continue;
+    }
+
+    const fenceMatch = line.match(FENCE_OPEN_RE);
+    if (fenceMatch && !fenceMatch[2].includes(fenceMatch[1][0])) {
+      fenceChar = fenceMatch[1][0];
+      fenceLen = fenceMatch[1].length;
+      continue;
+    }
+
+    const quote = line.match(QUOTE_LINE_RE);
+    if (quote) {
+      const inner = quote[1];
+      if (!inner.trim()) {
+        emittedLines.push([makeSegment("▎", { muted: true })]);
+      } else {
+        emittedLines.push([makeSegment("▎ ", { muted: true }), ...formatMarkdownLine(inner, { muted: true })]);
+      }
+      continue;
+    }
+
+    emittedLines.push(formatMarkdownLine(line, {}));
+  }
+
+  const raw: RichSegment[] = [];
+  for (let idx = 0; idx < emittedLines.length; idx++) {
+    if (idx > 0) raw.push({ text: "\n" });
+    raw.push(...emittedLines[idx]);
+  }
+  const merged = mergeSegments(raw);
+  if (merged.length <= MAX_FORMATTED_BODY_SEGMENTS) return merged;
+  const head = merged.slice(0, MAX_FORMATTED_BODY_SEGMENTS - 1);
+  const tailText = merged
+    .slice(MAX_FORMATTED_BODY_SEGMENTS - 1)
+    .map((s) => s.text)
+    .join("");
+  return mergeSegments([...head, { text: tailText }]);
+}
+
+function splitTrailingFooter(
+  normalized: string,
+): { bodyRaw: string; footerSep: string; divider: string; footerLine: string } | undefined {
+  const lastNl = normalized.lastIndexOf("\n");
+  if (lastNl <= 0) return undefined;
+  const footerLine = normalized.slice(lastNl + 1);
+  if (!footerLine.startsWith(AI_FOOTER_PREFIX)) return undefined;
+
+  const prevNl = normalized.lastIndexOf("\n", lastNl - 1);
+  if (prevNl <= 0) return undefined;
+  const divider = normalized.slice(prevNl + 1, lastNl);
+  if (divider.length < 8 || divider !== "─".repeat(divider.length)) return undefined;
+
+  let sepStart = prevNl;
+  while (sepStart > 0 && normalized[sepStart - 1] === "\n") sepStart--;
+  if (sepStart === 0) return undefined;
+
+  return {
+    bodyRaw: normalized.slice(0, sepStart),
+    footerSep: normalized.slice(sepStart, prevNl + 1),
+    divider,
+    footerLine,
+  };
+}
+
+/**
+ * Convert a personal Web reply string (common Markdown + optional trailing muted AI footer)
+ * into native Feishu RichText segments while preserving deterministic plain-text readback parity.
+ */
+export function formatReplyRichText(rawText: string): FormattedRichText {
+  const normalized = rawText.replace(/\r\n/g, "\n").trim();
+  if (!normalized) return { segments: [], plainText: "" };
+
+  const footer = splitTrailingFooter(normalized);
+  let segments: RichSegment[];
+  if (footer) {
+    let bodySegs = formatMarkdownBody(footer.bodyRaw);
+    if (bodySegs.length === 0 || !bodySegs.map((s) => s.text).join("").trim()) {
+      bodySegs = [{ text: footer.bodyRaw }];
+    }
+    segments = mergeSegments([
+      ...bodySegs,
+      { text: footer.footerSep },
+      makeSegment(`${footer.divider}\n${footer.footerLine}`, { muted: true, fontSize: 12 }),
+    ]);
+  } else {
+    segments = formatMarkdownBody(normalized);
+  }
+
+  const plainText = segments.map((s) => s.text).join("");
+  if (!plainText.trim() || plainText.length > MAX_RICH_OUTPUT_CHARS) {
+    return { segments: [{ text: normalized }], plainText: normalized };
+  }
+  return { segments, plainText };
 }
 
 /** Encode a PutMessageRequest text reply packet wrapped with command 5 and deterministic CID. */

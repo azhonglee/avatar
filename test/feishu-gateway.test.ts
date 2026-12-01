@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
@@ -238,6 +239,7 @@ async function startMockFeishu() {
   };
   return {
     endpoints,
+    messages,
     getSendCount: () => sendCount,
     async close() {
       for (const c of wss.clients) c.terminate();
@@ -810,6 +812,79 @@ describe("independent feishu-gateway daemon (Unix socket, scope isolation, SSE c
       assert.equal(rRecovered.verified, true);
       assert.equal(gwStore.getDelivery("cid-reply-0001")?.status, "verified", "回读恢复后必须落库为 verified");
       assert.equal(mockFeishu.getSendCount(), prevSendCount, "created 状态回读恢复绝不二次发包，即使 allow_reply=false 且 readback_only=true 也可完成核验");
+
+      // 6a) 富文本 Markdown 回复与升级前旧版纯文本 created 记录均可通过网关 readbackOnly 恢复核验
+      gwCfg.allow_reply = true;
+      const mdReplyText = "- **排查问题**：已确认原因。\n──────────────────\nAI 代答，未经本人确认，仅供参考。";
+      const rMd = await client.sendReply({
+        chat_id: "chat-alpha",
+        message_id: "orig-100",
+        text: mdReplyText,
+        cid: "cid-reply-md-01",
+      });
+      assert.equal(rMd.verified, true);
+      const sendsAfterMd = mockFeishu.getSendCount();
+      gwCfg.allow_reply = false;
+      gwStore.saveDelivery({
+        cid: "cid-reply-md-01",
+        status: "created",
+        reply_id: rMd.replyId,
+        chat_id: "chat-alpha",
+        root_id: rMd.rootId,
+        parent_id: rMd.parentId,
+        threaded: false,
+        thread_id: "",
+        text_hash: gwStore.getDelivery("cid-reply-md-01")!.text_hash,
+        updated_at: Date.now(),
+      });
+      const rMdRecovered = await client.sendReply({
+        chat_id: "chat-alpha",
+        message_id: "orig-100",
+        text: mdReplyText,
+        cid: "cid-reply-md-01",
+        readback_only: true,
+      });
+      assert.equal(rMdRecovered.verified, true);
+      assert.equal(gwStore.getDelivery("cid-reply-md-01")?.status, "verified");
+      assert.equal(mockFeishu.getSendCount(), sendsAfterMd, "富文本回复 readbackOnly 恢复不得二次发包");
+
+      const legacyText = "**升级前旧版原样发送**";
+      mockFeishu.messages.set(
+        "rep-legacy-md-1",
+        buildMessageBytes({
+          id: "rep-legacy-md-1",
+          chatId: "chat-alpha",
+          actorId: "10001",
+          text: legacyText,
+          rootId: "orig-100",
+          parentId: "orig-100",
+          threadId: "th-orig-100",
+          cid: "cid-reply-legacy-01",
+          position: 12,
+        }),
+      );
+      gwStore.saveDelivery({
+        cid: "cid-reply-legacy-01",
+        status: "created",
+        reply_id: "rep-legacy-md-1",
+        chat_id: "chat-alpha",
+        root_id: "orig-100",
+        parent_id: "orig-100",
+        threaded: true,
+        thread_id: "",
+        text_hash: crypto.createHash("sha256").update(legacyText, "utf8").digest("hex"),
+        updated_at: Date.now(),
+      });
+      const rLegacyRecovered = await client.sendReply({
+        chat_id: "chat-alpha",
+        message_id: "orig-100",
+        text: legacyText,
+        cid: "cid-reply-legacy-01",
+        readback_only: true,
+      });
+      assert.equal(rLegacyRecovered.verified, true);
+      assert.equal(gwStore.getDelivery("cid-reply-legacy-01")?.status, "verified");
+      assert.equal(mockFeishu.getSendCount(), sendsAfterMd, "旧版纯文本 created 恢复走 allowRawTextFallback 且不得二次发包");
 
       // 6b) 查会话名失败且无缓存名拒绝 ACK；readChat 成功返回空名（私聊）正常落库且标记 chatNameResolved=true
       const failingClient = {
