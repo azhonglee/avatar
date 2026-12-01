@@ -1,27 +1,37 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import type { Board, BoardTask } from "../board.ts";
 import { repoSpec, type Config } from "../config.ts";
-import { comment, move } from "../effects.ts";
 import { checkpoint, type Ctx, type Handler } from "../engine.ts";
 import { loadPrompt, runHarness } from "../harness.ts";
 import type { Effect, Ledger, WorkItem } from "../ledger.ts";
 import type { Store } from "../store.ts";
 import { errMsg, log, render, runProcess, truncate } from "../util.ts";
 
-const COMMENT_MAX = 2800;
+export interface DispatchTask {
+  guid: string;
+  summary: string;
+  description: string;
+}
+
+/** 从派单 ref（如 local:abcd1234 / ctx:itm_xxx / 旧 guid）提取安全的短目录/分支名片段 */
+export function dispatchShortId(ref: string): string {
+  const stripped = ref.replace(/^(?:local|ctx):/, "");
+  const clean = stripped.replace(/[^A-Za-z0-9_-]+/g, "").slice(0, 12);
+  return clean || "task";
+}
 
 // ───────────────────────── 纯函数：解析与决策（单元测试覆盖） ─────────────────────────
 
 /** 从任务标题前缀 `[codex]` 或描述里的 `harness: codex` 行解析执行者。 */
-export function parseHarness(t: Pick<BoardTask, "summary" | "description">, known: string[]): string | undefined {
+export function parseHarness(t: Pick<DispatchTask, "summary" | "description">, known: string[]): string | undefined {
   const m = t.summary.match(/^\s*\[([\w-]+)\]/) ?? t.description.match(/^\s*harness\s*[:：]\s*([\w-]+)\s*$/im);
   return m && known.includes(m[1]) ? m[1] : undefined;
 }
 
 /** 描述里的 `repo: 别名或路径` 行。 */
-export function parseRepo(t: Pick<BoardTask, "description">): string | undefined {
+export function parseRepo(t: Pick<DispatchTask, "description">): string | undefined {
   return t.description.match(/^\s*repo\s*[:：]\s*(\S+)\s*$/im)?.[1];
 }
 
@@ -107,42 +117,9 @@ const REASON_TEXT: Record<string, string> = {
   verifier_error: "校验器故障（审查超时 / 无输出 / 结论无法解析，或校验命令无法运行），无法判断是否达标",
   unverified: "没有配置任何校验（无 reviewer、无 verify 命令），结果未经验证",
   errored: "执行反复失败",
-  cancelled: "卡片被移出派单列，已取消",
+  cancelled: "派单已取消",
   budget: "超出用量预算，已暂停",
 };
-
-/**
- * 对账计划：比较看板（派给Agent / Agent进行中 两列里的卡片）和账本。
- * 看板上的操作是用户意图：拖进“派给Agent”= 派单；把进行中的卡片拖走或完成 = 取消。
- *
- * 两次列表读取不是同一个快照（Avatar 自己移列时，可能先读到移动前的“进行中”、再读到移动后的“派给Agent”），
- * 所以这里只给出“候选”，凡是会产生不可逆后果的判断都要按任务 ID 核实（见 Dispatcher.reconcile）：
- *   enqueue  —— 从没派过的新卡片：直接入队（读漏了只是晚一轮，不会出错）
- *   redo     —— 上一次派单已终结、卡片又出现在派单列：核实确实在“派给Agent”才再派
- *   suspects —— 未终结的派单，两列都没看到：核实确实已完成 / 离开两列才取消
- */
-export function planReconcile(input: {
-  cards: { guid: string; section: "dispatch" | "running" }[];
-  /** 每个任务最新的一项派单工作 */
-  latest: Map<string, { id: string; terminal: boolean; pendingEffects: number }>;
-}): { enqueue: string[]; redo: string[]; suspects: string[] } {
-  const visible = new Set(input.cards.map((c) => c.guid));
-  const queued = [...new Set(input.cards.filter((c) => c.section === "dispatch").map((c) => c.guid))];
-  const enqueue = queued.filter((g) => !input.latest.has(g));
-  // 上一项派单的飞书写入还没落地时，看板还没跟上，不算“又拖回来了”
-  const redo = queued.filter((g) => {
-    const w = input.latest.get(g);
-    return !!w && w.terminal && w.pendingEffects === 0;
-  });
-  // 自己的移动卡片还没投递（例如刚被命令重新派单）时，看板还没跟上，不算可疑
-  const suspects = [...input.latest.entries()].filter(([g, w]) => !w.terminal && !visible.has(g) && w.pendingEffects === 0).map(([, w]) => w.id);
-  return { enqueue, redo, suspects };
-}
-
-/** 按 ID 核实后：卡片是否确实离开了派单两列（已完成、不在本看板、或在其他列）。 */
-export function hasLeft(loc: { completed: boolean; sectionGuid: string | null }, activeSections: string[]): boolean {
-  return loc.completed || loc.sectionGuid === null || !activeSections.includes(loc.sectionGuid);
-}
 
 // ───────────────────────── 状态机 ─────────────────────────
 
@@ -177,123 +154,78 @@ type Item = WorkItem<DispatchPayload>;
  * 派单：queued → executing(第 n 轮) → verifying(第 n 轮) → [executing(n+1) | 终态]
  * 终态：accepted（通过）/ unverified（未验证）/ needs_human（需人工介入）/ errored（执行出错）/ cancelled（已取消）
  *
- * 每一步结束都用 ledger.transition 持久化（连同要写到飞书的评论/移动）；崩溃后从当前状态继续。
- * 看板状态流转与评论由守护进程经 outbox 写；执行者与审查者均开放工具权限与飞书 agent 级守卫。
+ * 每一步结束都用 ledger.transition 持久化；崩溃后从当前状态与检查点继续。
+ * 进度与结果通过飞书交互卡片原地刷新；执行者与审查者均开放工具权限与飞书 agent 级守卫。
  */
 export class Dispatcher {
   cfg: Config;
   ledger: Ledger;
   store: Store;
-  board: Board;
   /**
    * 每次运行 harness 之前调用：返回非空字符串表示不能继续（如超出预算），派单收尾为“需人工介入”。
    * 由用量模块设置。
    */
   guard?: (it: WorkItem<DispatchPayload>) => string | undefined;
 
-  constructor(cfg: Config, ledger: Ledger, store: Store, board: Board) {
+  constructor(cfg: Config, ledger: Ledger, store: Store) {
     this.cfg = cfg;
     this.ledger = ledger;
     this.store = store;
-    this.board = board;
   }
 
   /**
-   * 看板 → 账本 对账：新建派单、取消被拖走的派单。
-   * 列表读取只用来发现候选；取消和再派这类不可逆的决定都先按任务 ID 核实，查不清就留到下次对账。
+   * 创建本地派单并入队账本（无飞书任务看板依赖）。
+   * 若传入固定 ref（如 ctx:<item_id>），同一 ref 已有未终结派单时直接返回该活跃派单 ID（幂等）。
    */
-  async reconcile(): Promise<{ enqueued: number; cancelled: number; deferred: number }> {
-    const [queued, running] = await Promise.all([this.board.listSection("dispatch"), this.board.listSection("running")]);
-    const cards = [
-      ...queued.map((t) => ({ guid: t.guid, section: "dispatch" as const, task: t })),
-      ...running.map((t) => ({ guid: t.guid, section: "running" as const, task: t })),
-    ];
-    const latest = new Map<string, { id: string; terminal: boolean; pendingEffects: number }>();
-    for (const g of new Set([...cards.map((c) => c.guid), ...this.ledger.active("dispatch").map((w) => w.ref)])) {
-      const w = this.ledger.latest("dispatch", g);
-      if (w) latest.set(g, { id: w.id, terminal: w.terminal, pendingEffects: this.ledger.pendingEffects(w.id) });
+  create(o: { summary: string; description?: string; harness?: string; repo?: string; ref?: string }): string {
+    const ref = o.ref?.trim() || `local:${randomUUID().replace(/-/g, "").slice(0, 10)}`;
+    const existing = this.ledger.latest<DispatchPayload>("dispatch", ref);
+    if (existing && !existing.terminal) return existing.id;
+    const summary = `${o.harness ? `[${o.harness}] ` : ""}${o.summary.trim()}`;
+    const description = [o.description?.trim() ?? "", o.repo ? `repo: ${o.repo}` : ""].filter(Boolean).join("\n");
+    const id = `dispatch:${ref}:${Date.now()}`;
+    const added = this.ledger.enqueue({
+      id,
+      kind: "dispatch",
+      ref,
+      state: "queued",
+      payload: {
+        guid: ref,
+        summary,
+        description,
+        harness_override: o.harness || undefined,
+      },
+    });
+    if (!added) {
+      const active = this.ledger.latest<DispatchPayload>("dispatch", ref);
+      if (active) return active.id;
+      throw new Error("派单入队失败");
     }
-    const plan = planReconcile({ cards, latest });
-    const activeSections = [this.board.section("dispatch"), this.board.section("running")];
-    let enqueued = 0;
-    let cancelled = 0;
-    let deferred = 0;
-    /** 按 ID 核实；查不清返回 undefined（留到下次对账） */
-    const locate = async (guid: string) => {
-      try {
-        return await this.board.locateTask(guid);
-      } catch (e) {
-        deferred++;
-        log("warn", "无法按任务 ID 核实卡片位置，留到下次对账", { task: guid, err: errMsg(e) });
-        return undefined;
-      }
-    };
-
-    for (const guid of plan.redo) {
-      const loc = await locate(guid);
-      if (!loc) continue;
-      if (hasLeft(loc, activeSections) || loc.sectionGuid !== this.board.section("dispatch")) {
-        log("info", "列表里的卡片已不在“派给Agent”（读取到的是旧快照），不再派", { task: guid });
-        continue;
-      }
-      if (this.enqueue(cards.find((c) => c.guid === guid)!.task)) enqueued++;
-    }
-    for (const guid of plan.enqueue) {
-      if (this.enqueue(cards.find((c) => c.guid === guid)!.task)) enqueued++;
-    }
-    for (const id of plan.suspects) {
-      const w = this.ledger.get(id);
-      if (!w || w.terminal) continue;
-      const loc = await locate(w.ref);
-      if (!loc) continue;
-      if (!hasLeft(loc, activeSections)) {
-        log("info", "两列读取都没看到卡片，但按 ID 核实仍在派单列（读取不一致），不取消", { work: id });
-        continue;
-      }
-      this.ledger.requestCancel(id);
-      cancelled++;
-      log("info", "卡片已离开派单列，请求取消", { work: id, completed: loc.completed, section: loc.sectionGuid });
-    }
-    return { enqueued, cancelled, deferred };
+    log("info", "新派单入队", { task: summary, ref, id });
+    return id;
   }
 
   /**
-   * 重新派单（返工 / 换执行者 / 重试）：新建一项派单，并在同一事务里把卡片移回“派给Agent”、写一条评论。
-   * 在同一个 worktree 分支上继续。已有未终结派单时抛错（同一卡片至多一项）。
+   * 重新派单（返工 / 换执行者 / 重试）：新建一项派单并在同一个 worktree 分支上继续。
+   * 已有未终结派单时抛错（同一任务 ref 至多一项）。
    */
-  redispatch(guid: string, o: { reason: string; feedback?: string; harness?: string; from?: string }): string {
-    const last = this.ledger.latest<DispatchPayload>("dispatch", guid);
-    if (last && !last.terminal) throw new Error("这张卡片已有进行中的派单，请先取消或等它结束");
-    const id = `dispatch:${guid}:${Date.now()}`;
+  redispatch(ref: string, o: { reason: string; feedback?: string; harness?: string; from?: string }): string {
+    const last = this.ledger.latest<DispatchPayload>("dispatch", ref);
+    if (last && !last.terminal) throw new Error("该任务已有进行中的派单，请先取消或等它结束");
+    const id = `dispatch:${ref}:${Date.now()}`;
     const p = last?.payload;
     const payload: Partial<DispatchPayload> = {
-      guid,
+      guid: ref,
       summary: p?.summary ?? "",
       description: p?.description ?? "",
       harness_override: o.harness,
       initial_feedback: o.feedback,
       redispatch_of: o.from ?? last?.id,
     };
-    const note = [`🔁 重新派单：${o.reason}`, o.harness ? `执行者：${o.harness}` : "", o.feedback ? `意见：\n${truncate(o.feedback, 1500)}` : ""]
-      .filter(Boolean)
-      .join("\n");
-    const added = this.ledger.enqueue({ id, kind: "dispatch", ref: guid, state: "queued", payload }, [comment(guid, note), move(guid, "dispatch")]);
-    if (!added) throw new Error("这张卡片已有进行中的派单");
-    log("info", "重新派单", { task: guid, reason: o.reason, harness: o.harness });
+    const added = this.ledger.enqueue({ id, kind: "dispatch", ref, state: "queued", payload });
+    if (!added) throw new Error("该任务已有进行中的派单");
+    log("info", "重新派单", { task: ref, reason: o.reason, harness: o.harness });
     return id;
-  }
-
-  /** 唯一索引保证同一卡片至多一项未终结派单：并发对账时后到的插入被忽略。返回是否新入队。 */
-  private enqueue(t: BoardTask): boolean {
-    const added = this.ledger.enqueue({
-      id: `dispatch:${t.guid}:${Date.now()}`,
-      kind: "dispatch",
-      ref: t.guid,
-      state: "queued",
-      payload: { guid: t.guid, summary: t.summary, description: t.description },
-    });
-    if (added) log("info", "新派单入队", { task: t.summary });
-    return added;
   }
 
   handler(): Handler<DispatchPayload> {
@@ -302,39 +234,29 @@ export class Dispatcher {
       concurrency: this.cfg.dispatch.max_parallel,
       maxAttempts: this.cfg.dispatch.max_attempts,
       run: (item, ctx) => this.advance(item, ctx),
-      onExhausted: (item, err) => {
-        const p = item.payload;
-        const effects: Effect[] = [];
-        if (p.guid) {
-          effects.push(
-            comment(p.guid, truncate(`❌ 执行失败（${stateText(item.state)}阶段已达尝试上限 ${this.cfg.dispatch.max_attempts} 次，含进程中断）：${err}\n日志：${this.logDir(p.guid)}`, COMMENT_MAX)),
-            move(p.guid, "attention"),
-          );
-        }
-        return { patch: { state: "errored", outcome: "errored", reason: "errored" }, effects };
-      },
+      onExhausted: (item) => ({
+        patch: { state: "errored", outcome: "errored", reason: "errored" },
+        effects: [],
+      }),
     };
   }
 
-  private logDir(guid: string): string {
-    return path.join(this.cfg.dataDir, "runs", guid.slice(0, 8));
+  private logDir(ref: string): string {
+    return path.join(this.cfg.dataDir, "runs", dispatchShortId(ref));
   }
 
   async advance(start: Item, ctx: Ctx): Promise<void> {
     let it = start;
     for (;;) {
       if (this.ledger.isCancelled(it.id)) {
-        this.finish(it, "cancelled", "cancelled", [comment(it.payload.guid, `⏹️ ${REASON_TEXT.cancelled}。已有改动保留在工作目录${it.payload.cwd ? `：${it.payload.cwd}` : ""}。`)]);
+        this.finish(it, "cancelled", "cancelled", []);
         return;
       }
       checkpoint(ctx);
       if ((it.state === "executing" || it.state === "verifying") && this.guard) {
         const why = this.guard(it);
         if (why) {
-          this.finish(it, "needs_human", "budget", [
-            comment(it.payload.guid, `⏸️ ${REASON_TEXT.budget}：${why}\n调整预算后可在控制台或卡片上“重试”。`),
-            move(it.payload.guid, "attention"),
-          ]);
+          this.finish(it, "needs_human", "budget", [], { ...it.payload, feedback: why });
           return;
         }
       }
@@ -351,9 +273,13 @@ export class Dispatcher {
     log(state === "accepted" ? "info" : "warn", "派单结束", { task: it.payload.summary, state, reason });
   }
 
-  /** queued：读取最新的卡片内容，选执行者/审查者，准备工作目录。 */
+  /** queued：选执行者/审查者，准备工作目录。 */
   private async prepare(it: Item): Promise<Item> {
-    const t = { ...it.payload, ...(await this.board.getTask(it.payload.guid)) };
+    const t: DispatchTask = {
+      guid: it.payload.guid || it.ref,
+      summary: it.payload.summary ?? "",
+      description: it.payload.description ?? "",
+    };
     const override = it.payload.harness_override && this.cfg.harnesses[it.payload.harness_override] ? it.payload.harness_override : undefined;
     const harness = override ?? parseHarness(t, Object.keys(this.cfg.harnesses)) ?? (this.cfg.dispatch.default_harness || this.cfg.roles.brain);
     const reviewer = pickReviewer(this.cfg.roles, harness);
@@ -379,11 +305,7 @@ export class Dispatcher {
       initial_feedback: it.payload.initial_feedback,
       redispatch_of: it.payload.redispatch_of,
     };
-    const checks = [reviewer && `${reviewer} 审查`, ws.verify && `命令 \`${ws.verify}\``].filter(Boolean).join(" + ") || "无（结果将标为未验证）";
-    return this.ledger.transition(it, { state: "executing", payload }, [
-      move(t.guid, "running"),
-      comment(t.guid, `🤖 ${harness} 开始执行\n工作目录：${ws.cwd}${ws.branch ? `\n分支：${ws.branch}` : ""}\n验收：${checks}`),
-    ]);
+    return this.ledger.transition(it, { state: "executing", payload }, []);
   }
 
   /** executing：在本轮检查点上运行 worker；成功则提交本轮改动，进入 verifying。 */
@@ -475,27 +397,18 @@ export class Dispatcher {
 
     const d = decideRound(p.round, p.maxRounds, checks, this.cfg.acceptance.on_unverified);
     const history = [...p.history, { round: p.round, checks }];
-    const notes = checks.map((c) => truncate(`${c.kind === "review" ? "🔍" : "🧪"} ${c.name}（第 ${p.round} 轮）：${statusText(c.status)}\n${c.detail}`, COMMENT_MAX));
-    const effects: Effect[] = notes.map((n) => comment(p.guid, n));
 
     if (d.next === "rework") {
       const feedback = checks.filter((c) => c.status === "fail").map((c) => `### ${c.name}\n${c.detail}`).join("\n\n");
-      return this.ledger.transition(it, { state: "executing", payload: { ...p, history, round: p.round + 1, feedback } }, effects);
+      return this.ledger.transition(it, { state: "executing", payload: { ...p, history, round: p.round + 1, feedback } }, []);
     }
-    const stat = p.base ? await gitDiffStat(p.cwd, p.base) : "";
-    const tail = [truncate(p.report, 1800), stat ? `\n变更：\n${stat}` : "", p.branch ? `分支：${p.branch}（worktree：${p.cwd}）` : ""].filter(Boolean).join("\n");
     const final = { ...p, history };
     if (d.next === "accept") {
-      this.finish(it, "accepted", d.reason, [...effects, comment(p.guid, truncate(`✅ ${p.harness} 完成，已通过验收\n${tail}`, COMMENT_MAX)), move(p.guid, "review")], final);
+      this.finish(it, "accepted", d.reason, [], final);
     } else if (d.next === "unverified") {
-      this.finish(it, "unverified", d.reason, [...effects, comment(p.guid, truncate(`⚪ ${p.harness} 完成，但${REASON_TEXT.unverified}\n${tail}`, COMMENT_MAX)), move(p.guid, "review")], final);
+      this.finish(it, "unverified", d.reason, [], final);
     } else {
-      const effectsHuman = [
-        ...effects,
-        comment(p.guid, truncate(`⚠️ 需要你介入：${REASON_TEXT[d.reason]}\n\n执行者报告：\n${tail}`, COMMENT_MAX)),
-        move(p.guid, "attention"),
-      ];
-      this.finish(it, "needs_human", d.reason, effectsHuman, final);
+      this.finish(it, "needs_human", d.reason, [], final);
     }
     return this.ledger.get<DispatchPayload>(it.id)!;
   }
@@ -503,6 +416,7 @@ export class Dispatcher {
   private async runVerifyCommand(it: Item, ctx: Ctx): Promise<CheckResult> {
     const p = it.payload;
     const name = `校验命令 \`${p.verify}\``;
+    fs.mkdirSync(this.logDir(p.guid), { recursive: true });
     const logFile = path.join(this.logDir(p.guid), `verify-${p.round}-${ctx.attempt}.log`);
     const step = this.ledger.startStep({ work_id: it.id, name: `verify#${p.round}`, log: logFile });
     try {
@@ -531,6 +445,7 @@ export class Dispatcher {
   private async runReview(it: Item, ctx: Ctx): Promise<CheckResult> {
     const p = it.payload;
     const name = `${p.reviewer} 审查`;
+    fs.mkdirSync(this.logDir(p.guid), { recursive: true });
     const diff = p.base ? await gitDiff(p.cwd, p.base) : "";
     let lastErr = "";
     for (let i = 0; i <= this.cfg.acceptance.review_retries; i++) {
@@ -602,9 +517,9 @@ export class Dispatcher {
   }
 
   /** 指定了仓库就在该仓库的独立 git worktree 里干活；否则给一个独立的空工作目录。可重复调用。 */
-  async prepareWorkspace(t: BoardTask): Promise<{ cwd: string; branch: string; base: string; verify: string }> {
+  async prepareWorkspace(t: DispatchTask): Promise<{ cwd: string; branch: string; base: string; verify: string }> {
     const repoRef = parseRepo(t);
-    const short = t.guid.slice(0, 8);
+    const short = dispatchShortId(t.guid);
     if (!repoRef) {
       const cwd = path.join(this.cfg.dataDir, "workspace", short);
       fs.mkdirSync(cwd, { recursive: true });
@@ -623,14 +538,6 @@ export class Dispatcher {
     const base = this.store.get(baseKey) ?? "";
     return { cwd, branch, base, verify: spec.verify ?? "" };
   }
-}
-
-function stateText(s: string): string {
-  return { queued: "准备", executing: "执行", verifying: "验收" }[s] ?? s;
-}
-
-function statusText(s: CheckResult["status"]): string {
-  return s === "pass" ? "通过" : s === "fail" ? "需修改" : "故障";
 }
 
 export function formatReview(r: Review): string {
@@ -656,10 +563,6 @@ async function autoCommit(cwd: string, message: string): Promise<void> {
 /** 相对创建 worktree 时的基线（每轮结束都已自动提交，所以比较到 HEAD 即可）。 */
 async function gitDiff(cwd: string, base: string): Promise<string> {
   return (await runProcess("git", ["-C", cwd, "diff", base, "HEAD"])).stdout;
-}
-
-async function gitDiffStat(cwd: string, base: string): Promise<string> {
-  return (await runProcess("git", ["-C", cwd, "diff", "--stat", base, "HEAD"])).stdout.trim();
 }
 
 export interface WorktreeSnapshot {

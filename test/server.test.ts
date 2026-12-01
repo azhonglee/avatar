@@ -183,7 +183,7 @@ test("重新派单：返工带意见、换执行者；同一卡片已有进行�
   assert.equal(next.payload.harness_override, "codex", "返工沿用原执行者");
   assert.equal(next.payload.redispatch_of, first);
   const fx = app.ledger.effectsOf(res.target!).map((e) => e.payload.op);
-  assert.deepEqual(fx, ["task.comment", "task.move"], "评论和移回派单列与入队同一事务");
+  assert.deepEqual(fx, [], "无看板后重新派单不产生 task.comment / task.move 副作用");
   // 已有进行中的派单：再操作旧的一次被拒绝
   assert.equal((await cmd("dispatch.switch_harness", { id: first, harness: "claude" })).status, 409);
   // 换执行者需要合法的执行者名

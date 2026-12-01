@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
-import type { Board, KnowledgeBase } from "../board.ts";
+import type { KnowledgeBase } from "../context/kb.ts";
 import { ROOT, type Config } from "../config.ts";
 import { notify } from "../effects.ts";
 import { checkpoint, type Ctx, type Handler } from "../engine.ts";
@@ -11,8 +11,6 @@ import type { Effect, Ledger } from "../ledger.ts";
 import type { Lark } from "../lark.ts";
 import type { Store } from "../store.ts";
 import { errMsg, log, render, truncate } from "../util.ts";
-import { buildBrief } from "./brief.ts";
-import type { Capture } from "./capture.ts";
 import type { Dispatcher } from "./dispatch.ts";
 
 /** 超过该时效的历史重放或积压消息不再自动触发个人 Web Agent 回复 */
@@ -477,15 +475,13 @@ export function jobHandler(cfg: Config, store: Store, ledger: Ledger, ext?: Exte
 
 const HELP = [
   "可用指令：",
-  "- `/brief` 立即生成概览",
-  "- `/capture` 立即识别一轮任务",
-  "- `/dispatch` 立即扫描“派给Agent”列",
   "- `/do [harness] 任务描述` 新建派单任务，例如 `/do [codex] 修复登录页报错 repo: web`；只发 `/do` 会弹出派单表单（需启用卡片）",
+  "- `/list` 查看活跃与近期派单列表",
   "- `/status` 最近 24 小时的运行情况",
-  "- 其他任何文字：交给 superagent 处理（可查询/整理你的任务和知识库）",
+  "- 其他任何文字：交给 superagent 处理（可查询/整理你的工作上下文和知识库）",
 ].join("\n");
 
-const BUILTIN_COMMANDS = new Set(["/help", "/brief", "/capture", "/dispatch", "/do", "/status"]);
+const BUILTIN_COMMANDS = new Set(["/help", "/do", "/list", "/status"]);
 const PW_REPLY_MAX_BYTES = MAX_REPLY_TEXT_BYTES - 512;
 const PW_REPLY_TRUNC_SUFFIX = "\n…（回复过长已截断）";
 /** 代答标识：个人 Web 私聊无法区分「与自己的会话」和与他人的单聊，所有回复都附加（fail-closed）；网关会以 12px 浅灰分隔线与小字样式渲染 */
@@ -621,8 +617,6 @@ export class BotHandler {
   lark: Lark;
   store: Store;
   ledger: Ledger;
-  board: Board;
-  capture: Capture;
   dispatcher: Dispatcher;
   kick: () => void;
   /** 可选扩展引用（由 createApp 注入，用于读取 Layer 1/2 工作上下文与全局大脑滚动会话） */
@@ -642,8 +636,6 @@ export class BotHandler {
     lark: Lark,
     store: Store,
     ledger: Ledger,
-    board: Board,
-    capture: Capture,
     dispatcher: Dispatcher,
     kick: () => void = () => undefined,
   ) {
@@ -651,8 +643,6 @@ export class BotHandler {
     this.lark = lark;
     this.store = store;
     this.ledger = ledger;
-    this.board = board;
-    this.capture = capture;
     this.dispatcher = dispatcher;
     this.kick = kick;
   }
@@ -1181,19 +1171,15 @@ export class BotHandler {
       switch (cmd) {
         case "/help":
           return { ok: true, text: HELP };
-        case "/brief":
-          return {
-            ok: true,
-            text: await buildBrief(this.cfg, this.lark, this.store, this.ledger, this.board, localHour(this.cfg.owner.timezone) < 14 ? "morning" : "evening"),
-          };
-        case "/capture": {
-          const r = await this.capture.run();
-          return { ok: true, text: `新收集信号 ${r.added} 条，建任务 ${r.created} 个（在看板“待确认”/Inbox）。` };
-        }
-        case "/dispatch": {
-          const r = await this.dispatcher.reconcile();
-          this.kick();
-          return { ok: true, text: `本轮新派单 ${r.enqueued} 个${r.cancelled ? `，取消 ${r.cancelled} 个` : ""}。进度会写在卡片评论里。` };
+        case "/list": {
+          const items = this.ledger.list<{ summary?: string; branch?: string; harness?: string }>({ kinds: ["dispatch"], limit: 10 });
+          if (!items.length) return { ok: true, text: "最近没有派单记录。" };
+          const lines = items.map((w) => {
+            const icon = w.terminal ? (ICON[w.state] ?? "•") : "⏳";
+            const p = w.payload;
+            return `- ${icon} \`${w.id}\` [${w.state}] ${truncate(String(p.summary ?? w.ref), 50)}${p.branch ? ` (${p.branch})` : ""}`;
+          });
+          return { ok: true, text: `近期派单：\n${lines.join("\n")}` };
         }
         case "/do": {
           if (!arg) {
@@ -1203,15 +1189,14 @@ export class BotHandler {
           }
           const repo = arg.match(/\brepo\s*[:：]\s*(\S+)/)?.[1];
           const summary = arg.replace(/\brepo\s*[:：]\s*\S+/, "").trim();
-          const guid = await this.board.createTask({
+          const id = this.dispatcher.create({
             summary,
-            description: [`由${ctx.doSourceLabel ?? "私聊指令"}创建：${arg}`, repo ? `repo: ${repo}` : ""].filter(Boolean).join("\n"),
-            section: "dispatch",
-            opKey: `bot:${ctx.messageId}`,
+            description: `由${ctx.doSourceLabel ?? "私聊指令"}创建：${arg}`,
+            repo,
+            ref: `local:bot_${ctx.messageId.replace(/[^A-Za-z0-9_-]/g, "").slice(-10) || Date.now()}`,
           });
-          await this.dispatcher.reconcile();
           this.kick();
-          return { ok: true, text: `已创建派单任务（${guid.slice(0, 8)}），进度会写在卡片评论里；通过验收后移到“待验收”，否则移到“需人工介入”。` };
+          return { ok: true, text: `已创建派单（${id}），进度与验收结果将通过飞书交互卡片实时更新。` };
         }
         case "/status":
           return { ok: true, text: statusText(this.ledger) };
@@ -1300,10 +1285,6 @@ export function statusText(ledger: Ledger): string {
       return `- ${icon} ${w.kind} ${w.state} ${truncate(title, 40)}${extra}`;
     })
     .join("\n");
-}
-
-function localHour(tz: string): number {
-  return Number(new Intl.DateTimeFormat("en-US", { timeZone: tz, hour: "numeric", hourCycle: "h23" }).format(new Date()));
 }
 
 

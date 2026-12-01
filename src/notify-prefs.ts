@@ -59,7 +59,7 @@ export function quietUntil(now: number, n: Pick<Config["notify"], "quiet_start" 
 function inferKind(e: Effect): NotifyKind | undefined {
   if (e.op !== "card.upsert") return undefined;
   const prefix = e.args.key.split(":")[0];
-  if (prefix === "failure" || prefix === "brief" || prefix === "candidate") return prefix;
+  if (prefix === "failure" || prefix === "nudge") return prefix;
   return undefined;
 }
 

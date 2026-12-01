@@ -439,14 +439,25 @@ test("控制台 API：今天 / 项目 / 事项 / 知识 / 动态 / 人 / 草稿 
   }
 });
 
-test("文档评论 @我：事件落库的信号转成观测，进入理解", async () => {
-  app.store.addSignal({ id: "comment:c1:", source: "文档评论@我", text: "文档 docx/abc 的评论：@张三 这段口径请确认", link: "https://feishu.cn/docx/abc" });
-  const r = svc.connectors.pullComments();
-  assert.equal(r.count, 1);
-  const o = svc.store.obs("doc:comment:c1:")!;
-  assert.equal(o.source, "doc");
-  assert.ok(svc.store.pendingConvs(10).some((c) => c.conv === "doc:https://feishu.cn/docx/abc"));
-  assert.equal(svc.connectors.pullComments().count, 0, "游标：不重复");
+test("文档评论 @我：事件直接解析写入 ctx_obs（不经 signals 表），幂等不重复", async () => {
+  const origRun = app.lark.run.bind(app.lark);
+  app.lark.run = (async (args: string[]) => {
+    if (args[0] === "drive" && args[1] === "+batch-query-comments") {
+      return { items: [{ content: "@张三 这段口径请确认" }] };
+    }
+    return origRun(args);
+  }) as typeof app.lark.run;
+  try {
+    const ev = { is_mentioned: true, from_open_id: "ou_other", comment_id: "c1", reply_id: "", file_token: "abc", file_type: "docx" };
+    assert.equal(await svc.connectors.ingestCommentEvent(ev), true);
+    const o = svc.store.obs("doc:comment:c1:")!;
+    assert.equal(o.source, "doc");
+    assert.match(o.text, /这段口径请确认/);
+    assert.ok(svc.store.pendingConvs(10).some((c) => c.conv === "doc:https://feishu.cn/docx/abc"));
+    assert.equal(await svc.connectors.ingestCommentEvent(ev), false, "幂等：重复事件不重复入库");
+  } finally {
+    app.lark.run = origRun;
+  }
 });
 
 test("真实数据回归：标题相近的不同工作项不合并；系统项目不和名字相近的项目合并；1970 占位日期不算逾期", async () => {

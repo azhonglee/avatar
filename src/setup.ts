@@ -1915,25 +1915,24 @@ async function runLarkAuthAndInitFlow(
     }
   }
 
-  // 自动初始化主人身份、Agent 看板与个人知识库
+  // 自动初始化主人身份与个人知识库
   const app = deps.createApp(cfg);
   try {
     const hasOwner = Boolean(app.cfg.owner.open_id);
-    const hasBoard = Boolean(app.store.get("board.tasklist")) && app.board.isInitialized();
     const hasKb = !app.cfg.kb.enabled || app.cfg.kb.provider === "llm_wiki" || Boolean(app.store.get("kb.space"));
-    if (hasOwner && hasBoard && hasKb) {
+    if (hasOwner && hasKb) {
       initialized = true;
-      tuiStep(io, "ok", "看板与知识库已就绪", `主人 ${app.cfg.owner.open_id} · 看板 ${app.store.get("board.tasklist")}`);
+      tuiStep(io, "ok", "主人身份与知识库已就绪", `主人 ${app.cfg.owner.open_id}`);
     } else if (!larkLoggedIn) {
-      tuiStep(io, "skip", "飞书尚未登录，暂跳过看板与知识库初始化", "完成登录后重跑 bin/pa setup 或 bin/pa init 即可");
+      tuiStep(io, "skip", "飞书尚未登录，暂跳过主人身份与知识库初始化", "完成登录后重跑 bin/pa setup 或 bin/pa init 即可");
     } else {
       let initLoop = true;
       while (initLoop) {
         assertNotCancelled(io);
         try {
-          await tuiWithSpinner(io, "正在初始化主人身份、Agent 看板与个人知识库…", async (sp) => {
+          await tuiWithSpinner(io, "正在初始化主人身份与个人知识库…", async (sp) => {
             await deps.initApp(app);
-            sp.succeed("看板与知识库初始化完成", `主人 ${app.cfg.owner.open_id} · 看板 ${app.store.get("board.tasklist")}`);
+            sp.succeed("主人身份与知识库初始化完成", `主人 ${app.cfg.owner.open_id}`);
           });
           initialized = true;
           initLoop = false;
@@ -1942,7 +1941,7 @@ async function runLarkAuthAndInitFlow(
           if (opts.yes) {
             initLoop = false;
           } else {
-            initLoop = await io.confirm("是否重试初始化看板与知识库？", false);
+            initLoop = await io.confirm("是否重试初始化主人身份与知识库？", false);
           }
         }
       }
@@ -2512,9 +2511,8 @@ async function collectExistingStatusSnapshot(
   const personalWebEnabled = Boolean(cfg.context.enabled && cfg.context.personal_web.enabled);
   try {
     const hasOwner = Boolean(app.cfg.owner.open_id);
-    const hasBoard = Boolean(app.store.get("board.tasklist")) && app.board.isInitialized();
     const hasKb = !app.cfg.kb.enabled || app.cfg.kb.provider === "llm_wiki" || Boolean(app.store.get("kb.space"));
-    initialized = hasOwner && hasBoard && hasKb;
+    initialized = hasOwner && hasKb;
 
     const [larkAuth, pwInspected] = await Promise.all([
       probe.larkInstalled ? checkLarkAuth(deps, cfg) : Promise.resolve(undefined),

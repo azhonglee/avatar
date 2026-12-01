@@ -61,7 +61,7 @@ after(() => {
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
-test("未初始化：看板失败、仓库问题、令牌与环境变量提醒；ready=false", async () => {
+test("未初始化：仓库问题、令牌与环境变量提醒；ready=false", async () => {
   const r = await runDoctor(app, { env: { PA_DOCTOR_GH_TOKEN: "super-secret-token" } });
   assert.equal(r.ready, false);
   for (const id of ["node", "config", "lark_cli", "lark_auth", "owner", "acpx", "harness:claude", "git", "repo:demo", "data_dir", "server"]) {
@@ -69,9 +69,7 @@ test("未初始化：看板失败、仓库问题、令牌与环境变量提醒�
   }
   assert.match(byId(r, "lark_auth").detail, /主人/);
   assert.match(byId(r, "repo:demo").detail, /npm test/);
-  const board = byId(r, "board");
-  assert.equal(board.status, "fail");
-  assert.match(board.fix, /pa init/);
+  assert.equal(r.checks.find((c) => c.id === "board"), undefined, "不再检查已废弃的飞书看板");
   assert.equal(byId(r, "kb").status, "warn");
   assert.equal(byId(r, "repo:gone").status, "fail");
   assert.match(byId(r, "repo:gone").detail, /路径不存在/);
@@ -99,27 +97,20 @@ test("未初始化：看板失败、仓库问题、令牌与环境变量提醒�
     if (c.status === "fail") assert.ok(c.fix, `${c.id} 缺少修复指引`);
   }
   const text = formatReport(r);
-  assert.match(text, /❌ Agent 看板/);
+  assert.match(text, /❌ 仓库 gone/);
   assert.match(text, /还有 \d+ 项需要处理/);
 });
 
-test("初始化完成、问题修好后 ready=true；看板缺分组只是提醒", async () => {
+test("初始化完成、问题修好后 ready=true；心跳过期只是提醒", async () => {
   const { store, cfg } = app;
-  store.set("board.tasklist", "tl_board");
-  const keys = Object.keys(cfg.board.sections);
-  for (const k of keys.filter((k) => k !== "attention")) store.set(`board.section.${k}`, `sec_${k}`);
   store.set("kb.space", "sp_1");
   for (const n of cfg.kb.nodes) store.set(`kb.node.${n}`, `node_${n}`);
   delete cfg.dispatch.repos.gone;
   delete cfg.dispatch.repos.plain;
   let r = await runDoctor(app, { env: {} });
-  assert.equal(byId(r, "board").status, "warn");
-  assert.match(byId(r, "board").detail, /需人工介入/);
   assert.equal(r.ready, true, JSON.stringify(r.checks.filter((c) => c.status === "fail")));
-  store.set("board.section.attention", "sec_attention");
   store.set("daemon.heartbeat", `host:1:abc|${Date.now() - 5000}`);
   r = await runDoctor(app, { env: { PA_DOCTOR_TEST_KEY: "k", PA_DOCTOR_GH_TOKEN: "t" } });
-  assert.equal(byId(r, "board").status, "ok");
   assert.equal(byId(r, "kb").status, "ok");
   assert.equal(byId(r, "daemon").status, "ok");
   assert.equal(byId(r, "harness:codex").status, "ok");
@@ -146,7 +137,7 @@ test("隔离：某项抛错只让它自己失败；缺少 lark-cli 时依赖它�
     assert.match(d.detail, /检查出错：磁盘坏了/);
     assert.equal(byId(r, "lark_cli").status, "fail");
     assert.equal(byId(r, "lark_auth").status, "skip");
-    assert.equal(byId(r, "board").status, "ok");
+    assert.equal(byId(r, "owner").status, "ok");
     assert.equal(r.ready, false);
   } finally {
     app.store.get = origGet;

@@ -63,10 +63,8 @@ function AttentionItem({ s, kind }: { s: DispatchSummary; kind: "needs" | "revie
 }
 
 function AttentionCard({ o }: { o: Overview }) {
-  const meta = useMeta();
   const a = o.attention;
-  const candidates = meta.features.candidates ? a.candidates : 0;
-  const total = a.needs_human.length + a.to_review.length + candidates + a.failures;
+  const total = a.needs_human.length + a.to_review.length + a.failures;
   return (
     <Card title={<>需要你处理{total > 0 && <span className="count">{total}</span>}</>} className="card-attn">
       {total === 0 ? (
@@ -75,22 +73,13 @@ function AttentionCard({ o }: { o: Overview }) {
         </Empty>
       ) : (
         <>
-          {(candidates > 0 || a.failures > 0) && (
+          {a.failures > 0 && (
             <div className="attn-tiles">
-              {candidates > 0 && (
-                <Link to="/candidates" className="tile tile-info">
-                  <span className="tile-num">{candidates}</span>
-                  <span className="tile-label">个候选任务待确认</span>
-                  <span className="tile-cta">去确认 →</span>
-                </Link>
-              )}
-              {a.failures > 0 && (
-                <Link to="/health" className="tile tile-danger">
-                  <span className="tile-num">{a.failures}</span>
-                  <span className="tile-label">项失败需要处理</span>
-                  <span className="tile-cta">去处理 →</span>
-                </Link>
-              )}
+              <Link to="/health" className="tile tile-danger">
+                <span className="tile-num">{a.failures}</span>
+                <span className="tile-label">项失败需要处理</span>
+                <span className="tile-cta">去处理 →</span>
+              </Link>
             </div>
           )}
           {a.needs_human.length > 0 && (

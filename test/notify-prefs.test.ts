@@ -63,11 +63,11 @@ function fakeApp(notifyCfg: Partial<Config["notify"]> = {}, kv: Record<string, s
 test("门控：按类型关闭、失败总是发送、未标注类型的私信照发、已有卡片原地更新不延后、读取实时配置", () => {
   const night = T("2026-01-15T15:00:00Z");
   const end = T("2026-01-16T00:00:00Z");
-  const app = fakeApp({ ...NIGHT, types: { candidate: false, progress: true, result: true, failure: false, brief: true, nudge: true } }, { "card.msg.dispatch:g_old": "om_1" });
+  const app = fakeApp({ ...NIGHT, types: { candidate: false, progress: true, result: true, failure: false, brief: true, nudge: false } }, { "card.msg.dispatch:g_old": "om_1" });
   const gate = notifyGate(app, () => night);
   // 按类型关闭
-  assert.equal(gate("candidate", notify("x", "candidate")), false);
-  assert.equal(gate(undefined, card("candidate:s1", {})), false, "从卡片 key 推断类型");
+  assert.equal(gate("nudge", notify("x", "nudge")), false);
+  assert.equal(gate(undefined, card("nudge:s1", {})), false, "从卡片 key 推断类型");
   // 失败告警：关不掉，也不延后
   assert.equal(gate("failure", notify("x", "failure")), undefined);
   assert.equal(gate(undefined, card("failure:w1", {})), undefined);

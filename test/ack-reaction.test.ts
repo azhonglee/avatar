@@ -689,7 +689,7 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
         data_dir: dir,
         owner: { open_id: "ou_owner" },
         cards: { enabled: false },
-        engine: { event_attempts: 2, effect_attempts: 2, retry_base_ms: 10, retry_max_ms: 10 },
+        engine: { event_attempts: 2, effect_attempts: 2, retry_base_ms: 120, retry_max_ms: 120 },
         bins: { lark: path.resolve("test/stubs/lark-cli"), acpx: path.resolve("test/stubs/acpx") },
         harnesses: { brain: { type: "doubao-cli", cmd: script } },
         roles: { brain: "brain" },
@@ -850,7 +850,7 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       assert.ok(savedRetryRid && savedRetryRid.startsWith("rx_"), "临时发信失败时应保留已持久化的 reaction_id 等待重试");
       assert.equal(deleted.length, delBeforeRetry, "临时发信失败不应过早撤回 OnIt");
 
-      const restartedBot = new BotHandler(app.cfg, app.lark, app.store, app.ledger, app.board, app.capture, app.dispatcher);
+      const restartedBot = new BotHandler(app.cfg, app.lark, app.store, app.ledger, app.dispatcher);
       await restartedBot.onMessage(
         { sender_id: "ou_owner", chat_type: "p2p", message_id: "om_retry_notify", content: "/help" },
         { signal: new AbortController().signal, attempt: 2 },
@@ -933,7 +933,7 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       await app.engine.drain(["chat"]);
       assert.equal(app.ledger.get("chat:bot:om_exhaust")?.state, "pending");
       assert.equal(deleted.some((d) => d.messageId === "om_exhaust"), false, "第 1 次失败未耗尽前保留 OnIt");
-      await new Promise((r) => setTimeout(r, 25));
+      await new Promise((r) => setTimeout(r, 160));
       await app.engine.drain(["chat"]);
       app.lark.notifyOwner = origNotifyForExhaust;
       assert.equal(app.ledger.get("chat:bot:om_exhaust")?.state, "dead");
@@ -998,7 +998,7 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
         owner: { open_id: "ou_owner" },
         cards: { enabled: false },
         kb: { enabled: false },
-        engine: { event_attempts: 2, effect_attempts: 2, retry_base_ms: 10, retry_max_ms: 10 },
+        engine: { event_attempts: 2, effect_attempts: 2, retry_base_ms: 120, retry_max_ms: 120 },
         bins: { lark: path.resolve("test/stubs/lark-cli"), acpx: path.resolve("test/stubs/acpx") },
         harnesses: {
           brain: { type: "doubao-cli", cmd: script },
@@ -1508,7 +1508,7 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       await app.engine.drain(["effect"]);
       assert.equal(app.ledger.get("eff:pw-exhaust")?.state, "pending");
       assert.equal(mock.deletedReactions.some((r) => r.messageId === "msg-pw-exhaust"), false, "第 1 次失败未耗尽前保留 OnIt");
-      await new Promise((r) => setTimeout(r, 25));
+      await new Promise((r) => setTimeout(r, 160));
       await app.engine.drain(["effect"]);
       app.effectHooks.pwReply = origPwReply;
       assert.equal(app.ledger.get("eff:pw-exhaust")?.state, "dead");

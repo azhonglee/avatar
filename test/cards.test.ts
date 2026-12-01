@@ -9,17 +9,14 @@ import path from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
-import { createApp, initApp, sendBrief, type App } from "../src/app.ts";
+import { createApp, initApp, type App } from "../src/app.ts";
 import { parseAction } from "../src/cards/actions.ts";
 import { CardService, failureWorthy, registerCards } from "../src/cards/index.ts";
 import {
-  briefCard,
-  candidateCard,
   dispatchCard,
   doFormCard,
   failureCard,
   stageLine,
-  type CandidateCardView,
   type DispatchCardView,
   type FailureCardView,
   type RenderCtx,
@@ -153,58 +150,6 @@ test("派单卡片：需介入 / 出错 / 取消的颜色与阶段；交付状�
   assert.ok(!text(noConsole).includes("在控制台查看"), "没启用控制台时不给链接");
 });
 
-function cview(o: Partial<CandidateCardView> = {}): CandidateCardView {
-  return {
-    signalId: "msg:om_1",
-    taskGuid: "t1",
-    taskUrl: "https://applink.feishu.cn/client/todo/detail?guid=t1",
-    summary: "评审 Q4 预算方案",
-    section: "pending",
-    source: "群聊@我",
-    text: "@主人 周五前帮忙评审一下 Q4 预算方案",
-    link: "https://feishu.cn/x",
-    confidence: 0.82,
-    reason: "明确请求你在周五前评审",
-    dueMs: Date.UTC(2026, 10, 21, 10),
-    feedback: "",
-    canConfirm: true,
-    canReject: true,
-    canDispatch: true,
-    defaultHarness: "claude",
-    repos: ["web"],
-    ...o,
-  };
-}
-
-test("候选任务卡片：是任务 / 不是任务 / 派给 Agent（执行者与仓库下拉）；反馈后收起按钮；命令未注册不显示", () => {
-  const c = candidateCard(cview(), ctx);
-  assert.deepEqual(cmds(c), ["candidate.confirm", "candidate.reject"]);
-  assert.equal(buttonFor(c, "candidate.reject").type, "danger");
-  assert.match(text(c), /82%/);
-  assert.match(text(c), /明确请求你在周五前评审/);
-  assert.match(text(c), /查看原文/);
-  const [f] = forms(c);
-  const sels = findAll(f, (n) => n.tag === "select_static");
-  assert.deepEqual(sels.map((s) => s.name), ["harness", "repo"]);
-  assert.equal(sels[0].initial_option, "claude");
-  assert.deepEqual(callbackValue(findAll(f, (n) => n.form_action_type === "submit")[0]), { cmd: "candidate.dispatch", args: { signal_id: "msg:om_1" }, card: "candidate:msg:om_1" });
-
-  const confirmed = candidateCard(cview({ feedback: "confirmed" }), ctx);
-  assert.deepEqual(cmds(confirmed), ["candidate.reject"]);
-  assert.equal((confirmed.header as J).template, "green");
-  const rejected = candidateCard(cview({ feedback: "rejected" }), ctx);
-  assert.deepEqual(cmds(rejected), []);
-  assert.equal(forms(rejected).length, 0);
-  const none = candidateCard(cview({ canConfirm: false, canReject: false, canDispatch: false }), ctx);
-  assert.deepEqual(cmds(none), []);
-  assert.equal(forms(none).length, 0);
-  const inbox = candidateCard(cview({ section: "inbox" }), ctx);
-  assert.ok(!cmds(inbox).includes("candidate.confirm"), "已进 Inbox 的不需要再确认");
-  const evil = candidateCard(cview({ link: "javascript:alert(1)", text: "<at id=all></at> [x](y)" }), ctx);
-  assert.ok(!text(evil).includes("javascript:"), "只放 http(s) 链接");
-  assert.ok(!text(evil).includes("<at"), "用户文本不能注入标签");
-});
-
 function fview(o: Partial<FailureCardView> = {}): FailureCardView {
   return {
     id: "event:drive.notice.comment_add_v1:ev9",
@@ -237,27 +182,6 @@ test("失败告警卡片：重试 / 忽略；忽略后、重新排队后、恢�
   assert.equal((failureCard(fview({ state: "done" }), ctx).header as J).template, "green");
 });
 
-test("晨报卡片：按分区成块，保留计数和链接，带打开控制台按钮", () => {
-  const md = [
-    "☀️ **早上好，今日概览**",
-    "**⚠️ 已逾期（1）**",
-    "- [已经逾期的事](https://x/over)（11/20 09:00）",
-    "**❓ 待你确认（agent 识别出的候选任务，拖到 Inbox 即确认）（2）**",
-    "- 评审预算",
-    "- 整理清单",
-    "**🤖 过去 24 小时**：识别信号 3 条",
-  ].join("\n");
-  const c = briefCard("morning", md, ctx, "2026-11-23");
-  assert.equal((c.header as J).template, "wathet");
-  assert.match(text(c), /早上好，今日概览/);
-  const blocks = findAll(c, (n) => n.tag === "markdown").map((n) => n.content as string);
-  assert.equal(blocks.length, 3);
-  assert.match(blocks[0], /已逾期（1）[\s\S]*\(https:\/\/x\/over\)/);
-  assert.match(blocks[1], /（2）\*\*\n- 评审预算\n- 整理清单/);
-  const btn = findAll(c, (n) => n.tag === "button")[0];
-  assert.equal((btn.behaviors as J[])[0].default_url, "http://127.0.0.1:7878/");
-});
-
 test("/do 表单卡片：描述、执行者、仓库字段；提交后显示结果", () => {
   const c = doFormCard({ key: "do:om_9", harnesses: ["claude", "codex"], defaultHarness: "claude", repos: ["web", "api"] }, ctx);
   const [f] = forms(c);
@@ -281,8 +205,6 @@ test("卡片控制台链接携带签名票据：自动经 /login?ticket=...&next
   assert.ok(d.includes("http://127.0.0.1:7878/login?ticket=1893456000000.sig_abc&next=%2Fdispatches%2Fdispatch%253Ag1%253A1"), JSON.stringify(d));
   const f = openUrls(failureCard(fview(), tctx));
   assert.ok(f.includes("http://127.0.0.1:7878/login?ticket=1893456000000.sig_abc&next=%2Fhealth"), JSON.stringify(f));
-  const b = openUrls(briefCard("morning", "**早报**\n**今日**\n- 1", tctx, "2026-11-23"));
-  assert.ok(b.includes("http://127.0.0.1:7878/login?ticket=1893456000000.sig_abc"), JSON.stringify(b));
   const df = openUrls(doFormCard({ key: "do:om_9", harnesses: [], defaultHarness: "", repos: [], submitted: { summary: "修 bug", message: "已创建派单", dispatchId: "dispatch:g:1" } }, tctx));
   assert.ok(df.includes("http://127.0.0.1:7878/login?ticket=1893456000000.sig_abc&next=%2Fdispatches%2Fdispatch%253Ag%253A1"), JSON.stringify(df));
 });
@@ -345,29 +267,25 @@ before(() => {
   assert.equal(app.ext.cards, undefined, "cards.enabled=false 时不注册");
   app.cfg.cards.enabled = true;
   svc = registerCards(app, { debounceMs: 40 })!;
-  // 其他模块的命令：用假实现
+  // 假命令：测试通用 onAction 执行与失败处理
   app.commands.register({
-    name: "candidate.confirm",
-    title: "确认候选",
-    schema: z.object({ signal_id: z.string() }),
-    target: (a) => a.signal_id,
-    run: async (a, c) => (calls.push({ name: "candidate.confirm", args: a, source: c.source, actor: c.actor }), { ok: true, message: "已确认" }),
+    name: "context.item_done",
+    title: "完成",
+    schema: z.object({ id: z.string(), note: z.string().optional() }),
+    target: (a) => a.id,
+    run: async (a, c) => (calls.push({ name: "context.item_done", args: a, source: c.source, actor: c.actor }), { ok: true, message: "已完成" }),
   });
   app.commands.register({
-    name: "candidate.reject",
-    title: "驳回候选",
-    schema: z.object({ signal_id: z.string(), reason: z.string().optional() }),
-    target: (a) => a.signal_id,
+    name: "context.item_reopen",
+    title: "重新打开",
+    schema: z.object({ id: z.string() }),
+    target: (a) => a.id,
     run: async () => {
-      throw new CommandError("conflict", "这条候选已经处理过了");
+      throw new CommandError("conflict", "这项已经处理过了");
     },
   });
-  app.commands.register({
-    name: "candidate.dispatch",
-    title: "派给 Agent",
-    schema: z.object({ signal_id: z.string(), harness: z.string().optional(), repo: z.string().optional() }),
-    target: (a) => a.signal_id,
-    run: async (a, c) => (calls.push({ name: "candidate.dispatch", args: a, source: c.source, actor: c.actor }), { ok: true, message: "已派单" }),
+  app.ext.cards!.register!("ctx-item", (itemId, notice) => {
+    app.ledger.emit(`card:ctx-item:${itemId}`, [{ op: "card.upsert", args: { key: `ctx-item:${itemId}`, card: { itemId, notice } } }]);
   });
 });
 after(() => {
@@ -384,59 +302,46 @@ const lastCard = (a: App, key: string) => {
   return e?.op === "card.upsert" ? e.args : undefined;
 };
 
-function seedSignal(id: string, guid: string): void {
-  app.store.addSignal({ id, source: "群聊@我", text: "@主人 周五前帮忙评审一下 Q4 预算方案", link: "https://feishu.cn/x" });
-  app.store.setVerdict(id, "task(0.8)", guid);
-  // 跳过取任务详情（建卡缓存已存在）
-  app.store.set(`cards.candidate.${id}`, JSON.stringify({ taskGuid: guid, summary: "评审 Q4 预算", section: "pending", reason: "明确请求", dueMs: null, feedback: "" }));
-}
-
 const ev = (o: J): J => ({ operator_id: "ou_owner", action_tag: "button", message_id: "om_x", ...o });
 
 test("onAction：非主人忽略；主人执行命令（来源 card、操作者 open_id），并原地刷新卡片显示结果", async () => {
-  seedSignal("sig:a", "t_a");
-  app.bus.emit("candidate.created", { signalId: "sig:a", taskGuid: "t_a", summary: "评审 Q4 预算", section: "pending" });
-  await sleep(10);
-  const first = lastCard(app, "candidate:sig:a");
-  assert.ok(first, "候选任务建卡");
-  assert.equal(first.kind, "candidate");
-  const value = callbackValue(buttonFor(first.card, "candidate.confirm"))!;
+  const value = { cmd: "context.item_done", args: { id: "itm_a" }, card: "ctx-item:itm_a" };
 
   await app.ext.cards!.onAction(ev({ event_id: "x1", operator_id: "ou_stranger", action_value: JSON.stringify(value) }), ctxStub);
   assert.equal(calls.length, 0, "陌生人点按钮不执行");
 
-  const before = cardFx(app, "candidate:sig:a").length;
+  const before = cardFx(app, "ctx-item:itm_a").length;
   await app.ext.cards!.onAction(ev({ event_id: "a1", action_value: JSON.stringify(value) }), ctxStub);
-  assert.deepEqual(calls.at(-1), { name: "candidate.confirm", args: { signal_id: "sig:a" }, source: "card", actor: "ou_owner" });
-  assert.equal(cardFx(app, "candidate:sig:a").length, before + 1, "操作后立即刷新");
-  const after1 = lastCard(app, "candidate:sig:a")!;
-  assert.match(text(after1.card), /✅ 是任务：已确认/);
-  assert.ok(!cmds(after1.card).includes("candidate.confirm"), "确认后不再显示“是任务”");
+  assert.deepEqual(calls.at(-1), { name: "context.item_done", args: { id: "itm_a" }, source: "card", actor: "ou_owner" });
+  assert.equal(cardFx(app, "ctx-item:itm_a").length, before + 1, "操作后立即刷新");
+  assert.match(text(lastCard(app, "ctx-item:itm_a")!.card), /✅ 完成：已完成/);
   assert.equal(app.ledger.auditLog(1)[0].source, "card");
 });
 
-test("onAction：同一事件重复投递只执行一次命令；表单字段合并进参数", async () => {
-  seedSignal("sig:b", "t_b");
-  const value = { cmd: "candidate.dispatch", args: { signal_id: "sig:b" }, card: "candidate:sig:b" };
-  const e = ev({ event_id: "b1", action_value: JSON.stringify(value), form_value: JSON.stringify({ harness: "codex", repo: "demo" }) });
+test("onAction：同一事件重复投递只执行一次命令；表单字段合并进参数；旧版过期卡片给温和提示", async () => {
+  const value = { cmd: "context.item_done", args: { id: "itm_b" }, card: "ctx-item:itm_b" };
+  const e = ev({ event_id: "b1", action_value: JSON.stringify(value), form_value: JSON.stringify({ note: "已搞定" }) });
   const n = calls.length;
   await app.ext.cards!.onAction(e, ctxStub);
   await app.ext.cards!.onAction(e, ctxStub);
   assert.equal(calls.length, n + 1, "幂等");
-  assert.deepEqual(calls.at(-1)!.args, { signal_id: "sig:b", harness: "codex", repo: "demo" });
-  assert.match(text(lastCard(app, "candidate:sig:b")!.card), /已派给 Agent/);
+  assert.deepEqual(calls.at(-1)!.args, { id: "itm_b", note: "已搞定" });
+
+  // 旧版已下线候选卡片按钮被点击：不报错、发一条温和提示
+  await app.ext.cards!.onAction(ev({ event_id: "legacy_1", action_value: JSON.stringify({ cmd: "candidate.confirm", args: { signal_id: "s1" }, card: "candidate:s1" }) }), ctxStub);
+  const expiredFx = app.ledger.list<Effect>({ kinds: ["effect"], ref: "card:expired", limit: 10 });
+  assert.ok(expiredFx.some((f) => f.payload.op === "notify" && f.payload.args.markdown.includes("旧版卡片已过期")));
 });
 
 test("onAction：命令失败 → 私信原因（failure 类型）且卡片底部提示；未知命令同样处理", async () => {
-  seedSignal("sig:c", "t_c");
-  await app.ext.cards!.onAction(ev({ event_id: "c1", action_value: JSON.stringify({ cmd: "candidate.reject", args: { signal_id: "sig:c" }, card: "candidate:sig:c" }) }), ctxStub);
+  await app.ext.cards!.onAction(ev({ event_id: "c1", action_value: JSON.stringify({ cmd: "context.item_reopen", args: { id: "itm_c" }, card: "ctx-item:itm_c" }) }), ctxStub);
   const fx = app.ledger.list<Effect>({ kinds: ["effect"], ref: "card:action-errors", limit: 10 });
-  const n = fx.find((f) => f.payload.op === "notify" && f.payload.args.markdown.includes("这条候选已经处理过了"));
+  const n = fx.find((f) => f.payload.op === "notify" && f.payload.args.markdown.includes("这项已经处理过了"));
   assert.ok(n, JSON.stringify(fx.map((f) => f.payload)));
   assert.equal(n.payload.op === "notify" && n.payload.args.kind, "failure");
-  assert.match(text(lastCard(app, "candidate:sig:c")!.card), /⚠️ 不是任务：这条候选已经处理过了/);
+  assert.match(text(lastCard(app, "ctx-item:itm_c")!.card), /⚠️ 重新打开：这项已经处理过了/);
   // 重复投递不重复私信
-  await app.ext.cards!.onAction(ev({ event_id: "c1", action_value: JSON.stringify({ cmd: "candidate.reject", args: { signal_id: "sig:c" }, card: "candidate:sig:c" }) }), ctxStub);
+  await app.ext.cards!.onAction(ev({ event_id: "c1", action_value: JSON.stringify({ cmd: "context.item_reopen", args: { id: "itm_c" }, card: "ctx-item:itm_c" }) }), ctxStub);
   assert.equal(app.ledger.list({ kinds: ["effect"], ref: "card:action-errors", limit: 10 }).length, fx.length);
   // 命令未注册（对应模块未启用）同样私信提示
   const defs = (app.commands as unknown as { defs: Map<string, unknown> }).defs;
@@ -508,15 +413,15 @@ test("失败告警：事件重试耗尽 → 告警卡片；卡片和私信自身
   assert.match(text(lastCard(app, `failure:${eid}`)!.card), /已重新排队/);
 
   // 卡片 / 私信 effect 自身失败：不告警
-  for (const op of ["card.upsert", "notify", "task.move"] as const) {
+  for (const op of ["card.upsert", "notify", "im.send"] as const) {
     const fid = `fx:test-${op}`;
-    const payload: Effect = op === "card.upsert" ? { op, args: { key: "k", card: {} } } : op === "notify" ? { op, args: { markdown: "m" } } : { op, args: { guid: "g", section: "review" } };
+    const payload: Effect = op === "card.upsert" ? { op, args: { key: "k", card: {} } } : op === "notify" ? { op, args: { markdown: "m" } } : { op, args: { chat_id: "oc_1", text: "hi" } };
     app.ledger.db
       .prepare("INSERT INTO work (id, kind, ref, state, terminal, payload, created, updated) VALUES (?, 'effect', 'p', 'dead', 1, ?, ?, ?)")
       .run(fid, JSON.stringify(payload), Date.now(), Date.now());
     app.bus.emit("work.changed", { id: fid, kind: "effect", ref: "p", state: "dead", terminal: true });
-    assert.equal(!!lastCard(app, `failure:${fid}`), op === "task.move", op);
-    assert.equal(failureWorthy(app.ledger.get(fid)!), op === "task.move");
+    assert.equal(!!lastCard(app, `failure:${fid}`), op === "im.send", op);
+    assert.equal(failureWorthy(app.ledger.get(fid)!), op === "im.send");
   }
   // 派单出错不发失败卡（派单卡片本身会显示）
   const did = seedDispatch(app, "g_err", "executing");
@@ -524,38 +429,30 @@ test("失败告警：事件重试耗尽 → 告警卡片；卡片和私信自身
   assert.equal(lastCard(app, `failure:${did}`), undefined);
 });
 
-test("早晚报：启用卡片时以卡片发送（brief:<日期>-<mode>），同一天只发一次", async () => {
-  const a = createApp(loadConfig(writeConfig(path.join(tmp, "brief"), { cards: { enabled: true } })));
-  try {
-    await initApp(a);
-    await sendBrief(a, "evening");
-    await sendBrief(a, "evening");
-    const date = new Date().toISOString().slice(0, 10);
-    const fx = cardFx(a, `brief:${date}-evening`);
-    assert.equal(fx.length, 1);
-    const p = fx[0].payload;
-    assert.ok(p.op === "card.upsert" && p.args.kind === "brief" && p.args.key === `brief:${date}-evening`);
-    assert.match(text(p.args.card), /今日收尾/);
-  } finally {
-    a.store.db.close();
-  }
-});
-
-test("/do 不带参数：发派单表单卡片；提交后创建派单并把表单换成结果", async () => {
+test("/do 不带参数：发派单表单卡片；校验失败保留表单，合法提交直接创建本地派单并替换为结果", async () => {
   const reply = await app.bot.handle("/do", { messageId: "om_do1", attempt: 1 } as Ctx & { messageId: string });
   assert.match(reply, /已发送派单表单/);
   const form = lastCard(app, "do:om_do1");
   assert.ok(form);
   assert.equal(forms(form.card).length, 1);
-  // 提交（board.createTask 走桩会失败：没有初始化看板）→ 私信原因、表单保留已填内容
+  // 传入不存在的 repo → 校验失败，私信原因、表单保留已填内容
   await app.ext.cards!.onAction(
-    ev({ event_id: "d1", action_name: "btn_do", action_value: JSON.stringify({ cmd: "dispatch.create", args: {}, card: "do:om_do1" }), form_value: JSON.stringify({ summary: "修 bug", harness: "codex" }) }),
+    ev({ event_id: "d1", action_name: "btn_do", action_value: JSON.stringify({ cmd: "dispatch.create", args: {}, card: "do:om_do1" }), form_value: JSON.stringify({ summary: "修 bug", harness: "codex", repo: "nonexistent_repo_xyz" }) }),
     ctxStub,
   );
   const again = lastCard(app, "do:om_do1")!;
   assert.equal(forms(again.card).length, 1, "失败时保留表单");
   assert.equal(findAll(again.card, (n) => n.name === "summary")[0].default_value, "修 bug");
   assert.match(text(again.card), /⚠️ 新建派单/);
+
+  // 合法提交 → 无需看板直接创建本地派单，并把表单换成结果
+  await app.ext.cards!.onAction(
+    ev({ event_id: "d2", action_name: "btn_do", action_value: JSON.stringify({ cmd: "dispatch.create", args: {}, card: "do:om_do1" }), form_value: JSON.stringify({ summary: "修 bug", harness: "codex" }) }),
+    ctxStub,
+  );
+  const done = lastCard(app, "do:om_do1")!;
+  assert.equal(forms(done.card).length, 0, "成功后收起表单");
+  assert.match(text(done.card), /已创建派单/);
 });
 
 // ───────── 端到端：桩 + 引擎投递 ─────────
@@ -632,7 +529,6 @@ test("默认配置下模块自动注册（cards.enabled 默认开启）", () => 
   fs.writeFileSync(file, JSON.stringify(cfg));
   const a = createApp(loadConfig(file));
   assert.ok(a.ext.cards?.onAction);
-  assert.ok(a.ext.cards?.brief);
   assert.ok(a.ext.cards?.setupHandshakeCard);
   assert.ok(a.bot.doForm);
   a.store.db.close();

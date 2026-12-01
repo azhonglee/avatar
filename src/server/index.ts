@@ -274,10 +274,6 @@ export async function startServer(app: App, o: { version: string; port?: number;
       lastBus = Date.now();
       broadcast({ type: "work", ...e });
     }),
-    app.bus.on("candidate.created", (e) => {
-      lastBus = Date.now();
-      broadcast({ type: "candidate", signal_id: e.signalId });
-    }),
     app.bus.on("command.executed", (e) => broadcast({ type: "command", name: e.name, ok: e.ok, target: e.target })),
     // 飞书写入落定（如草稿已发送）：控制台据此刷新对应资源
     app.bus.on("effect.settled", (e) => broadcast({ type: "work", id: e.id, kind: "effect", ref: e.ref, state: e.state, terminal: true })),
@@ -378,15 +374,6 @@ export async function startServer(app: App, o: { version: string; port?: number;
         case "steps":
           if (seg[2] === "log") return send(res, 200, need(Q.stepLog(app, Number(seg[1]), Number(url.searchParams.get("offset") ?? 0)), "步骤"));
           break;
-        case "candidates":
-          return send(
-            res,
-            200,
-            ext("candidates").list({
-              days: Number(url.searchParams.get("days") ?? 14),
-              feedback: (url.searchParams.get("feedback") as "" | "confirmed" | "rejected" | "all") ?? "all",
-            }),
-          );
         case "jobs":
           return send(res, 200, Q.jobs(app));
         case "health":

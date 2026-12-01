@@ -98,14 +98,14 @@ test("账本：同一工作的副作用按顺序投递，前一条没落定后�
   ledger.enqueue({ id: "w", kind: "job" });
   const w = ledger.claim("job", 60_000)!;
   ledger.transition(w, { state: "x" }, [
-    { op: "task.comment", args: { guid: "g", content: "1" } },
-    { op: "task.move", args: { guid: "g", section: "review" } },
+    { op: "notify", args: { markdown: "1" } },
+    { op: "card.upsert", args: { key: "test:g", card: {} } },
   ]);
   const first = ledger.claim("effect", 60_000)!;
-  assert.equal((first.payload as { op: string }).op, "task.comment");
-  assert.equal(ledger.claim("effect", 60_000), undefined, "移动卡片要等评论落定");
+  assert.equal((first.payload as { op: string }).op, "notify");
+  assert.equal(ledger.claim("effect", 60_000), undefined, "后一条副作用要等前一条落定");
   ledger.transition(first, { state: "done", terminal: true });
-  assert.equal((ledger.claim("effect", 60_000)!.payload as { op: string }).op, "task.move");
+  assert.equal((ledger.claim("effect", 60_000)!.payload as { op: string }).op, "card.upsert");
 });
 
 test("引擎：失败退避重试，耗尽后落终态并投递通知；成功则不再领取", async (t) => {

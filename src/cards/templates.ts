@@ -132,7 +132,6 @@ export function input(name: string, o: { placeholder: string; label?: string; re
 export const FORM_SUBMIT: Record<string, CommandName> = {
   btn_rework: "dispatch.rework",
   btn_switch: "dispatch.switch_harness",
-  btn_cand_dispatch: "candidate.dispatch",
   btn_do: "dispatch.create",
   btn_draft_send: "context.draft_approve",
   btn_ctx_snooze: "context.item_snooze",
@@ -370,71 +369,6 @@ export function dispatchCard(v: DispatchCardView, ctx: RenderCtx): Card {
   return card(header(v.summary || "派单", st.color, subtitle, { text: stateText, color: st.color }), elements, `派单 · ${stateText}：${v.summary}`);
 }
 
-// ───────── 候选任务卡片 ─────────
-
-export interface CandidateCardView {
-  signalId: string;
-  taskGuid: string;
-  taskUrl: string;
-  summary: string;
-  /** 分诊放进的列：pending（待确认）/ inbox（高置信度直接进 Inbox） */
-  section: string;
-  source: string;
-  text: string;
-  link: string;
-  confidence: number | null;
-  reason: string;
-  dueMs: number | null;
-  /** 你的反馈 */
-  feedback: "" | "confirmed" | "rejected" | "dispatched";
-  canConfirm: boolean;
-  canReject: boolean;
-  canDispatch: boolean;
-  defaultHarness: string;
-  repos: string[];
-}
-
-export function candidateCard(v: CandidateCardView, ctx: RenderCtx): Card {
-  const key = `candidate:${v.signalId}`;
-  const val = (cmd: CommandName, args: Record<string, unknown> = {}): ActionValue => ({ cmd, args: { signal_id: v.signalId, ...args }, card: key });
-  const status = {
-    "": v.section === "pending" ? { text: "待你确认", color: "wathet" } : { text: "已放进 Inbox", color: "turquoise" },
-    confirmed: { text: "已确认是任务", color: "green" },
-    rejected: { text: "已标记不是任务", color: "grey" },
-    dispatched: { text: "已派给 Agent", color: "indigo" },
-  }[v.feedback];
-
-  const facts = [
-    `**来源**　${esc(v.source || "未知")}${isUrl(v.link) ? `　[查看原文](${v.link})` : ""}`,
-    v.reason ? `**判断依据**　${esc(truncate(v.reason, 300))}` : "",
-    v.confidence !== null ? `**置信度**　${Math.round(v.confidence * 100)}%` : "",
-    v.dueMs ? `**建议截止**　${fmtTime(v.dueMs, ctx.timezone)}` : "",
-  ].filter(Boolean);
-  const elements: El[] = [md(facts.join("\n"))];
-  if (v.text) elements.push(md(`**原文摘录**\n${grey(esc(truncate(v.text, 300)))}`));
-
-  const done = v.feedback === "rejected" || v.feedback === "dispatched";
-  const buttons: El[] = [];
-  if (v.canConfirm && !v.feedback && v.section === "pending") buttons.push(button("是任务", val("candidate.confirm")));
-  if (v.canReject && !done) buttons.push(button("不是任务", val("candidate.reject"), { type: "danger" }));
-  if (v.taskUrl) buttons.push(linkButton("打开任务", v.taskUrl));
-  if (buttons.length) elements.push(buttonRow(buttons));
-  if (v.canDispatch && !done && ctx.harnesses.length) {
-    const fields = [select("harness", ctx.harnesses.map((h) => ({ label: h, value: h })), { placeholder: "执行者", initial: v.defaultHarness })];
-    if (v.repos.length) fields.push(select("repo", v.repos.map((r) => ({ label: r, value: r })), { placeholder: "仓库（可不选）" }));
-    elements.push(
-      form("f_cand_dispatch", [{ tag: "column_set", flex_mode: "stretch", horizontal_spacing: "8px", columns: fields.map((f) => ({ tag: "column", width: "weighted", weight: 1, elements: [f] })) }], {
-        text: "派给 Agent",
-        name: "btn_cand_dispatch",
-        value: val("candidate.dispatch"),
-        type: "default",
-      }),
-    );
-  }
-  elements.push(...noticeEl(ctx.notice));
-  return card(header(v.summary, status.color, "候选任务", { text: status.text, color: status.color }), elements, `候选任务：${v.summary}`);
-}
-
 // ───────── 失败告警卡片 ─────────
 
 export interface FailureCardView {
@@ -484,26 +418,6 @@ export function failureCard(v: FailureCardView, ctx: RenderCtx): Card {
   if (buttons.length) elements.push(buttonRow(buttons));
   elements.push(...noticeEl(ctx.notice));
   return card(header(v.title, status.color, "失败告警", { text: status.text, color: status.color }), elements, `⚠️ ${v.title}`);
-}
-
-// ───────── 晨报 / 晚报 ─────────
-
-/**
- * 把 buildBrief 的 Markdown 转成卡片：第一行是标题，以 **粗体** 开头的行开启一个分区。
- * 内容与私信版完全一致（同一份数据），只是分区成块、带“打开控制台”入口。
- */
-export function briefCard(mode: "morning" | "evening", text: string, ctx: Pick<RenderCtx, "consoleBase" | "consoleTicket">, date = new Date().toISOString().slice(0, 10)): Card {
-  const [first = "", ...rest] = text.split("\n");
-  const title = first.replace(/\*\*/g, "").trim() || (mode === "morning" ? "今日概览" : "今日收尾");
-  const blocks: string[][] = [];
-  for (const line of rest) {
-    if (!blocks.length || line.startsWith("**")) blocks.push([line]);
-    else blocks.at(-1)!.push(line);
-  }
-  const elements: El[] = blocks.map((b) => md(b.join("\n").trim())).filter((e) => e.content);
-  const url = consoleUrl(ctx.consoleBase, undefined, ctx.consoleTicket);
-  if (url) elements.push(linkButton("打开控制台", url, "primary_filled", true));
-  return card(header(title, mode === "morning" ? "wathet" : "indigo", date), elements, title);
 }
 
 // ───────── /do 派单表单 ─────────

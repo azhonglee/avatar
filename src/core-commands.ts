@@ -5,7 +5,7 @@ import { z } from "zod";
 import type { CommandName, DeliveryStatus } from "./api/types.ts";
 import { CommandError, S, type Commands } from "./commands.ts";
 import type { Config } from "./config.ts";
-import type { Board, KnowledgeBase } from "./board.ts";
+import type { KnowledgeBase } from "./context/kb.ts";
 import { card as cardEffect, notify } from "./effects.ts";
 import type { Extensions } from "./ext.ts";
 import type { Ledger, WorkItem } from "./ledger.ts";
@@ -38,7 +38,6 @@ export interface CoreDeps {
   cfg: Config;
   ledger: Ledger;
   store?: Store;
-  board: Board;
   kb?: KnowledgeBase;
   dispatcher: Dispatcher;
   ext?: Extensions;
@@ -49,13 +48,13 @@ function terminalDispatch(ledger: Ledger, id: string): WorkItem<DispatchPayload>
   if (!w || w.kind !== "dispatch") throw new CommandError("not_found", `没有这项派单：${id}`);
   if (!w.terminal) throw new CommandError("conflict", "派单还在进行中，请先取消");
   const latest = ledger.latest("dispatch", w.ref);
-  if (latest && latest.id !== w.id) throw new CommandError("conflict", "这张卡片已经有更新的派单，请操作最新的一次");
+  if (latest && latest.id !== w.id) throw new CommandError("conflict", "该任务已经有更新的派单，请操作最新的一次");
   return w;
 }
 
 /** 注册不依赖可选模块的核心命令。 */
 export function registerCoreCommands(commands: Commands, d: CoreDeps): void {
-  const { cfg, ledger, board, dispatcher } = d;
+  const { cfg, ledger, dispatcher } = d;
   const harnessName = z.string().refine((h) => !!cfg.harnesses[h], { message: "未定义的执行者" });
 
   commands.register({
@@ -72,12 +71,8 @@ export function registerCoreCommands(commands: Commands, d: CoreDeps): void {
     }),
     target: (a) => a.summary,
     run: async (a) => {
-      const summary = `${a.harness ? `[${a.harness}] ` : ""}${a.summary}`;
-      const description = [a.description ?? "", a.repo ? `repo: ${a.repo}` : ""].filter(Boolean).join("\n");
-      const guid = await board.createTask({ summary, description, section: "dispatch" });
-      await dispatcher.reconcile();
-      const w = ledger.latest("dispatch", guid);
-      return { ok: true, message: "已创建派单，进度会实时更新", target: w?.id ?? guid };
+      const id = dispatcher.create({ summary: a.summary, description: a.description, harness: a.harness, repo: a.repo });
+      return { ok: true, message: "已创建派单，进度会实时更新", target: id };
     },
   });
 

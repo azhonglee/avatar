@@ -4,9 +4,8 @@ import { fileURLToPath } from "node:url";
 import YAML from "yaml";
 import { z } from "zod";
 import { ENV_NAME_RE, validateLoopbackGatewayUrl } from "./gateway/protocol.ts";
-import { validateLlmWikiSourceSubdir, validateLlmWikiUrl } from "./llm-wiki.ts";
 import { parseHHMM } from "./notify-prefs.ts";
-import { expandHome, registerScrubbedEnvKeys } from "./util.ts";
+import { expandHome, registerScrubbedEnvKeys, validateLlmWikiSourceSubdir, validateLlmWikiUrl } from "./util.ts";
 
 /** 项目根目录（prompts/、bin/guard/ 都相对它）。 */
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -60,24 +59,6 @@ const Schema = z.object({
   applink_host: z.string().default("applink.feishu.cn"),
   /** 飞书网页域名，用于拼文档/妙记链接；企业租户一般是 https://<租户>.feishu.cn */
   lark_web: z.string().default("https://feishu.cn"),
-  board: z
-    .object({
-      name: z.string().default("Agent 看板"),
-      /** 看板列（任务清单分组）。“已完成”用任务的完成状态表示，不单独建列。 */
-      sections: z
-        .object({
-          inbox: z.string().default("Inbox"),
-          pending: z.string().default("待确认"),
-          dispatch: z.string().default("派给Agent"),
-          running: z.string().default("Agent进行中"),
-          review: z.string().default("待验收"),
-          /** 审查未通过 / 无法验证 / 执行出错：需要你介入 */
-          attention: z.string().default("需人工介入"),
-          waiting: z.string().default("等待他人"),
-        })
-        .prefault({}),
-    })
-    .prefault({}),
   kb: z
     .object({
       enabled: z.boolean().default(true),

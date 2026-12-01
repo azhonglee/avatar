@@ -1,5 +1,5 @@
 import type { App } from "../app.ts";
-import { summarize, taskUrl } from "../api/queries.ts";
+import { summarize } from "../api/queries.ts";
 import type { CommandName } from "../api/types.ts";
 import type { BusEvents } from "../bus.ts";
 import { availableActions } from "../core-commands.ts";
@@ -10,14 +10,11 @@ import { errMsg, log, truncate } from "../util.ts";
 import type { DispatchPayload } from "../workflows/dispatch.ts";
 import { parseAction } from "./actions.ts";
 import {
-  briefCard,
-  candidateCard,
   dispatchCard,
   doFormCard,
   failureCard,
   setupHandshakeCard,
   type Card,
-  type CandidateCardView,
   type DispatchCardView,
   type DoFormView,
   type FailureCardView,
@@ -28,8 +25,8 @@ import {
  * 卡片服务：把账本里的变化渲染成飞书交互卡片，经 outbox（card.upsert）发送 / 原地更新；
  * 把卡片上的按钮回调（card.action.trigger，经 inbox）交给命令层执行。
  *
- *   一个对象一张卡片：dispatch:<任务 guid>（跟随这张任务的所有派单）、candidate:<signal id>、
- *   failure:<work id>、brief:<日期>-<mode>、do:<私聊消息 id>（/do 表单）。
+ *   一个对象一张卡片：dispatch:<任务 ref>（跟随这张任务的所有派单）、
+ *   failure:<work id>、do:<私聊消息 id>（/do 表单）、setup:<nonce>。
  *
  * 总线只是“提示”：进行中的变化按卡片去抖（默认 800ms）合并成一次更新，终态立即渲染（同步写进 outbox，
  * 命令行单次运行也能在 drain 时发出去）。同一张卡片的更新以 card:<key> 为 parent 落库，按顺序投递。
@@ -52,9 +49,6 @@ const CMD_TEXT: Partial<Record<CommandName, string>> = {
   "delivery.merge_local": "合并到本地分支",
   "delivery.discard": "放弃",
   "delivery.restore": "恢复",
-  "candidate.confirm": "是任务",
-  "candidate.reject": "不是任务",
-  "candidate.dispatch": "派给 Agent",
   "work.retry": "重试",
   "work.acknowledge": "忽略",
   "context.item_done": "完成",
@@ -81,21 +75,10 @@ const EVENT_TEXT: Record<string, string> = {
   "personal_web.agent_trigger": "个人会话 @自己 触发",
   "drive.notice.comment_add_v1": "文档评论",
   "minutes.minute.generated_v1": "会议妙记",
-  "task.task.update_user_access_v2": "任务变更通知",
   "card.action.trigger": "卡片按钮操作",
 };
 
 const DELIVERY_ACTION_TEXT: Record<string, string> = { create_pr: "创建 PR", merge_local: "合并到本地分支", discard: "放弃", restore: "恢复" };
-
-/** 候选任务卡片需要、但信号表里没有的信息（建卡时取一次，之后刷新卡片用缓存）。 */
-interface CandidateInfo {
-  taskGuid: string;
-  summary: string;
-  section: string;
-  reason: string;
-  dueMs: number | null;
-  feedback: "" | "confirmed" | "rejected" | "dispatched";
-}
 
 interface ActionResult {
   ok: boolean;
@@ -122,13 +105,9 @@ export class CardService {
 
   register(): void {
     const { app } = this;
-    this.offs.push(
-      app.bus.on("work.changed", (e) => this.onWork(e)),
-      app.bus.on("candidate.created", (e) => void this.onCandidate(e)),
-    );
+    this.offs.push(app.bus.on("work.changed", (e) => this.onWork(e)));
     app.ext.cards = {
       onAction: (ev) => this.onAction(ev),
-      brief: (mode, text) => briefCard(mode, text, this.ctx()),
       setupHandshakeCard: (nonce, verifiedAt) => setupHandshakeCard({ nonce, verifiedAt }, this.ctx()),
       register: (type, render, target) => {
         this.renderers.set(type, render);
@@ -322,14 +301,10 @@ export class CardService {
         const e = w.payload as unknown as Effect;
         title = "飞书写入失败";
         detail =
-          e.op === "task.comment"
-            ? `任务评论：${truncate(e.args.content.split("\n")[0], 60)}`
-            : e.op === "task.move"
-              ? `移动任务卡片到「${e.args.section}」`
-              : e.op === "pw.reply"
-                ? `经个人 Web 回复：${truncate(e.args.text.split("\n")[0], 60)}`
-                : e.op;
-        impact = e.op === "pw.reply" ? "个人 Web 会话回复尚未发出，请检查 send_replies 与网关 allow_reply 配置" : "飞书上的看板 / 评论暂时没有跟上本地状态";
+          e.op === "pw.reply"
+            ? `经个人 Web 回复：${truncate(e.args.text.split("\n")[0], 60)}`
+            : e.op;
+        impact = e.op === "pw.reply" ? "个人 Web 会话回复尚未发出，请检查 send_replies 与网关 allow_reply 配置" : "飞书侧写入暂时未成功，可稍后重试";
         break;
       }
     }
@@ -354,76 +329,6 @@ export class CardService {
     const w = this.app.ledger.get(id);
     if (!w) return;
     this.emit(`failure:${id}`, failureCard(this.failureView(w), this.ctx(notice)), "failure");
-  }
-
-  private candidateKey(signalId: string): string {
-    return `cards.candidate.${signalId}`;
-  }
-
-  private candidateInfo(signalId: string): CandidateInfo | undefined {
-    const raw = this.app.store.get(this.candidateKey(signalId));
-    if (!raw) return undefined;
-    try {
-      return JSON.parse(raw) as CandidateInfo;
-    } catch {
-      return undefined;
-    }
-  }
-
-  private async onCandidate(e: BusEvents["candidate.created"]): Promise<void> {
-    try {
-      if (!this.candidateInfo(e.signalId)) {
-        // 判断依据和建议截止写在任务描述 / 截止时间里，取一次存下来（取不到就不显示）
-        let reason = "";
-        let dueMs: number | null = null;
-        try {
-          const t = await this.app.board.getTask(e.taskGuid);
-          reason = t.description.match(/判断依据[:：]\s*(.+?)(?:（置信度[^）]*）)?\s*$/m)?.[1]?.trim() ?? "";
-          dueMs = t.dueMs;
-        } catch (err) {
-          log("warn", "读取候选任务详情失败，卡片不显示判断依据", { task: e.taskGuid, err: errMsg(err) });
-        }
-        const info: CandidateInfo = { taskGuid: e.taskGuid, summary: e.summary, section: e.section, reason, dueMs, feedback: "" };
-        this.app.store.set(this.candidateKey(e.signalId), JSON.stringify(info));
-      }
-      this.renderCandidate(e.signalId);
-    } catch (err) {
-      log("warn", "发送候选任务卡片失败", { signal: e.signalId, err: errMsg(err) });
-    }
-  }
-
-  candidateView(signalId: string, info: CandidateInfo): CandidateCardView {
-    const { app } = this;
-    const row = app.store.db.prepare("SELECT * FROM signals WHERE id = ?").get(signalId) as Record<string, unknown> | undefined;
-    const conf = String(row?.verdict ?? "").match(/\(([\d.]+)\)/)?.[1];
-    const dbFeedback = String(row?.feedback ?? "");
-    const feedback =
-      info.feedback === "dispatched" ? "dispatched" : dbFeedback === "confirmed" || dbFeedback === "rejected" ? dbFeedback : info.feedback;
-    return {
-      signalId,
-      taskGuid: info.taskGuid,
-      taskUrl: taskUrl(app, info.taskGuid),
-      summary: info.summary,
-      section: info.section,
-      source: String(row?.source ?? ""),
-      text: String(row?.text ?? ""),
-      link: String(row?.link ?? ""),
-      confidence: conf ? Number(conf) : null,
-      reason: info.reason,
-      dueMs: info.dueMs,
-      feedback,
-      canConfirm: app.commands.has("candidate.confirm"),
-      canReject: app.commands.has("candidate.reject"),
-      canDispatch: app.commands.has("candidate.dispatch"),
-      defaultHarness: app.cfg.dispatch.default_harness || app.cfg.roles.brain,
-      repos: Object.keys(app.cfg.dispatch.repos),
-    };
-  }
-
-  renderCandidate(signalId: string, notice?: string): void {
-    const info = this.candidateInfo(signalId);
-    if (!info) return;
-    this.emit(`candidate:${signalId}`, candidateCard(this.candidateView(signalId, info), this.ctx(notice)), "candidate");
   }
 
   private doView(key: string, extra: Partial<DoFormView> = {}): DoFormView {
@@ -459,6 +364,15 @@ export class CardService {
       return;
     }
     const key = p.card ?? (p.messageId ? this.keyOfMessage(p.messageId) : undefined);
+    // 升级后仍被点击的旧版已下线卡片（如候选任务卡 / 旧简报卡）：温和提示已过期，不报内部错误
+    if (p.cmd.startsWith("candidate.") || key?.startsWith("candidate:") || key?.startsWith("brief:")) {
+      await app.store.once(`card.action.${p.eventKey}`, async () => {
+        app.ledger.emit("card:expired", [notify("ℹ️ 该旧版卡片已过期（对应功能已下线），请在工作上下文或私聊 `/do` 重新发起。")], `card-exp-${p.eventKey}`);
+        return "expired";
+      });
+      app.engine.kick();
+      return;
+    }
     // 兜底识别出的表单提交：操作对象按卡片补上（不能被表单字段覆盖）
     const args = p.inferred ? { ...p.args, ...(key ? this.targetArgs(key) : {}) } : p.args;
     const label = CMD_TEXT[p.cmd as CommandName] ?? p.cmd;
@@ -488,14 +402,6 @@ export class CardService {
     switch (type) {
       case "dispatch":
         return this.renderDispatch(id, notice);
-      case "candidate": {
-        const info = this.candidateInfo(id);
-        if (info && res.ok) {
-          const fb = ({ "candidate.confirm": "confirmed", "candidate.reject": "rejected", "candidate.dispatch": "dispatched" } as const)[cmd as "candidate.confirm"];
-          if (fb) this.app.store.set(this.candidateKey(id), JSON.stringify({ ...info, feedback: fb }));
-        }
-        return this.renderCandidate(id, notice);
-      }
       case "failure":
         return this.renderFailure(id, notice);
       case "setup": {
@@ -535,7 +441,6 @@ export class CardService {
       const w = this.app.ledger.latest("dispatch", id);
       return w ? { id: w.id } : {};
     }
-    if (type === "candidate") return { signal_id: id };
     if (type === "failure") return { id };
     return {};
   }
@@ -547,7 +452,6 @@ export class CardService {
       const w = this.app.ledger.get(id);
       return w?.kind === "dispatch" ? `dispatch:${w.ref}` : undefined;
     }
-    if (cmd.startsWith("candidate.") && typeof args.signal_id === "string") return `candidate:${args.signal_id}`;
     if (cmd.startsWith("work.") && id && this.app.store.get(`cards.failure.${id}`)) return `failure:${id}`;
     if (cmd === "setup.verify_card" && typeof args.nonce === "string" && args.nonce) return `setup:${args.nonce}`;
     return undefined;

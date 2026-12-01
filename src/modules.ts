@@ -1,5 +1,4 @@
 import type { App } from "./app.ts";
-import { registerCandidates } from "./candidates.ts";
 import { registerCards } from "./cards/index.ts";
 import { registerContext } from "./context/index.ts";
 import { registerDelivery } from "./delivery/index.ts";
@@ -14,7 +13,6 @@ export function registerModules(app: App): void {
   registerDelivery(app);
   registerPlatform(app);
   registerUsage(app);
-  registerCandidates(app);
   registerCards(app);
   registerContext(app); // 需在卡片之后：注册自己的卡片类型
 }

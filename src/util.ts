@@ -252,3 +252,50 @@ export function spawnDaemonProbeSync(
     encoding: "utf8",
   });
 }
+
+const LLM_WIKI_LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+const LLM_WIKI_SAFE_SEGMENT_RE = /^[A-Za-z0-9\u4e00-\u9fff._-]+$/;
+
+/** 校验 LLM Wiki API URL 必须为回环根地址（防止 SSRF 与令牌泄露到远端）。 */
+export function validateLlmWikiUrl(raw: string): URL {
+  let u: URL;
+  try {
+    u = new URL(raw.trim());
+  } catch {
+    throw new Error(`无效的 LLM Wiki 地址：${raw}`);
+  }
+  if (u.protocol !== "http:" && u.protocol !== "https:") {
+    throw new Error(`LLM Wiki 地址仅允许 http:// 或 https://：${raw}`);
+  }
+  if (u.username || u.password) {
+    throw new Error("LLM Wiki 地址不得内嵌用户名或密码");
+  }
+  if (u.pathname && u.pathname !== "/") {
+    throw new Error(`LLM Wiki 地址不应包含路径前缀：${raw}`);
+  }
+  if (u.search || u.hash) {
+    throw new Error("LLM Wiki 地址不得包含查询参数或锚点");
+  }
+  const host = u.hostname.toLowerCase();
+  if (!LLM_WIKI_LOOPBACK_HOSTS.has(host)) {
+    throw new Error(`LLM Wiki 地址仅允许本机回环地址（127.0.0.1 / localhost / [::1]），当前为：${u.hostname}`);
+  }
+  return u;
+}
+
+/** 校验 source_subdir 为安全的相对路径（不含绝对路径、..、反斜杠或隐藏段）。 */
+export function validateLlmWikiSourceSubdir(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, "");
+  if (!trimmed) throw new Error("kb.llm_wiki.source_subdir 不能为空");
+  if (trimmed.length > 80) throw new Error("kb.llm_wiki.source_subdir 过长（最多 80 字符）");
+  if (trimmed.startsWith("/") || trimmed.includes("\\") || /[\x00-\x1f\x7f]/.test(trimmed)) {
+    throw new Error(`无效的 source_subdir：${raw}`);
+  }
+  const segs = trimmed.split("/");
+  for (const s of segs) {
+    if (!s || s === "." || s === ".." || s.startsWith(".") || !LLM_WIKI_SAFE_SEGMENT_RE.test(s)) {
+      throw new Error(`source_subdir 含有不安全路径段「${s}」`);
+    }
+  }
+  return segs.join("/");
+}

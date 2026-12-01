@@ -31,7 +31,7 @@ import {
   sanitizeWikiSegment,
   validateLlmWikiSourceSubdir,
   validateLlmWikiUrl,
-} from "../src/llm-wiki.ts";
+} from "../src/context/llm-wiki.ts";
 import { isHotPath, SettingsService } from "../src/settings.ts";
 import { scrubPersonalWebEnv } from "../src/util.ts";
 import { resolveJobPrompt, superagentContext } from "../src/workflows/agent.ts";

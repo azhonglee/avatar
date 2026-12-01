@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { App } from "../app.ts";
-import { formatWikiSourceDoc, lstatOrUndefined, resolveSafeManagedDir } from "../llm-wiki.ts";
+import { formatWikiSourceDoc, lstatOrUndefined, resolveSafeManagedDir } from "./llm-wiki.ts";
 import { errMsg, log, truncate } from "../util.ts";
 import { activeTopProjects, projectFamilyIds } from "./brain.ts";
 import type { ContextStore, KnowledgeRow, Obs, ProjectRow, UpdateRow } from "./store.ts";

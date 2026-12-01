@@ -592,20 +592,18 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
         return true;
       };
 
-      let boardCreateCalled = false;
-      const origCreateTask = app.board.createTask.bind(app.board);
-      app.board.createTask = async (...args) => {
-        boardCreateCalled = true;
-        return origCreateTask(...args);
-      };
+      let dispatchCreateCalled = false;
+      const origCreateDispatch = app.dispatcher.create.bind(app.dispatcher);
+      app.dispatcher.create = ((...args: Parameters<typeof origCreateDispatch>) => {
+        dispatchCreateCalled = true;
+        return origCreateDispatch(...args);
+      }) as typeof app.dispatcher.create;
       try {
         // 1) 个人 Web 禁用全部内置指令（无论 DM 还是群聊）：不执行、不弹 doForm、不建派单、不跑 harness、不发原会话，仅私信提示改用机器人私聊
         const blockedCmds = [
           { id: "msg-cmd-help", prompt: "/help", conv: "pw_chat:dm-self", conv_name: "私聊：本人", kind: "dm" as const, chat_id: "dm-self" },
           { id: "msg-cmd-help-upper", prompt: "/HELP", conv: "pw_chat:grp-1", conv_name: "研发讨论群", kind: "group" as const, chat_id: "grp-1" },
-          { id: "msg-cmd-brief", prompt: "/brief", conv: "pw_chat:grp-1", conv_name: "研发讨论群", kind: "group" as const, chat_id: "grp-1" },
-          { id: "msg-cmd-capture", prompt: "/capture", conv: "pw_chat:grp-1", conv_name: "研发讨论群", kind: "group" as const, chat_id: "grp-1" },
-          { id: "msg-cmd-dispatch", prompt: "/dispatch", conv: "pw_chat:dm-self", conv_name: "私聊：本人", kind: "dm" as const, chat_id: "dm-self" },
+          { id: "msg-cmd-list", prompt: "/list", conv: "pw_chat:dm-self", conv_name: "私聊：本人", kind: "dm" as const, chat_id: "dm-self" },
           { id: "msg-cmd-do-empty", prompt: "/do", conv: "pw_chat:grp-1", conv_name: "研发讨论群", kind: "group" as const, chat_id: "grp-1" },
           { id: "msg-cmd-do-task", prompt: "/do 改代码", conv: "pw_chat:grp-1", conv_name: "研发讨论群", kind: "group" as const, chat_id: "grp-1" },
           { id: "msg-cmd-status", prompt: "/status", conv: "pw_chat:dm-self", conv_name: "私聊：本人", kind: "dm" as const, chat_id: "dm-self" },
@@ -634,7 +632,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
         await app.engine.drain(["event", "chat", "effect"]);
         assert.equal(sentReplies.length, 0, "个人 Web 内置指令绝不得发送到原会话");
         assert.equal(doFormCalled, false, "个人 Web 禁用内置指令不得触发 doForm");
-        assert.equal(boardCreateCalled, false, "个人 Web 禁用内置指令不得通过 /do 建派单");
+        assert.equal(dispatchCreateCalled, false, "个人 Web 禁用内置指令不得通过 /do 建派单");
         assert.equal(fs.existsSync(promptFile), false, "个人 Web 命中被禁用内置指令时不得调用 harness");
         assert.equal(notifyEffects.length, blockedCmds.length);
         for (const msg of notifyEffects) {
@@ -650,7 +648,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
           rollingBrain: false,
           replyMode: "personal_web_chat",
         });
-        assert.equal(boardCreateCalled, false);
+        assert.equal(dispatchCreateCalled, false);
         assert.equal(directPwDo, "今天有 2 件待办：评审设计文档、完成发布检查。");
         const directMeta = JSON.parse(fs.readFileSync(metaFile, "utf8")) as { argv: string[]; guard: string | null; paConfig: string | null };
         assert.equal(directMeta.guard, "none");
@@ -711,7 +709,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
           { signal: new AbortController().signal, attempt: 1 },
         );
         assert.deepEqual(externalDoEffects, [], "非本人消息不得在个人 Web 触发任何动作");
-        assert.equal(boardCreateCalled, false, "非本人消息绝不得触发 /do 建派单");
+        assert.equal(dispatchCreateCalled, false, "非本人消息绝不得触发 /do 建派单");
 
         // 严格布尔校验：字符串 "false" 等非 true 值必须按 fail-closed 拒绝
         const strBoolEffects = await app.bot.onPersonalWebTrigger(
@@ -742,7 +740,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
           trustedOwner: false,
           rollingBrain: false,
         });
-        assert.equal(boardCreateCalled, false, "trustedOwner=false 绝不得执行内置 /do 指令");
+        assert.equal(dispatchCreateCalled, false, "trustedOwner=false 绝不得执行内置 /do 指令");
         assert.equal(fs.existsSync(promptFile), true, "trustedOwner=false 的内置指令词应落入只读自由对话而非指令分派");
         assert.equal(untrustedDoReply, "今天有 2 件待办：评审设计文档、完成发布检查。");
 
@@ -755,7 +753,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
         });
         assert.doesNotMatch(untrustedStatusReply, /最近 24 小时/, "trustedOwner=false 不得执行 /status 暴露运行记录");
       } finally {
-        app.board.createTask = origCreateTask;
+        app.dispatcher.create = origCreateDispatch;
       }
 
       // 3) 群聊自由对话 + 引用消息标注【被引用】+ 直接会话回复风格 + 群聊代答后缀

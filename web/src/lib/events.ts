@@ -20,12 +20,10 @@ export function eventTags(e: ServerEvent): string[] | "all" {
         case "job":
           return ["jobs", "health", "overview"];
         case "event":
-          return ["health", "overview", "candidates"];
+          return ["health", "overview"];
         default:
           return ["overview", "health"];
       }
-    case "candidate":
-      return ["candidates", "overview"];
     case "command":
       if (e.name.startsWith("setup.")) return ["setup", "audit"];
       return e.target.startsWith("dispatch:") ? [`dispatch:${e.target}`, "audit"] : ["audit"];

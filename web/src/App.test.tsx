@@ -14,13 +14,13 @@ function makeMeta(features?: Partial<Meta["features"]>): Meta {
     roles: { brain: "claude", reviewer: "codex", default_harness: "codex" },
     repos: [],
     providers: [],
-    features: { cards: false, delivery: false, usage: true, settings: true, doctor: true, candidates: true, context: false, ...features },
+    features: { cards: false, delivery: false, usage: true, settings: true, doctor: true, context: false, ...features },
     lark_web: "https://feishu.cn",
   };
 }
 
 const OVERVIEW: Overview = {
-  attention: { needs_human: [], to_review: [], candidates: 0, failures: 0 },
+  attention: { needs_human: [], to_review: [], failures: 0 },
   running: [],
   today: { dispatched: 0, accepted: 0, needs_human: 0, errored: 0, cost_usd: 0, budget_usd: 0 },
   health: { ok: true, pending_events: 0, pending_effects: 0, dead: 0, daemon_owner: "host:1:abc" },
@@ -79,23 +79,22 @@ describe("App", () => {
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = String(input);
       if (url === "/api/meta") {
-        return new Response(JSON.stringify(makeMeta({ candidates: false, usage: false, settings: false, doctor: false })), { status: 200 });
+        return new Response(JSON.stringify(makeMeta({ usage: false, settings: false, doctor: false })), { status: 200 });
       }
       return new Response("{}", { status: 200 });
     });
 
-    renderApp("/candidates");
+    renderApp("/usage");
     const note = await screen.findByRole("note");
-    expect(note.textContent).toContain("候选任务未启用");
+    expect(note.textContent).toContain("用量统计未启用");
 
     // Disabled features should not appear in navigation or trigger API fetch
     await waitFor(() => {
-      expect(screen.queryByRole("link", { name: /候选任务/ })).toBeNull();
       expect(screen.queryByRole("link", { name: /花费/ })).toBeNull();
       expect(screen.queryByRole("link", { name: /设置/ })).toBeNull();
       expect(screen.queryByRole("link", { name: /初始化向导/ })).toBeNull();
     });
-    expect(fetchSpy.mock.calls.some(([u]) => String(u).startsWith("/api/candidates"))).toBe(false);
+    expect(fetchSpy.mock.calls.some(([u]) => String(u).startsWith("/api/usage"))).toBe(false);
   });
 
   it("switches to NeedLogin when a later page request returns 401", async () => {

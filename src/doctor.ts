@@ -45,15 +45,14 @@ const skip = (detail: string, fix = ""): Result => ({ status: "skip", detail, fi
 
 /** 飞书事件与回调（配置开关 → 事件/回调 key → 位置分类 → 用途） */
 export const REQUIRED_LARK_EVENTS: readonly {
-  flag: "bot_messages" | "task_updates" | "doc_comments" | "minutes" | "card_actions";
+  flag: "bot_messages" | "doc_comments" | "minutes" | "card_actions";
   key: string;
   kind: "event" | "callback";
   what: string;
 }[] = [
   { flag: "bot_messages", key: "im.message.receive_v1", kind: "event", what: "私聊机器人发指令" },
-  { flag: "task_updates", key: "task.task.update_user_access_v2", kind: "event", what: "任务变更后尽快对账派单列" },
-  { flag: "doc_comments", key: "drive.notice.comment_add_v1", kind: "event", what: "文档评论 @我 → 识别任务" },
-  { flag: "minutes", key: "minutes.minute.generated_v1", kind: "event", what: "妙记生成 → 识别待办、写会议纪要" },
+  { flag: "doc_comments", key: "drive.notice.comment_add_v1", kind: "event", what: "文档评论 @我 → 写入工作上下文" },
+  { flag: "minutes", key: "minutes.minute.generated_v1", kind: "event", what: "妙记生成 → 写入工作上下文、整理会议纪要" },
   { flag: "card_actions", key: "card.action.trigger", kind: "callback", what: "卡片上的按钮 / 表单（回调）" },
 ];
 
@@ -309,16 +308,6 @@ export async function runDoctor(app: App, o: DoctorOptions = {}): Promise<Doctor
       ? ok(`open_id：${cfg.owner.open_id}`)
       : fail("还不知道你的 open_id", `登录飞书后运行 ${code("bin/pa init")}（自动从登录信息获取），或在配置里填写 ${code("owner.open_id")}`),
   );
-
-  add("board", "Agent 看板", async () => {
-    const tl = store.get("board.tasklist");
-    if (!tl) return fail("看板任务清单尚未创建", `运行 ${code("bin/pa init")}`);
-    const missing = Object.entries(cfg.board.sections)
-      .filter(([k]) => !store.get(`board.section.${k}`))
-      .map(([, name]) => name);
-    if (missing.length) return warn(`缺少分组：${missing.join("、")}`, `运行 ${code("bin/pa init")} 补建（常驻进程启动时也会自动补建）`);
-    return ok(`「${cfg.board.name}」（${tl}），${Object.keys(cfg.board.sections).length} 个分组齐全`);
-  });
 
   add("kb", "个人知识库", async () => {
     if (!cfg.kb.enabled) return skip("知识库未启用（kb.enabled = false）");

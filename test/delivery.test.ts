@@ -59,9 +59,6 @@ function mkRepo(name: string, remoteUrl?: string): string {
   return repo;
 }
 
-const stubState = () => (fs.existsSync(STATE) ? JSON.parse(fs.readFileSync(STATE, "utf8")) : { tasks: {}, messages: [], seq: 0, sections: [] });
-const comments = (guid: string): string[] => stubState().tasks[guid]?.comments ?? [];
-
 let n = 0;
 interface Seeded {
   id: string;
@@ -85,9 +82,6 @@ function seed(alias: string, o: { state?: string; terminal?: boolean; guid?: str
   git(cwd, "commit", "-q", "-m", "work");
   if (o.uncommitted) fs.writeFileSync(path.join(cwd, "extra.txt"), "未提交的改动\n");
   const summary = o.summary ?? `[codex] 修复登录 ${short}`;
-  const s = stubState();
-  s.tasks[guid] ??= { guid, summary, description: `repo: ${alias}`, section: "", comments: [] };
-  fs.writeFileSync(STATE, JSON.stringify(s));
   const id = `dispatch:${guid}:${Date.now()}${Math.random().toString(36).slice(2, 5)}`;
   const payload: Partial<DispatchPayload> = {
     guid,
@@ -384,7 +378,7 @@ test("GitHub：提交未提交的改动、推送 pa/ 分支、创建草稿 PR；
   assert.match(body, /校验命令 `npm test`：✅ 通过/);
   assert.match(body, /extra\.txt/, "变更统计包含交付前补提交的文件");
   assert.match(body, /由 Avatar 生成/);
-  assert.ok(comments(d.guid).some((c) => c.includes("https://github.com/acme/demo/pull/41")), "任务评论里有 PR 链接");
+  assert.match(item.payload.message ?? "", /https:\/\/github\.com\/acme\/demo\/pull\/41/, "交付记录里有 PR 链接");
   // PR 已打开：只能放弃
   const acts = await actions(d.id);
   assert.ok(acts.includes("delivery.discard"));
@@ -403,7 +397,7 @@ test("GitHub：同一分支已有打开的 PR 时复用，不重复创建", asyn
   assert.equal(item.payload.url, "https://github.com/acme/demo/pull/7");
   assert.equal(item.payload.reused, true);
   assert.equal(fake.requests.filter((r) => r.method === "POST").length, 0);
-  assert.ok(comments(d.guid).some((c) => c.includes("复用") && c.includes("/pull/7")));
+  assert.match(item.payload.message ?? "", /复用.*\/pull\/7/);
 });
 
 test("GitHub 错误：401 落定为失败且不泄露令牌，可以再次交付；5xx 退避重试后成功", async () => {
@@ -415,7 +409,7 @@ test("GitHub 错误：401 落定为失败且不泄露令牌，可以再次交付
   assert.equal(failed.state, "errored");
   assert.match(failed.error, /认证失败.*PA_TEST_GH_TOKEN/);
   assert.ok(!failed.error.includes(GH_TOKEN) && !JSON.stringify(failed.payload).includes(GH_TOKEN), "错误信息里没有令牌");
-  assert.ok(comments(d.guid).some((c) => c.startsWith("❌ 创建 PR失败")));
+  assert.match(failed.payload.message ?? "", /认证失败.*PA_TEST_GH_TOKEN/);
   assert.equal(status(d.id).status, "failed");
   assert.ok((await actions(d.id)).includes("delivery.create_pr"), "失败后可以重新交付");
 
@@ -458,7 +452,7 @@ test("GitLab：项目路径编码、PRIVATE-TOKEN、草稿标题前缀、仓库�
   assert.match(String(create.body!.title), /^Draft: 修复登录/);
   assert.match(String(create.body!.description), /由 Avatar 生成/);
   assert.equal(git(path.join(tmp, "gl-origin.git"), "rev-parse", d.branch), git(d.cwd, "rev-parse", "HEAD"));
-  assert.ok(comments(d.guid).some((c) => c.includes("MR")));
+  assert.match(item.payload.message ?? "", /MR/);
 
   const d2 = seed("gl");
   fake.gl.mode = "race";
@@ -526,7 +520,7 @@ test("本地合并：目标分支未检出时直接快进引用；检出且干�
   assert.equal(git(repo, "rev-parse", "release"), git(d.cwd, "rev-parse", "HEAD"));
   assert.equal(git(repo, "symbolic-ref", "--short", "HEAD"), "main", "主仓库检出的分支不变");
   assert.equal(status(d.id).status, "merged_local");
-  assert.ok(comments(d.guid).some((c) => c.includes("已快进合并到本地分支 release")));
+  assert.match(item.payload.message ?? "", /已快进合并到本地分支 release/);
   const acts = await actions(d.id);
   assert.ok(!acts.some((a) => a.startsWith("delivery.")), "合并后没有交付按钮");
 
@@ -549,7 +543,7 @@ test("本地合并：主仓库有未提交改动时拒绝；无法快进时建�
   assert.equal(dirty.state, "errored");
   assert.match(dirty.error, /未提交的改动/);
   assert.equal(status(d.id).status, "failed");
-  assert.ok(comments(d.guid).some((c) => c.startsWith("❌ 合并到本地分支失败")));
+  assert.match(dirty.payload.message ?? "", /未提交的改动/);
   git(repo, "checkout", "--", "README.md");
 
   // 主分支上有了新提交：不能快进
@@ -580,7 +574,7 @@ test("放弃：立即标记为已放弃、保留 worktree 并排定清理；保�
   assert.equal(cleanup.payload.action, "cleanup");
   assert.ok(Math.abs(cleanup.next_at - (discard.created + 7 * 86_400_000)) < 1000, "保留 7 天后清理");
   assert.ok(fs.existsSync(d.cwd), "保留期内 worktree 还在");
-  assert.ok(comments(d.guid).some((c) => c.startsWith("🗑️ 已放弃")));
+  assert.match(discard.payload.message ?? "", /^已放弃/);
   assert.deepEqual((await actions(d.id)).filter((a) => a.startsWith("delivery.")), ["delivery.restore"]);
   await rejectsWith(exec("delivery.merge_local", { id: d.id }), "conflict", /已放弃/);
 
@@ -591,7 +585,7 @@ test("放弃：立即标记为已放弃、保留 worktree 并排定清理；保�
   assert.equal(app.ledger.get(cleanup.id)!.state, "cancelled");
   assert.ok(fs.existsSync(d.cwd));
   assert.ok(git(repos.local, "branch", "--list", d.branch).includes(d.branch));
-  assert.ok(comments(d.guid).some((c) => c.startsWith("↩️ 已恢复")));
+  assert.match(latestOf(d.id, "restore").payload.message ?? "", /^已恢复/);
   const acts = await actions(d.id);
   assert.ok(acts.includes("delivery.merge_local") && acts.includes("delivery.discard"));
 });
@@ -611,7 +605,7 @@ test("放弃：保留期到了清理 worktree 与本地分支，之后仍显示�
   assert.ok(!git(repos.local, "worktree", "list").includes(d.cwd));
   assert.equal(status(d.id).status, "discarded");
   assert.equal(app.store.get(`worktree.${d.guid}.base`), "");
-  assert.ok(comments(d.guid).some((c) => c.startsWith("🧹")));
+  assert.match(cleanup.payload.message ?? "", /^已清理放弃的派单/);
   await rejectsWith(exec("delivery.restore", { id: d.id }), "conflict");
 });
 
@@ -635,7 +629,7 @@ test("已创建 PR 后放弃：提示 PR 不会自动关闭", async () => {
   await exec("delivery.discard", { id: d.id });
   await drain();
   assert.equal(status(d.id).status, "discarded");
-  assert.ok(comments(d.guid).some((c) => c.includes("不会自动关闭") && c.includes("/pull/")));
+  assert.match(latestOf(d.id, "discard").payload.message ?? "", /不会自动关闭[\s\S]*\/pull\//);
 });
 
 // ───────────────────────── 命令前置条件 ─────────────────────────

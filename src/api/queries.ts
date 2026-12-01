@@ -31,7 +31,8 @@ const REVIEW: DispatchState[] = ["accepted", "unverified"];
 const DAY = 86_400_000;
 
 export function taskUrl(app: App, guid: string): string {
-  return guid ? `https://${app.cfg.applink_host}/client/todo/detail?guid=${encodeURIComponent(guid)}` : "";
+  if (!guid || guid.startsWith("local:") || guid.startsWith("ctx:")) return "";
+  return `https://${app.cfg.applink_host}/client/todo/detail?guid=${encodeURIComponent(guid)}`;
 }
 
 /**
@@ -116,7 +117,6 @@ export function meta(app: App, version: string): Meta {
       usage: !!app.ext.usage,
       settings: !!app.ext.settings,
       doctor: !!app.ext.doctor,
-      candidates: !!app.ext.candidates,
       context: !!app.ext.context,
     },
     lark_web: cfg.lark_web,
@@ -148,7 +148,6 @@ export function overview(app: App): Overview {
     attention: {
       needs_human: needs.filter((s) => !(s.delivery === "discarded")),
       to_review: review,
-      candidates: app.ext.candidates?.pendingCount() ?? 0,
       failures: h.failed.filter((f) => !f.acknowledged).length,
     },
     running,
@@ -213,12 +212,6 @@ function stepView(s: ReturnType<App["ledger"]["steps"]>[number]): StepView {
 
 function effectSummary(e: Effect): string {
   switch (e.op) {
-    case "task.move":
-      return `移到「${e.args.section}」`;
-    case "task.comment":
-      return `评论：${e.args.content.split("\n")[0].slice(0, 80)}`;
-    case "task.complete":
-      return "标记完成";
     case "notify":
       return `私信：${e.args.markdown.split("\n")[0].slice(0, 80)}`;
     case "card.upsert":

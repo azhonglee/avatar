@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import type { Board, SectionKey } from "./board.ts";
 import { deepFind, errMsg, runProcess } from "./util.ts";
 import type { Store } from "./store.ts";
 import type { Config } from "./config.ts";
@@ -42,7 +41,7 @@ export interface EffectHooks {
   createDoc?: (args: { title: string; markdown: string; category?: string }) => Promise<string>;
 }
 
-export function effectHandler(cfg: Config, ledger: Ledger, board: Board, lark: Lark, store: Store, hooks: EffectHooks = {}): Handler<Effect> {
+export function effectHandler(cfg: Config, ledger: Ledger, lark: Lark, store: Store, hooks: EffectHooks = {}): Handler<Effect> {
   const clearPwReaction = (chatId: string, messageId: string) => {
     try {
       void hooks.pwClearReaction?.({ chat_id: chatId, message_id: messageId })?.catch(() => undefined);
@@ -65,17 +64,6 @@ export function effectHandler(cfg: Config, ledger: Ledger, board: Board, lark: L
         }
       }
       switch (e.op) {
-        case "task.move":
-          await board.move(e.args.guid, e.args.section as SectionKey);
-          break;
-        case "task.comment":
-          // 重试（上次可能已经发出去但没来得及记结果）：先查一下，避免重复评论
-          if (item.attempts > 1 && (await board.hasComment(e.args.guid, e.args.content))) break;
-          await board.comment(e.args.guid, e.args.content);
-          break;
-        case "task.complete":
-          await lark.run(["task", "+complete", "--task-id", e.args.guid], { as: "user" });
-          break;
         case "notify":
           await lark.notifyOwner(e.args.markdown, item.id);
           break;
@@ -164,8 +152,6 @@ export function effectHandler(cfg: Config, ledger: Ledger, board: Board, lark: L
   };
 }
 
-export const move = (guid: string, section: SectionKey): Effect => ({ op: "task.move", args: { guid, section } });
-export const comment = (guid: string, content: string): Effect => ({ op: "task.comment", args: { guid, content } });
 export const notify = (markdown: string, kind?: NotifyKind): Effect => ({ op: "notify", args: { markdown, kind } });
 export const card = (key: string, c: Record<string, unknown>, kind?: NotifyKind): Effect => ({ op: "card.upsert", args: { key, card: c, kind } });
 

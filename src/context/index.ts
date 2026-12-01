@@ -1156,6 +1156,8 @@ export function registerContext(app: App): ContextService | undefined {
       }),
     start: () => svc.start(),
     refresh: () => void svc.enqueue(`cycle:hint-${Math.floor(Date.now() / 60_000)}`, { task: "cycle" }),
+    onCommentEvent: (ev) => svc.connectors.ingestCommentEvent(ev),
+    onMinutesEvent: (ev) => svc.connectors.ingestMinutesEvent(ev),
     runOnce: () => svc.runOnce(),
     split: (key) => svc.splitNow(key),
     sendDigest: (mode) => svc.sendDigest(mode),

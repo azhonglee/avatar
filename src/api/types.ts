@@ -24,7 +24,7 @@ export interface Meta {
   roles: { brain: string; reviewer: string; default_harness: string };
   repos: { alias: string; path: string; verify?: string; provider?: string }[];
   providers: { name: string; type: "github" | "gitlab" | "codebase" }[];
-  features: { cards: boolean; delivery: boolean; usage: boolean; settings: boolean; doctor: boolean; candidates: boolean; context: boolean };
+  features: { cards: boolean; delivery: boolean; usage: boolean; settings: boolean; doctor: boolean; context: boolean };
   /** 飞书网页域名，拼任务链接用 */
   lark_web: string;
 }
@@ -36,7 +36,6 @@ export interface Overview {
   attention: {
     needs_human: DispatchSummary[];
     to_review: DispatchSummary[];
-    candidates: number;
     failures: number;
   };
   running: DispatchSummary[];
@@ -130,28 +129,6 @@ export interface LogChunk {
   eof: boolean;
   /** 步骤仍在运行，可以继续拉 */
   running: boolean;
-}
-
-// ───────── 候选任务（分诊） ─────────
-
-export interface CandidateView {
-  signal_id: string;
-  source: string;
-  text: string;
-  link: string;
-  at: number;
-  verdict: string;
-  task_guid: string;
-  task_url: string;
-  summary: string;
-  confidence: number | null;
-  /** 用户反馈：confirmed / rejected / 空 */
-  feedback: "" | "confirmed" | "rejected";
-}
-
-export interface CandidateList {
-  items: CandidateView[];
-  stats: { window_days: number; created: number; confirmed: number; rejected: number; precision: number | null };
 }
 
 // ───────── 作业 ─────────
@@ -282,9 +259,6 @@ export type CommandName =
   | "delivery.merge_local"
   | "delivery.discard"
   | "delivery.restore"
-  | "candidate.confirm"
-  | "candidate.reject"
-  | "candidate.dispatch"
   | "work.retry"
   | "work.acknowledge"
   | "job.run"
@@ -323,9 +297,6 @@ export interface CommandArgs {
   "delivery.merge_local": { id: string; target_branch?: string };
   "delivery.discard": { id: string };
   "delivery.restore": { id: string };
-  "candidate.confirm": { signal_id: string };
-  "candidate.reject": { signal_id: string; reason?: string };
-  "candidate.dispatch": { signal_id: string; harness?: string; repo?: string };
   "work.retry": { id: string };
   "work.acknowledge": { id: string };
   "job.run": { name: string };
@@ -392,7 +363,6 @@ export interface CommandResult {
 
 export type ServerEvent =
   | { type: "work"; id: string; kind: string; ref: string; state: string; terminal: boolean }
-  | { type: "candidate"; signal_id: string }
   | { type: "command"; name: string; ok: boolean; target: string }
   /** 跨进程变化（命令行等）被轮询发现：整体刷新 */
   | { type: "refresh" }

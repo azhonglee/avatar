@@ -186,7 +186,7 @@ test("预算守卫：每日预算与单任务预算（同一张卡片所有派�
   assert.equal(app.ext.usage?.summary(1).budget.today_usd, 0.9);
 });
 
-test("预算守卫接入派单：超出预算的派单经引擎驱动后结束为 needs_human / budget，卡片进“需人工介入”，不运行 harness", async (t) => {
+test("预算守卫接入派单：超出预算的派单经引擎驱动后结束为 needs_human / budget，不运行 harness", async (t) => {
   const { app, dir } = mkApp(t);
   process.env.STUB_STATE = path.join(dir, "stub-state.json");
   process.env.STUB_ACPX_LOG = path.join(dir, "acpx-calls.ndjson");
@@ -195,20 +195,15 @@ test("预算守卫接入派单：超出预算的派单经引擎驱动后结束�
     delete process.env.STUB_ACPX_LOG;
   });
   await initApp(app);
-  const st = JSON.parse(fs.readFileSync(process.env.STUB_STATE, "utf8"));
-  st.tasks.task_budget = { guid: "task_budget", summary: "[codex] 很贵的任务", description: "", section: "sec_派给Agent", comments: [] };
-  fs.writeFileSync(process.env.STUB_STATE, JSON.stringify(st));
   seedStep(app, { guid: "g_spent", harness: "claude", started: Date.now() - 1000, usd: 2 });
   app.cfg.budget.daily_usd = 1;
 
-  await app.dispatcher.reconcile();
+  app.dispatcher.create({ summary: "很贵的任务", harness: "codex", ref: "local:task_budget" });
   await app.engine.drain(["dispatch", "effect"]);
-  const w = app.ledger.latest<DispatchPayload>("dispatch", "task_budget")!;
+  const w = app.ledger.latest<DispatchPayload>("dispatch", "local:task_budget")!;
   assert.equal(w.state, "needs_human");
   assert.equal(w.reason, "budget");
   assert.equal(w.terminal, true);
-  const task = JSON.parse(fs.readFileSync(process.env.STUB_STATE, "utf8")).tasks.task_budget;
-  assert.equal(task.section, "sec_需人工介入");
-  assert.match(task.comments.join("\n"), /超出用量预算，已暂停：今日花费 \$2\.00 已达每日预算 \$1\.00/);
+  assert.match(w.payload.feedback, /今日花费 \$2\.00 已达每日预算 \$1\.00/);
   assert.ok(!fs.existsSync(process.env.STUB_ACPX_LOG), "预算超出时不应调用 harness");
 });

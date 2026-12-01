@@ -5,10 +5,9 @@ import { deliveryOf, taskUrl } from "../api/queries.ts";
 import type { DeliveryStatus } from "../api/types.ts";
 import { CommandError } from "../commands.ts";
 import { repoSpec, type Config, type RepoSpec } from "../config.ts";
-import { comment } from "../effects.ts";
 import type { Handler } from "../engine.ts";
 import type { Effect, Ledger, WorkItem } from "../ledger.ts";
-import { errMsg, log, truncate } from "../util.ts";
+import { errMsg, log } from "../util.ts";
 import { parseRepo, type DispatchPayload } from "../workflows/dispatch.ts";
 import { denyReason, prBody, prTitle, retentionText, type DeliveryAction, type DeliveryPayload } from "./body.ts";
 import {
@@ -37,7 +36,6 @@ import { DeliveryError, HttpError, makeProvider, openOrReuse, type ProviderCfg }
 
 const DAY = 86_400_000;
 const MAX_ATTEMPTS = 3;
-const COMMENT_MAX = 2800;
 
 const ACTION_TEXT: Record<DeliveryPayload["action"], string> = {
   create_pr: "创建 PR",
@@ -190,7 +188,7 @@ export function registerDelivery(app: App): void {
     return spec;
   }
 
-  const say = (guid: string, text: string): Effect[] => (guid ? [comment(guid, truncate(text, COMMENT_MAX))] : []);
+  const say = (_guid: string, _text: string): Effect[] => [];
 
   function finish(item: Item, payload: DeliveryPayload, effects: Effect[], state = "done"): void {
     ledger.transition(item, { state, terminal: true, outcome: state, payload }, effects);
@@ -283,8 +281,8 @@ export function registerDelivery(app: App): void {
       ? `worktree（${d.cwd}）和分支 ${d.branch} 保留到 ${retentionText(cleanupAt, cfg.owner.timezone)}，期间可以“恢复”。`
       : `worktree 和分支 ${d.branch} 将立即清理。`;
     const prNote = pr ? `\n已创建的 PR/MR 不会自动关闭，请到平台上处理：${pr.payload.url}` : "";
-    const message = `已放弃这次派单的结果。${keep}`;
-    finish(item, { ...p, cleanup_id: cleanupId, cleanup_at: cleanupAt, message }, say(p.guid, `🗑️ ${message}${prNote}`));
+    const message = `已放弃这次派单的结果。${keep}${prNote}`;
+    finish(item, { ...p, cleanup_id: cleanupId, cleanup_at: cleanupAt, message }, say(p.guid, `🗑️ ${message}`));
   }
 
   async function restore(item: Item): Promise<void> {

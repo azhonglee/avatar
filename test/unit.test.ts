@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { createApp, initApp } from "../src/app.ts";
-import { KnowledgeBase } from "../src/board.ts";
+import { KnowledgeBase } from "../src/context/kb.ts";
 import { loadConfig, ROOT } from "../src/config.ts";
 import { parseEventStderr } from "../src/events.ts";
 import { decide } from "../src/guard.ts";
@@ -21,7 +21,6 @@ import {
 } from "../src/harness.ts";
 import { extractOwnerOpenId, Lark, LarkError } from "../src/lark.ts";
 import { Store } from "../src/store.ts";
-import { endOfLocalDay } from "../src/workflows/brief.ts";
 import {
   Dispatcher,
   decideRound,
@@ -30,14 +29,11 @@ import {
   parseRepo,
   parseReview,
   pickReviewer,
-  planReconcile,
   rollbackReviewerMutation,
   type CheckResult,
   type DispatchPayload,
 } from "../src/workflows/dispatch.ts";
-import type { Board } from "../src/board.ts";
 import { Ledger } from "../src/ledger.ts";
-import { parseVerdicts } from "../src/workflows/triage.ts";
 import { deepFind, findItems, isoWithOffset, render, truncateLine } from "../src/util.ts";
 
 const OWNER = "ou_owner";
@@ -73,16 +69,8 @@ test("守卫：写操作白名单与消息/指派限制", () => {
   assert.equal(allow(["im", "+messages-send", "--chat-id", "oc_x", "--dry-run"]), true);
 });
 
-test("分诊：从带说明文字和代码块的回复里解析 JSON", () => {
-  const v = parseVerdicts('结果：\n```json\n[{"signal_id":"msg:1","is_task":true,"summary":"评审预算","due":null,"confidence":0.8,"reason":"明确请求"}]\n```');
-  assert.equal(v.length, 1);
-  assert.equal(v[0].summary, "评审预算");
-  assert.throws(() => parseVerdicts("没有 JSON"));
-  assert.throws(() => parseVerdicts('[{"signal_id":1}]'));
-});
-
 test("派单：解析 harness、仓库和审查结论", () => {
-  const t = (summary: string, description = "") => ({ guid: "g", summary, description, dueMs: null, url: "" });
+  const t = (summary: string, description = "") => ({ guid: "g", summary, description });
   const known = ["claude", "codex", "dsh"];
   assert.equal(parseHarness(t("[codex] 修 bug"), known), "codex");
   assert.equal(parseHarness(t("修 bug", "harness: dsh"), known), "dsh");
@@ -100,9 +88,6 @@ test("工具函数", () => {
   assert.equal(render("a{{x}}b{{y}}", { x: "1" }), "a1b");
   assert.equal(deepFind({ a: { b: [{ guid: "g1" }] } }, "guid"), "g1");
   assert.deepEqual(findItems({ data: { items: [{ guid: 1 }, { guid: 2 }] } }, "guid").length, 2);
-  // 2026-11-19 10:00 北京时间 → 当天 23:59:59.999 北京时间
-  const ms = Date.parse("2026-11-19T10:00:00+08:00");
-  assert.equal(endOfLocalDay(ms, "Asia/Shanghai"), Date.parse("2026-11-19T23:59:59.999+08:00"));
 });
 
 test("审查结论：结构化 JSON 优先，兼容格式只认最后一行，解析不了是故障而不是打回", () => {
@@ -130,29 +115,6 @@ test("验收关卡：故障≠打回，返工耗尽进人工，无校验按策�
   assert.deepEqual(decideRound(1, 2, [c("pass"), c("error")], "needs_human"), { next: "needs_human", reason: "verifier_error" });
   assert.deepEqual(decideRound(1, 1, [], "needs_human"), { next: "needs_human", reason: "unverified" });
   assert.deepEqual(decideRound(1, 1, [], "review"), { next: "unverified", reason: "unverified" });
-});
-
-test("对账计划：新卡片入队；再派与取消只给出候选，飞书没跟上时不误判", () => {
-  const latest = new Map([
-    ["running_ok", { id: "w1", terminal: false, pendingEffects: 0 }],
-    ["moved_away", { id: "w2", terminal: false, pendingEffects: 0 }],
-    ["redo", { id: "w3", terminal: true, pendingEffects: 0 }],
-    ["finishing", { id: "w4", terminal: true, pendingEffects: 2 }],
-    ["queued_not_moved_yet", { id: "w5", terminal: false, pendingEffects: 1 }],
-  ]);
-  const plan = planReconcile({
-    cards: [
-      { guid: "new", section: "dispatch" },
-      { guid: "running_ok", section: "running" },
-      { guid: "redo", section: "dispatch" },
-      { guid: "finishing", section: "dispatch" },
-      { guid: "queued_not_moved_yet", section: "dispatch" },
-    ],
-    latest,
-  });
-  assert.deepEqual(plan.enqueue, ["new"], "从没派过的新卡片直接入队");
-  assert.deepEqual(plan.redo, ["redo"], "再派要先按 ID 核实");
-  assert.deepEqual(plan.suspects, ["w2"], "两列都没看到只是候选，要按 ID 核实才取消");
 });
 
 test("lark authStatus 与 initApp：兼容新版裸 JSON（openId）和旧版信封格式，失败时报错", async () => {
@@ -200,7 +162,6 @@ test("lark authStatus 与 initApp：兼容新版裸 JSON（openId）和旧版信
     );
     fs.writeFileSync(codeFile, "0");
     const app = createApp(loadConfig(cfgFile));
-    app.board.init = async () => undefined;
     app.kb.init = async () => undefined;
     await initApp(app);
     assert.equal(app.cfg.owner.open_id, "ou_bare_123");
@@ -1329,7 +1290,7 @@ test("dispatch 审查 worktree 快照与回滚边界：detached HEAD、删改原
     const store = new Store(cfg.dataDir);
     const ledger = new Ledger(store.db);
     try {
-      const dispatcher = new Dispatcher(cfg, ledger, store, {} as Board);
+      const dispatcher = new Dispatcher(cfg, ledger, store);
       const payload: DispatchPayload = {
         guid: "task_v_recover",
         summary: "verifying 崩溃恢复",
@@ -1522,7 +1483,7 @@ test("truncateLine 单行紧凑截断：压平空白且绝不比原串更长", (
   assert.ok(!cut.includes("\n"));
 });
 
-test("CLI 渐进式自文档发现与 bin/brain/pa：pa board / pa command --help / pa context query --help / pa kb --help", () => {
+test("CLI 渐进式自文档发现与 bin/brain/pa：pa command --help / pa context query --help / pa kb --help", () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pa-cli-discover-"));
   try {
     const cfgFile = path.join(tmp, "config.yaml");
@@ -1539,9 +1500,6 @@ test("CLI 渐进式自文档发现与 bin/brain/pa：pa board / pa command --hel
       }),
     );
     const app = createApp(loadConfig(cfgFile));
-    app.store.set("board.tasklist", "tl_test_guid_999");
-    app.store.set("board.section.inbox", "sec_inbox_999");
-    app.store.set("board.section.dispatch", "sec_dispatch_999");
 
     // Commands.list / Commands.describe 离线校验
     assert.ok(app.commands.list().some((c) => c.name === "context.item_create"));
@@ -1559,18 +1517,9 @@ test("CLI 渐进式自文档发现与 bin/brain/pa：pa board / pa command --hel
         encoding: "utf8",
       });
 
-    // 1) pa board & pa board --json（未知参数报错）
-    const bText = runPa(["board"]);
-    assert.equal(bText.status, 0, bText.stderr);
-    assert.match(bText.stdout, /tl_test_guid_999/);
-    assert.match(bText.stdout, /sec_inbox_999/);
-    const bJson = runPa(["board", "--json"]);
-    assert.equal(bJson.status, 0, bJson.stderr);
-    const parsedBoard = JSON.parse(bJson.stdout) as { tasklist: string; sections: { key: string; guid: string }[] };
-    assert.equal(parsedBoard.tasklist, "tl_test_guid_999");
-    assert.equal(parsedBoard.sections.find((s) => s.key === "dispatch")?.guid, "sec_dispatch_999");
-    const bBad = runPa(["board", "--jsno"]);
-    assert.notEqual(bBad.status, 0, "pa board 拼写错误选项应报错而非静默忽略");
+    // 1) 已废弃的 pa board 命令返回非 0
+    const bRemoved = runPa(["board"]);
+    assert.notEqual(bRemoved.status, 0, "已移除的 pa board 命令应报错");
 
     // 2) pa command --help / help --json & pa command <name> --help（含 enum 默认值与数组格式）
     const cmdList = runPa(["command", "--help"]);

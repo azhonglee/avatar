@@ -43,9 +43,6 @@ export interface WorkItem<P = Record<string, unknown>> {
 }
 
 export type Effect =
-  | { op: "task.move"; args: { guid: string; section: string } }
-  | { op: "task.comment"; args: { guid: string; content: string } }
-  | { op: "task.complete"; args: { guid: string } }
   | { op: "notify"; args: { markdown: string; kind?: NotifyKind } }
   /**
    * 飞书交互卡片：同一个 key 只有一张卡片——第一次发送，之后原地更新（messages patch）。

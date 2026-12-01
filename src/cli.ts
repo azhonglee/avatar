@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { createApp, initApp, runConfiguredJob, runDaemon, runDispatchOnce, sendBrief } from "./app.ts";
+import { createApp, initApp, runConfiguredJob, runDaemon, runDispatchOnce } from "./app.ts";
 import { loadConfig } from "./config.ts";
 import {
   createGatewayClientForConfig,
@@ -27,7 +27,6 @@ import { formatReport, runDoctor } from "./doctor.ts";
 import { SetupCancelledError, formatConsoleLinkLines, formatPaRunningModeHint, runPaDown, runPaSetup, runPaUp } from "./setup.ts";
 import { errMsg } from "./util.ts";
 import { runAgentJob, statusText } from "./workflows/agent.ts";
-import { buildBrief } from "./workflows/brief.ts";
 
 const USAGE = `用法：pa <命令>
 
@@ -35,12 +34,10 @@ const USAGE = `用法：pa <命令>
   up [--gateway-config <f>]   一键后台启动（若启用本机个人 Web 网关会一并拉起，并提示控制台地址）
   down [--gateway-config <f>] 一键优雅停止（先停 Avatar，若启用本机个人 Web 网关则顺带停止）
   doctor                      检查依赖、登录状态和初始化情况
-  init                        建看板清单/分组、知识空间/节点，记录你的 open_id（可重复执行）
+  init                        初始化个人知识库，记录你的 open_id（可重复执行）
   run [-v]                    后台常驻运行（单实例锁 + 崩溃自动重启）；加 -v 在当前终端前台输出
   stop                        优雅停止后台常驻的 personal-agent 进程
-  brief [morning|evening]     生成概览并私信给你（--print 只打印不发送）
-  capture                     立即识别一轮任务
-  dispatch                    立即对账“派给Agent”列并执行派单（含崩溃后未完成的），等待完成
+  dispatch                    执行当前排队中的派单（含崩溃后未完成的），等待完成
   context run                 立即采集并理解一轮（Meego / 飞书任务 / 消息 / 妙记 / 日历），打印结果
   context today               打印「今天」：最该处理的事、冲突、草稿、今天的会
   context query <类型> [选项] 查询工作图谱（overview/projects/project/items/knowledge/updates/people/conflicts/convs/sessions）
@@ -60,7 +57,6 @@ const USAGE = `用法：pa <命令>
   context web-unbind          解除当前工作区与个人 Web 账号的绑定并重置本地网关游标（切换网关账号时使用）
   context web-logout          删除旧版残留在本机数据目录的个人 Web 会话凭据（feishu-web.json）
   status                      最近 24 小时的派单、作业，以及重试中/失败的事件和飞书写入
-  board [--json]              查看飞书看板任务清单与各分组 GUID（供按需操作看板）
   console [--rotate]          打印控制台登录链接（--rotate 作废旧链接）；常驻进程运行时可用
   command <名称> [JSON|--help] 执行命令或查看参数 schema，如 pa command context.item_create --help
   job <名称>                  立即执行 config.yaml 里定义的 agent 作业
@@ -279,7 +275,7 @@ async function main(): Promise<void> {
           : kbRoot
             ? `${kbSpace}（我的文档库 / 根节点 ${kbRoot}）`
             : (kbSpace ?? "未初始化");
-      console.log(`✅ 初始化完成\n主人 open_id：${cfg.owner.open_id}\n看板清单：${app.store.get("board.tasklist")}\n知识库：${kbInfo}`);
+      console.log(`✅ 初始化完成\n主人 open_id：${cfg.owner.open_id}\n知识库：${kbInfo}`);
       if (cfg.context.enabled && cfg.context.personal_web.enabled) {
         const icon: Record<string, string> = { ok: "✅", warn: "⚠️ ", fail: "❌", skip: "⏭️ " };
         try {
@@ -300,21 +296,9 @@ async function main(): Promise<void> {
       }
       return;
     }
-    case "brief": {
-      const { values, positionals } = parseArgs({ args: rest, options: { print: { type: "boolean" } }, allowPositionals: true });
-      const mode = positionals[0] === "evening" ? "evening" : "morning";
-      if (values.print) console.log(await buildBrief(cfg, app.lark, app.store, app.ledger, app.board, mode));
-      else {
-        await sendBrief(app, mode);
-        await app.engine.drain(["effect"]);
-      }
-      return;
-    }
-    case "capture":
-      return void console.log(await app.capture.run());
     case "dispatch": {
       const r = await runDispatchOnce(app);
-      console.log(`新派单 ${r.enqueued} 个`);
+      console.log(`执行派单 ${r.enqueued} 个`);
       for (const w of r.items) if (w) console.log(`- ${w.state}${w.terminal ? "" : "（未完成，常驻进程会继续）"} ${String(w.payload.summary ?? w.ref)}`);
       const pending = app.ledger.active("effect").length;
       if (pending) console.log(`⚠️ 还有 ${pending} 条飞书写入待重试，常驻进程会继续投递`);
@@ -326,32 +310,6 @@ async function main(): Promise<void> {
       return kbCli(app, rest);
     case "status":
       return void console.log(statusText(app.ledger));
-    case "board": {
-      const { values } = parseArgs({
-        args: rest,
-        options: { help: { type: "boolean", short: "h" }, json: { type: "boolean" } },
-        allowPositionals: false,
-      });
-      if (values.help) {
-        console.log("用法：pa board [--json]\n\n查看已初始化的飞书看板任务清单 guid 及各分组名称与 guid。");
-        return;
-      }
-      const tasklist = app.store.get("board.tasklist") ?? "";
-      const sections = Object.entries(cfg.board.sections).map(([key, name]) => ({
-        key,
-        name,
-        guid: app.store.get(`board.section.${key}`) ?? "",
-      }));
-      if (values.json) {
-        console.log(JSON.stringify({ name: cfg.board.name, tasklist, sections }, null, 2));
-        return;
-      }
-      console.log(`看板名称：${cfg.board.name}`);
-      console.log(`任务清单 guid：${tasklist || "（未初始化）"}`);
-      console.log("看板分组（key｜名称: guid）：");
-      for (const s of sections) console.log(`- ${s.key}｜${s.name}: ${s.guid || "（未初始化）"}`);
-      return;
-    }
     case "console": {
       for (const line of formatConsoleLinkLines(app, { rotate: rest.includes("--rotate") })) {
         console.log(line);

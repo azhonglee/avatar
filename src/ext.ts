@@ -1,5 +1,4 @@
 import type {
-  CandidateList,
   CtxConflictView,
   CtxConvFocusView,
   CtxConvTier,
@@ -33,15 +32,9 @@ import type { HarnessResult } from "./harness.ts";
  *     payload = { action: "create_pr" | "merge_local" | "discard" | "restore", dispatch_id, url?, ... }；
  *     成功落定 state = "done"，失败 state = "errored"。派单的交付状态由最新一项 delivery 工作推导（见 api/queries.ts）。
  *   - 卡片（cards）：通过 outbox 的 card.upsert 发送/原地更新，key 约定为
- *     "dispatch:<任务 guid>"（一张卡片跟随这张任务的所有派单）、"candidate:<signal id>"、"failure:<work id>"、"brief:<日期>-<mode>"。
- *   - 分诊反馈（candidates）：signals 表的 feedback 列（"" | "confirmed" | "rejected"），由该模块迁移添加。
+ *     "dispatch:<任务 ref>"（一张卡片跟随这张任务的所有派单）、"failure:<work id>"。
  */
 export interface Extensions {
-  candidates?: {
-    list(o: { days: number; feedback?: "" | "confirmed" | "rejected" | "all" }): CandidateList;
-    /** 待你确认的候选任务数（概览用） */
-    pendingCount(): number;
-  };
   usage?: {
     summary(days: number): UsageSummary;
   };
@@ -55,8 +48,6 @@ export interface Extensions {
   cards?: {
     /** 处理 card.action.trigger 事件（经 inbox 投递，可重试；需幂等） */
     onAction(ev: Record<string, unknown>, ctx: Ctx): Promise<void>;
-    /** 把晨报 / 晚报的 Markdown 渲染成卡片 JSON（schema 2.0）；未提供时按私信发送 */
-    brief?(mode: "morning" | "evening", text: string): Record<string, unknown>;
     /** 渲染引导握手测试卡 JSON（schema 2.0），用于在飞书端验证长连接与 card.action.trigger 回调 */
     setupHandshakeCard?(nonce: string, verifiedAt?: number): Record<string, unknown>;
     /** 注册其他模块的卡片类型：按钮操作后用 render 原地刷新；表单兜底时用 target 补操作对象 */
@@ -130,6 +121,10 @@ export interface Extensions {
     start(): { stop(): void };
     /** 尽快跑一轮（例如收到文档评论 @我 事件后） */
     refresh(): void;
+    /** 直接消费文档评论 @我 事件并写入 ctx_obs（幂等），返回是否新增观测 */
+    onCommentEvent?(ev: Record<string, unknown>): Promise<boolean>;
+    /** 直接消费会议妙记生成事件并写入 ctx_obs（幂等），返回是否新增观测 */
+    onMinutesEvent?(ev: Record<string, unknown>): Promise<boolean>;
     /** 立即跑一轮采集 + 理解（命令行用） */
     runOnce(): Promise<CtxCycleReport>;
     /** 立即把项目拆成子项目（命令行用） */

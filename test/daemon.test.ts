@@ -163,18 +163,17 @@ function cleanPaEnv(homeDir: string, cfgPath: string, extra: NodeJS.ProcessEnv =
   return { ...env, ...extra };
 }
 
-function writeMinimalPaConfig(cfgPath: string, dataDir: string): void {
+function writeMinimalPaConfig(cfgPath: string, dataDir: string, opts: { withOwner?: boolean } = {}): void {
   fs.writeFileSync(
     cfgPath,
     YAML.stringify({
-      owner: { open_id: "ou_test_owner", timezone: "Asia/Shanghai" },
+      owner: { open_id: opts.withOwner === false ? "" : "ou_test_owner", timezone: "Asia/Shanghai" },
       data_dir: dataDir,
       bins: { lark: LARK_STUB, acpx: path.join(ROOT, "test", "stubs", "acpx") },
       harnesses: { stub: { type: "acpx", agent: "claude" } },
       roles: { brain: "stub", executor: "stub", reviewer: "stub" },
       events: {
         bot_messages: false,
-        task_updates: false,
         doc_comments: false,
         minutes: false,
         card_actions: false,
@@ -187,15 +186,10 @@ function writeMinimalPaConfig(cfgPath: string, dataDir: string): void {
   );
 }
 
-function seedInitializedPaStore(cfgPath: string, dataDir: string): void {
-  const cfg = loadConfig(cfgPath);
+function seedInitializedPaStore(_cfgPath: string, dataDir: string): void {
   const store = new Store(dataDir);
   try {
     store.set("owner.open_id", "ou_test_owner");
-    store.set("board.tasklist", "tl_test");
-    for (const key of Object.keys(cfg.board.sections)) {
-      store.set(`board.section.${key}`, `sec_${key}`);
-    }
   } finally {
     store.db.close();
   }
@@ -866,7 +860,7 @@ describe("daemon run / run -v / stop & flock single-instance", () => {
     const cfgPath = path.join(dir, "config.yaml");
     fs.mkdirSync(homeDir, { recursive: true });
     fs.mkdirSync(dataDir, { recursive: true });
-    writeMinimalPaConfig(cfgPath, dataDir);
+    writeMinimalPaConfig(cfgPath, dataDir, { withOwner: false });
 
     const env = cleanPaEnv(homeDir, cfgPath, {
       PA_RESTART_DELAY_MS: "150",

@@ -6,7 +6,6 @@ import { ErrorState, Loading } from "./components/ui.tsx";
 import { LiveProvider, useServerEvents, type LiveState } from "./lib/events.ts";
 import { MetaProvider } from "./lib/meta.ts";
 import { useQuery } from "./lib/query.ts";
-import { CandidatesPage } from "./pages/Candidates.tsx";
 import { ConvsPage, DraftsPage, KnowledgePage, PeoplePage, UpdatesPage } from "./pages/ContextMisc.tsx";
 import { ItemDetailPage, ItemsPage } from "./pages/Items.tsx";
 import { ProjectDetailPage, ProjectsPage } from "./pages/Projects.tsx";
@@ -46,7 +45,6 @@ const NAV: NavItem[] = [
   { to: "/", label: "概览", icon: "◎", show: (m) => !ctx(m), end: true },
   { to: "/overview", label: "派单概览", icon: "◎", show: ctx, more: true },
   { to: "/dispatches", label: "派单", icon: "➤", show: () => true, more: true },
-  { to: "/candidates", label: "候选任务", icon: "✦", show: (m) => m.features.candidates, more: true },
   { to: "/jobs", label: "作业", icon: "⏱", show: () => true, more: true },
   { to: "/health", label: "健康", icon: "♥", show: () => true, more: true },
   { to: "/usage", label: "花费", icon: "$", show: (m) => m.features.usage, more: true },
@@ -140,7 +138,6 @@ function Shell({ meta, live }: { meta: Meta; live: LiveState }) {
           <Route path="/drafts" element={<DraftsPage />} />
           <Route path="/dispatches" element={<DispatchesPage />} />
           <Route path="/dispatches/:id" element={<DispatchDetailPage />} />
-          <Route path="/candidates" element={<CandidatesPage />} />
           <Route path="/jobs" element={<JobsPage />} />
           <Route path="/health" element={<HealthPage />} />
           <Route path="/usage" element={<UsagePage />} />

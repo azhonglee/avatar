@@ -13,7 +13,7 @@ const meta: Meta = {
   roles: { brain: "claude", reviewer: "codex", default_harness: "codex" },
   repos: [],
   providers: [],
-  features: { cards: true, delivery: true, usage: true, settings: true, doctor: false, candidates: true, context: true },
+  features: { cards: true, delivery: true, usage: true, settings: true, doctor: false, context: true },
   lark_web: "https://feishu.cn",
 };
 

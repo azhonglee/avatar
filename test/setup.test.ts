@@ -2034,14 +2034,10 @@ context:
     await withTmp("pa-setup-manage-verify-", async (dir) => {
       const rootDir = makeStubRoot(dir);
       const cfgFile = writeBasicConfig(dir);
-      // 预先标记看板与知识库已初始化，模拟日常已初始化的运行环境
+      // 预先标记主人身份与知识库已初始化，模拟日常已初始化的运行环境
       const seedApp = createApp(loadConfig(cfgFile));
       try {
         seedApp.store.set("owner.open_id", "ou_owner_test");
-        seedApp.store.set("board.tasklist", "tl_1");
-        for (const k of Object.keys(seedApp.cfg.board.sections)) {
-          seedApp.store.set(`board.section.${k}`, `sec_${k}`);
-        }
         seedApp.store.set("kb.space", "sp_1");
       } finally {
         seedApp.store.db.close();
@@ -2210,8 +2206,6 @@ context:
           },
           initApp: async (app) => {
             app.store.set("owner.open_id", "ou_owner_test");
-            app.store.set("board.tasklist", "tl_fix");
-            for (const k of Object.keys(app.cfg.board.sections)) app.store.set(`board.section.${k}`, `sec_${k}`);
             app.store.set("kb.space", "sp_fix");
           },
           runDoctor: async () => makeReadyDoctorReport(),
