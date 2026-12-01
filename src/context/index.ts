@@ -427,9 +427,10 @@ export class ContextService {
     this.store.setPwAlias("chat_name", req.chatId, normalized);
   }
 
-  /** 响应 DomainSync.lookupConvAlias：供交付域只读查询工作上下文域维护的历史别名。 */
-  lookupConvAlias(kind: "chat_name" | "actor", nativeId: string): string {
-    return this.store.pwAlias(kind, nativeId);
+  /** 响应 DomainSync.lookupConvAlias：供交付域只读查询工作上下文域维护的历史别名与 oc_ 群名。 */
+  lookupConvAlias(kind: "chat" | "chat_name" | "actor" | "open_group_name", id: string): string {
+    if (kind === "open_group_name") return this.openGroupName(id);
+    return this.store.pwAlias(kind, id);
   }
 
   /** 响应 DomainSync.clearConvAliases：由工作上下文域排他清理 ctx_pw_alias 及旧版缓存键。 */

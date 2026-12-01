@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { Config } from "./config.ts";
@@ -137,6 +138,25 @@ export class Lark {
       { as: opts.as ?? "bot", timeoutMs: opts.timeoutMs ?? 10_000, signal: opts.signal },
     );
   }
+
+  /** 按开放平台 chat_id（`oc_*`）查询群名称；用于模式 2 独立解析 `delivery.gateway.deny_chats` 中的 `oc_*` 规则。 */
+  async getChatName(openChatId: string, opts: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<string> {
+    const cid = openChatId.trim();
+    if (!cid.startsWith("oc_")) return "";
+    const args = ["im", "chats", "get", "--params", JSON.stringify({ chat_id: cid })];
+    const timeoutMs = opts.timeoutMs ?? 5_000;
+    for (const as of ["user", "bot"] as const) {
+      if (opts.signal?.aborted) return "";
+      try {
+        const out = await this.run(args, { as, timeoutMs, signal: opts.signal });
+        const name = deepFind(out, "name");
+        if (typeof name === "string" && name.trim()) return name.trim();
+      } catch {
+        // 降级尝试另一身份或返回空交由调用方 fail-closed 处理
+      }
+    }
+    return "";
+  }
 }
 
 /** 从 lark-cli auth status（裸 JSON 或信封解包后）里提取当前用户的 open_id。 */
@@ -172,21 +192,109 @@ export function resolveSafeDataRelPath(dataDir: string, relPath: string): { relP
   return { relPosix: path.relative(realRoot, realFull).split(path.sep).join("/"), fullPath: realFull };
 }
 
+const DEFAULT_ATTACHMENT_MAX_AGE_MS = 14 * 86_400_000;
+const DEFAULT_ATTACHMENT_MAX_FILES = 200;
+const DEFAULT_ATTACHMENT_GRACE_MS = 60_000;
+
+/**
+ * 清理 `<dataDir>/attachments/` 下过旧或超额的补丁/报告附件（防止磁盘无限累积）。
+ * 跳过符号链接、子目录与最近 minGraceMs（默认 60s）内写入的在途附件。
+ */
+export function pruneAttachmentFiles(
+  dataDir: string,
+  opts: { maxAgeMs?: number; maxFiles?: number; minGraceMs?: number; now?: number } = {},
+): number {
+  const dir = path.join(path.resolve(dataDir), "attachments");
+  let entries: fs.Dirent[];
+  try {
+    if (fs.lstatSync(dir).isSymbolicLink()) return 0;
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  const now = opts.now ?? Date.now();
+  const maxAgeMs = opts.maxAgeMs ?? DEFAULT_ATTACHMENT_MAX_AGE_MS;
+  const maxFiles = opts.maxFiles ?? DEFAULT_ATTACHMENT_MAX_FILES;
+  const minGraceMs = opts.minGraceMs ?? DEFAULT_ATTACHMENT_GRACE_MS;
+
+  const files: { full: string; mtimeMs: number }[] = [];
+  for (const ent of entries) {
+    if (!ent.isFile() || ent.isSymbolicLink()) continue;
+    const full = path.join(dir, ent.name);
+    try {
+      const st = fs.lstatSync(full);
+      if (!st.isFile() || st.isSymbolicLink()) continue;
+      files.push({ full, mtimeMs: st.mtimeMs });
+    } catch {
+      // ignore races
+    }
+  }
+  files.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  let removed = 0;
+  for (let i = 0; i < files.length; i++) {
+    const f = files[i];
+    const age = now - f.mtimeMs;
+    if (age < minGraceMs) continue;
+    if (age > maxAgeMs || i >= maxFiles) {
+      try {
+        fs.unlinkSync(f.full);
+        removed++;
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return removed;
+}
+
 /** 将内容写入 `<dataDir>/attachments/<safeName>`，返回供 `file.send` / `lark-cli --file` 使用的相对路径。 */
 export function writeAttachmentFile(dataDir: string, filename: string, content: string): string {
   const safe = path.basename(filename).replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^\.+/, "") || `file-${Date.now()}.txt`;
   const root = path.resolve(dataDir);
   fs.mkdirSync(root, { recursive: true });
   const dir = path.join(root, "attachments");
-  if (fs.existsSync(dir) && fs.lstatSync(dir).isSymbolicLink()) {
-    throw new Error(`附件目录不允许符号链接：${dir}`);
+  try {
+    if (fs.lstatSync(dir).isSymbolicLink()) throw new Error(`附件目录不允许符号链接：${dir}`);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
   }
   fs.mkdirSync(dir, { recursive: true });
-  const full = path.join(dir, safe);
-  if (fs.existsSync(full) && fs.lstatSync(full).isSymbolicLink()) {
-    fs.unlinkSync(full);
+  const realRoot = fs.realpathSync(root);
+  const realDir = fs.realpathSync(dir);
+  if (!realDir.startsWith(realRoot + path.sep)) {
+    throw new Error(`附件目录越界（符号链接逃逸）：${dir}`);
   }
-  fs.writeFileSync(full, content, "utf8");
+  // 独占临时文件（O_CREAT | O_EXCL | O_NOFOLLOW）+ 原子 rename 覆盖目标（rename 替换而非跟随符号链接，消除 TOCTOU）
+  const tmp = path.join(realDir, `.tmp-${process.pid}-${randomBytes(6).toString("hex")}`);
+  const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0);
+  const fd = fs.openSync(tmp, flags, 0o600);
+  try {
+    fs.writeFileSync(fd, content, "utf8");
+  } catch (e) {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // ignore
+    }
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      // ignore
+    }
+    throw e;
+  }
+  fs.closeSync(fd);
+  try {
+    fs.renameSync(tmp, path.join(realDir, safe));
+  } catch (e) {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      // ignore
+    }
+    throw e;
+  }
+  pruneAttachmentFiles(realRoot);
   return `attachments/${safe}`;
 }
 

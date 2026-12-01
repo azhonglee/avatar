@@ -108,6 +108,12 @@ if (key.startsWith("event consume")) {
       ok({ items: [] });
     case "wiki +node-create":
       ok({ node: { node_token: `nd_${flag("--title")}`, title: flag("--title") } });
+    case "im chats get": {
+      const cid = String(params.chat_id ?? "");
+      const name = state.chats?.[cid];
+      if (!name) fail(`chat not found: ${cid}`);
+      ok({ chat_id: cid, name });
+    }
     case "im +messages-search": {
       if (argv.includes("--is-at-me"))
         ok({ has_more: false, page_token: "", messages: [{ message_id: "om_1", chat_id: "oc_g1", chat_type: "group", chat_name: "预算群", sender: { id: "ou_alice", name: "Alice" }, content: "@主人 周五前帮忙评审一下 Q4 预算方案", create_time: "2026-11-19 10:00" }] });

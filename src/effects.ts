@@ -123,7 +123,11 @@ export function effectHandler(
         return;
       }
       const custom = registry.get(e.op);
-      if (!custom) throw new Error(`未知或未注册的 effect：${e.op}`);
+      if (!custom) {
+        // 升级残留或对侧域未启用导致的未注册 effect：立落 dead（reason=unregistered），避免 10 次无意义重试并刷失败告警
+        ledger.transition(item, { state: "dead", terminal: true, reason: "unregistered", error: `未注册的 effect：${e.op}` });
+        return;
+      }
       try {
         await custom(item, execCtx);
       } catch (err) {

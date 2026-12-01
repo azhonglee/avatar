@@ -79,7 +79,9 @@ function healthItem(w: WorkItem): HealthItem {
   const summary =
     w.kind === "effect"
       ? effectSummary(w.payload as unknown as Effect)
-      : String(p.summary ?? p.name ?? p.prompt ?? p.conv_name ?? w.ref).slice(0, 120);
+      : w.kind === "delivery"
+        ? `${String(p.action ?? "交付")} · ${String(p.message || p.dispatch_id || w.ref)}`.slice(0, 120)
+        : String(p.summary ?? p.name ?? p.prompt ?? p.conv_name ?? w.ref).slice(0, 120);
   return {
     id: w.id,
     kind: w.kind as HealthItem["kind"],
@@ -95,10 +97,10 @@ function healthItem(w: WorkItem): HealthItem {
   };
 }
 
-/** 内核健康页只呈现平台队列（event / effect / job）的失败重试、常驻心跳与守卫日志，绝不暴露业务派单列表。 */
+/** 内核健康页呈现平台队列（event / effect / job / chat / delivery）的失败重试、常驻心跳与守卫日志，绝不暴露业务派单列表。 */
 export function health(app: App): Health {
   const { ledger, store, cfg } = app;
-  const kinds = ["event", "effect", "job"] as const;
+  const kinds = ["event", "effect", "job", "chat", "delivery"] as const;
   const retrying = kinds.flatMap((k) => ledger.active(k)).filter((w) => w.attempts > 1 || !!w.error).map(healthItem);
   const failed = ledger
     .list({ kinds: [...kinds], states: ["dead", "errored"], limit: 200 })

@@ -7,7 +7,7 @@ import { CommandError } from "../commands.ts";
 import { repoSpec, type Config, type RepoSpec } from "../config.ts";
 import { notify, PermanentEffectError } from "../effects.ts";
 import type { Handler } from "../engine.ts";
-import type { Effect, Ledger, WorkItem } from "../ledger.ts";
+import type { Effect, Ledger, NotifyKind, WorkItem } from "../ledger.ts";
 import type { DeliveryLifecycleEvent, DeliveryStatus, DispatchState, SourceRef } from "../sync.ts";
 import { errMsg, expandHome, log, truncate } from "../util.ts";
 import { denyReason, prBody, prTitle, retentionText, type DeliveryAction, type DeliveryPayload } from "./body.ts";
@@ -37,7 +37,9 @@ import {
   inspectPersonalWebBoundary,
   inspectPersonalWebGateway,
   legacyPersonalWebArtifacts,
+  migratePersonalWebKv,
   PersonalWebBridge,
+  resolveOpenGroupNames,
   setPersonalWebBridge,
 } from "./personal-web.ts";
 import { runPersonalWebSetup } from "./personal-web-setup.ts";
@@ -209,14 +211,21 @@ export function registerDelivery(app: App): void {
     },
   ]);
 
-  // 交付域本地 deny_chats 兜底规则：在模式 2（关闭工作上下文）下保持 isConvDenied fail-closed
+  // 升级兼容：将 v1 遗留的 ctx.personal_web.* / ctx.pw_gateway.* kv 键幂等迁入 pw.*（保留账号绑定与网关游标）
+  migratePersonalWebKv(app.store);
+
+  // 交付域本地 deny_chats 兜底规则：在模式 2/3 均融合解析 oc_ 别名与群名，无法解析时按 fail-closed 拒绝
   app.sync.registerFallbackConvDeny((convIds, convName, chatNameResolved) =>
-    evaluateLocalGatewayDenyChats(cfg.delivery.gateway.deny_chats, convIds, convName, chatNameResolved),
+    evaluateLocalGatewayDenyChats(cfg.delivery.gateway.deny_chats, convIds, convName, chatNameResolved, {
+      resolveOpenId: (nativeId) => app.sync.lookupConvAlias("chat", nativeId),
+      resolveOpenGroupNames: (ocId) => resolveOpenGroupNames(app.store, (id) => app.sync.lookupConvAlias("open_group_name", id), ocId),
+    }),
   );
 
   // 构造领域核心实例（即使 delivery.enabled=false 也不注册运行时引擎/命令/订阅，保持模式 1 彻底静默）
   const dispatcher = new Dispatcher(cfg, ledger, app.store);
   dispatcher.guard = (it) => app.ext.usage?.checkDispatchBudget(it);
+  dispatcher.cardsEnabled = () => Boolean(app.ext.cards && cfg.cards.enabled);
   setDeliveryDispatcher(app, dispatcher);
 
   const bot = new BotHandler(cfg, app.lark, app.store, ledger, dispatcher, () => engine.kick());
@@ -575,7 +584,8 @@ export function registerDelivery(app: App): void {
     return spec;
   }
 
-  const say = (_guid: string, _text: string): Effect[] => [];
+  const say = (_guid: string, text: string, kind: NotifyKind = "result"): Effect[] =>
+    app.ext.cards && cfg.cards.enabled ? [] : [notify(text, kind)];
 
   function finish(item: Item, payload: DeliveryPayload, fx: Effect[], state = "done"): void {
     ledger.transitionWith(item, () => ({
@@ -748,7 +758,7 @@ export function registerDelivery(app: App): void {
             error: msg,
             payload: p.action === "cleanup" ? { ...p, message: msg } : { ...p, message: msg, delivery_rev: nextDeliveryRevInTx(app.store) },
           },
-          effects: say(p.guid, `❌ ${ACTION_TEXT[p.action] ?? "交付"}失败：${msg}`),
+          effects: say(p.guid, `❌ ${ACTION_TEXT[p.action] ?? "交付"}失败：${msg}`, "failure"),
         }));
         log("warn", "交付失败", { work: item.id, action: p.action, err: msg });
       }
@@ -762,7 +772,7 @@ export function registerDelivery(app: App): void {
             ? { ...item.payload, message: maskUrl(err) }
             : { ...item.payload, message: maskUrl(err), delivery_rev: nextDeliveryRevInTx(app.store) },
       },
-      effects: say(item.payload.guid, `❌ ${ACTION_TEXT[item.payload.action] ?? "交付"}失败（已尝试 ${MAX_ATTEMPTS} 次）：${maskUrl(err)}`),
+      effects: say(item.payload.guid, `❌ ${ACTION_TEXT[item.payload.action] ?? "交付"}失败（已尝试 ${MAX_ATTEMPTS} 次）：${maskUrl(err)}`, "failure"),
     }),
   };
   engine.register(handler);

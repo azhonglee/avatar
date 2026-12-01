@@ -56,6 +56,7 @@ const USAGE = `用法：pa <命令>
   delivery ls [--state <过滤>] [--limit N]  列出当前活跃与近期派单（all|active|attention|review|done）
   delivery diff <dispatchId> [--stat]       查看指定派单相对基线的完整 git diff / diff --stat
   delivery log <dispatchId> [--step <步骤>]  查看指定派单的步骤记录与执行日志
+  delivery propose-kb <dispatchId> [选项]    将派单结论提交为待确认的知识沉淀草稿（须主人确认后才写入知识库）
   delivery web-setup [选项]          自动配置个人 Web 网关地址并同步只读令牌到 <data_dir>/gateway.env（0600）
   delivery web-status [--verify]     查询独立飞书个人 Web 网关的连接与缓存状态（登录/登出请使用 feishu-gateway）
   delivery web-unbind         解除当前工作区与个人 Web 账号的绑定并重置本地网关游标（切换网关账号时使用）

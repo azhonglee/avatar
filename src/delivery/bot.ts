@@ -28,11 +28,12 @@ const HELP = [
   "可用指令：",
   "- `/do [harness] 任务描述` 新建派单任务，例如 `/do [codex] 修复登录页报错 repo: web`；只发 `/do` 会弹出派单表单（需启用卡片）",
   "- `/list` 查看活跃与近期派单列表",
+  "- `/remember <标题> | <内容>` 将结论提交为待确认的知识沉淀草稿（须你确认卡片后才写入知识库）",
   "- `/status` 最近 24 小时的运行情况",
   "- 其他任何文字：交给 superagent 处理（可查询/整理你的工作上下文和知识库）",
 ].join("\n");
 
-const BUILTIN_COMMANDS = new Set(["/help", "/do", "/list", "/status"]);
+const BUILTIN_COMMANDS = new Set(["/help", "/do", "/list", "/remember", "/status"]);
 const PW_REPLY_MAX_BYTES = MAX_REPLY_TEXT_BYTES - 512;
 const PW_REPLY_TRUNC_SUFFIX = "\n…（回复过长已截断）";
 /** 代答标识：个人 Web 私聊无法区分「与自己的会话」和与他人的单聊，所有回复都附加（fail-closed）；网关会以 12px 浅灰分隔线与小字样式渲染 */
@@ -765,6 +766,33 @@ export class BotHandler {
           });
           this.kick();
           return { ok: true, text: `已创建派单（${id}），进度与验收结果将通过飞书交互卡片实时更新。` };
+        }
+        case "/remember": {
+          const rawArg = text.trim().slice(cmd.length).trim();
+          if (!rawArg) {
+            return { ok: true, text: "用法：/remember <标题> | <结论正文>（或直接写结论正文，系统会生成待确认的知识沉淀草稿卡片）" };
+          }
+          if (!this.sync) {
+            return { ok: true, text: "当前未连接工作上下文同步契约，无法提交知识沉淀草稿。" };
+          }
+          const sepIdx = rawArg.indexOf("|");
+          const title = (sepIdx > 0 ? rawArg.slice(0, sepIdx) : rawArg.split("\n")[0] ?? rawArg).trim().slice(0, 80);
+          const content = (sepIdx > 0 ? rawArg.slice(sepIdx + 1) : rawArg).trim();
+          const res = await this.sync.proposeKbEntry(
+            { channel: "owner_dm", actorId: this.cfg.owner.open_id },
+            {
+              kind: "conclusion",
+              title,
+              content,
+              provenance: { source: "owner_dm", refId: ctx.messageId || `dm-${Date.now()}` },
+            },
+          );
+          return {
+            ok: true,
+            text: res.ok
+              ? `📝 ${res.message}${res.draftId ? `（草稿 \`${res.draftId}\`）` : ""}`
+              : `⚠️ 无法提交知识沉淀：${res.message}`,
+          };
         }
         case "/status":
           return { ok: true, text: statusText(this.ledger) };

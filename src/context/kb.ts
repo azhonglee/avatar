@@ -317,14 +317,15 @@ export class KnowledgeBase {
           .trim();
       }
       const rawSnippet = truncate((h.snippet || "").replace(/\s+/g, " ").trim(), 240);
-      // 纵深防御：非可信主人通道下 raw/sources 命中若无正文 content，绝不回退未净化 snippet
+      // 纵深防御：非可信主人通道下正文与 snippet 均基于清洗后的 body 生成，绝不向外部透出未清洗的 DM 证据或 frontmatter
       const text = hasContent ? body : !isTrustedOwner && isRawSource ? "" : rawSnippet;
       const bounded = truncate(text, 900);
       if (!bounded) continue;
+      const cleanSnippet = isTrustedOwner ? rawSnippet : truncate(body.replace(/\s+/g, " ").trim(), 240);
       hits.push({
         path: safePath,
         title: safeTitle,
-        snippet: rawSnippet,
+        snippet: cleanSnippet,
         ...(hasContent ? { content: bounded } : {}),
         ...(typeof h.score === "number" ? { score: h.score } : {}),
         ...(fm.avatar_root_project_id ? { rootProjectId: fm.avatar_root_project_id } : {}),

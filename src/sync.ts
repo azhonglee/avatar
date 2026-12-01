@@ -61,7 +61,7 @@ export interface ContextSyncProvider {
   convDenyRules?(): ConvDenyRules;
   proposeKbEntry?(access: AccessContext, req: ProposeKbEntryRequest): Promise<ProposeKbEntryResult>;
   recordConvAlias?(req: RecordConvAliasRequest): void;
-  lookupConvAlias?(kind: "chat_name" | "actor", nativeId: string): string;
+  lookupConvAlias?(kind: "chat" | "chat_name" | "actor" | "open_group_name", id: string): string;
   clearConvAliases?(): void;
   contextStatus?(): ContextStatusSnapshot;
   syncKb?(project?: string): Promise<KbSyncResult>;
@@ -186,10 +186,10 @@ export class DomainSync {
     }
   }
 
-  lookupConvAlias(kind: "chat_name" | "actor", nativeId: string): string {
-    if (!this.ctx?.lookupConvAlias || !nativeId.trim()) return "";
+  lookupConvAlias(kind: "chat" | "chat_name" | "actor" | "open_group_name", id: string): string {
+    if (!this.ctx?.lookupConvAlias || !id.trim()) return "";
     try {
-      return this.ctx.lookupConvAlias(kind, nativeId);
+      return this.ctx.lookupConvAlias(kind, id);
     } catch {
       return "";
     }

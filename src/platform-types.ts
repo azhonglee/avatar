@@ -36,7 +36,7 @@ export interface JobView {
 
 export interface HealthItem {
   id: string;
-  kind: "event" | "effect" | "job";
+  kind: "event" | "effect" | "job" | "chat" | "delivery";
   ref: string;
   state: string;
   terminal: boolean;

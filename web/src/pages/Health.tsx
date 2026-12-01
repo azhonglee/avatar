@@ -4,11 +4,19 @@ import { useCommand } from "../lib/command.ts";
 import { absTime, useNow } from "../lib/format.ts";
 import { useQuery } from "../lib/query.ts";
 
-const KIND_LABEL: Record<HealthItem["kind"], string> = { event: "飞书事件", effect: "飞书写入", job: "作业" };
+const KIND_LABEL: Record<HealthItem["kind"], string> = {
+  event: "飞书事件",
+  effect: "飞书写入",
+  job: "作业",
+  chat: "对话",
+  delivery: "交付",
+};
 const KIND_HINT: Record<HealthItem["kind"], string> = {
   event: "收到的飞书事件处理失败，相关的消息/评论或卡片回调可能未完成。",
   effect: "要写回飞书的私信、卡片、草稿或文件消息没有成功。",
   job: "定时作业没有跑完。",
+  chat: "私聊机器人或个人 Web 触发的对话处理失败。",
+  delivery: "交付动作（创建 PR / 本地合并 / 清理）失败，可在派单卡片或 CLI 重新操作。",
 };
 
 function FailedItem({ it }: { it: HealthItem }) {
@@ -31,9 +39,11 @@ function FailedItem({ it }: { it: HealthItem }) {
         </div>
         {!it.acknowledged ? (
           <div className="row-gap">
-            <button className="btn btn-sm btn-primary" disabled={cmd.isPending(kr)} onClick={() => void cmd.run("work.retry", { id: it.id }, { key: kr, navigate: false })}>
-              {cmd.isPending(kr) && <Spinner />}重试
-            </button>
+            {it.kind !== "delivery" && (
+              <button className="btn btn-sm btn-primary" disabled={cmd.isPending(kr)} onClick={() => void cmd.run("work.retry", { id: it.id }, { key: kr, navigate: false })}>
+                {cmd.isPending(kr) && <Spinner />}重试
+              </button>
+            )}
             <button className="btn btn-sm" disabled={cmd.isPending(ka)} onClick={() => void cmd.run("work.acknowledge", { id: it.id }, { key: ka, navigate: false })}>
               {cmd.isPending(ka) && <Spinner />}忽略
             </button>

@@ -20,6 +20,7 @@ import {
   type GatewayReplyResult,
   type GatewayStatus,
 } from "../gateway/protocol.ts";
+import type { Store } from "../store.ts";
 import { errMsg, expandHome, isRealConvName, log, realConvName, truncate } from "../util.ts";
 import { MAX_AGENT_TRIGGER_AGE_MS, type PersonalWebReactArgs } from "./bot.ts";
 
@@ -41,6 +42,115 @@ export const STATE_KV_KEY = "pw.state";
 const REPLY_STARTED_PREFIX = "pw.reply_started.";
 const ALIAS_CHAT_NAME_PREFIX = "pw.alias.chat_name.";
 const ALIAS_ACTOR_PREFIX = "pw.alias.actor.";
+export const ALIAS_OPEN_GROUP_PREFIX = "pw.alias.open_group.";
+
+/** v1 个人 Web 持久化 kv 键名（解耦重构前归在 ctx.* 命名空间，启动/解绑前须幂等迁移） */
+const LEGACY_PW_KV_MAP: ReadonlyArray<readonly [string, string]> = [
+  ["ctx.personal_web.bound_owner_id", BOUND_OWNER_KV_KEY],
+  ["ctx.pw_gateway.cursor", CURSOR_KV_KEY],
+  ["ctx.pw_gateway.db_epoch", EPOCH_KV_KEY],
+  ["ctx.personal_web.state", STATE_KV_KEY],
+];
+const LEGACY_REPLY_STARTED_PREFIX = "ctx.pw_reply_started.";
+const LEGACY_SPOKEN_GROUPS_KV_KEY = "ctx.personal_web.spoken_groups";
+
+export const OPEN_GROUP_CACHE_TTL_MS = 10 * 60_000;
+const OPEN_GROUP_FAIL_COOLDOWN_MS = 60_000;
+
+export function readCachedOpenGroup(store: Store, ocId: string): { name: string; at: number } | undefined {
+  const raw = store.get(`${ALIAS_OPEN_GROUP_PREFIX}${ocId}`);
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed) as { name?: unknown; at?: unknown };
+      const name = typeof parsed.name === "string" ? realConvName(parsed.name) : "";
+      const at = typeof parsed.at === "number" && Number.isFinite(parsed.at) ? parsed.at : 0;
+      return name ? { name, at } : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  const name = realConvName(trimmed);
+  return name ? { name, at: 0 } : undefined;
+}
+
+/**
+ * 解析 `oc_*` 群的候选真实群名（融合工作上下文最新观测群名与带 TTL 的本地 lark-cli 缓存）：
+ * 两者均存在且不同时同时返回，避免缓存陈旧遮蔽改名或上下文陈旧遮蔽实时改名。
+ */
+export function resolveOpenGroupNames(
+  store: Store,
+  lookupContextOpenGroupName: (ocId: string) => string,
+  ocId: string,
+): string[] {
+  const out: string[] = [];
+  const syncName = realConvName(lookupContextOpenGroupName(ocId));
+  if (syncName) out.push(syncName);
+  const cached = readCachedOpenGroup(store, ocId);
+  if (cached?.name && !out.includes(cached.name)) out.push(cached.name);
+  return out;
+}
+
+/**
+ * 将 v1 遗留在 kv 表中的 `ctx.personal_web.*` / `ctx.pw_gateway.*` / `ctx.pw_reply_started.*` 幂等迁移至 `pw.*`。
+ * 保留既有绑定账号、网关游标与 db_epoch；先做只读快路径判断避免热路径争抢写锁；已存在非空新键时不覆盖，同时清理旧键避免解绑后幽灵复活。
+ */
+export function migratePersonalWebKv(store: Store): number {
+  const hasLegacy = store.db
+    .prepare(
+      "SELECT 1 FROM kv WHERE k IN ('ctx.personal_web.bound_owner_id', 'ctx.pw_gateway.cursor', 'ctx.pw_gateway.db_epoch', 'ctx.personal_web.state', 'ctx.personal_web.spoken_groups') OR k LIKE ? ESCAPE '\\' LIMIT 1",
+    )
+    .get("ctx.pw\\_reply\\_started.%");
+  if (!hasLegacy) return 0;
+
+  let migrated = 0;
+  store.db.exec("BEGIN IMMEDIATE");
+  try {
+    const get = store.db.prepare("SELECT v FROM kv WHERE k = ?");
+    const set = store.db.prepare("INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)");
+    const del = store.db.prepare("DELETE FROM kv WHERE k = ?");
+
+    for (const [oldKey, newKey] of LEGACY_PW_KV_MAP) {
+      const oldRow = get.get(oldKey) as { v: string } | undefined;
+      if (!oldRow) continue;
+      const newRow = get.get(newKey) as { v: string } | undefined;
+      if ((!newRow || !newRow.v) && oldRow.v) {
+        set.run(newKey, oldRow.v);
+        migrated++;
+      }
+      del.run(oldKey);
+    }
+
+    const oldStarted = store.db
+      .prepare("SELECT k, v FROM kv WHERE k LIKE ? ESCAPE '\\'")
+      .all("ctx.pw\\_reply\\_started.%") as { k: string; v: string }[];
+    for (const row of oldStarted) {
+      const suffix = row.k.slice(LEGACY_REPLY_STARTED_PREFIX.length);
+      if (suffix) {
+        const newKey = `${REPLY_STARTED_PREFIX}${suffix}`;
+        const existing = get.get(newKey) as { v: string } | undefined;
+        if (!existing && row.v) {
+          set.run(newKey, row.v);
+          migrated++;
+        }
+      }
+      del.run(row.k);
+    }
+
+    del.run(LEGACY_SPOKEN_GROUPS_KV_KEY);
+    store.db.exec("COMMIT");
+  } catch (e) {
+    try {
+      store.db.exec("ROLLBACK");
+    } catch {
+      // ignore
+    }
+    throw e;
+  }
+  return migrated;
+}
 const WATCH_INTERVAL_MS = 3_000;
 const LAST_MSG_PERSIST_INTERVAL_MS = 30_000;
 const MAX_SEEN_TRIGGER_IDS = 1_000;
@@ -207,26 +317,42 @@ export function matchPersonalWebAgentTrigger(
   return { trigger_kind: "self_mention", prompt };
 }
 
+export interface LocalGatewayDenyResolvers {
+  /** 原生数字 chat_id → 已学到的开放平台 oc_* ID */
+  resolveOpenId?: (nativeId: string) => string;
+  /** 开放平台 oc_* 群 ID → 真实群名称列表（融合工作上下文历史映射与 lark-cli 缓存） */
+  resolveOpenGroupNames?: (ocId: string) => string[];
+}
+
 /**
- * 评估交付域本地 `delivery.gateway.deny_chats` 规则（模式 2 关闭工作上下文时的 fail-closed 兜底拦截）：
- *   - 精确 ID（原生 ID / `pw_chat:<id>` / `oc_*`）命中即拒；
+ * 评估交付域本地 `delivery.gateway.deny_chats` 规则（并作为模式 2 关闭工作上下文时的 fail-closed 兜底拦截）：
+ *   - 精确 ID（原生 ID / `pw_chat:<id>` / 经别名展开的 `oc_*`）命中即拒；
+ *   - `oc_*` 规则支持按已解析群名精确匹配；若为个人 Web 原生会话（`convIds` 无 `oc_*`）且该 `oc_*` 尚未解析出群名，
+ *     按 fail-closed 保守拒绝，绝不放任 `oc_*` 规则失效；
  *   - 群名关键字子串或规范化私聊对端名一致即拒；
- *   - 会话名未解析（`chatNameResolved === false` 且 `convName` 为空）且存在按名称规则时 fail-closed 返回 true。
+ *   - 会话名未解析（`chatNameResolved === false` 且规范化真实群名为空）且存在按名称规则（含已解析群名的 `oc_*`）时 fail-closed 返回 true。
  */
 export function evaluateLocalGatewayDenyChats(
   denyChats: readonly string[],
   convIds: readonly string[],
   convName: string,
   chatNameResolved: boolean,
+  resolvers?: LocalGatewayDenyResolvers,
 ): boolean {
   const idSet = new Set<string>();
   for (const raw of convIds) {
     const c = raw.trim();
     if (!c) continue;
     idSet.add(c);
-    if (c.startsWith("pw_chat:")) idSet.add(c.slice("pw_chat:".length));
+    const native = c.startsWith("pw_chat:") ? c.slice("pw_chat:".length) : c;
+    if (c.startsWith("pw_chat:")) idSet.add(native);
     else if (/^\d+$/.test(c)) idSet.add(`pw_chat:${c}`);
+    if (native && !native.startsWith("oc_")) {
+      const openId = resolvers?.resolveOpenId?.(native)?.trim();
+      if (openId) idSet.add(openId);
+    }
   }
+  const hasOpenId = [...idSet].some((id) => id.startsWith("oc_"));
   const trimmedName = convName.trim();
   const normName = realConvName(trimmedName);
   let hasNameRule = false;
@@ -234,7 +360,18 @@ export function evaluateLocalGatewayDenyChats(
     const r = raw.trim();
     if (!r) continue;
     if (idSet.has(r)) return true;
-    const isIdOnly = r.startsWith("pw_chat:") || /^\d+$/.test(r) || r.startsWith("oc_");
+    if (r.startsWith("oc_")) {
+      const ocNames = (resolvers?.resolveOpenGroupNames?.(r) ?? []).map((n) => realConvName(n)).filter(Boolean);
+      if (ocNames.length) {
+        hasNameRule = true;
+        if (trimmedName && ocNames.some((ocName) => trimmedName === ocName || (normName && normName === ocName))) return true;
+      } else if (!hasOpenId) {
+        // 个人 Web 原生会话无法确认自身对应的 oc_ ID，且规则 oc_ 尚未解析出群名：fail-closed 拒绝
+        return true;
+      }
+      continue;
+    }
+    const isIdOnly = r.startsWith("pw_chat:") || /^\d+$/.test(r);
     if (!isIdOnly) hasNameRule = true;
     if (trimmedName) {
       if (trimmedName.includes(r)) return true;
@@ -242,7 +379,7 @@ export function evaluateLocalGatewayDenyChats(
       if (normR && normName && normName === normR) return true;
     }
   }
-  if (!chatNameResolved && !trimmedName && hasNameRule) return true;
+  if (!chatNameResolved && !normName && hasNameRule) return true;
   return false;
 }
 
@@ -591,6 +728,7 @@ export function legacyPersonalWebArtifacts(
 
 /** 核验网关上报的个人账号与当前 Avatar 工作区的绑定关系，防止指向错误网关实例导致跨账号混库。 */
 export function verifyGatewayOwnerForWorkspace(app: App, ownerId: string): void {
+  migratePersonalWebKv(app.store);
   const id = ownerId.trim();
   if (!id) return;
   const bound = (app.store.get(BOUND_OWNER_KV_KEY) ?? "").trim();
@@ -599,15 +737,25 @@ export function verifyGatewayOwnerForWorkspace(app: App, ownerId: string): void 
   }
 }
 
-/** 解除当前 Avatar 工作区与个人 Web 账号的绑定，并清空本地网关游标、db_epoch、状态与别名缓存（跨域别名经 DomainSync 通知清理）。 */
+/** 解除当前 Avatar 工作区与个人 Web 账号的绑定，并清空本地网关游标、db_epoch、状态与别名缓存（含遗留旧键，跨域别名经 DomainSync 通知清理）。 */
 export function unbindPersonalWebAccount(app: App): { previousOwnerId: string } {
+  migratePersonalWebKv(app.store);
   const previousOwnerId = (app.store.get(BOUND_OWNER_KV_KEY) ?? "").trim();
-  const keys = [BOUND_OWNER_KV_KEY, CURSOR_KV_KEY, EPOCH_KV_KEY, STATE_KV_KEY];
+  const keys = [
+    BOUND_OWNER_KV_KEY,
+    CURSOR_KV_KEY,
+    EPOCH_KV_KEY,
+    STATE_KV_KEY,
+    LEGACY_SPOKEN_GROUPS_KV_KEY,
+    ...LEGACY_PW_KV_MAP.map(([oldKey]) => oldKey),
+  ];
   app.store.db.exec("BEGIN IMMEDIATE");
   try {
     const del = app.store.db.prepare("DELETE FROM kv WHERE k = ?");
     for (const k of keys) del.run(k);
     app.store.db.prepare("DELETE FROM kv WHERE k LIKE ? ESCAPE '\\'").run("pw.alias.%");
+    app.store.db.prepare("DELETE FROM kv WHERE k LIKE ? ESCAPE '\\'").run("pw.reply\\_started.%");
+    app.store.db.prepare("DELETE FROM kv WHERE k LIKE ? ESCAPE '\\'").run("ctx.pw\\_reply\\_started.%");
     app.store.db.exec("COMMIT");
   } catch (e) {
     try {
@@ -694,6 +842,7 @@ export async function inspectPersonalWebGateway(
   app: App,
   opts: { env?: NodeJS.ProcessEnv; timeoutMs?: number } = {},
 ): Promise<PersonalWebInspection> {
+  migratePersonalWebKv(app.store);
   const { cfg } = app;
   const env = opts.env ?? process.env;
   const timeoutMs = opts.timeoutMs ?? 3_000;
@@ -916,12 +1065,15 @@ export class PersonalWebBridge {
   private readonly hooks: PersonalWebBridgeHooks;
   private stopCtrl: AbortController | undefined;
   private readonly seenTriggerMsgIds = new Set<string>();
+  private readonly openGroupInflight = new Map<string, Promise<void>>();
+  private readonly openGroupFailedAt = new Map<string, number>();
   private lastMsgPersistedAt = 0;
   private state: PersistedState;
 
   constructor(app: App, hooks: PersonalWebBridgeHooks) {
     this.app = app;
     this.hooks = hooks;
+    migratePersonalWebKv(app.store);
     const saved = this.loadSavedState();
     this.state = saved ?? {
       state: "idle",
@@ -1053,6 +1205,7 @@ export class PersonalWebBridge {
     };
 
     while (!signal.aborted) {
+      await this.refreshOpenGroupDenyNames(signal).catch(() => undefined);
       let client: FeishuGatewayClient;
       try {
         client = this.getClient();
@@ -1215,13 +1368,97 @@ export class PersonalWebBridge {
     return !!known && known !== convName && this.isDeniedChat(chatId, known, true);
   }
 
+  private resolveOpenGroupNamesFor(ocId: string): string[] {
+    return resolveOpenGroupNames(this.app.store, (id) => this.app.sync.lookupConvAlias("open_group_name", id), ocId);
+  }
+
+  private needsOcDenyRefresh(): boolean {
+    const now = (this.hooks.now ?? Date.now)();
+    for (const raw of this.cfg.delivery.gateway.deny_chats) {
+      const ocId = raw.trim();
+      if (!ocId.startsWith("oc_")) continue;
+      if (this.openGroupInflight.has(ocId)) return true;
+      const cached = readCachedOpenGroup(this.app.store, ocId);
+      const fresh = Boolean(cached && now - cached.at < OPEN_GROUP_CACHE_TTL_MS);
+      if (fresh) continue;
+      const failedAt = this.openGroupFailedAt.get(ocId) ?? 0;
+      if (now - failedAt >= OPEN_GROUP_FAIL_COOLDOWN_MS) return true;
+    }
+    return false;
+  }
+
+  /**
+   * 预解析并按 TTL（10 分钟）刷新 `delivery.gateway.deny_chats` 中的 `oc_*` 群名至本地 kv（`pw.alias.open_group.*`）。
+   * 按 `ocId` 合并并发请求（不绑定单一调用方的 AbortSignal），避免并发抢占冷却导致误判 fail-closed / 死信；
+   * 临时失败保留上次已知群名并设 60s 退避，从未解析成功时交由 fail-closed 兜底拒绝。
+   */
+  async refreshOpenGroupDenyNames(signal?: AbortSignal): Promise<void> {
+    const ocRules = [...new Set(this.cfg.delivery.gateway.deny_chats.map((r) => r.trim()).filter((r) => r.startsWith("oc_")))];
+    if (!ocRules.length) return;
+    const nowFn = this.hooks.now ?? Date.now;
+    const waits: Promise<void>[] = [];
+    for (const ocId of ocRules) {
+      let inflight = this.openGroupInflight.get(ocId);
+      if (!inflight) {
+        const now = nowFn();
+        const cached = readCachedOpenGroup(this.app.store, ocId);
+        if (cached && now - cached.at < OPEN_GROUP_CACHE_TTL_MS) continue;
+        const failedAt = this.openGroupFailedAt.get(ocId) ?? 0;
+        if (now - failedAt < OPEN_GROUP_FAIL_COOLDOWN_MS) continue;
+        inflight = (async () => {
+          const name = realConvName(await this.app.lark.getChatName(ocId).catch(() => ""));
+          const doneAt = nowFn();
+          try {
+            if (name) {
+              this.app.store.set(`${ALIAS_OPEN_GROUP_PREFIX}${ocId}`, JSON.stringify({ name, at: doneAt }));
+              this.openGroupFailedAt.delete(ocId);
+            } else {
+              this.openGroupFailedAt.set(ocId, doneAt);
+              if (!this.resolveOpenGroupNamesFor(ocId).length) {
+                log("warn", "无法解析 delivery.gateway.deny_chats 中的 oc_ 群名，已按 fail-closed 拦截个人 Web 代答", {
+                  open_chat_id: ocId,
+                });
+              }
+            }
+          } catch {
+            // 停机关闭数据库时忽略脱钩后台写入，避免未捕获拒绝
+          }
+        })().finally(() => {
+          if (this.openGroupInflight.get(ocId) === inflight) this.openGroupInflight.delete(ocId);
+        });
+        this.openGroupInflight.set(ocId, inflight);
+      }
+      waits.push(inflight);
+    }
+    if (!waits.length) return;
+    const all = Promise.all(waits).then(() => undefined);
+    if (!signal) {
+      await all;
+      return;
+    }
+    if (signal.aborted) return;
+    await new Promise<void>((resolve) => {
+      const onAbort = () => resolve();
+      signal.addEventListener("abort", onAbort, { once: true });
+      all.finally(() => {
+        signal.removeEventListener("abort", onAbort);
+        resolve();
+      });
+    });
+  }
+
   /** 合并本地 delivery.gateway.deny_chats 与工作上下文排除/静音规则，交给网关发送前实时二次核验。 */
   private clientDenyRules(): { rules: string[]; exactNames: string[] } {
     const rules = new Set<string>();
     const exactNames = new Set<string>();
     for (const raw of this.cfg.delivery.gateway.deny_chats) {
       const r = raw.trim();
-      if (r) rules.add(r);
+      if (!r) continue;
+      if (r.startsWith("oc_")) {
+        for (const ocName of this.resolveOpenGroupNamesFor(r)) exactNames.add(ocName);
+      } else {
+        rules.add(r);
+      }
     }
     const ctxRules = this.app.sync.convDenyRules();
     for (const r of ctxRules.rules) if (r.trim()) rules.add(r.trim());
@@ -1265,6 +1502,7 @@ export class PersonalWebBridge {
   /** 处理单条来自独立网关的事件（仅用于 IM 实时 Agent 触发，绝不写入工作上下文）。 */
   async handleGatewayEvent(ev: GatewayEvent): Promise<void> {
     if (ev.kind !== "message") return;
+    if (this.needsOcDenyRefresh()) await this.refreshOpenGroupDenyNames();
     this.handleGatewayMessage(ev.message);
   }
 
@@ -1462,6 +1700,7 @@ export class PersonalWebBridge {
     text: string;
     cid: string;
   }): Promise<GatewayReplyResult> {
+    if (this.needsOcDenyRefresh()) await this.refreshOpenGroupDenyNames();
     const knownConvName = this.knownChatName(args.chat_id);
     if (this.isDeniedChat(args.chat_id, knownConvName, true)) {
       throw new PermanentEffectError(`目标会话「${knownConvName || args.chat_id}」已被排除或静音，拒绝发送个人 Web 回复`);
@@ -1535,6 +1774,7 @@ export class PersonalWebBridge {
   }
 
   async sendReaction(args: PersonalWebReactArgs, signal?: AbortSignal): Promise<boolean> {
+    if (this.needsOcDenyRefresh()) await this.refreshOpenGroupDenyNames(signal);
     const call = this.prepareReactionCall(args);
     if (!call) return false;
     await call.client.sendReaction(call.req, signal);
@@ -1542,6 +1782,7 @@ export class PersonalWebBridge {
   }
 
   async deleteReaction(args: PersonalWebReactArgs, signal?: AbortSignal): Promise<void> {
+    if (this.needsOcDenyRefresh()) await this.refreshOpenGroupDenyNames(signal);
     const call = this.prepareReactionCall(args);
     if (!call) return;
     await call.client.deleteReaction(call.req, signal);

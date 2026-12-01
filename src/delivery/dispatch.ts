@@ -4,10 +4,10 @@ import path from "node:path";
 import { z } from "zod";
 import type { App } from "../app.ts";
 import { repoSpec, type Config } from "../config.ts";
-import { sendFile } from "../effects.ts";
+import { notify, sendFile } from "../effects.ts";
 import { checkpoint, type Ctx, type Handler } from "../engine.ts";
 import { loadPrompt, runHarness } from "../harness.ts";
-import type { Effect, Ledger, WorkItem } from "../ledger.ts";
+import type { Effect, Ledger, NotifyKind, WorkItem } from "../ledger.ts";
 import type { Store } from "../store.ts";
 import type { SourceRef } from "../sync.ts";
 import { errMsg, log, render, runProcess, truncate } from "../util.ts";
@@ -184,6 +184,8 @@ export class Dispatcher {
    * 由用量模块通过 app.ext.usage.checkDispatchBudget 提供。
    */
   guard?: (it: WorkItem<DispatchPayload>) => string | undefined;
+  /** 可选：判断交互卡片服务是否已启动且启用（与 ContextService.cardsOn 保持一致，避免热切换 cards.enabled 时漏通知或重复通知）。 */
+  cardsEnabled?: () => boolean;
 
   constructor(cfg: Config, ledger: Ledger, store: Store) {
     this.cfg = cfg;
@@ -285,16 +287,44 @@ export class Dispatcher {
       concurrency: this.cfg.delivery.dispatch.max_parallel,
       maxAttempts: this.cfg.delivery.dispatch.max_attempts,
       run: (item, ctx) => this.advance(item, ctx),
-      onExhausted: (item) => ({
+      onExhausted: (item, err) => ({
         patch: {
           state: "errored",
           outcome: "errored",
           reason: "errored",
           payload: { ...item.payload, delivery_rev: nextDeliveryRevInTx(this.store) },
         },
-        effects: [],
+        effects: this.fallbackNotify(
+          `❌ 派单执行出错：${item.payload.summary || item.id}\nID：\`${item.id}\`\n错误：${truncate(err, 400)}`,
+          "failure",
+        ),
       }),
     };
+  }
+
+  /** cards.enabled=false（或卡片服务未注册）时以普通私信（notify）承接派单关键节点反馈；开启卡片时交由派单卡片原地刷新不重复刷屏。 */
+  private fallbackNotify(markdown: string, kind: NotifyKind): Effect[] {
+    const cardsOn = this.cardsEnabled ? this.cardsEnabled() : this.cfg.cards.enabled;
+    return cardsOn ? [] : [notify(markdown, kind)];
+  }
+
+  private formatTerminalFallbackNotify(it: Item, state: string, reason: string, p: DispatchPayload): string {
+    const labelMap: Record<string, string> = {
+      accepted: "✅ 派单通过验收（待交付）",
+      unverified: "⚠️ 派单已完成（未验证）",
+      needs_human: "🚨 派单需人工介入",
+      cancelled: "⏹️ 派单已取消",
+      errored: "❌ 派单执行出错",
+    };
+    const header = labelMap[state] ?? `派单结束（${state}）`;
+    const lines = [`${header}：${p.summary || it.id}`, `ID：\`${it.id}\`${p.harness ? ` · 执行者：\`${p.harness}\`` : ""}${p.branch ? ` · 分支：\`${p.branch}\`` : ""}`];
+    if (reason && reason !== "passed") lines.push(`原因：${reason}`);
+    if (p.feedback && state === "needs_human") lines.push(`说明：${truncate(p.feedback.trim(), 400)}`);
+    if (p.diff_stat) lines.push(`改动概览：\n\`\`\`\n${truncate(p.diff_stat.trim(), 800)}\n\`\`\``);
+    if (p.branch && ["accepted", "unverified", "needs_human"].includes(state)) {
+      lines.push(`终端审阅：\`pa delivery diff ${it.id}\` · 合并/提 PR：\`pa command delivery.merge_local '{"id":"${it.id}"}'\``);
+    }
+    return lines.join("\n");
   }
 
   private logDir(ref: string): string {
@@ -325,15 +355,18 @@ export class Dispatcher {
   }
 
   private finish(it: Item, state: string, reason: string, effects: Effect[], payload?: DispatchPayload): void {
+    const finalPayload = payload ?? it.payload;
+    const notifyKind: NotifyKind = state === "errored" ? "failure" : "result";
+    const allEffects = [...effects, ...this.fallbackNotify(this.formatTerminalFallbackNotify(it, state, reason, finalPayload), notifyKind)];
     this.ledger.transitionWith(it, () => ({
       patch: {
         state,
         terminal: true,
         outcome: state,
         reason,
-        payload: { ...(payload ?? it.payload), delivery_rev: nextDeliveryRevInTx(this.store) },
+        payload: { ...finalPayload, delivery_rev: nextDeliveryRevInTx(this.store) },
       },
-      effects,
+      effects: allEffects,
     }));
     log(state === "accepted" ? "info" : "warn", "派单结束", { task: it.payload.summary, state, reason });
   }
@@ -348,7 +381,8 @@ export class Dispatcher {
     const override = it.payload.harness_override && this.cfg.harnesses[it.payload.harness_override] ? it.payload.harness_override : undefined;
     const harness = override ?? parseHarness(t, Object.keys(this.cfg.harnesses)) ?? (this.cfg.delivery.dispatch.default_harness || this.cfg.roles.brain);
     const reviewer = pickReviewer(this.cfg.roles, harness);
-    const ws = await this.prepareWorkspace(t);
+    const prev = it.payload.redispatch_of ? this.ledger.get<DispatchPayload>(it.payload.redispatch_of)?.payload : undefined;
+    const ws = await this.prepareWorkspace(t, prev);
     fs.mkdirSync(this.logDir(t.guid), { recursive: true });
     const basePayload: DispatchPayload = {
       guid: t.guid,
@@ -371,8 +405,13 @@ export class Dispatcher {
       redispatch_of: it.payload.redispatch_of,
       ...(it.payload.source_ref ? { source_ref: it.payload.source_ref } : {}),
     };
+    const startEffects = this.fallbackNotify(
+      `🚀 派单开始执行：${t.summary || it.id}\n执行者：\`${harness}\`${reviewer ? ` · 审查：\`${reviewer}\`` : ""}${ws.branch ? ` · 分支：\`${ws.branch}\`` : ""}\nID：\`${it.id}\``,
+      "progress",
+    );
     return this.ledger.transitionWith(it, () => ({
       patch: { state: "executing", payload: { ...basePayload, delivery_rev: nextDeliveryRevInTx(this.store) } },
+      effects: startEffects,
     }));
   }
 
@@ -608,27 +647,122 @@ export class Dispatcher {
   }
 
   /** 指定了仓库就在该仓库的独立 git worktree 里干活；否则给一个独立的空工作目录。可重复调用。 */
-  async prepareWorkspace(t: DispatchTask): Promise<{ cwd: string; branch: string; base: string; verify: string }> {
+  async prepareWorkspace(
+    t: DispatchTask,
+    prev?: Pick<DispatchPayload, "cwd" | "branch" | "base">,
+  ): Promise<{ cwd: string; branch: string; base: string; verify: string }> {
     const repoRef = parseRepo(t);
     const short = dispatchShortId(t.guid);
+    const isLegacyBoardRef = !t.guid.startsWith("local:") && !t.guid.startsWith("ctx:");
+    const rawLegacyShort = isLegacyBoardRef ? t.guid.slice(0, 8) : "";
+    const legacyShort = SAFE_SHORT_ID_RE.test(rawLegacyShort) ? rawLegacyShort : "";
+
     if (!repoRef) {
-      const cwd = path.join(this.cfg.dataDir, "workspace", short);
+      const wsRoot = path.join(this.cfg.dataDir, "workspace");
+      let cwd = path.join(wsRoot, short);
+      const safePrevCwd = safeContainmentDir(wsRoot, prev?.cwd);
+      if (safePrevCwd && fs.existsSync(safePrevCwd)) {
+        cwd = safePrevCwd;
+      } else if (legacyShort && legacyShort !== short) {
+        const legacyDir = path.join(wsRoot, legacyShort);
+        if (safeContainmentDir(wsRoot, legacyDir) && fs.existsSync(legacyDir)) cwd = legacyDir;
+      }
       fs.mkdirSync(cwd, { recursive: true });
       return { cwd, branch: "", base: "", verify: "" };
     }
+
     const spec = repoSpec(this.cfg, repoRef);
-    const cwd = path.join(this.cfg.dataDir, "worktrees", short);
-    const branch = `pa/${short}`;
+    const wtRoot = path.join(this.cfg.dataDir, "worktrees");
+    const repoCommonDir = fs.realpathSync((await git(spec.path, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim());
+    const branchExistsInRepo = async (b: string) =>
+      SAFE_PA_BRANCH_RE.test(b) &&
+      (await runProcess("git", ["-C", spec.path, "rev-parse", "--verify", "--quiet", `refs/heads/${b}`])).code === 0;
+    const isWorktreeForBranch = async (dir: string, b: string) => {
+      if (!dir || !fs.existsSync(dir)) return false;
+      const headRef = await runProcess("git", ["-C", dir, "symbolic-ref", "--short", "-q", "HEAD"]);
+      if (headRef.code !== 0 || headRef.stdout.trim() !== b) return false;
+      const common = await runProcess("git", ["-C", dir, "rev-parse", "--path-format=absolute", "--git-common-dir"]);
+      if (common.code !== 0 || !common.stdout.trim()) return false;
+      try {
+        return fs.realpathSync(common.stdout.trim()) === repoCommonDir;
+      } catch {
+        return false;
+      }
+    };
+
+    let cwd = path.join(wtRoot, short);
+    let branch = `pa/${short}`;
+
+    // 1) 重派优先沿用上次同仓库的既有分支与受控 worktree（避免旧看板派单因 shortId 长度变化切换到新分支）
+    const safePrevCwd = safeContainmentDir(wtRoot, prev?.cwd);
+    if (prev?.branch && SAFE_PA_BRANCH_RE.test(prev.branch) && (await branchExistsInRepo(prev.branch))) {
+      branch = prev.branch;
+      if (safePrevCwd && ((await isWorktreeForBranch(safePrevCwd, prev.branch)) || !fs.existsSync(safePrevCwd))) {
+        cwd = safePrevCwd;
+      }
+    } else if (legacyShort && legacyShort !== short) {
+      // 2) 兼容升级前按 guid.slice(0, 8) 建出的旧看板 worktree / 分支
+      const legacyDir = safeContainmentDir(wtRoot, path.join(wtRoot, legacyShort));
+      const legacyBranch = `pa/${legacyShort}`;
+      if (legacyDir && (await branchExistsInRepo(legacyBranch))) {
+        branch = legacyBranch;
+        if ((await isWorktreeForBranch(legacyDir, legacyBranch)) || !fs.existsSync(legacyDir)) {
+          cwd = legacyDir;
+        }
+      }
+    }
+
     const baseKey = `worktree.${t.guid}.base`;
     if (!fs.existsSync(cwd)) {
-      const head = await git(spec.path, ["rev-parse", "HEAD"]);
-      const hasBranch = (await runProcess("git", ["-C", spec.path, "rev-parse", "--verify", "--quiet", branch])).code === 0;
+      // 先清理已手动删除但仍登记在 .git/worktrees 的陈旧记录，避免复用既有分支时 git worktree add 失败
+      await runProcess("git", ["-C", spec.path, "worktree", "prune"]);
+      const head = (await git(spec.path, ["rev-parse", "HEAD"])).trim();
+      const hasBranch = await branchExistsInRepo(branch);
       await git(spec.path, hasBranch ? ["worktree", "add", cwd, branch] : ["worktree", "add", "-b", branch, cwd]);
-      if (!this.store.get(baseKey)) this.store.set(baseKey, head.trim());
+      if (!hasBranch) {
+        // 全新分支自当前 HEAD 切出，必须刷新基线，防止沿用旧分支残留的陈旧 base 导致无关提交混入 diff 与审查
+        this.store.set(baseKey, head);
+      } else if (!this.store.get(baseKey)) {
+        this.store.set(baseKey, prev?.base || head);
+      }
+    } else if (!this.store.get(baseKey)) {
+      this.store.set(baseKey, prev?.base || (await git(cwd, ["rev-parse", "HEAD"])).trim());
     }
     const base = this.store.get(baseKey) ?? "";
     return { cwd, branch, base, verify: spec.verify ?? "" };
   }
+}
+
+const SAFE_SHORT_ID_RE = /^[A-Za-z0-9_-]+$/;
+const SAFE_PA_BRANCH_RE = /^pa\/[A-Za-z0-9_-]+$/;
+
+/** 仅接受严格落在 baseDir 内部且不经符号链接逃逸的子路径（供 prev.cwd / legacyDir 校验）。 */
+function safeContainmentDir(baseDir: string, candidate?: string): string | undefined {
+  if (!candidate || typeof candidate !== "string") return undefined;
+  const root = path.resolve(baseDir);
+  const resolved = path.resolve(candidate);
+  const rel = path.relative(root, resolved);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return undefined;
+  try {
+    if (fs.lstatSync(root).isSymbolicLink()) return undefined;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
+  }
+  const rootExists = fs.existsSync(root);
+  const realRoot = rootExists ? fs.realpathSync(root) : root;
+  let cur = root;
+  for (const seg of rel.split(path.sep)) {
+    cur = path.join(cur, seg);
+    try {
+      const st = fs.lstatSync(cur);
+      if (st.isSymbolicLink() || !st.isDirectory()) return undefined;
+      if (rootExists && !fs.realpathSync(cur).startsWith(realRoot + path.sep)) return undefined;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") break;
+      return undefined;
+    }
+  }
+  return resolved;
 }
 
 export function formatReview(r: Review): string {

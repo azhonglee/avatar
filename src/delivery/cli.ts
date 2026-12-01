@@ -176,9 +176,39 @@ export function formatDeliveryLog(app: App, idOrRef: string, opts: { step?: stri
   return `${headerLines.join("\n")}\n\n--- 日志：#${target.id} ${target.name} ---\n${text}`;
 }
 
+/** 将派单结论通过 DomainSync.proposeKbEntry 提交为待主人确认的知识沉淀草稿（绝不直接写知识库）。 */
+export async function proposeDispatchKb(
+  app: App,
+  idOrRef: string,
+  opts: { title?: string; content?: string; kind?: "decision" | "conclusion" | "doc" | "howto" | "fact"; project?: string } = {},
+) {
+  const w = resolveDispatchWork(app, idOrRef);
+  const p = w.payload;
+  const cleanSummary = String(p.summary ?? "").replace(/^\s*\[[\w-]+\]\s*/, "").trim();
+  const title = (opts.title?.trim() || cleanSummary || w.id).slice(0, 120);
+  const content = (opts.content?.trim() || p.report?.trim() || p.description?.trim() || "").trim();
+  if (!content) {
+    throw new Error(`派单 ${w.id} 尚无结论报告，请通过 --content 指定要沉淀的内容`);
+  }
+  return await app.sync.proposeKbEntry(
+    { channel: "cli", actorId: "owner" },
+    {
+      project_id: opts.project?.trim() || p.source_ref?.project_id || undefined,
+      kind: opts.kind ?? "conclusion",
+      title,
+      content,
+      provenance: {
+        source: "dispatch",
+        refId: w.id,
+        ...(p.harness ? { harness: p.harness } : {}),
+      },
+    },
+  );
+}
+
 /**
  * 任务交付域 CLI 子命令（`pa delivery ...`）：
- *   - 派单查询与审阅：ls / diff / log
+ *   - 派单查询、审阅与结论沉淀：ls / diff / log / propose-kb
  *   - 个人 Web 网关接入与诊断：web-setup / web-status / web-unbind / web-logout
  */
 export async function runDeliveryCli(app: App, rest: string[]): Promise<void> {
@@ -239,6 +269,37 @@ export async function runDeliveryCli(app: App, rest: string[]): Promise<void> {
       return;
     }
     console.log(formatDeliveryLog(app, positionals[0], { step: values.step, tail: values.tail ? Number(values.tail) : undefined }));
+    return;
+  }
+
+  if (sub === "propose-kb") {
+    const { values, positionals } = parseArgs({
+      args: more,
+      options: {
+        title: { type: "string" },
+        content: { type: "string" },
+        kind: { type: "string" },
+        project: { type: "string" },
+        help: { type: "boolean", short: "h" },
+      },
+      allowPositionals: true,
+    });
+    if (values.help || !positionals[0]) {
+      console.log("用法：pa delivery propose-kb <dispatchId|ref> [--title <标题>] [--content <正文>] [--kind decision|conclusion|doc|howto|fact] [--project <项目>]");
+      return;
+    }
+    const kind = values.kind as "decision" | "conclusion" | "doc" | "howto" | "fact" | undefined;
+    if (kind && !["decision", "conclusion", "doc", "howto", "fact"].includes(kind)) {
+      throw new Error(`无效的 --kind：${kind}`);
+    }
+    const res = await proposeDispatchKb(app, positionals[0], {
+      title: values.title,
+      content: values.content,
+      kind,
+      project: values.project,
+    });
+    if (!res.ok) throw new Error(res.message);
+    console.log(`✅ ${res.message}${res.draftId ? `（${res.draftId}）` : ""}`);
     return;
   }
 
@@ -407,6 +468,6 @@ export async function runDeliveryCli(app: App, rest: string[]): Promise<void> {
   }
 
   throw new Error(
-    "用法：pa delivery ls [--state <过滤>] [--limit N] | diff <id> [--stat] | log <id> [--step <步骤>] | web-setup [选项] | web-status [--verify] | web-unbind | web-logout",
+    "用法：pa delivery ls [--state <过滤>] [--limit N] | diff <id> [--stat] | log <id> [--step <步骤>] | propose-kb <id> [选项] | web-setup [选项] | web-status [--verify] | web-unbind | web-logout",
   );
 }

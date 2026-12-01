@@ -370,6 +370,7 @@ export class CardService {
 /** 哪些失败值得发告警卡片：卡片和私信本身的投递失败不发（否则会循环告警）。 */
 export function failureWorthy(w: WorkItem): boolean {
   if (w.kind === "effect") {
+    if (w.reason === "unregistered") return false;
     const op = (w.payload as unknown as Effect).op;
     return op !== "card.upsert" && op !== "notify";
   }
