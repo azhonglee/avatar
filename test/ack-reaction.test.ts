@@ -735,6 +735,7 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
         { signal: new AbortController().signal, attempt: 1 },
       );
       await waitFor(() => deleted.length >= 1);
+      await getDeliveryBot(app)!.drainPendingAcks(2_000);
       assert.deepEqual(events.slice(0, 3), [`react:om_help_1:${ACK_REACTION_EMOJI}`, "reply:reply-om_help_1", "unreact:om_help_1:rx_1"]);
       assert.deepEqual(reacted[0], { messageId: "om_help_1", emoji: "OnIt", as: "bot", reactionId: "rx_1" });
       assert.deepEqual(deleted[0], { messageId: "om_help_1", reactionId: "rx_1", as: "bot" });
@@ -747,6 +748,7 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
         { signal: new AbortController().signal, attempt: 1 },
       );
       await waitFor(() => deleted.length >= 2);
+      await getDeliveryBot(app)!.drainPendingAcks(2_000);
       assert.deepEqual(events.slice(3, 6), [`react:om_ask_1:${ACK_REACTION_EMOJI}`, "reply:reply-om_ask_1", "unreact:om_ask_1:rx_2"]);
       assert.equal(app.store.get("bot.ack.om_ask_1"), "done");
       assert.equal(sent[1].markdown, "这是自由问答的回复。");
@@ -831,6 +833,7 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       assert.equal(deleted.length, delBeforeSlow, "addReaction 未落定前绝不能抢先调用 deleteReaction");
       releaseSlow("rx_slow_1");
       await waitFor(() => deleted.some((d) => d.messageId === "om_slow_rx"));
+      await getDeliveryBot(app)!.drainPendingAcks(2_000);
       assert.deepEqual(deleted.at(-1), { messageId: "om_slow_rx", reactionId: "rx_slow_1", as: "bot" });
       assert.equal(app.store.get("bot.ack.om_slow_rx"), "done");
       app.lark.addReaction = origAdd;
@@ -858,6 +861,7 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
         { signal: new AbortController().signal, attempt: 2 },
       );
       await waitFor(() => deleted.some((d) => d.messageId === "om_retry_notify"));
+      await restartedBot.drainPendingAcks(2_000);
       assert.equal(reacted.length, reactBeforeRetry + 1, "重试不得重复贴表情");
       assert.deepEqual(deleted.at(-1), { messageId: "om_retry_notify", reactionId: savedRetryRid, as: "bot" });
       assert.equal(app.store.get("bot.ack.om_retry_notify"), "done");
@@ -877,6 +881,7 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       );
       app.lark.notifyOwner = origNotify;
       await waitFor(() => deleted.some((d) => d.messageId === "om_mid_abort"));
+      await getDeliveryBot(app)!.drainPendingAcks(2_000);
       assert.equal(app.store.get("bot.ack.om_mid_abort"), "done");
 
       // 11) Transient deleteReaction failure degrades gracefully, preserves reaction_id (no premature "done"), and recovers on subsequent retry
@@ -940,6 +945,7 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       app.lark.notifyOwner = origNotifyForExhaust;
       assert.equal(app.ledger.get("chat:bot:om_exhaust")?.state, "dead");
       await waitFor(() => deleted.some((d) => d.messageId === "om_exhaust"));
+      await getDeliveryBot(app)!.drainPendingAcks(2_000);
       assert.equal(app.store.get("bot.ack.om_exhaust"), "done");
     } finally {
       app.store.db.close();
@@ -1066,6 +1072,7 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
 
       // 表情与回答并行（不阻塞），回复发出后由 effectHandler 异步撤回 OnIt
       await waitFor(() => mock.deletedReactions.length >= 1);
+      await getDeliveryBot(app)!.drainPendingAcks(2_000);
       const harnessTimes1 = fs.readFileSync(calledFile, "utf8").trim().split("\n").map(Number);
       assert.equal(harnessTimes1.length, 1);
       assert.equal(mock.reactions.length, 1);
@@ -1114,6 +1121,7 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       await app.engine.drain(["chat", "effect"]);
 
       await waitFor(() => mock.deletedReactions.length >= 2);
+      await getDeliveryBot(app)!.drainPendingAcks(2_000);
       const harnessTimes2 = fs.readFileSync(calledFile, "utf8").trim().split("\n").map(Number);
       assert.equal(harnessTimes2.length, 2);
       assert.equal(mock.reactions.length, 2);
@@ -1234,6 +1242,7 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       assert.equal(reactCallsAtContextLoad, 1, "确认表情必须在加载会话背景前发起");
       assert.equal(lateReactCalls, 1);
       await waitFor(() => lateClearCalls === 1);
+      await getDeliveryBot(app)!.drainPendingAcks(2_000);
       assert.equal(app.store.get("pw.agent.ack.msg-late-denied"), "done");
 
       // 4) Upstream reaction failure (status=500 -> 502) degrades gracefully, still replies, and does NOT attempt delete
@@ -1369,6 +1378,7 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       assert.equal(crashFx.length, 1);
       assert.equal(crashFx[0].op, "notify");
       await waitFor(() => mock.deletedReactions.some((r) => r.messageId === "msg-pw-crash"));
+      await getDeliveryBot(app)!.drainPendingAcks(2_000);
       assert.equal(mock.reactions.length, reactsBeforeCrash, "中断恢复不得重新贴 OnIt");
       assert.equal(app.store.get("pw.agent.ack.msg-pw-crash"), "done");
 
@@ -1390,6 +1400,7 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       await app.engine.drain(["effect"]);
       assert.equal(app.ledger.get("eff:pw-perm")?.state, "dead");
       await waitFor(() => mock.deletedReactions.some((r) => r.messageId === "msg-pw-perm"));
+      await getDeliveryBot(app)!.drainPendingAcks(2_000);
       assert.equal(app.store.get("pw.agent.ack.msg-pw-perm"), "done");
 
       // 11) Upstream DELETE /v1/reactions failure (500 -> 502, transient) degrades gracefully, never fails pw.reply, preserves "added" for recovery
@@ -1435,6 +1446,7 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
         hooks,
       );
       await waitFor(() => mock.deletedReactions.some((r) => r.messageId === "msg-pw-pending"));
+      await getDeliveryBot(app)!.drainPendingAcks(2_000);
       assert.equal(app.store.get("pw.agent.ack.msg-pw-pending"), "done");
 
       // 13) Confirmed work-context draft pw.reply (no pw.agent.ack.<mid>) NEVER calls DELETE /v1/reactions
@@ -1522,6 +1534,7 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       app.effectHooks.pwReply = origPwReply;
       assert.equal(app.ledger.get("eff:pw-exhaust")?.state, "dead");
       await waitFor(() => mock.deletedReactions.some((r) => r.messageId === "msg-pw-exhaust"));
+      await getDeliveryBot(app)!.drainPendingAcks(2_000);
       assert.equal(app.store.get("pw.agent.ack.msg-pw-exhaust"), "done");
 
       // 17) Restart recovery when agent_trigger was turned off (send_replies still on) symmetrically clears persisted OnIt
