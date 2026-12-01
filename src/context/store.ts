@@ -1,6 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { isRealActorName, isRealConvName, realConvName } from "../util.ts";
 import type { CtxConvOverride, CtxDraftKind, CtxItemKind, CtxItemStatus, CtxPriority, CtxSource } from "./types.ts";
+
+export { isRealActorName, isRealConvName, realConvName };
 
 /**
  * 工作图谱存储：观测（原始信号）→ 项目 / 事项 / 知识 / 动态 / 人 / 冲突 / 草稿，每条事实挂证据。
@@ -163,28 +166,6 @@ export function norm(s: string): string {
 }
 
 /** 提取真实会话名：剥离 "私聊：" 前缀后排除占位名（空 / "私聊" / "本人" / 纯数字）；群聊排除 "群聊" / "群聊(...)" */
-export function realConvName(s: string): string {
-  const t = s.trim();
-  if (!t) return "";
-  if (t.startsWith("私聊：")) {
-    const rest = t.slice("私聊：".length).trim();
-    if (!rest || rest === "私聊" || rest === "本人" || !isRealActorName(rest)) return "";
-    return rest;
-  }
-  if (/^(群聊|私聊)($|\()/.test(t)) return "";
-  return t;
-}
-
-/** 占位会话名（个人 Web 未查到名称时的“群聊(…)”/“私聊：数字”，或 lark-cli 缺 chat_name 时的“群聊”/“私聊”）不能证明是同一会话 */
-export function isRealConvName(s: string): boolean {
-  return !!realConvName(s);
-}
-
-/** 个人 Web 拿不到姓名时 actor_name 是原生数字 ID，不能用来比对 */
-export function isRealActorName(s: string): boolean {
-  return !!s && !/^\d+$/.test(s);
-}
-
 function grams(s: string): Set<string> {
   const n = norm(s);
   const g = new Set<string>();

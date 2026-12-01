@@ -106,8 +106,8 @@ export function meta(app: App, version: string): Meta {
     version,
     owner: { open_id: cfg.owner.open_id, timezone: cfg.owner.timezone },
     harnesses: Object.keys(cfg.harnesses),
-    roles: { brain: cfg.roles.brain, reviewer: cfg.roles.reviewer, default_harness: cfg.dispatch.default_harness || cfg.roles.brain },
-    repos: Object.entries(cfg.dispatch.repos).map(([alias, v]) =>
+    roles: { brain: cfg.roles.brain, reviewer: cfg.roles.reviewer, default_harness: cfg.delivery.dispatch.default_harness || cfg.roles.brain },
+    repos: Object.entries(cfg.delivery.dispatch.repos).map(([alias, v]) =>
       typeof v === "string" ? { alias, path: v } : { alias, path: v.path, verify: v.verify, provider: v.provider },
     ),
     providers: Object.entries(cfg.delivery.providers).map(([name, p]) => ({ name, type: p.type })),
@@ -426,7 +426,7 @@ export function setupStatus(app: App): SetupStatusView {
       last_cycle: ctxStatus.last_cycle,
       running: ctxStatus.running,
     },
-    repos_count: Object.keys(app.cfg.dispatch.repos).length,
+    repos_count: Object.keys(app.cfg.delivery.dispatch.repos).length,
     cards_enabled: Boolean(app.cfg.cards.enabled && app.ext.cards),
   };
 }

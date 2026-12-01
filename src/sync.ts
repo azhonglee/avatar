@@ -4,6 +4,7 @@ import type {
   BrainSnapshotRequest,
   BrainSnapshotResult,
   ContextStatusSnapshot,
+  ConvDenyRules,
   DelegateItemRequest,
   DelegateItemResult,
   DeliveryCapabilities,
@@ -57,8 +58,11 @@ export interface ContextSyncProvider {
   brainSnapshot?(access: AccessContext, req: BrainSnapshotRequest): BrainSnapshotResult;
   runBrainSession?<T>(access: AccessContext, opts: RunBrainSessionOpts<T>): Promise<RunBrainSessionResult<T>>;
   isConvDenied?(convIds: string[], convName: string, chatNameResolved: boolean): boolean;
+  convDenyRules?(): ConvDenyRules;
   proposeKbEntry?(access: AccessContext, req: ProposeKbEntryRequest): Promise<ProposeKbEntryResult>;
   recordConvAlias?(req: RecordConvAliasRequest): void;
+  lookupConvAlias?(kind: "chat_name" | "actor", nativeId: string): string;
+  clearConvAliases?(): void;
   contextStatus?(): ContextStatusSnapshot;
   syncKb?(project?: string): Promise<KbSyncResult>;
   createKbDoc?(req: { category: string; title: string; markdown: string; filename?: string; project?: string; rescan?: boolean }): Promise<string>;
@@ -172,6 +176,25 @@ export class DomainSync {
     return false;
   }
 
+  convDenyRules(): ConvDenyRules {
+    if (!this.ctx?.convDenyRules) return { rules: [], exactNames: [] };
+    try {
+      return this.ctx.convDenyRules();
+    } catch (e) {
+      log("warn", "获取工作上下文会话排除规则失败", { err: errMsg(e) });
+      return { rules: [], exactNames: [] };
+    }
+  }
+
+  lookupConvAlias(kind: "chat_name" | "actor", nativeId: string): string {
+    if (!this.ctx?.lookupConvAlias || !nativeId.trim()) return "";
+    try {
+      return this.ctx.lookupConvAlias(kind, nativeId);
+    } catch {
+      return "";
+    }
+  }
+
   contextStatus(): ContextStatusSnapshot {
     try {
       return this.ctx?.contextStatus?.() ?? { enabled: false, last_cycle: null, running: false };
@@ -268,6 +291,15 @@ export class DomainSync {
       this.ctx.recordConvAlias(req);
     } catch (e) {
       log("warn", "记录会话别名失败", { chatId: req.chatId, err: errMsg(e) });
+    }
+  }
+
+  clearConvAliases(): void {
+    if (!this.ctx?.clearConvAliases) return;
+    try {
+      this.ctx.clearConvAliases();
+    } catch (e) {
+      log("warn", "清理会话别名失败", { err: errMsg(e) });
     }
   }
 }

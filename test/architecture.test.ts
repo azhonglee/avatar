@@ -45,23 +45,16 @@ const WEB_API_TYPES_FILE = path.join(WEB_SRC_DIR, "api", "types.ts");
 
 /**
  * 阶段过渡期显式 baseline 白名单（只减不增）：
- *   - Phase 3 迁走 personal-web*.ts 后清零 RULE6_BASELINE；
- *   - Phase 4 迁完 dispatch / 删 Web 派单页后清零 RULE7_BASELINE、RULE8_BASELINE、RULE9_CTX_TABLE_BASELINE。
+ *   - Phase 3 已清零 RULE6_BASELINE（工作上下文传递闭包零网关依赖）；
+ *   - Phase 4 迁完 dispatch / 删 Web 派单页 / 注入 setup 钩子后清零 RULE8_BASELINE。
  */
-const RULE6_BASELINE = new Set<string>([
-  "src/context/cli.ts",
-  "src/context/connectors.ts",
-  "src/context/index.ts",
-  "src/context/personal-web-setup.ts",
-  "src/context/personal-web.ts",
-  "src/context/views.ts",
-]);
+const RULE6_BASELINE = new Set<string>([]);
 
 const RULE7_BASELINE = new Set<string>([]);
 
 const RULE8_BASELINE = new Set<string>([
-  "src/setup.ts -> src/context/personal-web.ts",
-  "src/setup.ts -> src/context/personal-web-setup.ts",
+  "src/setup.ts -> src/delivery/personal-web.ts",
+  "src/setup.ts -> src/delivery/personal-web-setup.ts",
   "src/api/queries.ts -> src/delivery/body.ts",
 ]);
 
@@ -320,7 +313,7 @@ test("架构边界 #5：双域传递闭包零互引、两域禁导 src/api/types
   );
 });
 
-test("架构边界 #6：工作上下文传递闭包零网关依赖（含 Phase 2 过渡 baseline）", () => {
+test("架构边界 #6：工作上下文传递闭包零网关依赖", () => {
   const graph = buildSrcImportGraph();
   const violations: string[] = [];
   for (const file of listTsFiles(CONTEXT_DIR)) {
@@ -328,8 +321,6 @@ test("架构边界 #6：工作上下文传递闭包零网关依赖（含 Phase 2
     const reach = reachableWithPath(graph, file);
     for (const [target, trail] of reach) {
       if (isInside(target, GATEWAY_DIR)) {
-        // Phase 2 过渡边：src/workflows/agent.ts 将在 Phase 3 迁入 src/delivery/bot.ts 后自动消除
-        if (trail.some((p) => relFromRoot(p) === "src/workflows/agent.ts")) continue;
         violations.push(`${trail.map(relFromRoot).join(" -> ")}`);
         break;
       }

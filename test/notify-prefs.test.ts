@@ -56,7 +56,7 @@ test("免打扰时段按 owner.timezone 计算", () => {
 function fakeApp(notifyCfg: Partial<Config["notify"]> = {}, kv: Record<string, string> = {}) {
   const cfg = {
     owner: { open_id: "ou_owner", timezone: SH },
-    notify: { quiet_start: "", quiet_end: "", types: { candidate: true, progress: true, result: true, failure: true, brief: true }, ...notifyCfg },
+    notify: { quiet_start: "", quiet_end: "", types: { progress: true, result: true, failure: true, brief: true, nudge: true }, ...notifyCfg },
   } as unknown as Config;
   return { cfg, store: { get: (k: string) => kv[k] } } as unknown as App;
 }
@@ -64,7 +64,7 @@ function fakeApp(notifyCfg: Partial<Config["notify"]> = {}, kv: Record<string, s
 test("门控：按类型关闭、失败总是发送、未标注类型的私信照发、已有卡片原地更新不延后、读取实时配置", () => {
   const night = T("2026-01-15T15:00:00Z");
   const end = T("2026-01-16T00:00:00Z");
-  const app = fakeApp({ ...NIGHT, types: { candidate: false, progress: true, result: true, failure: false, brief: true, nudge: false } }, { "card.msg.dispatch:g_old": "om_1" });
+  const app = fakeApp({ ...NIGHT, types: { progress: true, result: true, failure: false, brief: true, nudge: false } }, { "card.msg.dispatch:g_old": "om_1" });
   const gate = notifyGate(app, () => night);
   // 按类型关闭
   assert.equal(gate("nudge", notify("x", "nudge")), false);
@@ -103,6 +103,7 @@ before(() => {
   fs.writeFileSync(
     file,
     JSON.stringify({
+      config_version: 2,
       data_dir: path.join(tmp, "data"),
       bins: { lark: path.join(ROOT, "test/stubs/lark-cli"), acpx: path.join(ROOT, "test/stubs/acpx") },
       harnesses: { claude: { agent: "claude" } },

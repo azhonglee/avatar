@@ -56,6 +56,7 @@ before(() => {
   fs.writeFileSync(
     file,
     JSON.stringify({
+      config_version: 2,
       data_dir: path.join(tmp, "data"),
       bins: { lark: path.join(STUBS, "ctx-lark"), acpx: path.join(STUBS, "acpx"), bytedcli: path.join(STUBS, "ctx-bytedcli") },
       harnesses: { claude: { agent: "claude" }, cx: { type: "codex-exec", cmd: path.join(STUBS, "ctx-codex"), sandbox: "danger-full-access" } },
@@ -353,7 +354,7 @@ test("自主等级：默认不替你建任务；开启 create_own_todo 后只为
   await runOnce();
   const it = itemBy(/^补 Ark v2 文档$/)!;
   assert.equal(effects(`context:own-todo:${it.id}`).length, 0, "默认关闭");
-  app.cfg.context.autonomy.create_own_todo = true;
+  app.cfg.context.proactive.autonomy.create_own_todo = true;
   try {
     svc.autonomy([svc.store.item(it.id)!]);
     svc.autonomy([svc.store.item(it.id)!]);
@@ -361,7 +362,7 @@ test("自主等级：默认不替你建任务；开启 create_own_todo 后只为
     assert.equal(fx.length, 1);
     assert.equal(fx[0].payload.op, "task.create_own");
   } finally {
-    app.cfg.context.autonomy.create_own_todo = false;
+    app.cfg.context.proactive.autonomy.create_own_todo = false;
   }
 });
 
@@ -898,9 +899,9 @@ test("分时段采集调度：活跃时段高频、非活跃时段低频/暂停�
 test("ContextService.start：DST 回拨重复小时不跳小时/不死循环，且支持热更新调度配置", async (t) => {
   const prevTz = app.cfg.owner.timezone;
   const prevSched = structuredClone(app.cfg.context.schedule);
-  const prevMorning = app.cfg.context.morning;
-  const prevEvening = app.cfg.context.evening;
-  const prevWeekly = app.cfg.context.weekly;
+  const prevMorning = app.cfg.context.proactive.morning;
+  const prevEvening = app.cfg.context.proactive.evening;
+  const prevWeekly = app.cfg.context.proactive.weekly;
   const origEnqueue = svc.enqueue.bind(svc);
   const enqueued: string[] = [];
   svc.enqueue = (id) => {
@@ -919,9 +920,9 @@ test("ContextService.start：DST 回拨重复小时不跳小时/不死循环，�
   try {
     // America/New_York 2026-11-01：05:59Z=01:59 EDT，06:00Z=01:00 EST（回拨重复小时）
     app.cfg.owner.timezone = "America/New_York";
-    app.cfg.context.morning = "30 8 1 1 *";
-    app.cfg.context.evening = "30 18 1 1 *";
-    app.cfg.context.weekly = "0 17 1 1 *";
+    app.cfg.context.proactive.morning = "30 8 1 1 *";
+    app.cfg.context.proactive.evening = "30 18 1 1 *";
+    app.cfg.context.proactive.weekly = "0 17 1 1 *";
     app.cfg.context.schedule = { active_start: "22:00", active_end: "03:00", active_interval_min: 10, idle_interval_min: 60 };
 
     // 1) 跨过 DST 回拨边界（05:55Z → 07:05Z）：重复小时内每 10 分钟正常触发，槽位互不碰撞
@@ -970,14 +971,15 @@ test("ContextService.start：DST 回拨重复小时不跳小时/不死循环，�
     svc.enqueue = origEnqueue;
     app.cfg.owner.timezone = prevTz;
     app.cfg.context.schedule = prevSched;
-    app.cfg.context.morning = prevMorning;
-    app.cfg.context.evening = prevEvening;
-    app.cfg.context.weekly = prevWeekly;
+    app.cfg.context.proactive.morning = prevMorning;
+    app.cfg.context.proactive.evening = prevEvening;
+    app.cfg.context.proactive.weekly = prevWeekly;
   }
 });
 
 test("loadConfig 校验分时段采集调度非法配置", () => {
   const baseYaml = (scheduleBlock: string) => `
+config_version: 2
 owner: { open_id: ou_owner }
 data_dir: ${path.join(tmp, "cfg-check-data")}
 harnesses: { claude: { agent: claude } }
@@ -1015,6 +1017,7 @@ test("智能群关注（smart）：按未关事项/项目/大群参与度动态�
     fs.writeFileSync(
       cfgFile,
       JSON.stringify({
+        config_version: 2,
         data_dir: path.join(isoDir, "data"),
         bins: { lark: path.join(STUBS, "ctx-lark"), acpx: path.join(STUBS, "acpx"), bytedcli: path.join(STUBS, "ctx-bytedcli") },
         harnesses: { cx: { type: "codex-exec", cmd: path.join(STUBS, "ctx-codex"), sandbox: "danger-full-access" } },

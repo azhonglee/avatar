@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { initApp, runConfiguredJob, runDispatchOnce, type App } from "./app.ts";
 import { runDaemon } from "./runtime.ts";
-import { loadConfig } from "./config.ts";
+import { ConfigMigrationError, loadConfig } from "./config.ts";
 import {
   acquirePaLock,
   detectPaManagedForegroundMode,
@@ -15,14 +15,23 @@ import {
 } from "./daemon.ts";
 import { formatReport, runDoctor } from "./doctor.ts";
 import { decide, type Profile } from "./guard.ts";
+import { runAgentJob, statusText } from "./jobs.ts";
 import { createApp } from "./modules.ts";
-import { SetupCancelledError, formatConsoleLinkLines, formatPaRunningModeHint, runPaDown, runPaSetup, runPaUp } from "./setup.ts";
+import {
+  SetupCancelledError,
+  formatConsoleLinkLines,
+  formatPaRunningModeHint,
+  runPaConfigRepair,
+  runPaDown,
+  runPaSetup,
+  runPaUp,
+} from "./setup.ts";
 import { errMsg } from "./util.ts";
-import { runAgentJob, statusText } from "./workflows/agent.ts";
 
 const USAGE = `用法：pa <命令>
 
   setup [选项]                交互式引导配置、飞书登录、可选网关接入并一键后台启动（可重复执行）
+  setup repair [--config <f>] 将旧版 v1 / 半迁移 config.yaml 一键保注释迁移到 config_version: 2（自动备份 .bak）
   up [--gateway-config <f>]   一键后台启动（若启用本机个人 Web 网关会一并拉起，并提示控制台地址）
   down [--gateway-config <f>] 一键优雅停止（先停 Avatar，若启用本机个人 Web 网关则顺带停止）
   doctor                      检查依赖、登录状态和初始化情况
@@ -44,10 +53,10 @@ const USAGE = `用法：pa <命令>
   kb rescan [--project <项目>] 触发 LLM Wiki 重新扫描源文件并入队索引
   kb sync [--project <项目>]   将工作图谱知识同步到 LLM Wiki 源文件并触发索引
   context split <项目>        把一个大项目拆成子项目（模型归类，可重复执行）
-  context web-setup [选项]           自动配置个人 Web 网关地址并同步只读令牌到 <data_dir>/gateway.env（0600）
-  context web-status [--verify]      查询独立飞书个人 Web 网关的连接与缓存状态（登录/登出请使用 feishu-gateway）
-  context web-unbind          解除当前工作区与个人 Web 账号的绑定并重置本地网关游标（切换网关账号时使用）
-  context web-logout          删除旧版残留在本机数据目录的个人 Web 会话凭据（feishu-web.json）
+  delivery web-setup [选项]          自动配置个人 Web 网关地址并同步只读令牌到 <data_dir>/gateway.env（0600）
+  delivery web-status [--verify]     查询独立飞书个人 Web 网关的连接与缓存状态（登录/登出请使用 feishu-gateway）
+  delivery web-unbind         解除当前工作区与个人 Web 账号的绑定并重置本地网关游标（切换网关账号时使用）
+  delivery web-logout         删除旧版残留在本机数据目录的个人 Web 会话凭据（feishu-web.json）
   status                      最近 24 小时的派单、作业，以及重试中/失败的事件和飞书写入
   console [--rotate]          打印控制台登录链接（--rotate 作废旧链接）；常驻进程运行时可用
   command <名称> [JSON|--help] 执行命令或查看参数 schema，如 pa command context.item_create --help
@@ -62,6 +71,24 @@ async function main(): Promise<void> {
   if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h") return void process.stdout.write(USAGE);
 
   if (cmd === "setup") {
+    if (rest[0] === "repair") {
+      const { values } = parseArgs({
+        args: rest.slice(1),
+        options: {
+          help: { type: "boolean", short: "h" },
+          config: { type: "string" },
+        },
+        allowPositionals: false,
+      });
+      if (values.help) {
+        console.log(`用法：pa setup repair [--config <config.yaml>]
+
+将旧版 v1 或半迁移的 config.yaml 一键保注释迁移到 config_version: 2（原文件备份为 .bak）。`);
+        return;
+      }
+      runPaConfigRepair({ configPath: values.config });
+      return;
+    }
     const { values } = parseArgs({
       args: rest,
       options: {
@@ -269,10 +296,11 @@ async function main(): Promise<void> {
       const notes = await initApp(app);
       const kbSpace = app.store.get("kb.space");
       const kbRoot = app.store.get("kb.root");
-      const kbInfo = !cfg.kb.enabled
+      const kbCfg = cfg.context.kb;
+      const kbInfo = !kbCfg.enabled
         ? "已关闭"
-        : cfg.kb.provider === "llm_wiki"
-          ? `LLM Wiki（${cfg.kb.llm_wiki.url} · 项目 ${app.store.get("kb.llm_wiki.project_name") || cfg.kb.llm_wiki.project}）`
+        : kbCfg.provider === "llm_wiki"
+          ? `LLM Wiki（${kbCfg.llm_wiki.url} · 项目 ${app.store.get("kb.llm_wiki.project_name") || kbCfg.llm_wiki.project}）`
           : kbRoot
             ? `${kbSpace}（我的文档库 / 根节点 ${kbRoot}）`
             : (kbSpace ?? "未初始化");
@@ -357,7 +385,7 @@ async function main(): Promise<void> {
       if (!file) throw new Error("用法：pa publish-doc <file.md> [--title 标题] [--parent 知识库分类或节点名]");
       const md = fs.readFileSync(file, "utf8");
       const title = values.title ?? md.match(/^#\s+(.+)$/m)?.[1] ?? file;
-      if (cfg.kb.provider === "llm_wiki" || values.parent) {
+      if (cfg.context.kb.provider === "llm_wiki" || values.parent) {
         const r = await app.commands.exec(
           "kb.write",
           { title, content: md, ...(values.parent ? { category: values.parent } : {}) },
@@ -438,6 +466,10 @@ main().catch((e) => {
   if (e instanceof SetupCancelledError) {
     if (!e.reported) console.log(`\n${e.message}`);
     process.exit(130);
+  }
+  if (e instanceof ConfigMigrationError) {
+    console.error(`错误：${e.message}`);
+    process.exit(e.exitCode);
   }
   console.error(`错误：${errMsg(e)}`);
   process.exit(1);

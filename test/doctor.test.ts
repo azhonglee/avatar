@@ -35,6 +35,7 @@ before(() => {
   fs.writeFileSync(
     file,
     `
+config_version: 2
 data_dir: ${path.join(tmp, "data")}
 bins: { lark: ${path.join(STUBS, "lark-cli")}, acpx: ${path.join(STUBS, "acpx")} }
 owner: { open_id: ou_owner }
@@ -44,12 +45,12 @@ harnesses:
     agent: codex
     env: { API_KEY: "\${PA_DOCTOR_TEST_KEY}" }
 roles: { brain: claude, reviewer: codex }
-dispatch:
-  repos:
-    demo: { path: ${repo}, verify: "npm test" }
-    gone: ${path.join(tmp, "nope")}
-    plain: ${path.join(tmp, "not-a-repo")}
 delivery:
+  dispatch:
+    repos:
+      demo: { path: ${repo}, verify: "npm test" }
+      gone: ${path.join(tmp, "nope")}
+      plain: ${path.join(tmp, "not-a-repo")}
   providers:
     gh: { type: github, token_env: PA_DOCTOR_GH_TOKEN }
     lab: { type: gitlab }
@@ -105,9 +106,9 @@ test("未初始化：仓库问题、令牌与环境变量提醒；ready=false", 
 test("初始化完成、问题修好后 ready=true；心跳过期只是提醒", async () => {
   const { store, cfg } = app;
   store.set("kb.space", "sp_1");
-  for (const n of cfg.kb.nodes) store.set(`kb.node.${n}`, `node_${n}`);
-  delete cfg.dispatch.repos.gone;
-  delete cfg.dispatch.repos.plain;
+  for (const n of cfg.context.kb.nodes) store.set(`kb.node.${n}`, `node_${n}`);
+  delete cfg.delivery.dispatch.repos.gone;
+  delete cfg.delivery.dispatch.repos.plain;
   let r = await runDoctor(app, { env: {} });
   assert.equal(r.ready, true, JSON.stringify(r.checks.filter((c) => c.status === "fail")));
   store.set("daemon.heartbeat", `host:1:abc|${Date.now() - 5000}`);
@@ -203,7 +204,8 @@ test("pa doctor：打印报告，未就绪时退出码非 0", () => {
   const cfgFile = path.join(fresh, "config.yaml");
   fs.writeFileSync(
     cfgFile,
-    `data_dir: ${path.join(fresh, "data")}
+    `config_version: 2
+data_dir: ${path.join(fresh, "data")}
 bins: { lark: ${path.join(STUBS, "lark-cli")}, acpx: ${path.join(STUBS, "acpx")} }
 harnesses: { claude: { agent: claude } }
 roles: { brain: claude }
@@ -234,6 +236,7 @@ test("doctor：codex-exec 执行者检查 cmd 可执行性，不要求 agent/age
   fs.writeFileSync(
     cfgFile,
     JSON.stringify({
+      config_version: 2,
       data_dir: path.join(dir, "data"),
       bins: { lark: path.join(STUBS, "lark-cli"), acpx: "/no/such/acpx" },
       harnesses: {
@@ -283,6 +286,7 @@ test("doctor：codex-exec 执行者检查 cmd 可执行性，不要求 agent/age
     fs.writeFileSync(
       cf2,
       JSON.stringify({
+        config_version: 2,
         data_dir: path.join(d2, "data"),
         bins: { lark: path.join(STUBS, "lark-cli"), acpx: "/no/such/acpx" },
         harnesses: { cx: { type: "codex-exec", cmd: fakeCmd, extraArgs } },

@@ -229,20 +229,22 @@ before(async () => {
   fs.writeFileSync(
     file,
     JSON.stringify({
+      config_version: 2,
       data_dir: path.join(tmp, "data"),
       bins: { lark: path.join(ROOT, "test/stubs/lark-cli"), acpx: path.join(ROOT, "test/stubs/acpx"), bytedcli: BYTEDCLI },
       harnesses: { claude: { agent: "claude" }, codex: { agent: "codex" } },
       roles: { brain: "claude", reviewer: "codex" },
       owner: { open_id: "ou_owner" },
-      dispatch: {
-        repos: {
-          gh: { path: repos.gh, provider: "gh" },
-          gl: { path: repos.gl, provider: "gl", target_branch: "main" },
-          cb: { path: repos.cb, provider: "cb" },
-          local: { path: repos.local },
-        },
-      },
       delivery: {
+        enabled: true,
+        dispatch: {
+          repos: {
+            gh: { path: repos.gh, provider: "gh" },
+            gl: { path: repos.gl, provider: "gl", target_branch: "main" },
+            cb: { path: repos.cb, provider: "cb" },
+            local: { path: repos.local },
+          },
+        },
         providers: {
           gh: { type: "github", base_url: `${srv}/gh`, token_env: "PA_TEST_GH_TOKEN" },
           gl: { type: "gitlab", base_url: `${srv}/gl`, token_env: "PA_TEST_GL_TOKEN" },

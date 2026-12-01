@@ -67,13 +67,16 @@ before(() => {
   fs.writeFileSync(
     env.PA_CONFIG,
     `
+config_version: 2
 data_dir: ${path.join(tmp, "data")}
 bins: { lark: ${path.join(STUBS, "lark-cli")}, acpx: ${path.join(STUBS, "acpx")} }
 harnesses:
   claude: { agent: claude }
   codex: { agent: codex }
 roles: { brain: claude, reviewer: codex }
-dispatch: { default_harness: claude, repos: { demo: ${repo} } }
+delivery:
+  enabled: true
+  dispatch: { default_harness: claude, repos: { demo: ${repo} } }
 events: { bot_messages: true, doc_comments: true, minutes: false }
 engine: { tick_ms: 100, retry_base_ms: 300, lease_sec: 3 }
 server: { port: 0 }
@@ -261,22 +264,26 @@ test("run：常驻进程处理主人私信指令和文档评论事件（直写 c
   fs.writeFileSync(
     ctxCfgPath,
     `
+config_version: 2
 data_dir: ${path.join(tmp, "data")}
 bins: { lark: ${path.join(STUBS, "lark-cli")}, acpx: ${path.join(STUBS, "acpx")} }
 harnesses:
   claude: { agent: claude }
   codex: { agent: codex }
 roles: { brain: claude, reviewer: codex }
-dispatch: { default_harness: claude, repos: { demo: ${path.join(tmp, "demo-repo")} } }
+delivery:
+  enabled: true
+  dispatch: { default_harness: claude, repos: { demo: ${path.join(tmp, "demo-repo")} } }
 events: { bot_messages: true, doc_comments: true, minutes: false }
 engine: { tick_ms: 100, retry_base_ms: 300, lease_sec: 3 }
 server: { port: 0 }
 context:
   enabled: true
   schedule: { active_interval_min: 1440, idle_interval_min: 1440 }
-  morning: "0 0 1 1 *"
-  evening: "0 0 1 1 *"
-  weekly: "0 0 1 1 *"
+  proactive:
+    morning: "0 0 1 1 *"
+    evening: "0 0 1 1 *"
+    weekly: "0 0 1 1 *"
   sources: { im: false, meego: false, tasks: false, minutes: false, calendar: false, docs: true }
 `,
   );

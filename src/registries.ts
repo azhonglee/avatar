@@ -185,6 +185,7 @@ export class DaemonRegistry {
   private preflights: (() => Promise<void> | void)[] = [];
   private inits: (() => Promise<string[] | void> | string[] | void)[] = [];
   private starters: (() => Stoppable | undefined)[] = [];
+  private shutdowns: (() => Promise<void> | void)[] = [];
   private features = new Map<string, () => boolean>();
 
   addPreflight(fn: () => Promise<void> | void): void {
@@ -197,6 +198,10 @@ export class DaemonRegistry {
 
   addService(fn: () => Stoppable | undefined): void {
     this.starters.push(fn);
+  }
+
+  addShutdown(fn: () => Promise<void> | void): void {
+    this.shutdowns.push(fn);
   }
 
   setFeature(name: string, enabled: () => boolean): void {
@@ -233,5 +238,9 @@ export class DaemonRegistry {
       }
     }
     return started;
+  }
+
+  async runShutdowns(): Promise<void> {
+    await Promise.allSettled(this.shutdowns.map((fn) => Promise.resolve(fn())));
   }
 }

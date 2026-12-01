@@ -440,6 +440,7 @@ fs.writeFileSync(
   configFile,
   JSON.stringify(
     {
+      config_version: 2,
       data_dir: path.join(tmp, "data"),
       bins: {
         lark: path.join(ROOT, "test/stubs/lark-cli"),
@@ -451,11 +452,14 @@ fs.writeFileSync(
         codex: { agent: "codex", model: "o4-mini" },
       },
       roles: { brain: "claude", reviewer: "claude" },
-      dispatch: {
-        default_harness: "codex",
-        max_parallel: 2,
-        repos: {
-          avatar: { path: demoRepo, verify: "npm test", target_branch: "main" },
+      delivery: {
+        enabled: true,
+        dispatch: {
+          default_harness: "codex",
+          max_parallel: 2,
+          repos: {
+            avatar: { path: demoRepo, verify: "npm test", target_branch: "main" },
+          },
         },
       },
       budget: { daily_usd: 5, per_task_usd: 1.5 },

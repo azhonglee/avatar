@@ -63,7 +63,7 @@ export type Effect =
   | { op: "task.create_own"; args: { summary: string; description: string; due?: string; item_id?: string } };
 
 /** 通知类型，对应 config.notify.types，用于免打扰与开关 */
-export type NotifyKind = "candidate" | "progress" | "result" | "failure" | "brief" | "nudge";
+export type NotifyKind = "progress" | "result" | "failure" | "brief" | "nudge";
 
 export interface Patch<P> {
   state?: string;

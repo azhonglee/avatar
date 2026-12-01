@@ -13,7 +13,7 @@ import { WebSocketServer } from "ws";
 import { createApp } from "../src/modules.ts";
 import { loadConfig } from "../src/config.ts";
 import { ContextService } from "../src/context/index.ts";
-import { PersonalWebBridge } from "../src/context/personal-web.ts";
+import { PersonalWebBridge } from "../src/delivery/personal-web.ts";
 import {
   assertTerminalWidthForQr,
   classifyCliExitCode,
@@ -618,6 +618,7 @@ describe("independent feishu-gateway daemon (Unix socket, scope isolation, SSE c
     fs.writeFileSync(
       appCfgPath,
       YAML.stringify({
+        config_version: 2,
         data_dir: appDir,
         owner: { open_id: "ou_owner" },
         cards: { enabled: false },
@@ -627,7 +628,10 @@ describe("independent feishu-gateway daemon (Unix socket, scope isolation, SSE c
           enabled: true,
           understand: true,
           groups: "spoken",
-          personal_web: {
+        },
+        delivery: {
+          enabled: true,
+          gateway: {
             enabled: true,
             gateway_socket: sockPath,
             send_replies: false,
@@ -648,7 +652,7 @@ describe("independent feishu-gateway daemon (Unix socket, scope isolation, SSE c
     const gwClient = new FeishuGatewayClient({ socketPath: sockPath, readToken: tokens.readToken, replyToken: tokens.replyToken });
     const agentTriggers: { message_id: string; prompt: string }[] = [];
 
-    const bridge = new PersonalWebBridge(app, svc.store, {
+    const bridge = new PersonalWebBridge(app, {
       gatewayClient: gwClient,
       watchIntervalMs: 100,
       onAgentTrigger: (t) => agentTriggers.push({ message_id: t.message_id, prompt: t.prompt }),
@@ -692,7 +696,7 @@ describe("independent feishu-gateway daemon (Unix socket, scope isolation, SSE c
       );
 
       // 4) Restart Avatar bridge -> catches up seamlessly from persisted cursor without losing m-missed-2
-      const bridge2 = new PersonalWebBridge(app, svc.store, {
+      const bridge2 = new PersonalWebBridge(app, {
         gatewayClient: gwClient,
         watchIntervalMs: 100,
         onAgentTrigger: (t) => agentTriggers.push({ message_id: t.message_id, prompt: t.prompt }),
@@ -735,9 +739,9 @@ describe("independent feishu-gateway daemon (Unix socket, scope isolation, SSE c
       const resetTokens = resetStore.resolveTokens();
       const resetServer = await startGatewayServer(resetCfg, resetSvc, resetTokens, { heartbeatMs: 1_000 });
       const resetClient = new FeishuGatewayClient({ socketPath: resetSock, readToken: resetTokens.readToken });
-      app.store.set("ctx.pw_gateway.cursor", "9999");
+      app.store.set("pw.gateway.cursor", "9999");
       const resetTriggers: string[] = [];
-      const bridge3 = new PersonalWebBridge(app, svc.store, {
+      const bridge3 = new PersonalWebBridge(app, {
         gatewayClient: resetClient,
         watchIntervalMs: 50,
         onAgentTrigger: (t) => resetTriggers.push(t.message_id),

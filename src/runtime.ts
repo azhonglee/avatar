@@ -5,7 +5,7 @@ import { notifyPaDaemonReady, watchPaParentDeath } from "./daemon.ts";
 import { EventSupervisor } from "./events.ts";
 import { startServer, type ConsoleServer } from "./server/index.ts";
 import { errMsg, log } from "./util.ts";
-import { enqueueJob, resolveJobPrompt } from "./workflows/agent.ts";
+import { enqueueJob, resolveJobPrompt } from "./jobs.ts";
 
 /**
  * 常驻进程运行器：各域 preflight + 开放平台事件长连接 + 定时任务 + 工作引擎 + 域服务 + 控制台。
@@ -92,7 +92,7 @@ export async function runDaemon(app: App, daemonOpts: { watchParentDeath?: boole
         eventSupervisor.stop(),
         engine.stop(),
       ]);
-      await app.bot.drainPendingAcks(3_000);
+      await app.daemon.runShutdowns();
       resolve();
     };
 

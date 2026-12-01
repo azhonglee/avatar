@@ -1,12 +1,38 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import YAML from "yaml";
+import YAML, { isMap, isPair, isScalar, Pair, Scalar, YAMLMap, type Document } from "yaml";
 import { z } from "zod";
 import { ENV_NAME_RE, expandHome, parseHHMM, registerScrubbedEnvKeys, validateLlmWikiSourceSubdir, validateLlmWikiUrl, validateLoopbackGatewayUrl } from "./util.ts";
 
 /** 项目根目录（prompts/、bin/guard/ 都相对它）。 */
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+/** 当前配置格式版本号（v2：显式区分左域 context 与右域 delivery，消除迁移判定歧义）。 */
+export const CONFIG_VERSION = 2 as const;
+
+/** BSD sysexits EX_CONFIG：用于配置待迁移/不可重试退出，防止守护进程 supervisor / systemd 死循环重启。 */
+export const EX_CONFIG = 78;
+
+export class ConfigMigrationError extends Error {
+  readonly file: string;
+  readonly foundVersion: unknown;
+  readonly legacyKeys: string[];
+  readonly exitCode = EX_CONFIG;
+
+  constructor(file: string, foundVersion: unknown, legacyKeys: string[]) {
+    const versionDesc = foundVersion === undefined ? "缺少 config_version（旧版 v1 配置）" : `config_version=${JSON.stringify(foundVersion)}（需要 ${CONFIG_VERSION}）`;
+    const legacyDesc = legacyKeys.length ? `\n检测到的旧版/半迁移字段：${legacyKeys.join("、")}` : "";
+    super(
+      `配置文件 ${file} 需要迁移到 v${CONFIG_VERSION}（${versionDesc}）。${legacyDesc}\n` +
+        `请运行一键保注释迁移命令（自动备份为 .bak）：\n  bin/pa setup repair${file ? ` --config ${file}` : ""}`,
+    );
+    this.name = "ConfigMigrationError";
+    this.file = file;
+    this.foundVersion = foundVersion;
+    this.legacyKeys = legacyKeys;
+  }
+}
 
 const Harness = z.object({
   /**
@@ -28,7 +54,7 @@ const Harness = z.object({
   agentCommand: z.string().optional(),
   model: z.string().optional(),
   /**
-   * doubao-cli 一次性无头调用结束后是否自动删除本次创建的云端临时会话（未设置时默认 true，防止后台理解/分诊刷屏豆包侧边栏）；
+   * doubao-cli 一次性无头调用结束后是否自动删除本次创建的云端临时会话（未设置时默认 true，防止后台理解刷屏豆包侧边栏）；
    * 若 extraArgs 含 --resume / -c / --continue 续接已有会话，即使启用也绝不删除。
    */
   ephemeral: z.boolean().optional(),
@@ -37,7 +63,106 @@ const Harness = z.object({
 });
 export type Harness = z.infer<typeof Harness>;
 
+const KbSchema = z.object({
+  enabled: z.boolean().default(true),
+  /** 知识库后端：feishu（飞书个人知识库）| llm_wiki（本机 LLM Wiki 知识库，写入 raw/sources 并自动 rescan 建图谱与向量索引） */
+  provider: z.enum(["feishu", "llm_wiki"]).default("feishu"),
+  /** 仅 feishu：指定已有的知识空间 ID（可填 "my_library" 用我的文档库）；留空按 space_name 查找或新建，新建无权限时自动回退到我的文档库 */
+  space_id: z.string().default(""),
+  space_name: z.string().default("个人知识库"),
+  nodes: z.array(z.string()).default(["00 Inbox", "会议纪要", "项目", "主题", "变更日志"]),
+  /** 妙记生成后，让 brain 把它整理成知识库里的会议纪要（agent 作业，见 prompts/kb-minutes*.md） */
+  minutes_notes: z.boolean().default(true),
+  /**
+   * 对外会话（个人 Web @自己）的只读知识库可见范围：
+   *   - shared_projects_and_manual（默认）：跨项目隔离、有共同项目的群之间共享该项目族知识 + 手工公开笔记；未归属群 fail-closed 仅放行手工公开笔记；
+   *   - manual_only：屏蔽所有自动同步的项目文档，仅放行手工/通用 wiki 笔记；
+   *   - off：个人 Web 路径完全关闭知识库预检索。
+   */
+  external_scope: z.enum(["shared_projects_and_manual", "manual_only", "off"]).default("shared_projects_and_manual"),
+  /** 仅 llm_wiki：本机 LLM Wiki 本地 HTTP API 与源文件同步配置 */
+  llm_wiki: z
+    .object({
+      /** 本机 LLM Wiki API 地址（仅允许 127.0.0.1 / localhost / [::1]） */
+      url: z.string().default("http://127.0.0.1:19828"),
+      /** 目标项目：current（当前打开项目）| UUID | 绝对路径 | 项目名 */
+      project: z.string().default("current"),
+      /** 令牌环境变量名（优先于 token_file；勿把明文令牌写进 config.yaml） */
+      token_env: z.string().default("LLM_WIKI_API_TOKEN"),
+      /** 令牌文件路径（默认 ~/.config/llm-wiki/api-token） */
+      token_file: z.string().default("~/.config/llm-wiki/api-token"),
+      /** Avatar 写入源文件的子目录（位于 <project.path>/raw/sources/<source_subdir>/） */
+      source_subdir: z.string().default("avatar"),
+      /** 是否把工作图谱（Working Context）抽取的知识/结论自动同步沉淀到 LLM Wiki 并触发 rescan */
+      sync_context: z.boolean().default(true),
+      /** 自动同步到 LLM Wiki 的最低知识置信度（默认 0.7；人工/命令写入的 confidence=1 始终同步） */
+      sync_min_confidence: z.number().min(0).max(1).default(0.7),
+      /** 自动后台同步批量落盘并触发 LLM Wiki `sources/rescan`（大模型编织与向量化）的冷却间隔（分钟；默认 120，0 表示每次变动立即同步） */
+      rescan_cooldown_min: z.number().int().min(0).max(1440).default(120),
+    })
+    .prefault({}),
+});
+
+const GatewayClientSchema = z.object({
+  /** 是否启用独立个人 Web 网关客户端（需先独立运行 `feishu-gateway run` 并配置 gateway_socket 或 gateway_url） */
+  enabled: z.boolean().default(false),
+  /** 网关 Unix Domain Socket 路径（推荐，如 /run/feishu-gateway/gateway.sock）；与 gateway_url 二选一 */
+  gateway_socket: z.string().default(""),
+  /** 网关回环 HTTP 地址（仅允许 127.0.0.1 / localhost / [::1]，如 http://127.0.0.1:7879）；与 gateway_socket 二选一 */
+  gateway_url: z.string().default(""),
+  /** 存放网关只读令牌（read_token）的环境变量名；勿把明文令牌写进 config.yaml */
+  read_token_env: z.string().default("FEISHU_GW_READ_TOKEN"),
+  /** 存放网关回复令牌（reply_token）的环境变量名；仅 send_replies: true 时使用 */
+  reply_token_env: z.string().default("FEISHU_GW_REPLY_TOKEN"),
+  /** 允许经独立网关向触发会话发送回复（需网关侧同时开启 allow_reply 并提供独立 reply_token） */
+  send_replies: z.boolean().default(false),
+  /** 仅限本人消息开头 @自己 时触发零工具隔离的只读自由问答，并以本人身份回复原会话（需同时开启 send_replies 及网关 allow_reply） */
+  agent_trigger: z.boolean().default(false),
+  /** 交付域独立维护的禁止代答会话清单（chat_id / pw_chat:<id> / 群名关键字）；模式 2（工作上下文关闭）时作为 fail-closed 兜底规则 */
+  deny_chats: z.array(z.string()).default([]),
+});
+
+const DispatchSchema = z.object({
+  default_harness: z.string().default(""),
+  max_parallel: z.number().int().min(1).default(2),
+  timeout_sec: z.number().int().min(60).default(3600),
+  fix_rounds: z.number().int().min(0).default(1),
+  /** 同一阶段最多尝试几次（含进程崩溃中断）；超过后落到“需人工介入” */
+  max_attempts: z.number().int().min(1).default(2),
+  /**
+   * 仓库别名 → 本地路径，或 { path, verify }；任务描述里写 `repo: 别名` 即在该仓库的 git worktree 中执行。
+   * verify 是确定性校验命令（如 npm test），在 worktree 里运行，失败即打回返工。
+   */
+  repos: z
+    .record(
+      z.string(),
+      z.union([
+        z.string(),
+        z.object({
+          path: z.string(),
+          verify: z.string().optional(),
+          /** 交付：用 delivery.providers 里的哪个平台创建 PR/MR（缺省用 delivery.default_provider） */
+          provider: z.string().optional(),
+          /** 交付：PR/MR 的目标分支（缺省用仓库当前默认分支） */
+          target_branch: z.string().optional(),
+        }),
+      ]),
+    )
+    .default({}),
+});
+
+const AcceptanceSchema = z.object({
+  /** 没有任何校验（无 reviewer、无 verify 命令）时：needs_human 进“需人工介入”；review 标为未验证后进“待验收” */
+  on_unverified: z.enum(["needs_human", "review"]).default("needs_human"),
+  /** reviewer 故障（超时、无输出、结论无法解析）时重试几次；仍失败则需人工介入，不算打回 */
+  review_retries: z.number().int().min(0).default(1),
+  review_timeout_sec: z.number().int().min(60).default(1200),
+  verify_timeout_sec: z.number().int().min(10).default(1800),
+});
+
 const Schema = z.object({
+  /** 显式配置版本号（v2 起必填） */
+  config_version: z.literal(CONFIG_VERSION),
   owner: z
     .object({
       /** 你的 open_id（ou_xxx）；留空则 pa init 时从 lark-cli auth status 推断并保存 */
@@ -57,88 +182,13 @@ const Schema = z.object({
   applink_host: z.string().default("applink.feishu.cn"),
   /** 飞书网页域名，用于拼文档/妙记链接；企业租户一般是 https://<租户>.feishu.cn */
   lark_web: z.string().default("https://feishu.cn"),
-  kb: z
-    .object({
-      enabled: z.boolean().default(true),
-      /** 知识库后端：feishu（飞书个人知识库）| llm_wiki（本机 LLM Wiki 知识库，写入 raw/sources 并自动 rescan 建图谱与向量索引） */
-      provider: z.enum(["feishu", "llm_wiki"]).default("feishu"),
-      /** 仅 feishu：指定已有的知识空间 ID（可填 "my_library" 用我的文档库）；留空按 space_name 查找或新建，新建无权限时自动回退到我的文档库 */
-      space_id: z.string().default(""),
-      space_name: z.string().default("个人知识库"),
-      nodes: z.array(z.string()).default(["00 Inbox", "会议纪要", "项目", "主题", "变更日志"]),
-      /** 妙记生成后，让 brain 把它整理成知识库里的会议纪要（agent 作业，见 prompts/kb-minutes*.md） */
-      minutes_notes: z.boolean().default(true),
-      /** 仅 llm_wiki：本机 LLM Wiki 本地 HTTP API 与源文件同步配置 */
-      llm_wiki: z
-        .object({
-          /** 本机 LLM Wiki API 地址（仅允许 127.0.0.1 / localhost / [::1]） */
-          url: z.string().default("http://127.0.0.1:19828"),
-          /** 目标项目：current（当前打开项目）| UUID | 绝对路径 | 项目名 */
-          project: z.string().default("current"),
-          /** 令牌环境变量名（优先于 token_file；勿把明文令牌写进 config.yaml） */
-          token_env: z.string().default("LLM_WIKI_API_TOKEN"),
-          /** 令牌文件路径（默认 ~/.config/llm-wiki/api-token） */
-          token_file: z.string().default("~/.config/llm-wiki/api-token"),
-          /** Avatar 写入源文件的子目录（位于 <project.path>/raw/sources/<source_subdir>/） */
-          source_subdir: z.string().default("avatar"),
-          /** 是否把工作图谱（Working Context）抽取的知识/结论自动同步沉淀到 LLM Wiki 并触发 rescan */
-          sync_context: z.boolean().default(true),
-          /** 自动同步到 LLM Wiki 的最低知识置信度（默认 0.7；人工/命令写入的 confidence=1 始终同步） */
-          sync_min_confidence: z.number().min(0).max(1).default(0.7),
-          /** 自动后台同步批量落盘并触发 LLM Wiki `sources/rescan`（大模型编织与向量化）的冷却间隔（分钟；默认 120，0 表示每次变动立即同步；冷却期内本地工作图谱仍实时更新，避免高频写入反复触发 Source Watch 编织，手动 `pa kb sync` 可立即执行） */
-          rescan_cooldown_min: z.number().int().min(0).max(1440).default(120),
-        })
-        .prefault({}),
-    })
-    .prefault({}),
   harnesses: z.record(z.string(), Harness),
   roles: z.object({
-    /** 分诊、机器人对话、知识库整理等“大脑”工作用哪个 harness */
+    /** 机器人对话、知识库整理、通用作业等“大脑”工作用哪个 harness */
     brain: z.string(),
-    /** 派单结果交叉审查用哪个 harness；留空则不审查 */
+    /** 派单结果交叉审查用哪个 harness（仅 delivery.enabled 时生效）；留空则不审查 */
     reviewer: z.string().default(""),
   }),
-  dispatch: z
-    .object({
-      default_harness: z.string().default(""),
-      max_parallel: z.number().int().min(1).default(2),
-      timeout_sec: z.number().int().min(60).default(3600),
-      fix_rounds: z.number().int().min(0).default(1),
-      /** 同一阶段最多尝试几次（含进程崩溃中断）；超过后落到“需人工介入” */
-      max_attempts: z.number().int().min(1).default(2),
-      /**
-       * 仓库别名 → 本地路径，或 { path, verify }；任务描述里写 `repo: 别名` 即在该仓库的 git worktree 中执行。
-       * verify 是确定性校验命令（如 npm test），在 worktree 里运行，失败即打回返工。
-       */
-      repos: z
-        .record(
-          z.string(),
-          z.union([
-            z.string(),
-            z.object({
-              path: z.string(),
-              verify: z.string().optional(),
-              /** 交付：用 delivery.providers 里的哪个平台创建 PR/MR（缺省用 delivery.default_provider） */
-              provider: z.string().optional(),
-              /** 交付：PR/MR 的目标分支（缺省用仓库当前默认分支） */
-              target_branch: z.string().optional(),
-            }),
-          ]),
-        )
-        .default({}),
-    })
-    .prefault({}),
-  /** 验收关卡：派单“完成”由它定义，而不是由执行者退出码定义 */
-  acceptance: z
-    .object({
-      /** 没有任何校验（无 reviewer、无 verify 命令）时：needs_human 进“需人工介入”；review 标为未验证后进“待验收” */
-      on_unverified: z.enum(["needs_human", "review"]).default("needs_human"),
-      /** reviewer 故障（超时、无输出、结论无法解析）时重试几次；仍失败则需人工介入，不算打回 */
-      review_retries: z.number().int().min(0).default(1),
-      review_timeout_sec: z.number().int().min(60).default(1200),
-      verify_timeout_sec: z.number().int().min(10).default(1800),
-    })
-    .prefault({}),
   /** Web 控制台与 API（默认监听 0.0.0.0，同局域网可直接访问，令牌鉴权；仅限本机可改为 127.0.0.1） */
   server: z
     .object({
@@ -148,30 +198,8 @@ const Schema = z.object({
       port: z.number().int().min(0).max(65535).default(7878),
     })
     .prefault({}),
-  /** 飞书交互卡片（候选任务、派单进度、验收结果、失败告警、早晚报） */
+  /** 飞书交互卡片（主动服务卡片、派单进度、验收结果、失败告警） */
   cards: z.object({ enabled: z.boolean().default(true) }).prefault({}),
-  /** 交付：把派单结果变成 PR/MR、合并到本地分支或放弃 */
-  delivery: z
-    .object({
-      default_provider: z.string().default(""),
-      providers: z
-        .record(
-          z.string(),
-          z.object({
-            type: z.enum(["github", "gitlab", "codebase"]),
-            /** GitLab/自建实例的地址，如 https://gitlab.example.com；GitHub 缺省 https://api.github.com */
-            base_url: z.string().optional(),
-            /** 存放访问令牌的环境变量名（codebase 走 bytedcli 登录态，不需要） */
-            token_env: z.string().optional(),
-            /** 推送用的 git remote 名 */
-            remote: z.string().default("origin"),
-          }),
-        )
-        .default({}),
-      /** 放弃后保留 worktree 与分支的天数，期间可以恢复 */
-      discard_retention_days: z.number().int().min(0).default(7),
-    })
-    .prefault({}),
   /** 用量与预算：0 表示不限制 */
   budget: z
     .object({
@@ -189,7 +217,6 @@ const Schema = z.object({
       quiet_end: z.string().default(""),
       types: z
         .object({
-          candidate: z.boolean().default(true),
           progress: z.boolean().default(true),
           result: z.boolean().default(true),
           failure: z.boolean().default(true),
@@ -200,7 +227,7 @@ const Schema = z.object({
         .prefault({}),
     })
     .prefault({}),
-  /** 工作上下文：从飞书 / Meego 等信号理解你的项目、事项、知识、动态，并主动反馈与推进 */
+  /** 左域：工作上下文（定时拉取消费 + 图谱大脑 + 主动服务 + 知识库，零 Gateway 依赖） */
   context: z
     .object({
       enabled: z.boolean().default(true),
@@ -226,15 +253,11 @@ const Schema = z.object({
           {
             error: (iss) =>
               typeof iss.input === "string"
-                ? "context.schedule 已改为分时段对象配置（active_start / active_end / active_interval_min / idle_interval_min），不再接受 cron 字符串，请参考 config.example.yaml 更新"
+                ? "context.schedule 已改为分时段对象配置（active_start / active_end / active_interval_min / idle_interval_min），不再接受 cron 字符串，请参考 config.example.yaml 或运行 bin/pa setup repair 迁移"
                 : undefined,
           },
         )
         .prefault({}),
-      morning: z.string().default("30 8 * * 1-5"),
-      evening: z.string().default("30 18 * * 1-5"),
-      /** 周报草稿（M3） */
-      weekly: z.string().default("0 17 * * 5"),
       sources: z
         .object({
           meego: z.boolean().default(true),
@@ -289,41 +312,60 @@ const Schema = z.object({
       not_important: z.array(z.string()).default(["阅读申请", "权限申请", "编辑权限", "审批待办", "临期权限", "权限.*续期"]),
       /** 同时跑几批理解（会话互不重叠）；首次回看积压多时调大能明显加快 */
       understand_parallel: z.number().int().min(1).max(8).default(2),
-      /** 实时提醒：新出现的高优先级请求 / 风险立刻发卡片 */
-      nudge: z.boolean().default(true),
-      /** 自主等级（M4）：只影响你自己的低风险动作；对外可见的动作永远需要你确认 */
-      autonomy: z
+      /** 主动服务：晨间卡 / 收尾卡 / 周报草稿 / 实时提醒 / 低风险自主动作 */
+      proactive: z
         .object({
-          /** 有明确证据（你已回复 / Meego 已完成）时自动关闭事项 */
-          auto_close: z.boolean().default(true),
-          /** 自动静音历史遗留项目 */
-          mute_legacy: z.boolean().default(true),
-          /** 你承诺的事自动在飞书任务里给自己建一条待办 */
-          create_own_todo: z.boolean().default(false),
+          morning: z.string().default("30 8 * * 1-5"),
+          evening: z.string().default("30 18 * * 1-5"),
+          weekly: z.string().default("0 17 * * 5"),
+          /** 实时提醒：新出现的高优先级请求 / 风险立刻发卡片 */
+          nudge: z.boolean().default(true),
+          /** 自主等级（M4）：只影响你自己的低风险动作；对外可见的动作永远需要你确认 */
+          autonomy: z
+            .object({
+              /** 有明确证据（你已回复 / Meego 已完成）时自动关闭事项 */
+              auto_close: z.boolean().default(true),
+              /** 自动静音历史遗留项目 */
+              mute_legacy: z.boolean().default(true),
+              /** 你承诺的事自动在飞书任务里给自己建一条待办 */
+              create_own_todo: z.boolean().default(false),
+            })
+            .prefault({}),
         })
         .prefault({}),
-      /**
-       * 个人 Web 协议实时通道（独立常驻网关客户端，仅用于 IM 触发 Agent 与回复消息，不写入工作上下文与知识库）：
-       * Avatar 主进程不再接触个人 Web 加密密钥与 Cookie，仅作为独立 feishu-gateway 的最小权限客户端监听 Agent 触发并提交回复。
-       */
-      personal_web: z
-        .object({
-          /** 是否启用独立个人 Web 网关客户端（需先独立运行 `feishu-gateway run` 并配置 gateway_socket 或 gateway_url） */
-          enabled: z.boolean().default(false),
-          /** 网关 Unix Domain Socket 路径（推荐，如 /run/feishu-gateway/gateway.sock）；与 gateway_url 二选一 */
-          gateway_socket: z.string().default(""),
-          /** 网关回环 HTTP 地址（仅允许 127.0.0.1 / localhost / [::1]，如 http://127.0.0.1:7879）；与 gateway_socket 二选一 */
-          gateway_url: z.string().default(""),
-          /** 存放网关只读令牌（read_token）的环境变量名；勿把明文令牌写进 config.yaml */
-          read_token_env: z.string().default("FEISHU_GW_READ_TOKEN"),
-          /** 存放网关回复令牌（reply_token）的环境变量名；仅 send_replies: true 时使用 */
-          reply_token_env: z.string().default("FEISHU_GW_REPLY_TOKEN"),
-          /** 允许经独立网关向触发会话发送回复（需网关侧同时开启 allow_reply 并提供独立 reply_token） */
-          send_replies: z.boolean().default(false),
-          /** 仅限本人消息开头 @自己 时触发零工具隔离的只读自由问答，并以本人身份回复原会话（需同时开启 send_replies 及网关 allow_reply） */
-          agent_trigger: z.boolean().default(false),
-        })
-        .prefault({}),
+      /** 个人知识库（Feishu KB 或本机 LLM Wiki），归工作上下文域所有 */
+      kb: KbSchema.prefault({}),
+    })
+    .prefault({}),
+  /** 右域：任务交付（独占个人 Web 网关客户端 + 机器人私聊 + 编码派单、验收与 PR/本地合并） */
+  delivery: z
+    .object({
+      enabled: z.boolean().default(true),
+      /** 独立个人 Web 网关客户端（仅用于 IM 触发 Agent 与回复消息，不写入工作上下文和知识库） */
+      gateway: GatewayClientSchema.prefault({}),
+      /** 编码派单执行配置 */
+      dispatch: DispatchSchema.prefault({}),
+      /** 验收关卡：派单“完成”由它定义，而不是由执行者退出码定义 */
+      acceptance: AcceptanceSchema.prefault({}),
+      default_provider: z.string().default(""),
+      providers: z
+        .record(
+          z.string(),
+          z.object({
+            type: z.enum(["github", "gitlab", "codebase"]),
+            /** GitLab/自建实例的地址，如 https://gitlab.example.com；GitHub 缺省 https://api.github.com */
+            base_url: z.string().optional(),
+            /** 存放访问令牌的环境变量名（codebase 走 bytedcli 登录态，不需要） */
+            token_env: z.string().optional(),
+            /** 推送用的 git remote 名 */
+            remote: z.string().default("origin"),
+          }),
+        )
+        .default({}),
+      /** 创建 PR/MR 时是否默认草稿态 */
+      draft_pr: z.boolean().default(false),
+      /** 放弃后保留 worktree 与分支的天数，期间可以恢复 */
+      discard_retention_days: z.number().int().min(0).default(7),
     })
     .prefault({}),
   /** 工作引擎（一般不用改） */
@@ -338,32 +380,13 @@ const Schema = z.object({
       effect_attempts: z.number().int().min(1).default(10),
     })
     .prefault({}),
-  capture: z
-    .object({
-      /** 置信度不低于该值的候选任务进“待确认”，更低的只记录 */
-      min_confidence: z.number().min(0).max(1).default(0.6),
-      /** 置信度不低于该值的直接进 Inbox */
-      auto_inbox_confidence: z.number().min(0).max(1).default(0.9),
-      /** 首次运行时回看多少小时的消息 */
-      lookback_hours: z.number().int().min(1).default(24),
-    })
-    .prefault({}),
-  schedules: z
-    .object({
-      capture: z.string().default("*/15 * * * *"),
-      dispatch: z.string().default("*/5 * * * *"),
-      brief_morning: z.string().default("30 8 * * 1-5"),
-      brief_evening: z.string().default("30 18 * * 1-5"),
-    })
-    .prefault({}),
-  /** 开启哪些事件长连接（需在飞书开发者后台“事件订阅-长连接”里开启对应事件并发布版本） */
+  /** 开启哪些开放平台事件长连接（需在飞书开发者后台“事件与回调-长连接”里开启对应事件并发布版本） */
   events: z
     .object({
       bot_messages: z.boolean().default(true),
-      task_updates: z.boolean().default(true),
       doc_comments: z.boolean().default(true),
       minutes: z.boolean().default(true),
-      /** card.action.trigger：飞书卡片上的按钮 / 表单 */
+      /** card.action.trigger：飞书卡片上的按钮 / 表单（内核共享，模式 1/2/3 均可使用） */
       card_actions: z.boolean().default(true),
     })
     .prefault({}),
@@ -393,7 +416,7 @@ export interface RepoSpec {
 }
 
 export function repoSpec(cfg: Config, ref: string): RepoSpec {
-  const v = cfg.dispatch.repos[ref];
+  const v = cfg.delivery.dispatch.repos[ref];
   if (v === undefined) return { path: path.resolve(expandHome(ref)) };
   if (typeof v === "string") return { path: path.resolve(expandHome(v)) };
   return { path: path.resolve(expandHome(v.path)), verify: v.verify, provider: v.provider, target_branch: v.target_branch };
@@ -401,6 +424,217 @@ export function repoSpec(cfg: Config, ref: string): RepoSpec {
 
 /** 配置的 zod schema（设置服务用它校验写入）。 */
 export const ConfigSchema = Schema;
+
+const isPlainRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+
+/** 检测原始配置对象中仍存在的 v1 遗留/半迁移键（用于 loadConfig / validateConfig / doctor 阻断）。 */
+export function detectLegacyConfigKeys(raw: unknown): string[] {
+  if (!isPlainRecord(raw)) return [];
+  const found: string[] = [];
+  for (const top of ["kb", "dispatch", "acceptance", "capture", "schedules", "board"]) {
+    if (Object.hasOwn(raw, top) && raw[top] !== undefined) found.push(top);
+  }
+  const ctx = isPlainRecord(raw.context) ? raw.context : undefined;
+  if (ctx) {
+    for (const k of ["personal_web", "morning", "evening", "weekly", "nudge", "autonomy"]) {
+      if (Object.hasOwn(ctx, k) && ctx[k] !== undefined) found.push(`context.${k}`);
+    }
+  }
+  const events = isPlainRecord(raw.events) ? raw.events : undefined;
+  if (events && Object.hasOwn(events, "task_updates") && events.task_updates !== undefined) {
+    found.push("events.task_updates");
+  }
+  const notify = isPlainRecord(raw.notify) ? raw.notify : undefined;
+  const nTypes = notify && isPlainRecord(notify.types) ? notify.types : undefined;
+  if (nTypes && Object.hasOwn(nTypes, "candidate") && nTypes.candidate !== undefined) {
+    found.push("notify.types.candidate");
+  }
+  return found;
+}
+
+export interface MigrateConfigResult {
+  yaml: string;
+  changed: boolean;
+  moved: string[];
+  removed: string[];
+  warnings: string[];
+}
+
+function pairKeyName(item: unknown): string | undefined {
+  if (!isPair(item)) return undefined;
+  if (isScalar(item.key)) return String(item.key.value);
+  return String(item.key);
+}
+
+function findMapPair(map: YAMLMap, key: string): Pair | undefined {
+  for (const item of map.items) {
+    if (pairKeyName(item) === key) return item as Pair;
+  }
+  return undefined;
+}
+
+function getMapAt(doc: Document, pathSegs: string[]): YAMLMap | undefined {
+  let cur: unknown = doc.contents;
+  for (const seg of pathSegs) {
+    if (!isMap(cur)) return undefined;
+    const p = findMapPair(cur, seg);
+    if (!p) return undefined;
+    cur = p.value;
+  }
+  return isMap(cur) ? cur : undefined;
+}
+
+function ensureMapAt(doc: Document, pathSegs: string[]): YAMLMap {
+  if (!isMap(doc.contents)) {
+    doc.contents = new YAMLMap();
+  }
+  let cur = doc.contents as YAMLMap;
+  for (const seg of pathSegs) {
+    const existing = findMapPair(cur, seg);
+    if (existing && isMap(existing.value)) {
+      cur = existing.value;
+    } else if (existing) {
+      const m = new YAMLMap();
+      existing.value = m;
+      cur = m;
+    } else {
+      const m = new YAMLMap();
+      cur.items.push(new Pair(new Scalar(seg), m));
+      cur = m;
+    }
+  }
+  return cur;
+}
+
+function deletePairFromMap(map: YAMLMap, key: string): boolean {
+  const idx = map.items.findIndex((it) => pairKeyName(it) === key);
+  if (idx < 0) return false;
+  map.items.splice(idx, 1);
+  return true;
+}
+
+/**
+ * 将 v1（或半迁移）config.yaml 文本保注释迁移至 config_version: 2。
+ * - 优先保留 AST 节点及其注释；
+ * - 若新旧路径同时存在，以新路径显式配置为准并合并缺失子键，再移除旧路径。
+ */
+export function migrateConfigYamlToV2(yamlText: string): MigrateConfigResult {
+  const doc: Document = YAML.parseDocument(yamlText);
+  if (doc.errors.length) {
+    throw new Error(`配置文件 YAML 语法错误：${doc.errors.map((e) => e.message).join("；")}`);
+  }
+  if (doc.contents && !isMap(doc.contents)) {
+    throw new Error("配置文件顶层必须是 YAML 键值映射（对象）");
+  }
+  if (!doc.contents) doc.contents = new YAMLMap();
+  const root = doc.contents as YAMLMap;
+
+  const moved: string[] = [];
+  const removed: string[] = [];
+  const warnings: string[] = [];
+
+  const movePath = (src: string[], dst: string[]): void => {
+    const srcParent = getMapAt(doc, src.slice(0, -1));
+    if (!srcParent) return;
+    const srcKey = src[src.length - 1];
+    const srcPair = findMapPair(srcParent, srcKey);
+    if (!srcPair) return;
+
+    const dstParent = ensureMapAt(doc, dst.slice(0, -1));
+    const dstKey = dst[dst.length - 1];
+    const dstPair = findMapPair(dstParent, dstKey);
+
+    if (!dstPair) {
+      const newKey = new Scalar(dstKey);
+      if (isScalar(srcPair.key)) {
+        if (srcPair.key.commentBefore) newKey.commentBefore = srcPair.key.commentBefore;
+        if (srcPair.key.spaceBefore) newKey.spaceBefore = srcPair.key.spaceBefore;
+      }
+      dstParent.items.push(new Pair(newKey, srcPair.value));
+      deletePairFromMap(srcParent, srcKey);
+      moved.push(`${src.join(".")} → ${dst.join(".")}`);
+      return;
+    }
+
+    if (isMap(dstPair.value) && isMap(srcPair.value)) {
+      let mergedCount = 0;
+      for (const item of srcPair.value.items) {
+        const k = pairKeyName(item);
+        if (!k) continue;
+        if (!findMapPair(dstPair.value, k)) {
+          dstPair.value.items.push(item);
+          mergedCount++;
+        }
+      }
+      deletePairFromMap(srcParent, srcKey);
+      moved.push(`${src.join(".")} → ${dst.join(".")}${mergedCount ? `（合并 ${mergedCount} 项）` : "（沿用目标已有值）"}`);
+      warnings.push(`同时检测到 ${src.join(".")} 与 ${dst.join(".")}，已优先保留 ${dst.join(".")} 并清理旧键`);
+      return;
+    }
+
+    deletePairFromMap(srcParent, srcKey);
+    removed.push(src.join("."));
+    warnings.push(`同时检测到 ${src.join(".")} 与 ${dst.join(".")}，已保留 ${dst.join(".")} 并移除旧键`);
+  };
+
+  const removePath = (target: string[]): void => {
+    const parent = getMapAt(doc, target.slice(0, -1));
+    if (!parent) return;
+    if (deletePairFromMap(parent, target[target.length - 1])) {
+      removed.push(target.join("."));
+    }
+  };
+
+  // 1) 显式写入/修正 config_version: 2（置于首行便于一眼识别）
+  const existingVer = findMapPair(root, "config_version");
+  const prevVer = existingVer && isScalar(existingVer.value) ? existingVer.value.value : undefined;
+  if (!existingVer) {
+    root.items.unshift(new Pair(new Scalar("config_version"), new Scalar(CONFIG_VERSION)));
+    moved.push(`+ config_version: ${CONFIG_VERSION}`);
+  } else if (prevVer !== CONFIG_VERSION) {
+    existingVer.value = new Scalar(CONFIG_VERSION);
+    moved.push(`config_version: ${String(prevVer)} → ${CONFIG_VERSION}`);
+  }
+
+  // 2) 迁移左域（工作上下文）字段
+  movePath(["kb"], ["context", "kb"]);
+  movePath(["context", "morning"], ["context", "proactive", "morning"]);
+  movePath(["context", "evening"], ["context", "proactive", "evening"]);
+  movePath(["context", "weekly"], ["context", "proactive", "weekly"]);
+  movePath(["context", "nudge"], ["context", "proactive", "nudge"]);
+  movePath(["context", "autonomy"], ["context", "proactive", "autonomy"]);
+
+  // 兼容极老的 cron 字符串 context.schedule
+  const ctxMap = getMapAt(doc, ["context"]);
+  if (ctxMap) {
+    const schedPair = findMapPair(ctxMap, "schedule");
+    if (schedPair && isScalar(schedPair.value) && typeof schedPair.value.value === "string") {
+      schedPair.value = doc.createNode({
+        active_start: "10:00",
+        active_end: "23:30",
+        active_interval_min: 10,
+        idle_interval_min: 60,
+      });
+      moved.push("context.schedule(cron字符串) → 分时段对象");
+    }
+  }
+
+  // 3) 迁移右域（任务交付）字段
+  movePath(["context", "personal_web"], ["delivery", "gateway"]);
+  movePath(["dispatch"], ["delivery", "dispatch"]);
+  movePath(["acceptance"], ["delivery", "acceptance"]);
+
+  // 4) 移除已废弃的 v1 字段
+  removePath(["capture"]);
+  removePath(["schedules"]);
+  removePath(["board"]);
+  removePath(["events", "task_updates"]);
+  removePath(["notify", "types", "candidate"]);
+
+  const outYaml = doc.toString();
+  const changed = outYaml !== yamlText;
+  return { yaml: outYaml, changed, moved, removed, warnings };
+}
 
 /** 校验工作上下文分时段采集调度配置，供 loadConfig 与 settings.crossCheck 共用。 */
 export function validateContextScheduleConfig(
@@ -432,19 +666,19 @@ export function validateContextScheduleConfig(
   return issues;
 }
 
-/** 校验个人 Web 独立网关客户端配置，供 loadConfig 与 settings.crossCheck 共用。 */
-export function validatePersonalWebConfig(
-  pw: z.infer<typeof ConfigSchema>["context"]["personal_web"],
+/** 校验个人 Web 独立网关客户端配置（delivery.gateway），供 loadConfig 与 settings.crossCheck 共用。 */
+export function validateGatewayConfig(
+  gw: z.infer<typeof ConfigSchema>["delivery"]["gateway"],
 ): Array<{ path: string; message: string }> {
   const issues: Array<{ path: string; message: string }> = [];
-  const sock = pw.gateway_socket.trim();
-  const url = pw.gateway_url.trim();
-  const readEnv = pw.read_token_env.trim();
-  const replyEnv = pw.reply_token_env.trim();
+  const sock = gw.gateway_socket.trim();
+  const url = gw.gateway_url.trim();
+  const readEnv = gw.read_token_env.trim();
+  const replyEnv = gw.reply_token_env.trim();
 
   if (sock && url) {
     issues.push({
-      path: "context.personal_web.gateway_url",
+      path: "delivery.gateway.gateway_url",
       message: "gateway_socket 与 gateway_url 只能二选一",
     });
   }
@@ -453,35 +687,35 @@ export function validatePersonalWebConfig(
       validateLoopbackGatewayUrl(url);
     } catch (e) {
       issues.push({
-        path: "context.personal_web.gateway_url",
+        path: "delivery.gateway.gateway_url",
         message: e instanceof Error ? e.message : String(e),
       });
     }
   }
   if (readEnv && !ENV_NAME_RE.test(readEnv)) {
-    issues.push({ path: "context.personal_web.read_token_env", message: `无效的环境变量名：${readEnv}` });
+    issues.push({ path: "delivery.gateway.read_token_env", message: `无效的环境变量名：${readEnv}` });
   }
   if (replyEnv && !ENV_NAME_RE.test(replyEnv)) {
-    issues.push({ path: "context.personal_web.reply_token_env", message: `无效的环境变量名：${replyEnv}` });
+    issues.push({ path: "delivery.gateway.reply_token_env", message: `无效的环境变量名：${replyEnv}` });
   }
   if (readEnv && replyEnv && readEnv === replyEnv) {
     issues.push({
-      path: "context.personal_web.reply_token_env",
+      path: "delivery.gateway.reply_token_env",
       message: "read_token_env 与 reply_token_env 不能指向同一个环境变量（读写权限必须分离）",
     });
   }
-  if (pw.enabled && !sock && !url) {
+  if (gw.enabled && !sock && !url) {
     issues.push({
-      path: "context.personal_web.gateway_socket",
+      path: "delivery.gateway.gateway_socket",
       message: "启用个人 Web 网关时必须配置 gateway_socket 或 gateway_url 之一",
     });
   }
   return issues;
 }
 
-/** 校验知识库（LLM Wiki）配置，供 loadConfig 与 settings.crossCheck 共用。 */
+/** 校验知识库（LLM Wiki）配置（context.kb），供 loadConfig 与 settings.crossCheck 共用。 */
 export function validateKbConfig(
-  kb: z.infer<typeof ConfigSchema>["kb"],
+  kb: z.infer<typeof ConfigSchema>["context"]["kb"],
 ): Array<{ path: string; message: string }> {
   const issues: Array<{ path: string; message: string }> = [];
   const lw = kb.llm_wiki;
@@ -489,17 +723,17 @@ export function validateKbConfig(
     try {
       validateLlmWikiUrl(lw.url);
     } catch (e) {
-      issues.push({ path: "kb.llm_wiki.url", message: e instanceof Error ? e.message : String(e) });
+      issues.push({ path: "context.kb.llm_wiki.url", message: e instanceof Error ? e.message : String(e) });
     }
   }
   const tokenEnv = lw.token_env.trim();
   if (tokenEnv && !ENV_NAME_RE.test(tokenEnv)) {
-    issues.push({ path: "kb.llm_wiki.token_env", message: `无效的环境变量名：${tokenEnv}` });
+    issues.push({ path: "context.kb.llm_wiki.token_env", message: `无效的环境变量名：${tokenEnv}` });
   }
   try {
     validateLlmWikiSourceSubdir(lw.source_subdir);
   } catch (e) {
-    issues.push({ path: "kb.llm_wiki.source_subdir", message: e instanceof Error ? e.message : String(e) });
+    issues.push({ path: "context.kb.llm_wiki.source_subdir", message: e instanceof Error ? e.message : String(e) });
   }
   return issues;
 }
@@ -512,10 +746,22 @@ export function loadConfig(file = defaultConfigPath()): Config {
   if (!fs.existsSync(file)) {
     throw new Error(`找不到配置文件 ${file}。可运行 \`bin/pa setup\` 交互式引导配置，或先执行：cp config.example.yaml config.yaml 并按需修改`);
   }
-  const parsed = Schema.safeParse(YAML.parse(fs.readFileSync(file, "utf8")) ?? {});
+  const raw: unknown = YAML.parse(fs.readFileSync(file, "utf8")) ?? {};
+  if (isPlainRecord(raw)) {
+    const legacyKeys = detectLegacyConfigKeys(raw);
+    if (raw.config_version !== CONFIG_VERSION || legacyKeys.length > 0) {
+      throw new ConfigMigrationError(file, raw.config_version, legacyKeys);
+    }
+  }
+  const parsed = Schema.safeParse(raw);
   if (!parsed.success) throw new Error(`配置文件 ${file} 有误：\n${z.prettifyError(parsed.error)}`);
   const cfg = parsed.data;
-  for (const name of [cfg.roles.brain, cfg.roles.reviewer, cfg.dispatch.default_harness].filter(Boolean)) {
+  const harnessRefs = [
+    cfg.roles.brain,
+    ...(cfg.delivery.enabled ? [cfg.roles.reviewer, cfg.delivery.dispatch.default_harness] : []),
+    ...(cfg.context.enabled ? [cfg.context.harness] : []),
+  ].filter(Boolean);
+  for (const name of harnessRefs) {
     if (!cfg.harnesses[name]) throw new Error(`配置引用了未定义的 harness：${name}`);
   }
   for (const h of Object.values(cfg.harnesses)) {
@@ -523,13 +769,18 @@ export function loadConfig(file = defaultConfigPath()): Config {
   }
   const extraIssues = [
     ...validateContextScheduleConfig(cfg.context.schedule),
-    ...validatePersonalWebConfig(cfg.context.personal_web),
-    ...validateKbConfig(cfg.kb),
+    ...validateGatewayConfig(cfg.delivery.gateway),
+    ...validateKbConfig(cfg.context.kb),
   ];
   if (extraIssues.length) {
     throw new Error(`配置文件 ${file} 有误：\n${extraIssues.map((i) => `- ${i.path}: ${i.message}`).join("\n")}`);
   }
-  registerScrubbedEnvKeys([cfg.context.personal_web.read_token_env, cfg.context.personal_web.reply_token_env, cfg.kb.llm_wiki.token_env]);
+  registerScrubbedEnvKeys([
+    cfg.delivery.gateway.read_token_env,
+    cfg.delivery.gateway.reply_token_env,
+    cfg.context.kb.llm_wiki.token_env,
+    ...Object.values(cfg.delivery.providers).map((p) => p.token_env ?? ""),
+  ]);
   const dataDir = path.resolve(expandHome(cfg.data_dir));
   for (const sub of ["logs", "runs", "workspace", "worktrees"]) fs.mkdirSync(path.join(dataDir, sub), { recursive: true });
   return { ...cfg, dataDir, file };

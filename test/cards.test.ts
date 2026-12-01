@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { initApp, type App } from "../src/app.ts";
 import { createApp } from "../src/modules.ts";
+import { getDeliveryBot } from "../src/delivery/index.ts";
 import { parseAction } from "../src/cards/actions.ts";
 import { CardService, failureWorthy, registerCards } from "../src/cards/index.ts";
 import {
@@ -247,12 +248,13 @@ function writeConfig(dir: string, extra: J = {}): string {
   fs.writeFileSync(
     file,
     JSON.stringify({
+      config_version: 2,
       data_dir: path.join(dir, "data"),
       bins: { lark: path.join(ROOT, "test/stubs/lark-cli"), acpx: path.join(ROOT, "test/stubs/acpx") },
       harnesses: { claude: { agent: "claude" }, codex: { agent: "codex" } },
       roles: { brain: "claude", reviewer: "codex" },
       owner: { open_id: "ou_owner" },
-      dispatch: { repos: { demo: dir } },
+      delivery: { dispatch: { repos: { demo: dir } } },
       engine: { retry_base_ms: 50, retry_max_ms: 200 },
       cards: { enabled: false },
       ...extra,
@@ -431,7 +433,7 @@ test("失败告警：事件重试耗尽 → 告警卡片；卡片和私信自身
 });
 
 test("/do 不带参数：发派单表单卡片；校验失败保留表单，合法提交直接创建本地派单并替换为结果", async () => {
-  const reply = await app.bot.handle("/do", { messageId: "om_do1", attempt: 1 } as Ctx & { messageId: string });
+  const reply = await getDeliveryBot(app)!.handle("/do", { messageId: "om_do1", attempt: 1 } as Ctx & { messageId: string });
   assert.match(reply, /已发送派单表单/);
   const form = lastCard(app, "do:om_do1");
   assert.ok(form);
@@ -531,7 +533,7 @@ test("默认配置下模块自动注册（cards.enabled 默认开启）", () => 
   const a = createApp(loadConfig(file));
   assert.ok(a.ext.cards?.onAction);
   assert.ok(a.ext.cards?.setupHandshakeCard);
-  assert.ok(a.bot.doForm);
+  assert.ok(a.ext.cards?.sendDoForm);
   a.store.db.close();
 });
 

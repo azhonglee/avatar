@@ -38,6 +38,7 @@ before(async () => {
   fs.writeFileSync(
     file,
     JSON.stringify({
+      config_version: 2,
       data_dir: path.join(tmp, "data"),
       bins: { lark: path.join(ROOT, "test/stubs/lark-cli"), acpx: path.join(ROOT, "test/stubs/acpx") },
       harnesses: { claude: { agent: "claude" }, codex: { agent: "codex" } },
@@ -307,6 +308,7 @@ test("默认监听 0.0.0.0 返回局域网地址；显式 127.0.0.1 返回回环
   fs.writeFileSync(
     loopCfg,
     JSON.stringify({
+      config_version: 2,
       data_dir: path.join(tmp, "data"),
       bins: { lark: path.join(ROOT, "test/stubs/lark-cli"), acpx: path.join(ROOT, "test/stubs/acpx") },
       harnesses: { claude: { agent: "claude" } },

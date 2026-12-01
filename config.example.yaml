@@ -1,4 +1,7 @@
-# personal-agent 配置。复制为 config.yaml 后按需修改（config.yaml 不进 git）。
+# personal-agent 配置（v2）。复制为 config.yaml 后按需修改（config.yaml 不进 git）。
+# 旧版 v1 配置可运行 `bin/pa setup repair` 一键保注释迁移到 config_version: 2。
+
+config_version: 2
 
 owner:
   open_id: ""              # 留空：pa init 时从 lark-cli auth status 自动获取
@@ -49,28 +52,8 @@ harnesses:
   #   extraArgs: ["-c", "model_reasoning_effort=medium"]   # 抽取不需要最高推理强度，medium 快很多
 
 roles:
-  brain: claude      # 分诊、私聊对话、知识库整理
-  reviewer: codex    # 派单结果的交叉审查；留空则不审查（此时结果按 acceptance.on_unverified 处理）
-
-dispatch:
-  default_harness: claude   # 任务标题没写 [harness] 前缀时用谁
-  max_parallel: 2
-  timeout_sec: 3600
-  fix_rounds: 1             # 校验不通过时返工几轮
-  max_attempts: 2           # 同一阶段最多尝试几次（含进程崩溃中断），超过后进“需人工介入”
-  repos: {}                 # 任务描述里写 “repo: 别名” 即在该仓库的独立 worktree 里执行
-  # repos:
-  #   web: ~/code/web
-  #   api:
-  #     path: ~/code/api
-  #     verify: "npm test"        # 确定性校验命令，失败即打回返工
-  #     provider: github          # 交付平台名（见下方 delivery.providers）
-  #     target_branch: main       # PR / 本地合并的目标分支（缺省用仓库默认分支）
-
-# 验收关卡：派单“完成”由它定义，而不是由执行者的退出码定义
-acceptance:
-  on_unverified: needs_human  # 没有任何校验（无 reviewer、无 verify）时：needs_human 进“需人工介入”；review 标为未验证进“待验收”
-  review_retries: 1           # reviewer 故障（超时/无输出/结论无法解析）重试次数；仍失败进“需人工介入”，不算打回
+  brain: claude      # 私聊对话、知识库整理、通用作业
+  reviewer: codex    # 派单结果的交叉审查（仅 delivery.enabled 时生效）；留空则不审查
 
 # Web 控制台与 API（默认监听 0.0.0.0，同局域网可直接访问，令牌鉴权；仅限本机可改为 127.0.0.1）
 server:
@@ -82,9 +65,115 @@ server:
 cards:
   enabled: true
 
-# 交付：把派单结果推送并创建 PR/MR、本地快进合并，或放弃（保留期内可恢复）
+# 用量与预算：0 表示不限；pricing 单位为美元 / 百万 token（未配时只记录耗时不估算费用）
+budget:
+  daily_usd: 0
+  per_task_usd: 0
+  pricing: {}
+  # pricing:
+  #   claude: { input: 3, output: 15 }
+  #   codex:  { input: 2, output: 8 }
+
+# 通知偏好：免打扰时段按 owner.timezone，支持跨午夜；失败告警（failure）始终立即发送
+notify:
+  quiet_start: ""             # 例如 "22:00"，留空关闭
+  quiet_end: ""               # 例如 "08:00"
+  types:
+    progress: true
+    result: true
+    failure: true
+    brief: true               # 晨间卡 / 收尾卡
+    nudge: true               # 工作上下文的实时提醒（新出现的紧急请求 / 风险）
+
+# ── 左域：工作上下文（定时拉取消费 + 图谱大脑 + 主动服务 + 知识库；零个人 Web 网关依赖）──
+# ⚠️ 隐私：开启 understand 后，采集到的消息内容会发给 context.harness（缺省 roles.brain）对应的模型服务。
+context:
+  enabled: true
+  harness: ""                 # 理解与起草用哪个 harness；留空用 roles.brain。例如上面的 codex-cli
+  understand: true            # false：只采集 Meego 与飞书任务，不把消息内容发给模型
+  lookback_days: 7            # 第一次运行回看几天
+  schedule:                   # 采集 + 理解调度（按 owner.timezone，保存即热生效）
+    active_start: "10:00"     # 活跃时段开始（HH:MM；与 active_end 同留空则全天按 active_interval_min）
+    active_end: "23:30"       # 活跃时段结束（HH:MM；支持跨午夜）
+    active_interval_min: 10   # 活跃时段采集间隔（分钟）
+    idle_interval_min: 60     # 非活跃时段采集间隔（分钟；0 表示非活跃时段暂停定时采集）
+  sources: { meego: true, im: true, minutes: true, calendar: true, tasks: true, docs: true }
+  groups: smart               # smart：按图谱未关事项/项目/参与度自动分级；spoken：@我、私聊和我发言过的群；allowlist：只看 groups_allow
+  focus:
+    spoken_watch_hours: 24    # 群里我发言或被 @ 后的自动观察时长（小时）；未产出未关事项则自动退回冷群
+    digest_interval_min: 180  # 大群 / 低密度项目群 / 机器人通知攒批汇总间隔（分钟；0 表示不做定时低频汇总）
+  session:                    # 仅 doubao-cli 生效（覆盖 Layer 1 全局大脑与 Layer 2 项目级上下文）
+    mode: project             # project：全局大脑 1 个 + 每个顶层活跃项目各 1 个滚动长会话；ephemeral：每次无痕新建并清理
+    max_turns: 20             # 单个滚动会话最多复用轮数，达到后自动轮转并同步最新权威图谱
+    max_age_hours: 24         # 单个滚动会话最长存活小时数，超时自动轮转
+    delete_rotated: true      # 轮转或重置时自动删除旧云端会话，保持侧边栏每个作用域仅占 1 行
+  groups_allow: []
+  groups_deny: []             # 永远不读的会话（chat_id 或群名关键字；也可写 pw_chat:<原生会话ID>）
+  max_groups: 40
+  bot_allow: [Meego, 项目管理, Codebase, 云文档, 审批, 智能纪要, MLOps, Bits]   # 保留哪些机器人的通知，其余当噪音
+  legacy_days: 180            # Meego / 飞书任务超过这么久没动静视为历史遗留（自动静音）
+  min_confidence: 0.5         # 低于它的识别结果标为「待确认」
+  max_convs_per_cycle: 30
+  understand_parallel: 2      # 同时跑几批理解；首次回看积压多时可调大
+  not_important: [阅读申请, 权限申请, 编辑权限, 审批待办, 临期权限, "权限.*续期"]   # 你说不重要的事项类型（标题正则）
+  proactive:                  # 主动服务：晨间卡 / 收尾卡 / 周报草稿 / 实时提醒 / 低风险自主动作
+    morning: "30 8 * * 1-5"
+    evening: "30 18 * * 1-5"
+    weekly: "0 17 * * 5"
+    nudge: true
+    autonomy:                 # 只影响你自己的低风险动作；对外可见的动作永远需要你确认草稿
+      auto_close: true        # 有证据（你已回复、Meego 节点已流转）时自动关闭事项
+      mute_legacy: true
+      create_own_todo: false  # 把你的承诺建成飞书任务（只建给你自己）
+  kb:                         # 个人知识库（Feishu KB 或本机 LLM Wiki）
+    enabled: true
+    provider: feishu          # feishu：飞书个人知识库；llm_wiki：本机 LLM Wiki
+    space_id: ""              # 仅 feishu：可填已有知识空间 ID 或 "my_library"；留空按 space_name 查找/新建
+    space_name: 个人知识库
+    nodes: ["00 Inbox", "会议纪要", "项目", "主题", "变更日志"]
+    minutes_notes: true       # 妙记生成后，自动让大脑把纪要整理进知识库
+    external_scope: shared_projects_and_manual  # 个人 Web 代答检索范围：跨项目隔离、同项目群共享 + 手工公开笔记（可选 manual_only | off）
+    llm_wiki:                 # 仅 provider: llm_wiki 时使用
+      url: "http://127.0.0.1:19828"            # 本机 LLM Wiki 本地 HTTP API 地址（仅允许回环地址）
+      project: current                         # current（当前打开项目）| 项目 UUID | 绝对路径 | 项目名称
+      token_env: LLM_WIKI_API_TOKEN            # 令牌环境变量名（优先于 token_file，勿把明文写进本文件）
+      token_file: "~/.config/llm-wiki/api-token"
+      source_subdir: avatar                    # 源文件写入子目录（<project>/raw/sources/<source_subdir>/）
+      sync_context: true                       # 自动将工作图谱高置信度知识按子项目拆分同步到 LLM Wiki
+      sync_min_confidence: 0.7                 # 自动同步的最低知识置信度（人工/命令写入的 1.0 始终同步）
+      rescan_cooldown_min: 120                 # 自动同步批量落盘并触发 LLM Wiki 大模型编织的冷却间隔（分钟；0=每次立即同步）
+
+# ── 右域：任务交付（独占飞书个人 Web 网关 + 机器人私聊 + 编码派单、验收与 PR/本地合并）──
 delivery:
+  enabled: true
+  gateway:                    # 可选：连接独立常驻的飞书个人 Web 网关（仅用于 IM 开头 @自己 零工具代答，不写入工作上下文）
+    enabled: false            # true：启用网关客户端（先运行 feishu-gateway init/login/run，再运行 pa delivery web-setup）
+    gateway_socket: ""        # 网关 Unix Socket 路径（推荐，如 /run/feishu-gateway/gateway.sock）；与 gateway_url 二选一
+    gateway_url: ""           # 网关回环 HTTP 地址（仅允许 127.0.0.1 / localhost / [::1]，如 http://127.0.0.1:7879）
+    read_token_env: FEISHU_GW_READ_TOKEN    # 只读令牌的变量名（勿把明文写进本文件）
+    reply_token_env: FEISHU_GW_REPLY_TOKEN  # 回复令牌的变量名（仅 send_replies: true 时使用）
+    send_replies: false       # 允许经独立网关向触发会话回复消息（需网关侧同时开启 allow_reply 并提供独立 reply_token）
+    agent_trigger: false      # 仅限本人消息开头 @自己 时触发只读自由问答并以本人身份回复原会话（禁用内置指令与工具）
+    deny_chats: []            # 禁止自动代答的会话（chat_id / pw_chat:<id> / 群名关键字；模式 2 关闭工作上下文时仍 fail-closed 生效）
+  dispatch:
+    default_harness: claude   # 任务标题没写 [harness] 前缀时用谁
+    max_parallel: 2
+    timeout_sec: 3600
+    fix_rounds: 1             # 校验不通过时返工几轮
+    max_attempts: 2           # 同一阶段最多尝试几次（含进程崩溃中断），超过后进“需人工介入”
+    repos: {}                 # 任务描述里写 “repo: 别名” 即在该仓库的独立 worktree 里执行（仅本机编辑 config.yaml 修改）
+    # repos:
+    #   web: ~/code/web
+    #   api:
+    #     path: ~/code/api
+    #     verify: "npm test"        # 确定性校验命令，失败即打回返工
+    #     provider: github          # 交付平台名（见下方 delivery.providers）
+    #     target_branch: main       # PR / 本地合并的目标分支（缺省用仓库默认分支）
+  acceptance:                 # 验收关卡：派单“完成”由它定义，而不是由执行者的退出码定义
+    on_unverified: needs_human  # 没有任何校验（无 reviewer、无 verify）时：needs_human 进“需人工介入”；review 标为未验证进“待验收”
+    review_retries: 1           # reviewer 故障（超时/无输出/结论无法解析）重试次数；仍失败进“需人工介入”，不算打回
   default_provider: ""        # 默认平台名；仅配了一个平台时自动选用
+  draft_pr: false             # 创建 PR/MR 时默认是否草稿态
   discard_retention_days: 7   # 放弃后保留 worktree 和本地分支的天数
   providers: {}
   # 示例（令牌填环境变量名，不要把密钥写进本文件）：
@@ -102,110 +191,11 @@ delivery:
   #     type: codebase          # 使用本机 bytedcli 登录态，无需令牌环境变量
   #     remote: origin
 
-# 用量与预算：0 表示不限；pricing 单位为美元 / 百万 token（未配时只记录耗时不估算费用）
-budget:
-  daily_usd: 0
-  per_task_usd: 0
-  pricing: {}
-  # pricing:
-  #   claude: { input: 3, output: 15 }
-  #   codex:  { input: 2, output: 8 }
-
-# 通知偏好：免打扰时段按 owner.timezone，支持跨午夜；失败告警（failure）始终立即发送
-notify:
-  quiet_start: ""             # 例如 "22:00"，留空关闭
-  quiet_end: ""               # 例如 "08:00"
-  types:
-    candidate: true
-    progress: true
-    result: true
-    failure: true
-    brief: true
-    nudge: true               # 工作上下文的实时提醒（新出现的紧急请求 / 风险）
-
-# 工作上下文：从 Meego、飞书消息、妙记、日历、飞书任务、文档评论里识别你的项目 / 事项 / 知识 / 动态 / 人，
-# 每天给你晨间卡、收尾卡，紧急的事实时提醒，并起草回复 / 跟进 / Meego 评论 / 周报（你确认后才以你本人身份发出）。
-# ⚠️ 隐私：开启 understand 后，采集到的消息内容会发给 context.harness（缺省 roles.brain）对应的模型服务。
-context:
-  enabled: true
-  harness: ""                 # 理解与起草用哪个 harness；留空用 roles.brain。例如上面的 codex-cli
-  understand: true            # false：只采集 Meego 与飞书任务，不把消息内容发给模型
-  lookback_days: 7            # 第一次运行回看几天
-  schedule:                   # 采集 + 理解调度（按 owner.timezone，保存即热生效）
-    active_start: "10:00"     # 活跃时段开始（HH:MM；与 active_end 同留空则全天按 active_interval_min）
-    active_end: "23:30"       # 活跃时段结束（HH:MM；支持跨午夜）
-    active_interval_min: 10   # 活跃时段采集间隔（分钟）
-    idle_interval_min: 60     # 非活跃时段采集间隔（分钟；0 表示非活跃时段暂停定时采集）
-  morning: "30 8 * * 1-5"     # 晨间卡（启用后代替原来的晨报）
-  evening: "30 18 * * 1-5"    # 收尾卡（代替晚报）
-  weekly: "0 17 * * 5"        # 周报草稿
-  sources: { meego: true, im: true, minutes: true, calendar: true, tasks: true, docs: true }
-  groups: smart               # smart：按图谱未关事项/项目/参与度自动分级（重点关注 / 大群低频汇总 / 仅 @我）；spoken：@我、私聊和我发言过的群；allowlist：只看 groups_allow 里的群
-  focus:
-    spoken_watch_hours: 24    # 群里我发言或被 @ 后的自动观察时长（小时）；未产出未关事项则自动退回冷群
-    digest_interval_min: 180  # 大群 / 低密度项目群 / 机器人通知攒批汇总间隔（分钟；0 表示不做定时低频汇总）
-  session:                    # 仅 doubao-cli 生效（覆盖 Layer 1 全局大脑与 Layer 2 项目级上下文）
-    mode: project             # project：全局大脑 1 个 + 每个顶层活跃项目各 1 个滚动长会话；ephemeral：每次无痕新建并清理
-    max_turns: 20             # 单个滚动会话最多复用轮数，达到后自动轮转并同步最新权威图谱
-    max_age_hours: 24         # 单个滚动会话最长存活小时数，超时自动轮转
-    delete_rotated: true      # 轮转或重置时自动删除旧云端会话，保持侧边栏每个作用域仅占 1 行
-  groups_allow: []
-  groups_deny: []             # 永远不读的会话（chat_id 或群名关键字）；个人 Web 通道还可写 pw_chat:<原生会话ID>，oc_ ID 按 lark-cli 记下的群名对应
-  max_groups: 40
-  bot_allow: [Meego, 项目管理, Codebase, 云文档, 审批, 智能纪要, MLOps, Bits]   # 保留哪些机器人的通知，其余当噪音
-  legacy_days: 180            # Meego / 飞书任务超过这么久没动静视为历史遗留（自动静音）
-  min_confidence: 0.5         # 低于它的识别结果标为「待确认」
-  max_convs_per_cycle: 30
-  understand_parallel: 2      # 同时跑几批理解；首次回看积压多时可调大
-  not_important: [阅读申请, 权限申请, 编辑权限, 审批待办, 临期权限, "权限.*续期"]   # 你说不重要的事项类型（标题正则）：自动降为不重要，排在最后、不提醒
-  nudge: true
-  autonomy:                   # 只影响你自己的低风险动作；对外可见的动作永远需要你确认草稿
-    auto_close: true          # 有证据（你已回复、Meego 节点已流转）时自动关闭事项
-    mute_legacy: true
-    create_own_todo: false    # 把你的承诺建成飞书任务（只建给你自己）
-  personal_web:               # 可选：连接独立常驻的飞书个人 Web 网关（仅用于 IM 触发 Agent 与回复消息，不写入工作上下文和知识库；先运行 `feishu-gateway init/login/run`，再运行 `pa context web-setup`）
-    enabled: false            # true：启用网关客户端（改后需重启常驻进程）
-    gateway_socket: ""        # 网关 Unix Socket 路径（推荐，如 /run/feishu-gateway/gateway.sock）；与 gateway_url 二选一
-    gateway_url: ""           # 网关回环 HTTP 地址（仅允许 127.0.0.1 / localhost / [::1]，如 http://127.0.0.1:7879）
-    read_token_env: FEISHU_GW_READ_TOKEN    # 只读令牌的变量名（按 环境变量 > systemd 凭据 > <data_dir>/gateway.env[0600] 加载，勿把明文写进本文件）
-    reply_token_env: FEISHU_GW_REPLY_TOKEN  # 回复令牌的变量名（仅 send_replies: true 时使用）
-    send_replies: false       # 允许经独立网关向触发会话回复消息（需网关侧同时开启 allow_reply 并提供独立 reply_token）
-    agent_trigger: false      # 仅限本人消息开头 @自己 时触发只读自由问答并以本人身份回复原会话（禁用内置指令与工具，渲染富文本并附带浅灰免责尾标「AI 代答，未经本人确认，仅供参考。」；需同时开启 send_replies 与网关 allow_reply）
-
-capture:
-  min_confidence: 0.6        # ≥ 该值进“待确认”
-  auto_inbox_confidence: 0.9 # ≥ 该值直接进 Inbox
-  lookback_hours: 24         # 第一次运行回看多久的消息
-
-schedules:                   # cron 表达式，按 owner.timezone（启用工作上下文时 capture / brief_* 不再使用）
-  capture: "*/15 * * * *"
-  dispatch: "*/5 * * * *"
-  brief_morning: "30 8 * * 1-5"
-  brief_evening: "30 18 * * 1-5"
-
 events:                      # 需在飞书开发者后台「事件与回调 → 长连接」里开启对应事件并发布版本
-  bot_messages: true         # im.message.receive_v1：你私聊机器人发指令
-  task_updates: true         # task.task.update_user_access_v2：任务变更后尽快扫描派单列
-  doc_comments: true         # drive.notice.comment_add_v1：文档评论 @我 → 识别任务
-  minutes: true              # minutes.minute.generated_v1：妙记生成 → 识别待办 + 写会议纪要
-  card_actions: true         # card.action.trigger：飞书交互卡片按钮 / 表单回调
-
-kb:
-  enabled: true
-  provider: feishu            # feishu：飞书个人知识库；llm_wiki：本机 LLM Wiki（混合检索 + 写入 raw/sources 自动 rescan 建图谱与向量索引）
-  space_id: ""                # 仅 feishu：可填已有知识空间 ID 或 "my_library"；留空按 space_name 查找/新建，无新建权限时自动回退到我的文档库
-  space_name: 个人知识库
-  nodes: ["00 Inbox", "会议纪要", "项目", "主题", "变更日志"]
-  minutes_notes: true         # 妙记生成后，自动让大脑把纪要整理进知识库
-  llm_wiki:                   # 仅 provider: llm_wiki 时使用
-    url: "http://127.0.0.1:19828"            # 本机 LLM Wiki 本地 HTTP API 地址（仅允许回环地址）
-    project: current                         # current（当前打开项目）| 项目 UUID | 绝对路径 | 项目名称
-    token_env: LLM_WIKI_API_TOKEN            # 令牌环境变量名（优先于 token_file，勿把明文写进本文件）
-    token_file: "~/.config/llm-wiki/api-token"
-    source_subdir: avatar                    # 源文件写入子目录（<project>/raw/sources/<source_subdir>/）
-    sync_context: true                       # 自动将工作图谱高置信度知识/项目结论按子项目拆分同步到 LLM Wiki
-    sync_min_confidence: 0.7                 # 自动同步的最低知识置信度（人工/命令写入的 1.0 始终同步）
-    rescan_cooldown_min: 120                 # 自动同步批量落盘并触发 LLM Wiki 大模型编织（sources/rescan）的冷却间隔（分钟；0=每次立即同步；冷却期内本地图谱仍实时更新，避免高频改写反复触发 Source Watch 编织，手动 pa kb sync 可立即执行）
+  bot_messages: true         # im.message.receive_v1：你私聊机器人发指令（仅 delivery.enabled 时订阅）
+  doc_comments: true         # drive.notice.comment_add_v1：文档评论 @我 → 写入工作上下文
+  minutes: true              # minutes.minute.generated_v1：妙记生成 → 写入工作上下文 + 整理会议纪要
+  card_actions: true         # card.action.trigger：飞书交互卡片按钮 / 表单回调（两域共用）
 
 jobs:                        # 定时 agent 作业：brain 带受限的 lark-cli 执行一段提示词
   kb-weekly:

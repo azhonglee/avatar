@@ -99,6 +99,7 @@ export class CardService {
     app.ext.cards = {
       onAction: (ev) => this.onAction(ev),
       setupHandshakeCard: (nonce, verifiedAt) => setupHandshakeCard({ nonce, verifiedAt }, this.ctx()),
+      sendDoForm: (messageId) => this.sendDoForm(messageId),
       register: (type, render, target) => {
         this.renderers.set(type, render);
         if (target) this.targetResolvers.set(type, target);
@@ -113,7 +114,6 @@ export class CardService {
         this.workWatchers.push(fn);
       },
     };
-    app.bot.doForm = (messageId) => this.sendDoForm(messageId);
   }
 
   stop(): void {
@@ -336,8 +336,8 @@ export class CardService {
     return {
       key,
       harnesses: Object.keys(cfg.harnesses),
-      defaultHarness: cfg.dispatch.default_harness || cfg.roles.brain,
-      repos: Object.keys(cfg.dispatch.repos),
+      defaultHarness: cfg.delivery.dispatch.default_harness || cfg.roles.brain,
+      repos: Object.keys(cfg.delivery.dispatch.repos),
       ...extra,
     };
   }

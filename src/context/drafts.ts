@@ -189,7 +189,7 @@ export class Drafter {
     });
     const content = await this.llm(prompt, "weekly");
     const date = new Intl.DateTimeFormat("en-CA", { timeZone: tz }).format(new Date());
-    const labelPrefix = this.cfg.kb.enabled && this.cfg.kb.provider === "llm_wiki" ? "LLM Wiki" : "我的文档库";
+    const labelPrefix = this.cfg.context.kb.enabled && this.cfg.context.kb.provider === "llm_wiki" ? "LLM Wiki" : "我的文档库";
     return this.store.addDraft({ item_id: "", project_id: "", kind: "weekly_report", target: { title: `周报 ${date}` }, target_label: `${labelPrefix} · 周报 ${date}`, content });
   }
 

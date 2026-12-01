@@ -20,7 +20,15 @@ export type DeliveryStatus = "none" | "pending" | "pr_open" | "merged_local" | "
 export type AccessContext =
   | { channel: "cli"; actorId: "owner" }
   | { channel: "owner_dm"; actorId: string }
-  | { channel: "personal_web"; chatKind: "dm" | "group"; chatId: string; actorId: string };
+  | { channel: "personal_web"; chatKind: "dm" | "group"; chatId: string; chatName?: string; actorId: string };
+
+/** 供网关发送前二次核验的排除/静音规则集合（由工作上下文与交付域合并提供） */
+export interface ConvDenyRules {
+  /** 子串关键字或原生/pw_chat ID */
+  rules: string[];
+  /** 精确匹配的会话/私聊真实名（避免静音“张三”误拦“张三的评审群”） */
+  exactNames: string[];
+}
 
 export interface SourceRef {
   domain: "context";

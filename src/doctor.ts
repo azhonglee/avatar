@@ -3,8 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import YAML from "yaml";
 import type { App } from "./app.ts";
-import type { Config } from "./config.ts";
-import { repoSpec } from "./config.ts";
+import { CONFIG_VERSION, detectLegacyConfigKeys, repoSpec, type Config } from "./config.ts";
 import { inspectCodexSandbox, resolveBin } from "./harness.ts";
 import type { DoctorCheck, DoctorReport, SetupEventChecklistItem } from "./platform-types.ts";
 import type { DoctorCheckDef, DoctorCheckResult } from "./registries.ts";
@@ -265,7 +264,16 @@ export async function runDoctor(app: App, o: DoctorOptions = {}): Promise<Doctor
 
   add("config", "配置文件", async () => {
     if (!cfg.file || !fs.existsSync(cfg.file)) return warn("没有找到配置文件（使用内存中的配置）", `${code("cp config.example.yaml config.yaml")} 后按需修改`);
-    const v = validateConfig(YAML.parse(fs.readFileSync(cfg.file, "utf8")));
+    const raw: unknown = YAML.parse(fs.readFileSync(cfg.file, "utf8")) ?? {};
+    const rawObj = typeof raw === "object" && raw !== null && !Array.isArray(raw) ? (raw as Record<string, unknown>) : undefined;
+    const legacyKeys = detectLegacyConfigKeys(rawObj);
+    if (!rawObj || rawObj.config_version !== CONFIG_VERSION || legacyKeys.length > 0) {
+      return fail(
+        `${cfg.file} 尚未迁移到 config_version: ${CONFIG_VERSION}${legacyKeys.length ? `（检测到旧版字段：${legacyKeys.join("、")}）` : ""}`,
+        `运行一键保注释迁移命令：\n\n${code(`bin/pa setup repair --config ${cfg.file}`)}`,
+      );
+    }
+    const v = validateConfig(raw);
     if (!v.ok)
       return fail(
         `${cfg.file} 有 ${v.errors.length} 处问题：${v.errors.map((e) => `${e.path || "（根）"}：${e.message}`).join("；")}`,
@@ -328,8 +336,8 @@ export async function runDoctor(app: App, o: DoctorOptions = {}): Promise<Doctor
     add(`harness:${name}`, `执行者 ${name}`, async () => {
       const roles = [
         cfg.roles.brain === name && "brain",
-        cfg.roles.reviewer === name && "reviewer",
-        (cfg.dispatch.default_harness || cfg.roles.brain) === name && "默认执行者",
+        cfg.delivery.enabled && cfg.roles.reviewer === name && "reviewer",
+        cfg.delivery.enabled && (cfg.delivery.dispatch.default_harness || cfg.roles.brain) === name && "默认执行者",
         cfg.context.enabled && (cfg.context.harness || cfg.roles.brain) === name && "工作上下文",
       ].filter(Boolean);
       const problems: string[] = [];
@@ -361,7 +369,7 @@ export async function runDoctor(app: App, o: DoctorOptions = {}): Promise<Doctor
           const sb = inspectCodexSandbox(h);
           const sbLabel = sb.mode === "external" ? "外部配置" : sb.mode;
           how = `${cmdPath} exec（Codex CLI，sandbox=${sbLabel}）`;
-          if (sb.mode === "read-only" && (cfg.dispatch.default_harness || cfg.roles.brain) === name) {
+          if (sb.mode === "read-only" && cfg.delivery.enabled && (cfg.delivery.dispatch.default_harness || cfg.roles.brain) === name) {
             problems.push("只读沙箱（read-only）不能执行需要写代码的派单");
             fixes.push(
               sb.explicitInArgs
@@ -407,15 +415,15 @@ export async function runDoctor(app: App, o: DoctorOptions = {}): Promise<Doctor
     }
   });
 
-  const repos = Object.keys(cfg.dispatch.repos);
+  const repos = Object.keys(cfg.delivery.dispatch.repos);
   if (!repos.length)
     add("repos", "仓库", async () =>
-      skip("没有配置仓库别名：派单只能在默认工作目录执行", `在设置页或配置文件的 ${code("dispatch.repos")} 里添加，如 ${code("web: ~/code/web")}`),
+      skip("没有配置仓库别名：派单只能在默认工作目录执行", `在配置文件的 ${code("delivery.dispatch.repos")} 里添加，如 ${code("web: ~/code/web")}`),
     );
   for (const alias of repos) {
     add(`repo:${alias}`, `仓库 ${alias}`, async () => {
       const spec = repoSpec(cfg, alias);
-      const fixPath = `检查 ${code(`dispatch.repos.${alias}`)} 的路径是否正确`;
+      const fixPath = `检查 ${code(`delivery.dispatch.repos.${alias}`)} 的路径是否正确`;
       if (!fs.existsSync(spec.path)) return fail(`路径不存在：${spec.path}`, fixPath);
       if (!(await probeOk("git"))) return skip(`git 不可用，跳过：${spec.path}`);
       const r = await runProcess(resolveBin("git"), ["-C", spec.path, "rev-parse", "--is-inside-work-tree"], { timeoutMs: cmdTimeout });
@@ -425,15 +433,15 @@ export async function runDoctor(app: App, o: DoctorOptions = {}): Promise<Doctor
   }
 
   add("acceptance", "验收方式", async () => {
-    const verified = Object.entries(cfg.dispatch.repos)
+    const verified = Object.entries(cfg.delivery.dispatch.repos)
       .filter(([, v]) => typeof v !== "string" && v.verify)
       .map(([k]) => k);
-    const policy = cfg.acceptance.on_unverified === "needs_human" ? "需人工介入" : "标为未验证进待验收";
+    const policy = cfg.delivery.acceptance.on_unverified === "needs_human" ? "需人工介入" : "标为未验证进待验收";
     const detail = `审查者：${cfg.roles.reviewer || "无"}；带校验命令的仓库：${verified.join("、") || "无"}；无任何校验时 → ${policy}`;
-    if (!cfg.roles.reviewer && !verified.length && cfg.acceptance.on_unverified === "needs_human")
+    if (cfg.delivery.enabled && !cfg.roles.reviewer && !verified.length && cfg.delivery.acceptance.on_unverified === "needs_human")
       return warn(
         `${detail}。所有派单结果都会进“需人工介入”`,
-        `配置 ${code("roles.reviewer")}（交叉审查），或给仓库加 ${code("verify")} 校验命令，或把 ${code("acceptance.on_unverified")} 改为 ${code("review")}`,
+        `配置 ${code("roles.reviewer")}（交叉审查），或给仓库加 ${code("verify")} 校验命令，或把 ${code("delivery.acceptance.on_unverified")} 改为 ${code("review")}`,
       );
     return ok(detail);
   });

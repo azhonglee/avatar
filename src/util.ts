@@ -338,3 +338,26 @@ export function validateLoopbackGatewayUrl(raw: string): URL {
   }
   return u;
 }
+
+/** 个人 Web 拿不到姓名时 actor_name 是原生数字 ID，不能用来比对 */
+export function isRealActorName(s: string): boolean {
+  return !!s && !/^\d+$/.test(s);
+}
+
+/** 剥离「私聊：」前缀并过滤占位名（“群聊(…)”/“私聊：数字”/“群聊”/“私聊”），返回可比对的真实会话/对端名 */
+export function realConvName(s: string): string {
+  const t = s.trim();
+  if (!t) return "";
+  if (t.startsWith("私聊：")) {
+    const rest = t.slice("私聊：".length).trim();
+    if (!rest || rest === "私聊" || rest === "本人" || !isRealActorName(rest)) return "";
+    return rest;
+  }
+  if (/^(群聊|私聊)($|\()/.test(t)) return "";
+  return t;
+}
+
+/** 占位会话名（个人 Web 未查到名称时的“群聊(…)”/“私聊：数字”，或 lark-cli 缺 chat_name 时的“群聊”/“私聊”）不能证明是同一会话 */
+export function isRealConvName(s: string): boolean {
+  return !!realConvName(s);
+}

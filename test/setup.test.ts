@@ -165,6 +165,7 @@ function writeBasicConfig(
   fs.writeFileSync(
     cfgFile,
     `# 保留顶部注释
+config_version: 2
 owner:
   open_id: "${opts.ownerOpenId ?? "ou_owner_test"}"
   timezone: Asia/Shanghai
@@ -176,8 +177,17 @@ harnesses:
 roles:
   brain: claude
   reviewer: ""
-dispatch:
-  default_harness: claude
+delivery:
+  enabled: true
+  dispatch:
+    default_harness: claude
+  gateway:
+    enabled: ${pw.enabled ?? false}
+    gateway_socket: "${pw.gateway_socket ?? ""}"
+    gateway_url: "${pw.gateway_url ?? ""}"
+    read_token_env: FEISHU_GW_READ_TOKEN
+    reply_token_env: FEISHU_GW_REPLY_TOKEN
+    send_replies: ${pw.send_replies ?? false}
 server:
   enabled: ${opts.serverEnabled ?? true}
   host: 127.0.0.1
@@ -185,13 +195,6 @@ server:
 context:
   enabled: true # 保留行尾注释
   understand: true
-  personal_web:
-    enabled: ${pw.enabled ?? false}
-    gateway_socket: "${pw.gateway_socket ?? ""}"
-    gateway_url: "${pw.gateway_url ?? ""}"
-    read_token_env: FEISHU_GW_READ_TOKEN
-    reply_token_env: FEISHU_GW_REPLY_TOKEN
-    send_replies: ${pw.send_replies ?? false}
 `,
     "utf8",
   );
@@ -690,13 +693,13 @@ describe("pa setup 交互引导全流程（离线模拟）", () => {
       const parsed = loadConfig(cfgFile);
       assert.equal(parsed.roles.brain, "doubao");
       assert.equal(parsed.roles.reviewer, "");
-      assert.equal(parsed.dispatch.default_harness, "doubao");
+      assert.equal(parsed.delivery.dispatch.default_harness, "doubao");
       assert.equal(parsed.harnesses.doubao.type, "doubao-cli");
       // 模板中未被引用的 acpx 占位项已被清理，确保无 acpx 环境下 doctor 不误报
       assert.equal(Object.values(parsed.harnesses).some((h) => h.type === "acpx"), false);
       assert.equal(parsed.lark_web, "https://acme.feishu.cn");
       assert.equal(parsed.server.host, "127.0.0.1");
-      assert.equal(parsed.context.personal_web.enabled, false);
+      assert.equal(parsed.delivery.gateway.enabled, false);
       // 交互引导输出短期签名票据链接，绝不暴露永不过期的长期主令牌
       assert.equal(io.lines.some((l) => l.includes("/login?token=")), false);
       const ticketLine = io.lines.find((l) => l.includes("/login?ticket="));
@@ -1144,7 +1147,7 @@ context:
       assert.equal(io.remaining(), 0, "所有脚本答案应被精确消费");
       assert.ok(probedBins.includes("/custom/bin/lark-cli"), "修复模式探测阶段应沿用自定义 bins.lark");
       assert.ok(probedBins.includes("/custom/bin/acpx"), "修复模式探测阶段应沿用自定义 bins.acpx");
-      assert.ok(io.lines.some((l) => l.includes("校验问题：") && l.includes("context.schedule")), "应提前展示校验失败原因");
+      assert.ok(io.lines.some((l) => l.includes("校验问题：") && (l.includes("context.schedule") || l.includes("config_version"))), "应提前展示校验失败原因");
       assert.ok(io.lines.some((l) => l.includes("自动升级为分时段默认调度")), "应提示旧版 schedule 将自动升级");
       assert.equal(fs.readFileSync(`${cfgFile}.bak`, "utf8"), origYaml, "应保留 .bak 原文件备份");
       const rawAfter = fs.readFileSync(cfgFile, "utf8");
@@ -1158,9 +1161,9 @@ context:
       });
       assert.equal(repaired.context.lookback_days, 14);
       assert.equal(repaired.context.harness, "codex-ro");
-      assert.equal(repaired.context.personal_web.gateway_socket, customSock);
-      assert.equal(repaired.context.personal_web.read_token_env, "CUSTOM_GW_READ_TOKEN");
-      assert.equal(repaired.dispatch.default_harness, "my-worker");
+      assert.equal(repaired.delivery.gateway.gateway_socket, customSock);
+      assert.equal(repaired.delivery.gateway.read_token_env, "CUSTOM_GW_READ_TOKEN");
+      assert.equal(repaired.delivery.dispatch.default_harness, "my-worker");
       assert.equal(repaired.roles.brain, "doubao");
       assert.equal(repaired.roles.reviewer, "trae");
       assert.equal(repaired.lark_web, "https://tenant.feishu.cn");
@@ -1185,7 +1188,8 @@ context:
       const dualBroken = path.join(dir, "dual-broken.yaml");
       fs.writeFileSync(
         dualBroken,
-        `data_dir: ${dataDir}
+        `config_version: 2
+data_dir: ${dataDir}
 lark_web: https://dual.feishu.cn
 harnesses:
   claude:
@@ -1364,7 +1368,8 @@ roles:
       const customCfg = path.join(dir, "custom.yaml");
       fs.writeFileSync(
         customCfg,
-        `data_dir: ${dataDir}
+        `config_version: 2
+data_dir: ${dataDir}
 lark_web: https://feishu.cn
 harnesses:
   claude:
@@ -1379,8 +1384,10 @@ harnesses:
 roles:
   brain: claude
   reviewer: codex-ro
-dispatch:
-  default_harness: my-worker
+delivery:
+  enabled: true
+  dispatch:
+    default_harness: my-worker
 server:
   enabled: true
   host: 127.0.0.1
@@ -1426,7 +1433,7 @@ context:
       const afterCustom = loadConfig(customCfg);
       assert.equal(afterCustom.roles.brain, "doubao");
       assert.equal(afterCustom.roles.reviewer, "codex-ro");
-      assert.equal(afterCustom.dispatch.default_harness, "my-worker");
+      assert.equal(afterCustom.delivery.dispatch.default_harness, "my-worker");
       assert.equal(afterCustom.context.harness, "codex-ro");
       assert.equal(afterCustom.harnesses.claude.model, "claude-custom");
       assert.equal(afterCustom.server.enabled, false);
@@ -1434,11 +1441,12 @@ context:
       assert.equal(afterCustom.server.port, 8899);
       assert.ok(ioKeepCustom.recordedChoices.some((opts) => opts.some((o) => o.label.includes("0.0.0.0:8899"))));
 
-      // 场景 3：省略 personal_web 块的配置沿用基础配置并选 off，不得误报 configChanged
+      // 场景 3：省略 delivery.gateway 块的配置沿用基础配置并选 off，不得误报 configChanged
       const minimalCfg = path.join(dir, "minimal.yaml");
       fs.writeFileSync(
         minimalCfg,
-        `owner:
+        `config_version: 2
+owner:
   open_id: ou_min
 data_dir: ${dataDir}
 harnesses:
@@ -1626,7 +1634,8 @@ roles:
       const cfgFile = path.join(dir, "config.yaml");
       fs.writeFileSync(
         cfgFile,
-        `owner:
+        `config_version: 2
+owner:
   open_id: ou_ts
 data_dir: ${dataDir}
 lark_web: https://feishu.cn
@@ -2309,7 +2318,7 @@ context:
 
     const guide = formatLarkEventsGuideLines({
       cards: { enabled: true },
-      events: { bot_messages: true, task_updates: true, doc_comments: true, minutes: true, card_actions: true },
+      events: { bot_messages: true, doc_comments: true, minutes: true, card_actions: true },
     }).join("\n");
     assert.match(guide, /事件配置/);
     assert.match(guide, /回调配置/);

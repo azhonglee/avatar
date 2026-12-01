@@ -219,7 +219,7 @@ function renderProjectOverviewDigest(
       category: "knowledge",
       project: top.name,
       updated: latestMs ? fmtIsoDate(latestMs, tz) : "1970-01-01",
-      extra: { avatar_project_id: top.id },
+      extra: { avatar_project_id: top.id, avatar_root_project_id: top.id, avatar_scope: "project" },
     },
     body.join("\n"),
   );
@@ -258,7 +258,7 @@ function renderSubprojectDigest(
       category: "knowledge",
       project: top.name,
       updated: latestMs ? fmtIsoDate(latestMs, tz) : "1970-01-01",
-      extra: { avatar_project_id: top.id, avatar_subproject_id: sub.id, subproject: sub.name },
+      extra: { avatar_project_id: top.id, avatar_root_project_id: top.id, avatar_subproject_id: sub.id, avatar_scope: "project", subproject: sub.name },
     },
     body.join("\n"),
   );
@@ -294,7 +294,7 @@ function renderWeeklyUpdatesDigest(
       category: "updates",
       project: top.name,
       updated: latestMs ? fmtIsoDate(latestMs, tz) : "1970-01-01",
-      extra: { avatar_project_id: top.id, week: weekKey },
+      extra: { avatar_project_id: top.id, avatar_root_project_id: top.id, avatar_scope: "updates", week: weekKey },
     },
     body.join("\n"),
   );
@@ -316,6 +316,7 @@ function renderGlobalDigest(store: ContextStore, entries: KnowledgeRow[], tz: st
       title: "全局工作知识与决策",
       category: "knowledge",
       updated: latestMs ? fmtIsoDate(latestMs, tz) : "1970-01-01",
+      extra: { avatar_scope: "global" },
     },
     body.join("\n"),
   );
@@ -352,12 +353,12 @@ async function doSyncContextKnowledgeToLlmWiki(
   store: ContextStore,
   opts: { project?: string; forceRescan?: boolean; now?: number } = {},
 ): Promise<KbSyncReport> {
-  if (!app.cfg.kb.enabled || app.cfg.kb.provider !== "llm_wiki") {
+  if (!app.cfg.context.kb.enabled || app.cfg.context.kb.provider !== "llm_wiki") {
     return { skipped: true, reason: "知识库未配置为 llm_wiki", written: [], unchanged: 0, removed: 0, rescanned: false };
   }
   const now = opts.now ?? Date.now();
   const tz = app.cfg.owner.timezone;
-  const minConf = app.cfg.kb.llm_wiki.sync_min_confidence;
+  const minConf = app.cfg.context.kb.llm_wiki.sync_min_confidence;
   const kb = getContextKb(app) ?? new KnowledgeBase(app.cfg, app.lark, app.store);
   const allProjects = await kb.llmWiki.projects();
   const targetProject = kb.llmWiki.selectProject(allProjects, opts.project);
@@ -382,7 +383,7 @@ async function doSyncContextKnowledgeToLlmWiki(
   const pendingKey = `${KV_RESCAN_PENDING_PREFIX}${targetProject.id}`;
   const deferredKey = `${KV_SYNC_DEFERRED_PREFIX}${targetProject.id}`;
   const lastRescanKey = `${KV_LAST_RESCAN_PREFIX}${targetProject.id}`;
-  const cooldownMs = cooldownMsOf(app.cfg.kb.llm_wiki.rescan_cooldown_min);
+  const cooldownMs = cooldownMsOf(app.cfg.context.kb.llm_wiki.rescan_cooldown_min);
   const lastRescanAt = Number(app.store.get(lastRescanKey) || 0);
   const ready = Boolean(opts.forceRescan) || isCooldownReady(lastRescanAt, now, cooldownMs);
 
@@ -534,7 +535,7 @@ async function doSyncContextKnowledgeToLlmWiki(
   try {
     const { targetDir: knwDir, exists } = resolveSafeManagedDir(
       targetProject.path,
-      app.cfg.kb.llm_wiki.source_subdir,
+      app.cfg.context.kb.llm_wiki.source_subdir,
       "knowledge",
       { create: false },
     );
@@ -562,7 +563,7 @@ async function doSyncContextKnowledgeToLlmWiki(
   try {
     const { targetDir: updDir, exists } = resolveSafeManagedDir(
       targetProject.path,
-      app.cfg.kb.llm_wiki.source_subdir,
+      app.cfg.context.kb.llm_wiki.source_subdir,
       "updates",
       { create: false },
     );
@@ -676,7 +677,7 @@ export async function syncContextKnowledgeToLlmWiki(
 
 /** 最佳努力同步（供采集周期与知识变更命令后台调用，合并并发触发，绝不抛错阻断主流程）。 */
 export async function bestEffortSyncKnowledgeToLlmWiki(app: App, store: ContextStore): Promise<void> {
-  if (!app.cfg.kb.enabled || app.cfg.kb.provider !== "llm_wiki" || !app.cfg.kb.llm_wiki.sync_context) return;
+  if (!app.cfg.context.kb.enabled || app.cfg.context.kb.provider !== "llm_wiki" || !app.cfg.context.kb.llm_wiki.sync_context) return;
   let state = bgSyncState.get(app.store);
   if (!state) {
     state = { running: false, dirty: false };

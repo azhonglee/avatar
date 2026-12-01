@@ -141,6 +141,7 @@ test("lark authStatus 与 initApp：兼容新版裸 JSON（openId）和旧版信
     fs.writeFileSync(
       cfgFile,
       JSON.stringify({
+        config_version: 2,
         data_dir: path.join(tmp, "data"),
         bins: { lark: fakeLark },
         harnesses: { cx: { type: "codex-exec", cmd: "codex" } },
@@ -193,10 +194,11 @@ test("KnowledgeBase.init：建空间无权限自动回退到我的文档库（�
     fs.writeFileSync(
       f,
       JSON.stringify({
+        config_version: 2,
         data_dir: path.join(tmp, `data-${Math.random().toString(36).slice(2)}`),
         harnesses: { cx: { type: "codex-exec", cmd: "codex" } },
         roles: { brain: "cx" },
-        kb: { space_name: "个人知识库", nodes: ["00 Inbox", "项目"], ...kb },
+        context: { kb: { space_name: "个人知识库", nodes: ["00 Inbox", "项目"], ...kb } },
       }),
     );
     return loadConfig(f);
@@ -330,6 +332,7 @@ process.stdout.write(JSON.stringify({ argv: process.argv.slice(2), input, noUpda
     fs.writeFileSync(
       cfgFile,
       JSON.stringify({
+        config_version: 2,
         data_dir: path.join(tmp, "data"),
         owner: { open_id: "ou_owner" },
         harnesses: {
@@ -433,6 +436,7 @@ process.stdout.write("OK:" + sid);
     fs.writeFileSync(
       cfgFile,
       JSON.stringify({
+        config_version: 2,
         data_dir: path.join(tmp, "data"),
         owner: { open_id: "ou_owner" },
         harnesses: {
@@ -522,6 +526,7 @@ process.stdout.write(JSON.stringify({ argv, input, paConfig: process.env.PA_CONF
     fs.writeFileSync(
       cfgFile,
       JSON.stringify({
+        config_version: 2,
         data_dir: path.join(tmp, "data"),
         owner: { open_id: "ou_owner" },
         harnesses: { doubao: { type: "doubao-cli", cmd: fake, env: { TEST_EXPANDED: "${TEST_SRC_VAL}" } } },
@@ -816,6 +821,7 @@ if (outIdx >= 0 && argv[outIdx + 1]) {
     fs.writeFileSync(
       cfgFile,
       JSON.stringify({
+        config_version: 2,
         data_dir: path.join(tmp, "data"),
         owner: { open_id: "ou_owner" },
         bins: { lark: fakeLark, acpx: probeRunner, bytedcli: fakeByted },
@@ -980,6 +986,7 @@ if (outIdx >= 0 && argv[outIdx + 1]) {
       fs.writeFileSync(
         fallbackCfgFile,
         JSON.stringify({
+          config_version: 2,
           data_dir: path.join(tmp, "data-fallback"),
           owner: { open_id: "ou_owner" },
           bins: { lark: "lark-cli", acpx: probeRunner, bytedcli: "bytedcli" },
@@ -1034,6 +1041,7 @@ if (outIdx >= 0 && argv[outIdx + 1]) {
     fs.writeFileSync(
       missingCfgFile,
       JSON.stringify({
+        config_version: 2,
         data_dir: path.join(tmp, "data-missing"),
         owner: { open_id: "ou_owner" },
         bins: { lark: "/no/such/lark-cli", acpx: probeRunner, bytedcli: "/no/such/bytedcli" },
@@ -1283,6 +1291,7 @@ test("dispatch 审查 worktree 快照与回滚边界：detached HEAD、删改原
     fs.writeFileSync(
       cfgFile,
       JSON.stringify({
+        config_version: 2,
         data_dir: path.join(tmp, "v-data"),
         harnesses: { cx: { type: "codex-exec", cmd: "codex" } },
         roles: { brain: "cx", reviewer: "" },
@@ -1354,6 +1363,7 @@ process.stdout.write(JSON.stringify({
     fs.writeFileSync(
       cfgFile,
       JSON.stringify({
+        config_version: 2,
         data_dir: tmp,
         owner: { open_id: "ou_owner" },
         bins: { bytedcli: fakeByted },
@@ -1492,13 +1502,13 @@ test("CLI 渐进式自文档发现与 bin/brain/pa：pa command --help / pa cont
     fs.writeFileSync(
       cfgFile,
       JSON.stringify({
+        config_version: 2,
         data_dir: path.join(tmp, "data"),
         owner: { open_id: "ou_owner" },
         bins: { lark: path.resolve("test/stubs/lark-cli"), acpx: path.resolve("test/stubs/acpx") },
         harnesses: { stub: { type: "acpx", agent: "stub" } },
         roles: { brain: "stub" },
-        context: { enabled: true },
-        kb: { enabled: true, provider: "llm_wiki" },
+        context: { enabled: true, kb: { enabled: true, provider: "llm_wiki" } },
       }),
     );
     const app = createApp(loadConfig(cfgFile));

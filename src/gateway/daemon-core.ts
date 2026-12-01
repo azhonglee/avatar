@@ -89,6 +89,8 @@ export interface DaemonProfile {
     packageName: string;
   };
   systemdStopHint: (pid: number) => string;
+  /** 不可重试退出码列表（如 EX_CONFIG = 78）：worker 以此退出码退出时 supervisor 立即停止并不再自动重启 */
+  nonRetryableExitCodes?: number[];
   /** 可选自定义子进程启动器（Avatar 注入 src/util.ts 显式 helper；网关使用默认最小环境启动器） */
   runner?: DaemonProcessRunner;
 }
@@ -111,6 +113,7 @@ export interface RunSupervisorOptions {
   workerArgs?: string[];
   restartDelayMs?: number;
   logMaxBytes?: number;
+  nonRetryableExitCodes?: number[];
 }
 
 export interface StopDaemonOptions {
@@ -1214,6 +1217,11 @@ export async function runSupervisor(profile: DaemonProfile, opts: RunSupervisorO
       opts.restartDelayMs ??
       (Number.isFinite(envDelay) && envDelay >= 50 ? envDelay : profile.defaults.restartDelayMs);
 
+    const nonRetryable = new Set<number>([
+      ...(profile.nonRetryableExitCodes ?? []),
+      ...(opts.nonRetryableExitCodes ?? []),
+    ]);
+
     while (!stopping) {
       const childEnv: NodeJS.ProcessEnv = { ...process.env };
       delete childEnv[profile.envKeys.lock];
@@ -1291,7 +1299,13 @@ export async function runSupervisor(profile: DaemonProfile, opts: RunSupervisorO
         const reason =
           extractReadableError(firstOutputTail) || `${profile.serviceName} 启动失败（退出码 ${exitResult.code ?? "null"}）`;
         reportParent({ ok: false, error: reason });
-        process.exitCode = 1;
+        process.exitCode = exitResult.code !== null && nonRetryable.has(exitResult.code) ? exitResult.code : 1;
+        break;
+      }
+
+      if (exitResult.code !== null && nonRetryable.has(exitResult.code)) {
+        appendSupervisorLog("error", `${profile.logProcessLabel} 以不可重试退出码 ${exitResult.code} 退出，停止自动重启`);
+        process.exitCode = exitResult.code;
         break;
       }
 

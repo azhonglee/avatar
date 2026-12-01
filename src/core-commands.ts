@@ -11,7 +11,7 @@ import type { CommandName } from "./platform-types.ts";
 import type { Store } from "./store.ts";
 import type { DeliveryStatus } from "./sync.ts";
 import { expandHome } from "./util.ts";
-import { enqueueJob, resolveJobPrompt } from "./workflows/agent.ts";
+import { enqueueJob, resolveJobPrompt } from "./jobs.ts";
 import type { Dispatcher, DispatchPayload } from "./workflows/dispatch.ts";
 
 /** 派单当前可执行的命令（控制台按钮、卡片按钮据此显示）。 */
@@ -65,7 +65,7 @@ export function registerCoreCommands(commands: Commands, d: CoreDeps): void {
       harness: harnessName.optional(),
       repo: z
         .string()
-        .refine((r) => !!cfg.dispatch.repos[r] || fs.existsSync(path.resolve(expandHome(r))), { message: "未配置的仓库别名，且路径不存在" })
+        .refine((r) => !!cfg.delivery.dispatch.repos[r] || fs.existsSync(path.resolve(expandHome(r))), { message: "未配置的仓库别名，且路径不存在" })
         .optional(),
     }),
     target: (a) => a.summary,

@@ -6,21 +6,21 @@ import { registerCoreCommands } from "./core-commands.ts";
 import { effectHandler, EffectRegistry, notify, type EffectHooks } from "./effects.ts";
 import { Engine, type Handler } from "./engine.ts";
 import type { Extensions } from "./ext.ts";
+import { enqueueJob, jobHandler, resolveJobPrompt, type JobPayload } from "./jobs.ts";
 import { extractOwnerOpenId, Lark } from "./lark.ts";
 import { Ledger, type WorkItem } from "./ledger.ts";
 import { CliRegistry, DaemonRegistry, DoctorRegistry, EventRegistry, RouteRegistry } from "./registries.ts";
 import { Store } from "./store.ts";
 import { DomainSync } from "./sync.ts";
 import { log, truncate } from "./util.ts";
-import { BotHandler, enqueueJob, jobHandler, resolveJobPrompt, type JobPayload } from "./workflows/agent.ts";
 import { Dispatcher, type DispatchPayload } from "./workflows/dispatch.ts";
 
 export const VERSION = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version as string;
 
 /**
  * 极简共享内核装配。命令行单次命令与常驻进程共用。
- * 注意：本文件绝对禁止导入 src/modules.ts 或任何业务域源码（src/context/*、src/delivery/*），
- * 以彻底消除 context → app → modules → delivery 的传递循环。
+ * 注意：本文件绝对禁止导入 src/modules.ts、src/gateway/* 或任何业务域源码（src/context/*、src/delivery/*），
+ * 以彻底消除 context → app → modules → delivery 的传递循环与跨域网关依赖。
  * 完整应用请经 src/modules.ts 的 createApp(cfg) 构建。
  */
 export interface App {
@@ -30,7 +30,6 @@ export interface App {
   lark: Lark;
   dispatcher: Dispatcher;
   engine: Engine;
-  bot: BotHandler;
   bus: Bus;
   commands: Commands;
   ext: Extensions;
@@ -59,7 +58,7 @@ export function createKernelApp(cfg: Config): App {
     tickMs: cfg.engine.tick_ms,
     retryBaseMs: cfg.engine.retry_base_ms,
     retryMaxMs: cfg.engine.retry_max_ms,
-    globalLimit: { dispatch: cfg.dispatch.max_parallel },
+    globalLimit: { dispatch: cfg.delivery.dispatch.max_parallel },
   });
   const sync = new DomainSync();
   const effects = new EffectRegistry();
@@ -68,76 +67,23 @@ export function createKernelApp(cfg: Config): App {
   const doctor = new DoctorRegistry();
   const cli = new CliRegistry();
   const daemon = new DaemonRegistry();
-  const bot = new BotHandler(cfg, lark, store, ledger, dispatcher, () => engine.kick());
-  bot.sync = sync;
   const commands = new Commands(ledger, bus);
   commands.kick = () => engine.kick();
   // 账本每次变更（含 transition/enqueue 附带的 outbox 副作用）都立刻唤醒引擎，不必等下一个 tick_ms
   bus.on("work.changed", () => engine.kick());
   const ext: Extensions = {};
-  const effectHooks: EffectHooks = {
-    pwClearReaction: async (args) => {
-      await bot.clearPersonalWebAck(
-        { chatId: args.chat_id, messageId: args.message_id },
-        ext.personalWeb?.clearReact,
-      );
-    },
-  };
+  const effectHooks: EffectHooks = {};
 
   // 内核默认启动前检查：必须已有主人 open_id
   daemon.addPreflight(() => {
     if (!cfg.owner.open_id) throw new Error("尚未初始化，请先运行 pa init");
   });
 
-  // 开放平台卡片按钮回调由内核薄外壳统一转发给 CardService（两域均可注册自己的卡片类型）
+  // 开放平台卡片按钮回调由内核薄外壳统一转发给 CardService（两域均可注册自己的卡片类型，模式 1/2/3 均可用）
+  events.setLabel("card.action.trigger", "卡片按钮操作");
   events.onEvent("card.action.trigger", async (ev, ctx) => {
     if (ext.cards) await ext.cards.onAction(ev, ctx);
     else log("warn", "收到卡片操作，但卡片模块未启用", {});
-  });
-
-  // Phase 2 过渡期：在 BotHandler 尚未迁入 src/delivery/bot.ts 前，先经 EventRegistry 声明式注册两类对话
-  const enqueueBotChat = async (ev: Record<string, unknown>, ctx: { attempt: number }, item: WorkItem<Record<string, unknown>>) => {
-    const chatPayload = ctx.attempt > 1 ? { ...ev, interrupted: true } : ev;
-    const msgId = String(ev.message_id ?? "").trim() || item.id;
-    if (ledger.enqueue({ id: `chat:bot:${msgId}`, kind: "chat", ref: "im.message.receive_v1", payload: chatPayload })) engine.kick();
-  };
-  if (cfg.events.bot_messages) {
-    events.subscribe({ key: "im.message.receive_v1", as: "bot" }, enqueueBotChat);
-  } else {
-    events.onEvent("im.message.receive_v1", enqueueBotChat);
-  }
-  events.onEvent("personal_web.agent_trigger", async (ev, ctx, item) => {
-    const chatPayload = ctx.attempt > 1 ? { ...ev, interrupted: true } : ev;
-    const msgId = String(ev.message_id ?? "").trim() || item.id;
-    if (ledger.enqueue({ id: `chat:pw:${msgId}`, kind: "chat", ref: "personal_web.agent_trigger", payload: chatPayload })) engine.kick();
-  });
-  events.registerChat("im.message.receive_v1", {
-    run: async (item, ctx) => {
-      await bot.onMessage(item.payload, ctx, item.id);
-    },
-    onExhausted: (item) => {
-      void bot.clearBotAck(String(item.payload.message_id ?? ""));
-    },
-  });
-  events.registerChat("personal_web.agent_trigger", {
-    run: async (item, ctx) =>
-      bot.onPersonalWebTrigger(item.payload, ctx, {
-        workId: item.id,
-        isChatDenied: (cid, name) => sync.isConvDenied([`pw_chat:${cid}`], name ?? "", true),
-        loadRecentContext: ext.personalWeb?.recentContext,
-        react: ext.personalWeb?.react,
-        clearReact: ext.personalWeb?.clearReact,
-      }),
-    onExhausted: (item) => {
-      void bot.clearPersonalWebAck(
-        {
-          chatId: String(item.payload.chat_id ?? ""),
-          messageId: String(item.payload.message_id ?? ""),
-          convName: String(item.payload.conv_name ?? ""),
-        },
-        ext.personalWeb?.clearReact,
-      );
-    },
   });
 
   const app: App = {
@@ -147,7 +93,6 @@ export function createKernelApp(cfg: Config): App {
     lark,
     dispatcher,
     engine,
-    bot,
     bus,
     commands,
     ext,

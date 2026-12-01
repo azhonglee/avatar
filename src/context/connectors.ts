@@ -210,12 +210,12 @@ export class Connectors {
       const latest = Math.max(0, ...items.map((x) => Math.max(parseTime(x.schedule?.end_time), parseTime(x.schedule?.start_time))));
       const legacy = latest > 0 ? latest < legacyCut : items.length > 30;
       const spaceProject = this.store.upsertProject(
-        { id: hashId("sys_meego", space), name: `Meego · ${space}`, description: `Meego 空间「${space}」里分配给你的节点待办`, status: legacy ? "legacy" : "active", muted: legacy && this.cfg.context.autonomy.mute_legacy },
+        { id: hashId("sys_meego", space), name: `Meego · ${space}`, description: `Meego 空间「${space}」里分配给你的节点待办`, status: legacy ? "legacy" : "active", muted: legacy && this.cfg.context.proactive.autonomy.mute_legacy },
         latest || now,
       );
       // 每次按最新快照重新判断（你手动静音 / 恢复过的不再自动改）
       if (!spaceProject.pinned) {
-        if (legacy && this.cfg.context.autonomy.mute_legacy) this.store.setProject(spaceProject.id, { status: "legacy", muted: true });
+        if (legacy && this.cfg.context.proactive.autonomy.mute_legacy) this.store.setProject(spaceProject.id, { status: "legacy", muted: true });
         else if (!legacy && spaceProject.status === "legacy") this.store.setProject(spaceProject.id, { status: "active", muted: false });
       }
       for (const x of items) {
@@ -281,7 +281,7 @@ export class Connectors {
     const now = Date.now();
     const legacyCut = now - this.cfg.context.legacy_days * DAY;
     const active = this.store.upsertProject({ id: "sys_tasks", name: "飞书任务", description: "分配给你的飞书任务" });
-    const legacy = this.store.upsertProject({ id: "sys_tasks_legacy", name: "飞书任务（历史）", description: "很久以前创建、长期未处理的飞书任务", status: "legacy", muted: this.cfg.context.autonomy.mute_legacy });
+    const legacy = this.store.upsertProject({ id: "sys_tasks_legacy", name: "飞书任务（历史）", description: "很久以前创建、长期未处理的飞书任务", status: "legacy", muted: this.cfg.context.proactive.autonomy.mute_legacy });
     const seen = new Set<string>();
     for (const t of tasks) {
       const key = `task:${t.guid}`;

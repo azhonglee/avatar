@@ -167,20 +167,20 @@ function writeMinimalPaConfig(cfgPath: string, dataDir: string, opts: { withOwne
   fs.writeFileSync(
     cfgPath,
     YAML.stringify({
+      config_version: 2,
       owner: { open_id: opts.withOwner === false ? "" : "ou_test_owner", timezone: "Asia/Shanghai" },
       data_dir: dataDir,
       bins: { lark: LARK_STUB, acpx: path.join(ROOT, "test", "stubs", "acpx") },
       harnesses: { stub: { type: "acpx", agent: "claude" } },
-      roles: { brain: "stub", executor: "stub", reviewer: "stub" },
+      roles: { brain: "stub", reviewer: "stub" },
       events: {
         bot_messages: false,
         doc_comments: false,
         minutes: false,
         card_actions: false,
       },
-      kb: { enabled: false },
       server: { enabled: false },
-      context: { enabled: false },
+      context: { enabled: false, kb: { enabled: false } },
     }),
     "utf8",
   );

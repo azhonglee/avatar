@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { Cron } from "croner";
@@ -7,14 +6,14 @@ import type { App } from "../app.ts";
 import { ROOT, type ContextSchedule } from "../config.ts";
 import { consoleBaseUrl, serverToken, signLoginTicket } from "../server/url.ts";
 import { CommandError } from "../commands.ts";
-import { card as cardEffect, notify, PermanentEffectError } from "../effects.ts";
+import { card as cardEffect, notify } from "../effects.ts";
 import type { Handler } from "../engine.ts";
 import { loadPrompt } from "../harness.ts";
 import type { Effect, NotifyKind } from "../ledger.ts";
 import { localMinutes, parseHHMM } from "../notify-prefs.ts";
 import type { CommandResult } from "../platform-types.ts";
-import type { AccessContext } from "../sync.ts";
-import { deepFind, errMsg, log, render, runProcess, truncate } from "../util.ts";
+import type { AccessContext, ConvDenyRules, RecordConvAliasRequest } from "../sync.ts";
+import { deepFind, errMsg, log, realConvName, render, runProcess, truncate } from "../util.ts";
 import { draftCard, eveningCard, itemCard, KIND_LABEL, morningCard, type CtxRenderCtx } from "./cards.ts";
 import {
   BRAIN_GLOBAL_SCOPE,
@@ -24,6 +23,7 @@ import {
   matchProjectsByText,
   projectScope,
   resolveConvProject,
+  resolveConvProjects,
   runContextQuery,
   scopeForConv,
   SessionManager,
@@ -36,8 +36,6 @@ import { defaultDraftKind, Drafter } from "./drafts.ts";
 import { FocusManager } from "./focus.ts";
 import { getContextKb, KnowledgeBase, setContextKb } from "./kb.ts";
 import { bestEffortSyncKnowledgeToLlmWiki, hasDueLlmWikiSync, syncContextKnowledgeToLlmWiki } from "./kb-sync.ts";
-import type { GatewayAnchor } from "../gateway/protocol.ts";
-import { inspectPersonalWebBoundary, inspectPersonalWebGateway, legacyPersonalWebArtifacts, PersonalWebBridge } from "./personal-web.ts";
 import { ContextStore, norm, type ItemRow, type ProjectRow } from "./store.ts";
 import type {
   CtxConflictView,
@@ -119,7 +117,6 @@ export class ContextService {
   understander: Understander;
   views: ContextViews;
   drafter: Drafter;
-  personalWeb: PersonalWebBridge;
   running = false;
 
   constructor(app: App, kb?: KnowledgeBase) {
@@ -131,29 +128,6 @@ export class ContextService {
     this.understander = new Understander(app, this.store, this.sessions);
     this.views = new ContextViews(app, this.store, this.focus, this.sessions);
     this.drafter = new Drafter(app, this.store, kb);
-    this.personalWeb = new PersonalWebBridge(app, this.store, {
-      onAgentTrigger: (t) => {
-        if (
-          this.app.ledger.enqueue({
-            id: `chat:pw:${t.message_id}`,
-            kind: "chat",
-            ref: "personal_web.agent_trigger",
-            payload: t as unknown as Record<string, unknown>,
-          })
-        ) {
-          this.app.engine.kick();
-        }
-      },
-      onNeedsLogin: (reason) => {
-        const day = this.today();
-        this.app.ledger.emit(
-          "context:pw-needs-login",
-          [notify(`⚠️ 飞书个人 Web 独立网关不可用或登录已失效（${truncate(reason, 200)}）。请在网关侧运行 \`feishu-gateway login\` 或检查网关服务；期间工作上下文与知识库定时采集不受影响。`, "failure")],
-          `pw-needs-login-${day}`,
-        );
-        this.app.engine.kick();
-      },
-    });
   }
 
   private get cfg() {
@@ -300,7 +274,7 @@ export class ContextService {
       if (
         rep.knowledge > 0 ||
         rep.updates > 0 ||
-        (getContextKb(this.app)?.isLlmWiki() && this.cfg.kb.llm_wiki.sync_context && hasDueLlmWikiSync(this.app.store, this.cfg.kb.llm_wiki.rescan_cooldown_min))
+        (getContextKb(this.app)?.isLlmWiki() && this.cfg.context.kb.llm_wiki.sync_context && hasDueLlmWikiSync(this.app.store, this.cfg.context.kb.llm_wiki.rescan_cooldown_min))
       ) {
         await bestEffortSyncKnowledgeToLlmWiki(this.app, this.store);
       }
@@ -316,12 +290,143 @@ export class ContextService {
     }
   }
 
-  /** 为个人 Web 触发的 Agent 按需经网关读取并格式化最近会话背景（纯内存读取，不落库 ctx_obs）。 */
-  async personalWebRecentContext(
-    opts: { conv: string; conv_name: string; exclude_obs_id?: string; anchor?: GatewayAnchor },
-    signal?: AbortSignal,
-  ): Promise<string> {
-    return this.personalWeb.readRecentContext(opts, signal);
+  /** lark-cli 通道记下的 oc_ 群 ID → 群名（依次查 spoken_groups、ctx_obs 最新真实名与静音表，超 7 天仍可匹配） */
+  private openGroupName(openChatId: string): string {
+    try {
+      const spoken = JSON.parse(this.app.store.get("ctx.spoken_groups") ?? "{}") as Record<string, { name?: string }>;
+      const fromSpoken = String(spoken[openChatId]?.name ?? "");
+      if (realConvName(fromSpoken)) return fromSpoken;
+    } catch {
+      // 忽略损坏 JSON，继续回查 ctx_obs
+    }
+    return this.store.latestRealConvName(openChatId);
+  }
+
+  /** 是否存在要靠会话名才能判定的排除或静音规则（pw_chat:<id> / 纯数字原生 ID 只按 ID 匹配，不算） */
+  private hasNameBasedExclusions(): boolean {
+    const idOnly = (r: string) => r.startsWith("pw_chat:") || /^\d+$/.test(r);
+    return (
+      this.cfg.context.groups_deny.some((d) => {
+        const r = d.trim();
+        if (!r || idOnly(r)) return false;
+        return r.startsWith("oc_") ? !!this.openGroupName(r) : true;
+      }) ||
+      this.store.mutedConvs().some((m) => {
+        if (m.conv.startsWith("pw_chat:")) return false;
+        return !!realConvName(m.name) || (m.conv.startsWith("oc_") && !!this.openGroupName(m.conv));
+      })
+    );
+  }
+
+  /**
+   * 工作上下文侧的 fail-closed 会话排除/静音判定（经 DomainSync 暴露给右域）：
+   *   - 展开原生 ID / pw_chat: / 已缓存的 oc_ 别名；
+   *   - 仅当 chatNameResolved !== false 或 convName 非空时才回查 ctx_pw_alias('chat_name')（防改名后旧缓存掩盖未解析实时名）；
+   *   - 当 chatNameResolved === false 且无实时名称，且存在按名称排除/静音规则时一律返回 true（fail-closed）。
+   */
+  isConvDenied(convIds: string[], convName: string, chatNameResolved: boolean): boolean {
+    const ids = new Set<string>();
+    const rawChatIds: string[] = [];
+    for (const raw of convIds) {
+      const cid = raw.trim();
+      if (!cid) continue;
+      ids.add(cid);
+      const native = cid.startsWith("pw_chat:") ? cid.slice("pw_chat:".length) : cid;
+      if (native) {
+        rawChatIds.push(native);
+        ids.add(native);
+        ids.add(`pw_chat:${native}`);
+        const open = this.store.pwAlias("chat", native);
+        if (open) ids.add(open);
+      }
+      for (const a of this.focus.aliasesOf(cid)) ids.add(a);
+    }
+
+    const candidateNames: string[] = [];
+    const pushName = (n: string) => {
+      const t = n.trim();
+      if (t && !candidateNames.includes(t)) candidateNames.push(t);
+    };
+    pushName(convName);
+    if (chatNameResolved || convName.trim()) {
+      for (const native of rawChatIds) {
+        pushName(this.store.pwAlias("chat_name", native));
+      }
+    }
+
+    const ruleMatches = (r: string, name: string): boolean => {
+      if (!r) return false;
+      if (ids.has(r)) return true;
+      if (!name) return false;
+      if (name.includes(r)) return true;
+      const normR = realConvName(r);
+      if (normR && realConvName(name) === normR) return true;
+      return r.startsWith("oc_") && this.openGroupName(r) === name;
+    };
+
+    const muted = this.store.mutedConvs();
+    const checkName = (name: string): boolean => {
+      if (this.cfg.context.groups_deny.some((d) => ruleMatches(d, name))) return true;
+      const normName = realConvName(name);
+      return muted.some(
+        (m) =>
+          ids.has(m.conv) ||
+          (!!name && m.conv.startsWith("oc_") && this.openGroupName(m.conv) === name) ||
+          (!!name && m.name === name) ||
+          (!!normName && realConvName(m.name) === normName),
+      );
+    };
+
+    if (checkName("")) return true;
+    for (const n of candidateNames) {
+      if (checkName(n)) return true;
+    }
+    if (!chatNameResolved && !convName.trim() && this.hasNameBasedExclusions()) {
+      return true;
+    }
+    return false;
+  }
+
+  /** 导出给网关发送前二次核验的排除/静音规则集合（仅读取本域配置与 ctx_mute_conv）。 */
+  convDenyRules(): ConvDenyRules {
+    const rules = new Set<string>();
+    const exactNames = new Set<string>();
+    const addOcName = (oc: string) => {
+      const name = this.openGroupName(oc);
+      if (name) exactNames.add(name);
+    };
+    for (const raw of this.cfg.context.groups_deny) {
+      const r = raw.trim();
+      if (!r) continue;
+      if (r.startsWith("oc_")) addOcName(r);
+      else rules.add(r);
+    }
+    for (const m of this.store.mutedConvs()) {
+      if (m.conv.startsWith("pw_chat:")) rules.add(m.conv);
+      if (m.conv.startsWith("oc_")) addOcName(m.conv);
+      const name = realConvName(m.name);
+      if (name) exactNames.add(name);
+    }
+    return { rules: [...rules], exactNames: [...exactNames] };
+  }
+
+  /** 响应 DomainSync.recordConvAlias：由工作上下文域排他写入 ctx_pw_alias。 */
+  recordConvAlias(req: RecordConvAliasRequest): void {
+    const normalized = realConvName(req.name);
+    if (!req.chatId.trim() || !normalized) return;
+    if (this.store.pwAlias("chat_name", req.chatId) === normalized) return;
+    this.store.setPwAlias("chat_name", req.chatId, normalized);
+  }
+
+  /** 响应 DomainSync.lookupConvAlias：供交付域只读查询工作上下文域维护的历史别名。 */
+  lookupConvAlias(kind: "chat_name" | "actor", nativeId: string): string {
+    return this.store.pwAlias(kind, nativeId);
+  }
+
+  /** 响应 DomainSync.clearConvAliases：由工作上下文域排他清理 ctx_pw_alias 及旧版缓存键。 */
+  clearConvAliases(): void {
+    this.store.db.exec("DELETE FROM ctx_pw_alias");
+    this.app.store.db.prepare("DELETE FROM kv WHERE k = ?").run("ctx.personal_web.spoken_groups");
   }
 
   private async ensureOwnerName(): Promise<void> {
@@ -357,7 +462,7 @@ export class ContextService {
 
   /** 实时提醒：新出现的、近期的、高优先级的请求 / 风险 / 快到期的承诺。每轮最多 3 条。 */
   nudge(created: ItemRow[], now = Date.now()): number {
-    if (!this.cfg.context.nudge) return 0;
+    if (!this.cfg.context.proactive.nudge) return 0;
     const picks = created
       .map((c) => this.store.item(c.id))
       .filter((it): it is ItemRow => !!it && it.status === "open" && !it.nudged_at && !it.meta.needs_review && !it.meta.legacy && !it.feedback && it.last_seen >= now - 6 * HOUR)
@@ -389,7 +494,7 @@ export class ContextService {
 
   /** L2：只影响你自己的低风险动作 */
   autonomy(created: ItemRow[]): void {
-    if (!this.cfg.context.autonomy.create_own_todo) return;
+    if (!this.cfg.context.proactive.autonomy.create_own_todo) return;
     for (const it of created) {
       const cur = this.store.item(it.id);
       if (!cur || cur.kind !== "my_commitment" || cur.status !== "open" || cur.meta.needs_review || cur.meta.own_task) continue;
@@ -534,15 +639,7 @@ export class ContextService {
 
   /** 常驻进程的定时任务 */
   start(): { stop(): void } {
-    const c = this.cfg.context;
-    const legacy = legacyPersonalWebArtifacts(this.cfg);
-    if (legacy.files.length || legacy.externalFiles.length || legacy.envKeys.length) {
-      log("warn", `发现旧版遗留的个人 Web 会话凭据，同一系统用户下的 worker 仍可能读到；请清理残留文件并移除 ${legacy.envKeys.join(" / ") || "旧凭据变量"}`, {
-        files: legacy.files,
-        external_files: legacy.externalFiles,
-        env: legacy.envKeys,
-      });
-    }
+    const p = this.cfg.context.proactive;
     const opts = { timezone: this.cfg.owner.timezone, protect: true };
     const slot = (cr: Cron) => (cr.currentRun() ?? new Date()).toISOString().slice(0, 16);
     const guard = (name: string, fn: (cr: Cron) => void) => (cr: Cron) => {
@@ -565,17 +662,15 @@ export class ContextService {
           }
         }),
       ),
-      new Cron(c.morning, opts, guard("晨间卡", () => this.sendDigest("morning"))),
-      new Cron(c.evening, opts, guard("收尾卡", () => this.sendDigest("evening"))),
-      new Cron(c.weekly, opts, guard("周报草稿", (cr) => void this.enqueue(`weekly:${slot(cr)}`, { task: "weekly", days: 7 }))),
+      new Cron(p.morning, opts, guard("晨间卡", () => this.sendDigest("morning"))),
+      new Cron(p.evening, opts, guard("收尾卡", () => this.sendDigest("evening"))),
+      new Cron(p.weekly, opts, guard("周报草稿", (cr) => void this.enqueue(`weekly:${slot(cr)}`, { task: "weekly", days: 7 }))),
     ];
     // 启动后先跑一轮（停机期间的消息）
     const t = setTimeout(() => this.enqueue(`cycle:start-${Date.now()}`, { task: "cycle" }), 5000);
-    const pw = this.personalWeb.start();
     return {
       stop: () => {
         clearTimeout(t);
-        pw.stop();
         crons.forEach((x) => x.stop());
       },
     };
@@ -715,26 +810,6 @@ function registerKbAndSharedInfra(app: App, kb: KnowledgeBase, getSvc: () => Con
 
   daemon.addInit(async () => {
     await kb.init();
-    const notes: string[] = [];
-    if (cfg.context.enabled && cfg.context.personal_web.enabled) {
-      const icon: Record<string, string> = { ok: "✅", warn: "⚠️ ", fail: "❌", skip: "⏭️ " };
-      try {
-        const pw = await inspectPersonalWebGateway(app, { timeoutMs: 3_000 });
-        notes.push(`个人 Web 网关：${icon[pw.personalWeb.status]} ${pw.personalWeb.detail}`);
-        if ((pw.personalWeb.status === "warn" || pw.personalWeb.status === "fail") && pw.personalWeb.fix) {
-          notes.push(`  指引：${pw.personalWeb.fix}`);
-        }
-        if (pw.boundary.status === "warn" || pw.boundary.status === "fail") {
-          notes.push(`个人 Web 边界提醒：${icon[pw.boundary.status]} ${pw.boundary.detail}`);
-          if (pw.boundary.fix) notes.push(`  指引：${pw.boundary.fix}`);
-        }
-      } catch (e) {
-        notes.push(`个人 Web 网关：⚠️  只读检测异常（${errMsg(e)}），可稍后运行 bin/pa doctor 核查`);
-      }
-    } else if (cfg.context.enabled) {
-      notes.push("个人 Web 网关：未启用（可选：部署独立网关后运行 bin/pa context web-setup 接入）");
-    }
-    return notes;
   });
 
   app.events.setLabel("drive.notice.comment_add_v1", "文档评论");
@@ -758,8 +833,9 @@ function registerKbAndSharedInfra(app: App, kb: KnowledgeBase, getSvc: () => Con
     }),
     target: (a) => a.title,
     run: async (a) => {
-      if (!cfg.kb.enabled) throw new CommandError("unavailable", "知识库未启用（kb.enabled = false）");
-      const category = a.category ?? (kb.isLlmWiki() ? "notes" : (cfg.kb.nodes[0] ?? "00 Inbox"));
+      const kbCfg = cfg.context.kb;
+      if (!kbCfg.enabled) throw new CommandError("unavailable", "知识库未启用（context.kb.enabled = false）");
+      const category = a.category ?? (kb.isLlmWiki() ? "notes" : (kbCfg.nodes[0] ?? "00 Inbox"));
       const loc = await kb.createDoc(category, a.title, a.content, {
         filename: a.filename,
         project: a.project,
@@ -779,10 +855,11 @@ function registerKbAndSharedInfra(app: App, kb: KnowledgeBase, getSvc: () => Con
     name: "kb.sync",
     title: "同步工作图谱知识到 LLM Wiki 并触发索引",
     schema: z.object({ project: z.string().trim().min(1).max(200).optional() }),
-    target: (a) => a.project ?? cfg.kb.llm_wiki.project,
+    target: (a) => a.project ?? cfg.context.kb.llm_wiki.project,
     run: async (a) => {
-      if (!cfg.kb.enabled || cfg.kb.provider !== "llm_wiki") {
-        throw new CommandError("unavailable", "当前知识库不是 llm_wiki（请在 config.yaml 设置 kb.provider: llm_wiki）");
+      const kbCfg = cfg.context.kb;
+      if (!kbCfg.enabled || kbCfg.provider !== "llm_wiki") {
+        throw new CommandError("unavailable", "当前知识库不是 llm_wiki（请在 config.yaml 设置 context.kb.provider: llm_wiki）");
       }
       const svc = getSvc();
       if (!svc) throw new CommandError("unavailable", "工作上下文未启用，无法同步图谱知识");
@@ -804,7 +881,7 @@ function registerKbAndSharedInfra(app: App, kb: KnowledgeBase, getSvc: () => Con
     },
   });
 
-  // 草稿与个人 Web 副作用处理器通过 EffectRegistry 声明式注册（内核不再硬编码业务域 op）
+  // 草稿外发副作用处理器通过 EffectRegistry 声明式注册（全部走 lark-cli --as user / bytedcli / kb，绝不经个人 Web 网关）
   effects.register("im.reply", async (item, { lark }) => {
     const e = item.payload;
     await lark.run(["im", "+messages-reply", "--message-id", e.args.message_id, "--text", "-", "--idempotency-key", item.id.slice(0, 50)], {
@@ -861,56 +938,19 @@ function registerKbAndSharedInfra(app: App, kb: KnowledgeBase, getSvc: () => Con
     });
   });
 
-  const clearPwReaction = (hooks: App["effectHooks"], chatId: string, messageId: string) => {
-    try {
-      void hooks.pwClearReaction?.({ chat_id: chatId, message_id: messageId })?.catch(() => undefined);
-    } catch {
-      // best-effort 撤回确认表情
-    }
-  };
-
-  // Phase 2 过渡：个人 Web 回复 op 经 EffectRegistry 注册；Phase 3 随 personal-web 迁入 src/delivery/
-  effects.register(
-    "pw.reply",
-    async (item, { hooks }) => {
-      const e = item.payload;
-      if (!hooks.pwReply) throw new Error("个人 Web 回复未注册");
-      const textHash = createHash("sha256").update(e.args.text.replace(/\r\n/g, "\n").trim()).digest("hex");
-      const key = e.args.draft_id ? `draft:${e.args.draft_id}:${textHash}` : item.id;
-      const cid = createHash("sha256").update(`avatar-pw\0${key}`).digest("hex").slice(0, 32);
-      try {
-        await hooks.pwReply({
-          chat_id: e.args.chat_id,
-          message_id: e.args.message_id,
-          root_id: e.args.root_id,
-          text: e.args.text,
-          cid,
-        });
-      } catch (err) {
-        if (err instanceof PermanentEffectError) {
-          clearPwReaction(hooks, e.args.chat_id, e.args.message_id);
-        }
-        throw err;
-      }
-      clearPwReaction(hooks, e.args.chat_id, e.args.message_id);
-    },
-    (item, _err, { hooks }) => {
-      clearPwReaction(hooks, item.payload.args.chat_id, item.payload.args.message_id);
-    },
-  );
-
-  // 体检项：知识库 + 个人 Web（个人 Web 检查项于 Phase 3 迁入 src/delivery/）
-  doctor.addProvider(({ env, cmdTimeout }) => [
+  // 体检项：个人知识库（个人 Web 网关检查已迁入 src/delivery/）
+  doctor.addProvider(() => [
     {
       id: "kb",
       title: "个人知识库",
       run: async () => {
-        if (!cfg.kb.enabled) return { status: "skip", detail: "知识库未启用（kb.enabled = false）", fix: "" };
-        if (cfg.kb.provider === "llm_wiki") {
+        const kbCfg = cfg.context.kb;
+        if (!kbCfg.enabled) return { status: "skip", detail: "知识库未启用（context.kb.enabled = false）", fix: "" };
+        if (kbCfg.provider === "llm_wiki") {
           try {
             const health = await kb.llmWiki.health();
             if (!health.enabled) {
-              return { status: "warn", detail: `LLM Wiki 本地 API 未开启（${cfg.kb.llm_wiki.url}）`, fix: "在 LLM Wiki 中打开 Settings → API Server 并启用本地 HTTP API" };
+              return { status: "warn", detail: `LLM Wiki 本地 API 未开启（${kbCfg.llm_wiki.url}）`, fix: "在 LLM Wiki 中打开 Settings → API Server 并启用本地 HTTP API" };
             }
             if (health.authRequired && !health.authConfigured) {
               return { status: "warn", detail: "LLM Wiki 本地 API 尚未配置令牌", fix: "在 LLM Wiki 中打开 Settings → API Server → Generate new token" };
@@ -919,7 +959,7 @@ function registerKbAndSharedInfra(app: App, kb: KnowledgeBase, getSvc: () => Con
             if (!projects.length) {
               return {
                 status: "warn",
-                detail: `LLM Wiki 已连接（v${health.version || "未知"}，${cfg.kb.llm_wiki.url}），但尚未打开任何知识库项目`,
+                detail: `LLM Wiki 已连接（v${health.version || "未知"}，${kbCfg.llm_wiki.url}），但尚未打开任何知识库项目`,
                 fix: "请在 LLM Wiki 应用中新建或打开一个知识库项目后重试",
               };
             }
@@ -940,57 +980,22 @@ function registerKbAndSharedInfra(app: App, kb: KnowledgeBase, getSvc: () => Con
                 fix: "请检查该知识库目录的文件系统写权限",
               };
             }
-            return { status: "ok", detail: `LLM Wiki「${proj.name}」（v${health.version || "未知"} · ${proj.path} · 同步目录 raw/sources/${cfg.kb.llm_wiki.source_subdir}/）`, fix: "" };
+            return { status: "ok", detail: `LLM Wiki「${proj.name}」（v${health.version || "未知"} · ${proj.path} · 同步目录 raw/sources/${kbCfg.llm_wiki.source_subdir}/）`, fix: "" };
           } catch (e) {
             return {
               status: "warn",
               detail: `LLM Wiki 暂不可用：${errMsg(e)}`,
-              fix: `请确认本机 LLM Wiki 正在运行并监听 ${codeSpan(cfg.kb.llm_wiki.url)}，令牌文件位于 ${codeSpan(cfg.kb.llm_wiki.token_file)}`,
+              fix: `请确认本机 LLM Wiki 正在运行并监听 ${codeSpan(kbCfg.llm_wiki.url)}，令牌文件位于 ${codeSpan(kbCfg.llm_wiki.token_file)}`,
             };
           }
         }
         const space = app.store.get("kb.space");
         if (!space) return { status: "warn", detail: "知识空间尚未创建：会议纪要整理、知识库作业会失败", fix: `运行 ${codeSpan("bin/pa init")}` };
-        const missing = cfg.kb.nodes.filter((n) => !app.store.get(`kb.node.${n}`));
+        const missing = kbCfg.nodes.filter((n) => !app.store.get(`kb.node.${n}`));
         if (missing.length) return { status: "warn", detail: `缺少节点：${missing.join("、")}`, fix: `运行 ${codeSpan("bin/pa init")} 补建` };
         const root = app.store.get("kb.root");
-        return { status: "ok", detail: root ? `「${cfg.kb.space_name}」（我的文档库 ${space} / 节点 ${root}）` : `「${cfg.kb.space_name}」（${space}）`, fix: "" };
+        return { status: "ok", detail: root ? `「${kbCfg.space_name}」（我的文档库 ${space} / 节点 ${root}）` : `「${kbCfg.space_name}」（${space}）`, fix: "" };
       },
-    },
-    {
-      id: "personal_web_legacy",
-      title: "旧版个人 Web 凭据残留",
-      run: async () => {
-        const legacy = legacyPersonalWebArtifacts(cfg, env);
-        if (!legacy.files.length && !legacy.externalFiles.length && !legacy.envKeys.length) {
-          return { status: "ok", detail: "未发现旧版遗留的个人 Web 会话凭据", fix: "" };
-        }
-        const parts = [
-          ...(legacy.files.length ? [`数据目录中仍有会话凭据文件 ${legacy.files.join("、")}`] : []),
-          ...(legacy.externalFiles.length ? [`环境变量指向外部凭据文件 ${legacy.externalFiles.join("、")}`] : []),
-          ...(legacy.envKeys.length ? [`运行环境中仍设置了 ${legacy.envKeys.join("、")}`] : []),
-        ];
-        const fixes = [
-          ...(legacy.files.length ? [`运行 ${codeSpan("pa context web-logout")} 删除数据目录内的残留文件`] : []),
-          ...(legacy.externalFiles.length ? ["核实外部凭据文件是否仍被新网关使用后再决定是否手动删除"] : []),
-          ...(legacy.envKeys.length ? [`从 Avatar 运行环境移除 ${legacy.envKeys.map(codeSpan).join("、")}`] : []),
-        ];
-        return {
-          status: "warn",
-          detail: `${parts.join("；")}：同一系统用户下的 worker 仍可能读到个人飞书会话`,
-          fix: `${fixes.join("，")}；登录态只保留在独立网关`,
-        };
-      },
-    },
-    {
-      id: "personal_web",
-      title: "个人 Web 独立网关",
-      run: async () => (await inspectPersonalWebGateway(app, { env, timeoutMs: Math.min(cmdTimeout, 3_000) })).personalWeb,
-    },
-    {
-      id: "personal_web_boundary",
-      title: "个人 Web 令牌隔离边界",
-      run: async () => inspectPersonalWebBoundary(app, env),
     },
   ]);
 
@@ -1002,10 +1007,12 @@ export function registerContext(app: App): ContextService | undefined {
   let svcRef: ContextService | undefined;
   registerKbAndSharedInfra(app, kb, () => svcRef);
 
+  const kbCfg = app.cfg.context.kb;
   const triggerMinutesJob = (ev: Record<string, unknown>) => {
     const token = String(ev.minute_token ?? "");
-    if (!app.cfg.kb.enabled || !app.cfg.kb.minutes_notes || !token) return;
-    const promptFile = app.cfg.kb.provider === "llm_wiki" ? "kb-minutes-llm-wiki.md" : "kb-minutes.md";
+    const curKb = app.cfg.context.kb;
+    if (!curKb.enabled || !curKb.minutes_notes || !token) return;
+    const promptFile = curKb.provider === "llm_wiki" ? "kb-minutes-llm-wiki.md" : "kb-minutes.md";
     const task = render(loadPrompt(promptFile), {
       minute_token: token,
       title: String(ev.title ?? ""),
@@ -1018,16 +1025,16 @@ export function registerContext(app: App): ContextService | undefined {
 
   if (!app.cfg.context.enabled) {
     app.cli.register("context", (args) => runContextCli(app, undefined, args));
-    if (app.cfg.events.minutes && app.cfg.kb.enabled && app.cfg.kb.minutes_notes) {
+    if (app.cfg.events.minutes && kbCfg.enabled && kbCfg.minutes_notes) {
       app.events.subscribe({ key: "minutes.minute.generated_v1", as: "user" }, async (ev) => {
         triggerMinutesJob(ev);
       });
-    } else if (app.cfg.kb.enabled && app.cfg.kb.minutes_notes) {
+    } else if (kbCfg.enabled && kbCfg.minutes_notes) {
       app.events.onEvent("minutes.minute.generated_v1", async (ev) => {
         triggerMinutesJob(ev);
       });
     }
-    if (app.cfg.kb.enabled) {
+    if (kbCfg.enabled) {
       app.sync.registerContextProvider({
         kbSearch: (access, query, opts) => kb.searchForAccess(access, query, opts),
         createKbDoc: (req) =>
@@ -1045,9 +1052,6 @@ export function registerContext(app: App): ContextService | undefined {
   const svc = new ContextService(app, kb);
   svcRef = svc;
   const { commands, ledger, bus } = app;
-  app.effectHooks.pwReply = async (args) => {
-    await svc.personalWeb.sendVerifiedReply(args);
-  };
   app.engine.register(svc.handler());
   bus.on("effect.settled", (e) => {
     if (e.ref.startsWith("ctx-draft:")) svc.syncDraft(e.ref.slice("ctx-draft:".length));
@@ -1570,7 +1574,7 @@ export function registerContext(app: App): ContextService | undefined {
   }
 
   const api: ContextApi = {
-    today: () => (svc.syncDrafts(), svc.views.today(svc.running, svc.personalWeb.status())),
+    today: () => (svc.syncDrafts(), svc.views.today(svc.running)),
     projects: (o) => svc.views.projects(!!o.legacy),
     project: (pid) => svc.views.projectDetail(pid),
     items: (f) => svc.items(f),
@@ -1582,7 +1586,7 @@ export function registerContext(app: App): ContextService | undefined {
     conflicts: (status) => svc.store.conflicts(status).map((c) => svc.views.conflictView(c)),
     drafts: (status) => (svc.syncDrafts(), svc.store).drafts(status ? { status: status.split(",") as never } : {}).map((d) => svc.views.draftView(d)),
     sessions: () => svc.sessions.views(),
-    status: () => svc.views.status(svc.running, svc.personalWeb.status()),
+    status: () => svc.views.status(svc.running),
     query: (args) => svc.query(args),
     brainContext: (opts) => svc.brainContext(opts),
     runOnce: () => svc.runOnce(),
@@ -1649,13 +1653,17 @@ export function registerContext(app: App): ContextService | undefined {
     };
   });
 
-  // 注册唯一跨域同步提供者（传事实 AccessContext，由工作上下文自主验权）
+  // 注册唯一跨域同步提供者（传事实 AccessContext，由工作上下文自主验权与按跨项目隔离/同项目共享过滤）
   const isTrustedAccess = (access: AccessContext): boolean =>
     access.channel === "cli" ||
     (access.channel === "owner_dm" && (!app.cfg.owner.open_id || access.actorId === app.cfg.owner.open_id));
 
   app.sync.registerContextProvider({
-    kbSearch: (access, query, opts) => kb.searchForAccess(access, query, opts),
+    kbSearch: (access, query, opts) =>
+      kb.searchForAccess(access, query, opts, (pwAccess) => {
+        const projects = resolveConvProjects(svc.store, svc.focus, `pw_chat:${pwAccess.chatId}`, pwAccess.chatName ?? "");
+        return new Set(projects.map((p) => p.id));
+      }),
     brainSnapshot: (access, req) =>
       svc.brainContext({
         text: req.text,
@@ -1675,15 +1683,11 @@ export function registerContext(app: App): ContextService | undefined {
         sessionHashes: opts.sessionHashes,
         canFallback: opts.canFallback,
       }),
-    isConvDenied: (convIds, convName, chatNameResolved) => {
-      for (const cid of convIds) {
-        const cleanId = cid.startsWith("pw_chat:") ? cid.slice("pw_chat:".length) : cid;
-        if (svc.personalWeb.isChatDeniedWithKnownName(cleanId, convName)) return true;
-        if (svc.focus.isConfigDenied(cid, convName) || svc.store.isConvMuted(cid)) return true;
-      }
-      if (!chatNameResolved && app.cfg.context.groups_deny.length > 0) return true;
-      return false;
-    },
+    isConvDenied: (convIds, convName, chatNameResolved) => svc.isConvDenied(convIds, convName, chatNameResolved),
+    convDenyRules: () => svc.convDenyRules(),
+    recordConvAlias: (req) => svc.recordConvAlias(req),
+    lookupConvAlias: (kind, nativeId) => svc.lookupConvAlias(kind, nativeId),
+    clearConvAliases: () => svc.clearConvAliases(),
     contextStatus: () => {
       const st = api.status();
       return { enabled: true, last_cycle: st.last_cycle, running: st.running };
@@ -1697,14 +1701,6 @@ export function registerContext(app: App): ContextService | undefined {
       }),
     refreshContext: () => api.refresh(),
   });
-
-  // Phase 2 过渡挂点：Phase 3 随 personal-web 迁入 src/delivery/ 后移除
-  app.ext.personalWeb = {
-    isChatDenied: (chatId, convName = "") => svc.personalWeb.isChatDeniedWithKnownName(chatId, convName),
-    recentContext: (opts, signal) => svc.personalWebRecentContext(opts as { conv: string; conv_name: string; exclude_obs_id?: string; anchor?: GatewayAnchor }, signal),
-    react: (args, signal) => svc.personalWeb.sendReaction(args, signal),
-    clearReact: (args, signal) => svc.personalWeb.deleteReaction(args, signal),
-  };
 
   return svc;
 }

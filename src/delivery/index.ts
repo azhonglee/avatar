@@ -1,14 +1,18 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { z } from "zod";
 import type { App } from "../app.ts";
 import type { DeliveryStatus } from "../sync.ts";
 import { CommandError } from "../commands.ts";
 import { repoSpec, type Config, type RepoSpec } from "../config.ts";
+import { notify, PermanentEffectError } from "../effects.ts";
 import type { Handler } from "../engine.ts";
 import type { Effect, Ledger, WorkItem } from "../ledger.ts";
-import { errMsg, log } from "../util.ts";
+import { errMsg, log, truncate } from "../util.ts";
 import { parseRepo, type DispatchPayload } from "../workflows/dispatch.ts";
 import { denyReason, prBody, prTitle, retentionText, type DeliveryAction, type DeliveryPayload } from "./body.ts";
+import { BotHandler, getDeliveryBot, setDeliveryBot } from "./bot.ts";
+import { runDeliveryCli } from "./cli.ts";
 import {
   branchExists,
   commitAll,
@@ -24,7 +28,18 @@ import {
   revParse,
   tryGit,
 } from "./git.ts";
+import {
+  evaluateLocalGatewayDenyChats,
+  getPersonalWebBridge,
+  inspectPersonalWebBoundary,
+  inspectPersonalWebGateway,
+  legacyPersonalWebArtifacts,
+  PersonalWebBridge,
+  setPersonalWebBridge,
+} from "./personal-web.ts";
 import { DeliveryError, HttpError, makeProvider, openOrReuse, type ProviderCfg } from "./providers.ts";
+
+export { getDeliveryBot, getPersonalWebBridge };
 
 /**
  * 交付：把派单结果变成 PR/MR、快进合并到本地分支、放弃（延迟清理 worktree 与分支）、恢复。
@@ -101,9 +116,227 @@ function isPermanent(e: unknown): boolean {
   return e instanceof DeliveryError || (e instanceof HttpError && e.permanent);
 }
 
+const codeSpan = (s: string) => "`" + s + "`";
+
 export function registerDelivery(app: App): void {
-  const { cfg, ledger, engine, commands } = app;
+  const { cfg, ledger, engine, commands, effects, events, doctor, daemon, cli } = app;
   const deps = { bytedcli: cfg.bins.bytedcli };
+
+  // CLI 与体检项始终注册（即使 delivery.enabled=false，仍允许诊断与配置网关）
+  cli.register("delivery", (args) => runDeliveryCli(app, args));
+  doctor.addProvider(({ env, cmdTimeout }) => [
+    {
+      id: "personal_web_legacy",
+      title: "旧版个人 Web 凭据残留",
+      run: async () => {
+        const legacy = legacyPersonalWebArtifacts(cfg, env);
+        if (!legacy.files.length && !legacy.externalFiles.length && !legacy.envKeys.length) {
+          return { status: "ok", detail: "未发现旧版遗留的个人 Web 会话凭据", fix: "" };
+        }
+        const parts = [
+          ...(legacy.files.length ? [`数据目录中仍有会话凭据文件 ${legacy.files.join("、")}`] : []),
+          ...(legacy.externalFiles.length ? [`环境变量指向外部凭据文件 ${legacy.externalFiles.join("、")}`] : []),
+          ...(legacy.envKeys.length ? [`运行环境中仍设置了 ${legacy.envKeys.join("、")}`] : []),
+        ];
+        const fixes = [
+          ...(legacy.files.length ? [`运行 ${codeSpan("pa delivery web-logout")} 删除数据目录内的残留文件`] : []),
+          ...(legacy.externalFiles.length ? ["核实外部凭据文件是否仍被新网关使用后再决定是否手动删除"] : []),
+          ...(legacy.envKeys.length ? [`从 Avatar 运行环境移除 ${legacy.envKeys.map(codeSpan).join("、")}`] : []),
+        ];
+        return {
+          status: "warn",
+          detail: `${parts.join("；")}：同一系统用户下的 worker 仍可能读到个人飞书会话`,
+          fix: `${fixes.join("，")}；登录态只保留在独立网关`,
+        };
+      },
+    },
+    {
+      id: "personal_web",
+      title: "个人 Web 独立网关",
+      run: async () => (await inspectPersonalWebGateway(app, { env, timeoutMs: Math.min(cmdTimeout, 3_000) })).personalWeb,
+    },
+    {
+      id: "personal_web_boundary",
+      title: "个人 Web 令牌隔离边界",
+      run: async () => inspectPersonalWebBoundary(app, env),
+    },
+  ]);
+
+  // 交付域本地 deny_chats 兜底规则：在模式 2（关闭工作上下文）下保持 isConvDenied fail-closed
+  app.sync.registerFallbackConvDeny((convIds, convName, chatNameResolved) =>
+    evaluateLocalGatewayDenyChats(cfg.delivery.gateway.deny_chats, convIds, convName, chatNameResolved),
+  );
+
+  // 右域独占 BotHandler 与 PersonalWebBridge（即使 delivery.enabled=false 也构造实例供单测或 CLI 状态查询）
+  const bot = new BotHandler(cfg, app.lark, app.store, ledger, app.dispatcher, () => engine.kick());
+  bot.sync = app.sync;
+  bot.doForm = (messageId) => app.ext.cards?.sendDoForm?.(messageId) ?? false;
+  setDeliveryBot(app, bot);
+
+  const todayIso = () => new Intl.DateTimeFormat("en-CA", { timeZone: cfg.owner.timezone }).format(new Date());
+  const pwBridge = new PersonalWebBridge(app, {
+    onAgentTrigger: (t) => {
+      if (
+        ledger.enqueue({
+          id: `chat:pw:${t.message_id}`,
+          kind: "chat",
+          ref: "personal_web.agent_trigger",
+          payload: t as unknown as Record<string, unknown>,
+        })
+      ) {
+        engine.kick();
+      }
+    },
+    onNeedsLogin: (reason) => {
+      const day = todayIso();
+      ledger.emit(
+        "delivery:pw-needs-login",
+        [notify(`⚠️ 飞书个人 Web 独立网关不可用或登录已失效（${truncate(reason, 200)}）。请在网关侧运行 \`feishu-gateway login\` 或检查网关服务。`, "failure")],
+        `pw-needs-login-${day}`,
+      );
+      engine.kick();
+    },
+  });
+  setPersonalWebBridge(app, pwBridge);
+
+  app.effectHooks.pwReply = async (args) => {
+    await pwBridge.sendVerifiedReply(args);
+  };
+  app.effectHooks.pwClearReaction = async (args) => {
+    await bot.clearPersonalWebAck(
+      { chatId: args.chat_id, messageId: args.message_id },
+      (a, s) => pwBridge.deleteReaction(a, s),
+    );
+  };
+
+  const clearPwReaction = (hooks: App["effectHooks"], chatId: string, messageId: string) => {
+    try {
+      void hooks.pwClearReaction?.({ chat_id: chatId, message_id: messageId })?.catch(() => undefined);
+    } catch {
+      // best-effort 撤回确认表情
+    }
+  };
+
+  effects.register(
+    "pw.reply",
+    async (item, { hooks }) => {
+      const e = item.payload;
+      if (!hooks.pwReply) throw new Error("个人 Web 回复未注册");
+      const textHash = createHash("sha256").update(e.args.text.replace(/\r\n/g, "\n").trim()).digest("hex");
+      const key = e.args.draft_id ? `draft:${e.args.draft_id}:${textHash}` : item.id;
+      const cid = createHash("sha256").update(`avatar-pw\0${key}`).digest("hex").slice(0, 32);
+      try {
+        await hooks.pwReply({
+          chat_id: e.args.chat_id,
+          message_id: e.args.message_id,
+          root_id: e.args.root_id,
+          text: e.args.text,
+          cid,
+        });
+      } catch (err) {
+        if (err instanceof PermanentEffectError) {
+          clearPwReaction(hooks, e.args.chat_id, e.args.message_id);
+        }
+        throw err;
+      }
+      clearPwReaction(hooks, e.args.chat_id, e.args.message_id);
+    },
+    (item, _err, { hooks }) => {
+      clearPwReaction(hooks, item.payload.args.chat_id, item.payload.args.message_id);
+    },
+  );
+
+  events.setLabel("im.message.receive_v1", "私聊机器人的消息");
+  events.setLabel("personal_web.agent_trigger", "个人会话 @自己 触发");
+
+  if (!cfg.delivery.enabled) {
+    return;
+  }
+
+  daemon.setFeature("delivery", () => true);
+
+  daemon.addInit(async () => {
+    const notes: string[] = [];
+    if (cfg.delivery.gateway.enabled) {
+      const icon: Record<string, string> = { ok: "✅", warn: "⚠️ ", fail: "❌", skip: "⏭️ " };
+      try {
+        const pw = await inspectPersonalWebGateway(app, { timeoutMs: 3_000 });
+        notes.push(`个人 Web 网关：${icon[pw.personalWeb.status]} ${pw.personalWeb.detail}`);
+        if ((pw.personalWeb.status === "warn" || pw.personalWeb.status === "fail") && pw.personalWeb.fix) {
+          notes.push(`  指引：${pw.personalWeb.fix}`);
+        }
+        if (pw.boundary.status === "warn" || pw.boundary.status === "fail") {
+          notes.push(`个人 Web 边界提醒：${icon[pw.boundary.status]} ${pw.boundary.detail}`);
+          if (pw.boundary.fix) notes.push(`  指引：${pw.boundary.fix}`);
+        }
+      } catch (e) {
+        notes.push(`个人 Web 网关：⚠️  只读检测异常（${errMsg(e)}），可稍后运行 bin/pa doctor 核查`);
+      }
+    } else {
+      notes.push("个人 Web 网关：未启用（可选：部署独立网关后运行 bin/pa delivery web-setup 接入）");
+    }
+    return notes;
+  });
+
+  daemon.addService(() => {
+    const legacy = legacyPersonalWebArtifacts(cfg);
+    if (legacy.files.length || legacy.externalFiles.length || legacy.envKeys.length) {
+      log("warn", `发现旧版遗留的个人 Web 会话凭据，同一系统用户下的 worker 仍可能读到；请清理残留文件并移除 ${legacy.envKeys.join(" / ") || "旧凭据变量"}`, {
+        files: legacy.files,
+        external_files: legacy.externalFiles,
+        env: legacy.envKeys,
+      });
+    }
+    return pwBridge.start();
+  });
+
+  daemon.addShutdown(() => bot.drainPendingAcks(3_000));
+
+  // 注册机器人私聊与个人 Web 触发事件/对话处理器（模式 1 关闭 delivery 时不订阅 im.message.receive_v1）
+  const enqueueBotChat = async (ev: Record<string, unknown>, ctx: { attempt: number }, item: WorkItem<Record<string, unknown>>) => {
+    const chatPayload = ctx.attempt > 1 ? { ...ev, interrupted: true } : ev;
+    const msgId = String(ev.message_id ?? "").trim() || item.id;
+    if (ledger.enqueue({ id: `chat:bot:${msgId}`, kind: "chat", ref: "im.message.receive_v1", payload: chatPayload })) engine.kick();
+  };
+  if (cfg.events.bot_messages) {
+    events.subscribe({ key: "im.message.receive_v1", as: "bot" }, enqueueBotChat);
+  } else {
+    events.onEvent("im.message.receive_v1", enqueueBotChat);
+  }
+  events.onEvent("personal_web.agent_trigger", async (ev, ctx, item) => {
+    const chatPayload = ctx.attempt > 1 ? { ...ev, interrupted: true } : ev;
+    const msgId = String(ev.message_id ?? "").trim() || item.id;
+    if (ledger.enqueue({ id: `chat:pw:${msgId}`, kind: "chat", ref: "personal_web.agent_trigger", payload: chatPayload })) engine.kick();
+  });
+
+  events.registerChat("im.message.receive_v1", {
+    run: async (item, ctx) => {
+      await bot.onMessage(item.payload, ctx, item.id);
+    },
+    onExhausted: (item) => {
+      void bot.clearBotAck(String(item.payload.message_id ?? ""));
+    },
+  });
+  events.registerChat("personal_web.agent_trigger", {
+    run: async (item, ctx) =>
+      bot.onPersonalWebTrigger(item.payload, ctx, {
+        workId: item.id,
+        isChatDenied: (cid, name) => pwBridge.isChatDeniedWithKnownName(cid, name ?? ""),
+        loadRecentContext: (opts, signal) => pwBridge.readRecentContext(opts, signal),
+        react: (args, signal) => pwBridge.sendReaction(args, signal),
+        clearReact: (args, signal) => pwBridge.deleteReaction(args, signal),
+      }),
+    onExhausted: (item) => {
+      void bot.clearPersonalWebAck(
+        {
+          chatId: String(item.payload.chat_id ?? ""),
+          messageId: String(item.payload.message_id ?? ""),
+          convName: String(item.payload.conv_name ?? ""),
+        },
+        (a, s) => pwBridge.deleteReaction(a, s),
+      );
+    },
+  });
 
   // ───────────────────────── 命令：校验并入队 ─────────────────────────
 
@@ -141,8 +374,8 @@ export function registerDelivery(app: App): void {
       const { w } = checkTarget(a.id, "create_pr");
       const p = resolveProvider(cfg, repoOf(cfg, w.payload)!);
       if ("error" in p) throw new CommandError("conflict", p.error);
-      enqueue(w, "create_pr", { title: a.title || undefined, draft: a.draft ?? false, provider: p.name });
-      return { ok: true, message: `正在推送分支并创建${a.draft ? "草稿 " : " "}${prLabel(p.cfg.type)}，完成后会在任务里评论链接`, target: w.id };
+      enqueue(w, "create_pr", { title: a.title || undefined, draft: a.draft ?? cfg.delivery.draft_pr, provider: p.name });
+      return { ok: true, message: `正在推送分支并创建${(a.draft ?? cfg.delivery.draft_pr) ? "草稿 " : " "}${prLabel(p.cfg.type)}，完成后会在任务里评论链接`, target: w.id };
     },
   });
 

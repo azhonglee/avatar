@@ -36,6 +36,7 @@ before(async () => {
   fs.writeFileSync(
     cfgFile,
     `# 保留注释测试
+config_version: 2
 data_dir: ${path.join(tmp, "data")}
 bins:
   lark: ${path.join(ROOT, "test/stubs/lark-cli")}
@@ -54,11 +55,13 @@ harnesses:
 roles:
   brain: claude
   reviewer: codex
-dispatch:
-  default_harness: claude
-  repos:
-    demo:
-      path: ${repoDir}
+delivery:
+  enabled: true
+  dispatch:
+    default_harness: claude
+    repos:
+      demo:
+        path: ${repoDir}
 budget:
   daily_usd: 10
   pricing:

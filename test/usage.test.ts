@@ -24,6 +24,7 @@ function mkApp(t: TestContext, extra: Record<string, unknown> = {}): { app: App;
   fs.writeFileSync(
     file,
     JSON.stringify({
+      config_version: 2,
       data_dir: path.join(dir, "data"),
       bins: { lark: path.join(STUBS, "lark-cli"), acpx: path.join(STUBS, "acpx") },
       harnesses: { claude: { agent: "claude" }, codex: { agent: "codex" } },

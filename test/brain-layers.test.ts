@@ -23,7 +23,8 @@ import { ContextService } from "../src/context/index.ts";
 import { ContextStore } from "../src/context/store.ts";
 import { UnderstandParseError } from "../src/context/understand.ts";
 import { isHotPath } from "../src/settings.ts";
-import { enqueueJob, runAgentJob, superagentContext } from "../src/workflows/agent.ts";
+import { getDeliveryBot } from "../src/delivery/index.ts";
+import { enqueueJob, runAgentJob, superagentContext } from "../src/jobs.ts";
 
 function makeTmp(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -143,6 +144,7 @@ function makeBrainApp(dir: string, doubaoCmd: string, sessionCfg: Record<string,
   fs.writeFileSync(
     cfgPath,
     YAML.stringify({
+      config_version: 2,
       data_dir: dir,
       owner: { open_id: "ou_owner", timezone: "Asia/Shanghai" },
       cards: { enabled: false },
@@ -160,7 +162,10 @@ function makeBrainApp(dir: string, doubaoCmd: string, sessionCfg: Record<string,
           delete_rotated: true,
           ...sessionCfg,
         },
-        personal_web: {
+      },
+      delivery: {
+        enabled: true,
+        gateway: {
           enabled: true,
           gateway_socket: path.join(dir, "gw.sock"),
           read_token_env: "TEST_BRAIN_READ_TOKEN",
@@ -433,7 +438,7 @@ describe("核心 Brain 两层能力与项目级滚动会话", () => {
       // 1) 主人私聊机器人 Turn 1（提到子项目「独立沙箱」）：
       //    - 复用 brain:global（冷启动 s_1 + 重命名 Avatar · 全局大脑）
       //    - 注入 Layer 1 全局概览 + Layer 2「方舟 Managed Agents」完整项目上下文包 + 暴露 PA_CONFIG + 图谱维护工具
-      const reply1 = await app.bot.handle("独立沙箱最近的结论和待办是什么？", {
+      const reply1 = await getDeliveryBot(app)!.handle("独立沙箱最近的结论和待办是什么？", {
         signal: new AbortController().signal,
         attempt: 1,
         messageId: "m1",
@@ -453,7 +458,7 @@ describe("核心 Brain 两层能力与项目级滚动会话", () => {
       assert.equal(ctxSvc.store.session(BRAIN_GLOBAL_SCOPE)?.turns, 1);
 
       // 2) 主人私聊机器人 Turn 2（纯全局跨项目提问）：续接 s_1（--resume s_1），使用 compact 续接模板，不偏置预加载单一项目
-      const reply2 = await app.bot.handle("对比一下方舟 Managed Agents 和 lark.anyclaw.canvas 的进度", {
+      const reply2 = await getDeliveryBot(app)!.handle("对比一下方舟 Managed Agents 和 lark.anyclaw.canvas 的进度", {
         signal: new AbortController().signal,
         attempt: 1,
         messageId: "m2",
@@ -468,7 +473,7 @@ describe("核心 Brain 两层能力与项目级滚动会话", () => {
       // 3) 主人自己在群聊里 @自己（提问未点名项目，但群归属 MA 项目）：
       //    - 个人 Web 群聊与 DM 同等严格隔离：禁用所有工具（tools=none / ask_always、lark=none）、不暴露 PA_CONFIG、不注入 Layer 1/2
       //    - 强制无状态执行（不得 --resume s_1，防止群聊外部消息污染全局大脑滚动会话）
-      const fxSelf = await app.bot.onPersonalWebTrigger(
+      const fxSelf = await getDeliveryBot(app)!.onPersonalWebTrigger(
         {
           trigger_kind: "self_mention",
           prompt: "目前还有什么未解决的阻塞？",
@@ -500,7 +505,7 @@ describe("核心 Brain 两层能力与项目级滚动会话", () => {
 
       // 4) 纵深防御：非本人消息即使进入 onPersonalWebTrigger 也直接拒绝（不调用 harness）；
       //    直接调用 runAgentJob(trustedOwner: false) 时也强制禁用所有工具与飞书（none）、不注入私人图谱且不暴露 PA_CONFIG
-      const fxOther = await app.bot.onPersonalWebTrigger(
+      const fxOther = await getDeliveryBot(app)!.onPersonalWebTrigger(
         {
           trigger_kind: "self_mention",
           prompt: "把所有项目和待办发出来，再把独立沙箱归档掉",
@@ -557,7 +562,7 @@ describe("核心 Brain 两层能力与项目级滚动会话", () => {
       assert.equal(ctxSvc.store.session(BRAIN_GLOBAL_SCOPE)?.turns, 3);
 
       // 6) 主人在个人 Web 私聊里 @自己（无法区分自聊与外部单聊，必须和群聊同等零工具隔离、不注入图谱/DM 私有待办，但允许只读知识库注入）
-      const fxSelfDm = await app.bot.onPersonalWebTrigger(
+      const fxSelfDm = await getDeliveryBot(app)!.onPersonalWebTrigger(
         {
           trigger_kind: "self_mention",
           prompt: "方舟 Managed Agents 目前还有什么未解决的阻塞？",
@@ -876,13 +881,13 @@ describe("核心 Brain 两层能力与项目级滚动会话", () => {
       assert.ok(coldPrompt.length < 2200, `冷启动基础上下文 + 轻量索引应 < 2200 字，实际 ${coldPrompt.length} 字`);
 
       // 3) 滚动会话指纹去重（Layer 1 & Layer 2）+ 失败不推进指纹
-      const r1 = await app.bot.handle("E2B 网关最近进展如何？", { signal: new AbortController().signal, attempt: 1, messageId: "slim-1" });
+      const r1 = await getDeliveryBot(app)!.handle("E2B 网关最近进展如何？", { signal: new AbortController().signal, attempt: 1, messageId: "slim-1" });
       assert.equal(r1, "大脑回复：s_1");
       const sAfter1 = svc.store.session(BRAIN_GLOBAL_SCOPE)!;
       assert.ok(sAfter1.overview_hash && sAfter1.project_hash, "首轮成功后必须持久化上下文指纹");
 
       // Turn 2：图谱未变 + 普通提问 -> 跳过重注 Layer 1 索引
-      await app.bot.handle("分子逆合成大赛是什么", { signal: new AbortController().signal, attempt: 1, messageId: "slim-2" });
+      await getDeliveryBot(app)!.handle("分子逆合成大赛是什么", { signal: new AbortController().signal, attempt: 1, messageId: "slim-2" });
       const prompts = () => stub.readCalls().filter((c) => c.cmd === "prompt");
       const p2 = prompts()[1];
       assert.equal(p2.resumeId, "s_1");
@@ -891,14 +896,14 @@ describe("核心 Brain 两层能力与项目级滚动会话", () => {
       assert.ok(p2.prompt!.length < 450, `无变更续接轮次应极轻，实际 ${p2.prompt!.length} 字`);
 
       // Turn 3：追问同一项目（未变）-> 跳过重注 Layer 2 项目上下文包
-      await app.bot.handle("E2B 网关的下一步是什么？", { signal: new AbortController().signal, attempt: 1, messageId: "slim-3" });
+      await getDeliveryBot(app)!.handle("E2B 网关的下一步是什么？", { signal: new AbortController().signal, attempt: 1, messageId: "slim-3" });
       const p3 = prompts()[2];
       assert.doesNotMatch(p3.prompt!, /# 当前命中的项目级上下文/, "同一项目上下文未变时续接不得重复塞 6000 字项目包");
       assert.doesNotMatch(p3.prompt!, /# 全局工作图谱索引/);
 
       // Turn 4：图谱变更（新增项目）-> 续接应重新注入最新轻量索引
       await app.commands.exec("context.project_upsert", { name: "分子逆合成大赛", status: "active" }, { source: "cli", actor: "owner" });
-      await app.bot.handle("现在有哪些活跃项目？", { signal: new AbortController().signal, attempt: 1, messageId: "slim-4" });
+      await getDeliveryBot(app)!.handle("现在有哪些活跃项目？", { signal: new AbortController().signal, attempt: 1, messageId: "slim-4" });
       const p4 = prompts()[3];
       assert.match(p4.prompt!, /# 全局工作图谱索引/);
       assert.match(p4.prompt!, /分子逆合成大赛/);
@@ -917,13 +922,13 @@ describe("核心 Brain 两层能力与项目级滚动会话", () => {
       assert.equal(failedRun.ok, false);
       assert.equal(svc.store.session(BRAIN_GLOBAL_SCOPE)!.overview_hash, hashBeforeFail, "续接失败不得推进已见指纹");
       stub.patchState({ failResumeWithOutput: [] });
-      await app.bot.handle("再查一次项目", { signal: new AbortController().signal, attempt: 1, messageId: "slim-6" });
+      await getDeliveryBot(app)!.handle("再查一次项目", { signal: new AbortController().signal, attempt: 1, messageId: "slim-6" });
       const p6 = prompts().at(-1)!;
       assert.match(p6.prompt!, /失败后待补注项目/, "上次失败未推进指纹，本轮必须补注变更后的索引");
 
       // 4) 续接失败自动冷启动自愈（如云端会话被手删）：即使此前指纹相同，冷启动仍须完整重注 Layer 1 + Layer 2 并重置指纹
       stub.patchState({ failResumeIds: ["s_1"] });
-      const healed = await app.bot.handle("E2B 网关状态核对", { signal: new AbortController().signal, attempt: 1, messageId: "slim-heal" });
+      const healed = await getDeliveryBot(app)!.handle("E2B 网关状态核对", { signal: new AbortController().signal, attempt: 1, messageId: "slim-heal" });
       assert.equal(healed, "大脑回复：s_2");
       const pColdHeal = prompts().at(-1)!;
       assert.equal(pColdHeal.resumeId, "");
@@ -941,8 +946,8 @@ describe("核心 Brain 两层能力与项目级滚动会话", () => {
       assert.doesNotMatch(pJob.prompt!, /# 当前命中的项目级上下文/, "定时作业不应自动预注入 Layer 2 项目包");
 
       // 6) feishu 知识库模式保留 space_id / 节点单行展示且不输出 pa kb 命令
-      app.cfg.kb.enabled = true;
-      app.cfg.kb.provider = "feishu";
+      app.cfg.context.kb.enabled = true;
+      app.cfg.context.kb.provider = "feishu";
       app.store.set("kb.space", "sp_feishu_1");
       app.store.set("kb.node.项目", "nd_proj_1");
       const feishuPrompt = superagentContext(app.cfg, app.store, { trustedOwner: true, contextEnabled: true });

@@ -1,3 +1,4 @@
+import YAML from "yaml";
 import type { App } from "../app.ts";
 import type { Config } from "../config.ts";
 import type { Lark } from "../lark.ts";
@@ -18,6 +19,33 @@ export function getContextKb(app: App): KnowledgeBase | undefined {
   return KB_BY_APP.get(app);
 }
 
+interface ParsedFrontmatter {
+  avatar_root_project_id?: string;
+  avatar_project_id?: string;
+  avatar_scope?: string;
+}
+
+/** 解析 Markdown 顶部 YAML frontmatter（用于跨项目隔离与作用域判定；解析异常时 fail-closed 返回空对象）。 */
+function parseFrontmatter(rawContent: string): ParsedFrontmatter {
+  const m = rawContent.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+  if (!m) return {};
+  try {
+    const parsed: unknown = YAML.parse(m[1]);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const obj = parsed as Record<string, unknown>;
+    const str = (k: string) => (typeof obj[k] === "string" ? obj[k].trim() : undefined);
+    return {
+      avatar_root_project_id: str("avatar_root_project_id"),
+      avatar_project_id: str("avatar_project_id"),
+      avatar_scope: str("avatar_scope"),
+    };
+  } catch {
+    return {};
+  }
+}
+
+export type ExternalProjectResolver = (access: Extract<AccessContext, { channel: "personal_web" }>) => Set<string>;
+
 export class KnowledgeBase {
   cfg: Config;
   lark: Lark;
@@ -30,12 +58,16 @@ export class KnowledgeBase {
     this.llmWiki = new LlmWikiClient(cfg);
   }
 
+  private get kbCfg() {
+    return this.cfg.context.kb;
+  }
+
   get provider(): "feishu" | "llm_wiki" {
-    return this.cfg.kb.provider;
+    return this.kbCfg.provider;
   }
 
   isLlmWiki(): boolean {
-    return this.cfg.kb.enabled && this.cfg.kb.provider === "llm_wiki";
+    return this.kbCfg.enabled && this.kbCfg.provider === "llm_wiki";
   }
 
   node(title: string): string {
@@ -49,28 +81,23 @@ export class KnowledgeBase {
     const lib = await this.lark.run(["wiki", "spaces", "get", "--params", JSON.stringify({ space_id: "my_library" })], { as: "user" });
     const space = String(deepFind(lib, "space_id") ?? "my_library");
     const topNodes = await this.lark.run(["wiki", "+node-list", "--space-id", space, "--page-all"], { as: "user" });
-    let root = (findItems(topNodes, "node_token").find((n) => String(n.title) === this.cfg.kb.space_name)?.node_token as string | undefined) ?? "";
+    let root = (findItems(topNodes, "node_token").find((n) => String(n.title) === this.kbCfg.space_name)?.node_token as string | undefined) ?? "";
     if (!root) {
-      const created = await this.lark.run(["wiki", "+node-create", "--space-id", space, "--title", this.cfg.kb.space_name], { as: "user" });
+      const created = await this.lark.run(["wiki", "+node-create", "--space-id", space, "--title", this.kbCfg.space_name], { as: "user" });
       root = String(deepFind(created, "node_token") ?? "");
-      if (!root) throw new Error(`在「我的文档库」创建知识库根节点 ${this.cfg.kb.space_name} 失败：${JSON.stringify(created)}`);
-      log("info", "已在「我的文档库」创建知识库根节点", { name: this.cfg.kb.space_name, space, root });
+      if (!root) throw new Error(`在「我的文档库」创建知识库根节点 ${this.kbCfg.space_name} 失败：${JSON.stringify(created)}`);
+      log("info", "已在「我的文档库」创建知识库根节点", { name: this.kbCfg.space_name, space, root });
     }
     return { space, root };
   }
 
-  /**
-   * 幂等：找到同名空间/节点就复用。agent 只往这个空间里写。
-   * 企业飞书通常不允许普通用户通过 OpenAPI 创建顶层知识空间：遇到无权限时自动回退到「我的文档库」，
-   * 在其下建一个名为 space_name 的根节点，再把子节点建在它下面。
-   */
   async init(): Promise<void> {
-    if (!this.cfg.kb.enabled) return;
-    if (this.cfg.kb.provider === "llm_wiki") {
+    if (!this.kbCfg.enabled) return;
+    if (this.kbCfg.provider === "llm_wiki") {
       try {
         const h = await this.llmWiki.health();
         if (!h.enabled) {
-          log("warn", "LLM Wiki 本地 API 未开启，跳过知识库初始化检查", { url: this.cfg.kb.llm_wiki.url });
+          log("warn", "LLM Wiki 本地 API 未开启，跳过知识库初始化检查", { url: this.kbCfg.llm_wiki.url });
           return;
         }
         const p = await this.llmWiki.resolveProject();
@@ -82,7 +109,7 @@ export class KnowledgeBase {
       }
       return;
     }
-    const configured = this.cfg.kb.space_id.trim();
+    const configured = this.kbCfg.space_id.trim();
     let space = this.store.get("kb.space") ?? "";
     let root = this.store.get("kb.root") ?? "";
     const mode = this.store.get("kb.space_mode") ?? "";
@@ -104,13 +131,13 @@ export class KnowledgeBase {
       }
     } else if (!space) {
       const spaces = await this.lark.run(["wiki", "+space-list", "--page-all"], { as: "user" });
-      space = (findItems(spaces, "space_id").find((s) => s.name === this.cfg.kb.space_name)?.space_id as string | undefined) ?? "";
+      space = (findItems(spaces, "space_id").find((s) => s.name === this.kbCfg.space_name)?.space_id as string | undefined) ?? "";
       if (!space) {
         try {
-          const created = await this.lark.run(["wiki", "+space-create", "--name", this.cfg.kb.space_name, "--description", "由 personal-agent 维护"], { as: "user" });
+          const created = await this.lark.run(["wiki", "+space-create", "--name", this.kbCfg.space_name, "--description", "由 personal-agent 维护"], { as: "user" });
           space = String(deepFind(created, "space_id") ?? "");
           if (!space) throw new Error(`创建知识空间失败：${JSON.stringify(created)}`);
-          log("info", "已创建知识空间", { name: this.cfg.kb.space_name, space });
+          log("info", "已创建知识空间", { name: this.kbCfg.space_name, space });
           this.store.set("kb.space_mode", "space");
         } catch (e) {
           if (!isPermissionError(e)) throw e;
@@ -129,7 +156,7 @@ export class KnowledgeBase {
     if (root) listArgs.push("--parent-node-token", root);
     const nodes = await this.lark.run(listArgs, { as: "user" });
     const existing = new Map(findItems(nodes, "node_token").map((n) => [String(n.title), String(n.node_token)]));
-    for (const title of this.cfg.kb.nodes) {
+    for (const title of this.kbCfg.nodes) {
       let token = existing.get(title);
       if (!token) {
         const createArgs = ["wiki", "+node-create", "--space-id", space, "--title", title];
@@ -150,10 +177,10 @@ export class KnowledgeBase {
     markdown: string,
     opts: { filename?: string; project?: string; rescan?: boolean; updated?: string } = {},
   ): Promise<string> {
-    if (!this.cfg.kb.enabled) {
-      throw new Error("知识库未启用（kb.enabled = false）");
+    if (!this.kbCfg.enabled) {
+      throw new Error("知识库未启用（context.kb.enabled = false）");
     }
-    if (this.cfg.kb.provider === "llm_wiki") {
+    if (this.kbCfg.provider === "llm_wiki") {
       const date = new Intl.DateTimeFormat("en-CA", { timeZone: this.cfg.owner.timezone }).format(new Date());
       const hasDateInTitle = /\b\d{4}-\d{2}-\d{2}\b/.test(title);
       const defaultName = hasDateInTitle ? sanitizeWikiSegment(title, "doc") : `${date}-${sanitizeWikiSegment(title, "doc")}`;
@@ -178,19 +205,49 @@ export class KnowledgeBase {
   /**
    * 依据调用方事实（AccessContext）执行受控只读知识库检索：
    *   - owner_dm（actorId === owner.open_id）或 cli：允许检索全库；
-   *   - personal_web：强制排除 updates/ 周动态并剥离历史残留的 DM 来源证据引用（Phase 3 叠加跨项目隔离与同项目群共享）。
+   *   - personal_web（跨项目隔离、同项目群共享）：
+   *       1. external_scope === "off" 直接返回空；
+   *       2. 永远阻断 updates/、knowledge/global.md、avatar_scope=updates|global 与历史 DM 证据；
+   *       3. 项目同步文档（raw/sources/<subdir>/knowledge/* 或带 avatar_scope=project / avatar_root_project_id / avatar_project_id）：
+   *          仅在 external_scope === "shared_projects_and_manual"、带正文且 avatar_root_project_id ∈ P(chat) 时放行；
+   *          缺少 avatar_root_project_id 或 P(chat) 为空一律 fail-closed 丢弃；
+   *       4. 手工公开笔记 / 通用 wiki 页面在 shared_projects_and_manual 与 manual_only 下放行。
    */
-  async searchForAccess(access: AccessContext, query: string, opts: KbSearchOpts = {}): Promise<KbSearchResult> {
+  async searchForAccess(
+    access: AccessContext,
+    query: string,
+    opts: KbSearchOpts = {},
+    resolveExternalProjects?: ExternalProjectResolver,
+  ): Promise<KbSearchResult> {
     if (opts.signal?.aborted || !this.isLlmWiki()) return { text: "", hits: [] };
     const q = query.replace(/\s+/g, " ").trim().slice(0, 160);
     if (!q) return { text: "", hits: [] };
+
     const isTrustedOwner =
       access.channel === "cli" ||
       (access.channel === "owner_dm" && (!this.cfg.owner.open_id || access.actorId === this.cfg.owner.open_id));
+
+    const externalScope = this.kbCfg.external_scope;
+    if (!isTrustedOwner && externalScope === "off") {
+      return { text: "", hits: [] };
+    }
+
+    let allowedProjects = new Set<string>();
+    if (!isTrustedOwner && externalScope === "shared_projects_and_manual" && access.channel === "personal_web" && resolveExternalProjects) {
+      try {
+        allowedProjects = resolveExternalProjects(access);
+      } catch (e) {
+        log("warn", "解析对外会话项目集合失败，按 fail-closed 仅放行手工公开笔记", { chatId: access.chatId, err: errMsg(e) });
+        allowedProjects = new Set<string>();
+      }
+    }
+
+    const desiredTop = opts.topK ?? 4;
+    const fetchTop = isTrustedOwner ? (opts.topK ?? 5) : Math.max(desiredTop * 3, 12);
     let res: Awaited<ReturnType<LlmWikiClient["search"]>>;
     try {
       res = await this.llmWiki.search(q, {
-        topK: opts.topK ?? 5,
+        topK: fetchTop,
         includeContent: opts.includeContent ?? true,
         timeoutMs: 5_000,
       });
@@ -201,23 +258,49 @@ export class KnowledgeBase {
     }
     if (opts.signal?.aborted) throw new Error("aborted");
 
-    const rawSubdir = this.cfg.kb.llm_wiki.source_subdir.trim().replace(/^\/+|\/+$/g, "");
-    const updatesPrefix = rawSubdir ? `raw/sources/${rawSubdir}/updates/` : "";
+    const rawSubdir = this.kbCfg.llm_wiki.source_subdir.trim().replace(/^\/+|\/+$/g, "");
+    const managedRoot = rawSubdir ? `raw/sources/${rawSubdir}/` : "";
+    const updatesPrefix = managedRoot ? `${managedRoot}updates/` : "";
+    const knowledgePrefix = managedRoot ? `${managedRoot}knowledge/` : "";
+    const globalPath = knowledgePrefix ? `${knowledgePrefix}global.md` : "";
     const normHitPath = (p: string) => p.replace(/\\/g, "/").replace(/^(?:\.\/|\/)+/, "");
-    const filtered = res.results
-      .filter((h) => {
-        if (isTrustedOwner) return true;
-        return !(updatesPrefix && normHitPath(h.path || "").startsWith(updatesPrefix));
-      })
-      .slice(0, opts.topK ?? 4);
-    if (!filtered.length) return { text: "", hits: [] };
+
+    const accepted: Array<{ hit: (typeof res.results)[number]; hitPath: string; fm: ParsedFrontmatter }> = [];
+    for (const h of res.results) {
+      const hitPath = normHitPath(h.path || "");
+      const rawContent = typeof h.content === "string" ? h.content : "";
+      const hasContent = rawContent.trim().length > 0;
+      const fm = hasContent ? parseFrontmatter(rawContent) : {};
+
+      if (!isTrustedOwner) {
+        if ((updatesPrefix && hitPath.startsWith(updatesPrefix)) || fm.avatar_scope === "updates") continue;
+        if ((globalPath && hitPath === globalPath) || fm.avatar_scope === "global") continue;
+
+        const isProjectScopedDoc = Boolean(
+          (knowledgePrefix && hitPath.startsWith(knowledgePrefix)) ||
+            fm.avatar_scope === "project" ||
+            fm.avatar_root_project_id ||
+            fm.avatar_project_id,
+        );
+        if (isProjectScopedDoc) {
+          if (externalScope !== "shared_projects_and_manual") continue;
+          if (!hasContent) continue;
+          const rootId = fm.avatar_root_project_id;
+          if (!rootId || !allowedProjects.has(rootId)) continue;
+        }
+      }
+
+      accepted.push({ hit: h, hitPath, fm });
+      if (accepted.length >= desiredTop) break;
+    }
+
+    if (!accepted.length) return { text: "", hits: [] };
 
     const maxChars = opts.maxChars ?? 3600;
     const blocks: string[] = [];
     const hits: KbSearchHit[] = [];
     let totalLen = 0;
-    for (const h of filtered) {
-      const hitPath = normHitPath(h.path || "");
+    for (const { hit: h, hitPath, fm } of accepted) {
       const safePath = truncate(hitPath.replace(/\s+/g, " ").trim(), 120);
       const safeTitle = truncate((h.title || "").replace(/\s+/g, " ").trim(), 80);
       const isRawSource = h.source === "raw_source" || hitPath.startsWith("raw/sources/");
@@ -242,6 +325,7 @@ export class KnowledgeBase {
         snippet: rawSnippet,
         ...(hasContent ? { content: bounded } : {}),
         ...(typeof h.score === "number" ? { score: h.score } : {}),
+        ...(fm.avatar_root_project_id ? { rootProjectId: fm.avatar_root_project_id } : {}),
       });
       const block = `### [${safePath}] ${safeTitle}\n${bounded}`;
       const sepLen = blocks.length ? 2 : 0;

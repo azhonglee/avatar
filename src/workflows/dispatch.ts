@@ -231,8 +231,8 @@ export class Dispatcher {
   handler(): Handler<DispatchPayload> {
     return {
       kind: "dispatch",
-      concurrency: this.cfg.dispatch.max_parallel,
-      maxAttempts: this.cfg.dispatch.max_attempts,
+      concurrency: this.cfg.delivery.dispatch.max_parallel,
+      maxAttempts: this.cfg.delivery.dispatch.max_attempts,
       run: (item, ctx) => this.advance(item, ctx),
       onExhausted: (item) => ({
         patch: { state: "errored", outcome: "errored", reason: "errored" },
@@ -281,7 +281,7 @@ export class Dispatcher {
       description: it.payload.description ?? "",
     };
     const override = it.payload.harness_override && this.cfg.harnesses[it.payload.harness_override] ? it.payload.harness_override : undefined;
-    const harness = override ?? parseHarness(t, Object.keys(this.cfg.harnesses)) ?? (this.cfg.dispatch.default_harness || this.cfg.roles.brain);
+    const harness = override ?? parseHarness(t, Object.keys(this.cfg.harnesses)) ?? (this.cfg.delivery.dispatch.default_harness || this.cfg.roles.brain);
     const reviewer = pickReviewer(this.cfg.roles, harness);
     const ws = await this.prepareWorkspace(t);
     fs.mkdirSync(this.logDir(t.guid), { recursive: true });
@@ -296,7 +296,7 @@ export class Dispatcher {
       branch: ws.branch,
       base: ws.base,
       round: 1,
-      maxRounds: 1 + this.cfg.dispatch.fix_rounds,
+      maxRounds: 1 + this.cfg.delivery.dispatch.fix_rounds,
       checkpoints: {},
       report: "",
       feedback: it.payload.initial_feedback ?? "",
@@ -341,7 +341,7 @@ export class Dispatcher {
         tools: "write",
         requireWrite: true,
         lark: "agent",
-        timeoutSec: this.cfg.dispatch.timeout_sec,
+        timeoutSec: this.cfg.delivery.dispatch.timeout_sec,
         logFile,
         signal: ctx.signal,
         onSpawn: (pid) => this.ledger.setStepPid(step, pid),
@@ -395,7 +395,7 @@ export class Dispatcher {
     if (p.reviewer && !checks.some((c) => c.status === "fail")) checks.push(await this.runReview(it, ctx));
     checkpoint(ctx);
 
-    const d = decideRound(p.round, p.maxRounds, checks, this.cfg.acceptance.on_unverified);
+    const d = decideRound(p.round, p.maxRounds, checks, this.cfg.delivery.acceptance.on_unverified);
     const history = [...p.history, { round: p.round, checks }];
 
     if (d.next === "rework") {
@@ -422,7 +422,7 @@ export class Dispatcher {
     try {
       const r = await runProcess("bash", ["-lc", p.verify], {
         cwd: p.cwd,
-        timeoutMs: this.cfg.acceptance.verify_timeout_sec * 1000,
+        timeoutMs: this.cfg.delivery.acceptance.verify_timeout_sec * 1000,
         group: true,
         signal: ctx.signal,
         onSpawn: (pid) => this.ledger.setStepPid(step, pid),
@@ -448,7 +448,7 @@ export class Dispatcher {
     fs.mkdirSync(this.logDir(p.guid), { recursive: true });
     const diff = p.base ? await gitDiff(p.cwd, p.base) : "";
     let lastErr = "";
-    for (let i = 0; i <= this.cfg.acceptance.review_retries; i++) {
+    for (let i = 0; i <= this.cfg.delivery.acceptance.review_retries; i++) {
       checkpoint(ctx);
       const before = p.base ? await gitWorktreeSnapshot(p.cwd) : undefined;
       const logFile = path.join(this.logDir(p.guid), `review-${p.round}-${ctx.attempt}-${i + 1}.log`);
@@ -467,7 +467,7 @@ export class Dispatcher {
           cwd: p.cwd,
           tools: "write",
           lark: "agent",
-          timeoutSec: this.cfg.acceptance.review_timeout_sec,
+          timeoutSec: this.cfg.delivery.acceptance.review_timeout_sec,
           logFile,
           signal: ctx.signal,
           onSpawn: (pid) => this.ledger.setStepPid(step, pid),

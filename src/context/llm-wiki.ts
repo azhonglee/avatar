@@ -149,7 +149,7 @@ export function mapKbCategory(raw: string): string {
 
 /** 从环境变量或本机令牌文件解析 LLM Wiki API 令牌（不在任何日志/异常中回显令牌值）。 */
 export function resolveLlmWikiToken(
-  cfg: Config["kb"]["llm_wiki"],
+  cfg: Config["context"]["kb"]["llm_wiki"],
   env: NodeJS.ProcessEnv = process.env,
 ): { token: string; source: "env" | "file" | "none"; error?: string } {
   const envKey = cfg.token_env.trim();
@@ -482,7 +482,7 @@ export class LlmWikiClient {
   }
 
   private get wcfg() {
-    return this.cfg.kb.llm_wiki;
+    return this.cfg.context.kb.llm_wiki;
   }
 
   private baseUrl(): URL {
