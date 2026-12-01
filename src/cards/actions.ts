@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import { FORM_SUBMIT } from "./templates.ts";
+import { FORM_SUBMIT } from "./primitives.ts";
 
 /**
  * 解析 card.action.trigger 事件（不可信输入）。

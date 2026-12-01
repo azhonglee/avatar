@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import type { Config } from "./config.ts";
 import { deepFind, runProcess } from "./util.ts";
 
@@ -79,6 +81,17 @@ export class Lark {
     await this.run(args, { as: "bot", input: markdown });
   }
 
+  /**
+   * 以机器人身份给本人发送文件消息（如完整 .patch 补丁或超长审查/校验报告）。
+   * relPath 必须是相对 dataDir 的安全路径（不含 .. 且不越界），与 lark-cli --file 约束一致。
+   */
+  async sendOwnerFile(relPath: string, idempotencyKey?: string): Promise<void> {
+    const clean = resolveSafeDataRelPath(this.cfg.dataDir, relPath);
+    const args = ["im", "+messages-send", "--user-id", this.cfg.owner.open_id, "--file", clean.relPosix];
+    if (idempotencyKey) args.push("--idempotency-key", idempotencyKey.slice(0, 50));
+    await this.run(args, { as: "bot" });
+  }
+
   /** 给指定消息添加飞书表情回应（默认以机器人身份调用开放平台 im.reactions.create），返回 reaction_id（若有）。 */
   async addReaction(
     messageId: string,
@@ -131,6 +144,33 @@ export function extractOwnerOpenId(status: Record<string, unknown>): string {
   const ids = (status.identities ?? {}) as Record<string, { openId?: string; open_id?: string } | undefined>;
   const id = ids.user?.openId ?? ids.user?.open_id ?? deepFind(status, "open_id") ?? deepFind(status, "user_open_id") ?? deepFind(status, "openId") ?? "";
   return String(id);
+}
+
+/** 校验并规范化相对 dataDir 的附件路径（拒绝绝对路径、.. 与越界路径）。 */
+export function resolveSafeDataRelPath(dataDir: string, relPath: string): { relPosix: string; fullPath: string } {
+  const raw = relPath.trim().replace(/\\/g, "/");
+  if (!raw || raw.startsWith("/") || raw.split("/").some((seg) => seg === "" || seg === "." || seg === "..")) {
+    throw new Error(`非法的附件相对路径：${relPath}`);
+  }
+  const root = path.resolve(dataDir);
+  const fullPath = path.resolve(root, raw);
+  if (!fullPath.startsWith(root + path.sep)) {
+    throw new Error(`附件路径越界：${relPath}`);
+  }
+  if (!fs.existsSync(fullPath) || !fs.statSync(fullPath).isFile()) {
+    throw new Error(`附件文件不存在：${raw}`);
+  }
+  return { relPosix: path.relative(root, fullPath).split(path.sep).join("/"), fullPath };
+}
+
+/** 将内容写入 `<dataDir>/attachments/<safeName>`，返回供 `file.send` / `lark-cli --file` 使用的相对路径。 */
+export function writeAttachmentFile(dataDir: string, filename: string, content: string): string {
+  const safe = path.basename(filename).replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^\.+/, "") || `file-${Date.now()}.txt`;
+  const dir = path.join(path.resolve(dataDir), "attachments");
+  fs.mkdirSync(dir, { recursive: true });
+  const full = path.join(dir, safe);
+  fs.writeFileSync(full, content, "utf8");
+  return `attachments/${safe}`;
 }
 
 function parseEnvelope(text: string): { ok?: boolean; data?: unknown; error?: unknown } | undefined {

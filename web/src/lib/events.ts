@@ -8,25 +8,26 @@ export function eventTags(e: ServerEvent): string[] | "all" {
     case "work":
       switch (e.kind) {
         case "dispatch":
-          return ["overview", "dispatches", `dispatch:${e.id}`, `card:${e.ref}`, "usage"];
+          return ["context", "usage"];
         case "effect":
-          // 飞书写入：ref 是产生它的工作（派单 id 等；工作上下文的草稿是 ctx-draft:<id>；引导测试卡是 card:setup:<nonce> / setup:<nonce>）
+          // 飞书写入：工作上下文草稿为 ctx-draft:<id>；引导测试卡为 card:setup:<nonce> / setup:<nonce>
           if (e.ref.startsWith("card:setup:") || e.ref.startsWith("setup:")) return ["setup", "health"];
-          return e.ref.startsWith("ctx-") || e.ref.startsWith("context:") ? ["context", "health"] : ["health", "overview", `dispatch:${e.ref}`];
+          return e.ref.startsWith("ctx-") || e.ref.startsWith("context:") ? ["context", "health"] : ["health"];
         case "context":
           return ["context", "setup"];
         case "delivery":
-          return ["overview", "dispatches", `dispatch:${e.ref}`, "health"];
+          return ["context", "health"];
         case "job":
-          return ["jobs", "health", "overview"];
+          return ["jobs", "health"];
         case "event":
-          return ["health", "overview"];
+          return ["health"];
         default:
-          return ["overview", "health"];
+          return ["health"];
       }
     case "command":
       if (e.name.startsWith("setup.")) return ["setup", "audit"];
-      return e.target.startsWith("dispatch:") ? [`dispatch:${e.target}`, "audit"] : ["audit"];
+      if (e.name.startsWith("context.") || e.name.startsWith("kb.")) return ["context", "audit"];
+      return ["audit"];
     case "refresh":
       return "all";
     default:

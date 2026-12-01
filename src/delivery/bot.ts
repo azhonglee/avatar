@@ -10,7 +10,7 @@ import type { Lark } from "../lark.ts";
 import type { Store } from "../store.ts";
 import type { AccessContext, DomainSync } from "../sync.ts";
 import { errMsg, log, truncate } from "../util.ts";
-import type { Dispatcher } from "../workflows/dispatch.ts";
+import type { Dispatcher, DispatchPayload } from "./dispatch.ts";
 
 /** 超过该时效的历史重放或积压消息不再自动触发个人 Web Agent 回复 */
 export const MAX_AGENT_TRIGGER_AGE_MS = 10 * 60_000;
@@ -715,14 +715,40 @@ export class BotHandler {
         case "/help":
           return { ok: true, text: HELP };
         case "/list": {
-          const items = this.ledger.list<{ summary?: string; branch?: string; harness?: string }>({ kinds: ["dispatch"], limit: 10 });
+          const active = this.ledger.active<DispatchPayload>("dispatch");
+          const recent = this.ledger.list<DispatchPayload>({ kinds: ["dispatch"], limit: 10 });
+          const seen = new Set<string>();
+          const items = [...active, ...recent].filter((w) => {
+            if (seen.has(w.id)) return false;
+            seen.add(w.id);
+            return true;
+          });
           if (!items.length) return { ok: true, text: "最近没有派单记录。" };
+          const fmtDelivery = (dispatchId: string): string => {
+            const d = this.ledger
+              .list<{ action?: string; url?: string }>({ kinds: ["delivery"], ref: dispatchId, limit: 20 })
+              .find((x) => x.payload.action !== "cleanup");
+            if (!d) return "";
+            if (!d.terminal) return " · 交付中";
+            if (d.state !== "done") return " · 交付失败";
+            if (d.payload.action === "create_pr") return d.payload.url ? ` · PR: ${d.payload.url}` : " · PR 已建";
+            if (d.payload.action === "merge_local") return " · 已本地合并";
+            if (d.payload.action === "discard") return " · 已放弃";
+            return "";
+          };
           const lines = items.map((w) => {
             const icon = w.terminal ? (ICON[w.state] ?? "•") : "⏳";
             const p = w.payload;
-            return `- ${icon} \`${w.id}\` [${w.state}] ${truncate(String(p.summary ?? w.ref), 50)}${p.branch ? ` (${p.branch})` : ""}`;
+            const summary = String(p.summary ?? "").replace(/^\s*\[[\w-]+\]\s*/, "") || w.ref;
+            const cost = this.ledger.costOf([w.id]);
+            const costStr = cost > 0 ? ` · $${cost < 0.01 ? cost.toFixed(4) : cost.toFixed(2)}` : "";
+            const branchStr = p.branch ? ` (${p.branch})` : "";
+            return `- ${icon} \`${w.id}\` [${w.state}] ${truncate(summary, 50)}${branchStr}${costStr}${fmtDelivery(w.id)}`;
           });
-          return { ok: true, text: `近期派单：\n${lines.join("\n")}` };
+          return {
+            ok: true,
+            text: `活跃与近期派单（共 ${items.length} 条）：\n${lines.join("\n")}\n\n提示：在终端运行 \`pa delivery diff <id>\` 或 \`pa delivery log <id>\` 可审阅完整补丁与日志。`,
+          };
         }
         case "/do": {
           if (!arg) {

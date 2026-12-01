@@ -48,7 +48,7 @@ describe("api client", () => {
       );
       let caught: unknown;
       try {
-        await api.get("/api/overview");
+        await api.get("/api/health");
       } catch (e) {
         caught = e;
       }

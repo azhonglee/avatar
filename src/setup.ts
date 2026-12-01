@@ -5,8 +5,6 @@ import { DatabaseSync } from "node:sqlite";
 import YAML, { isMap } from "yaml";
 import { createKernelApp, initApp, type App } from "./app.ts";
 import { ConfigSchema, ROOT, defaultConfigPath, loadConfig, migrateConfigYamlToV2, type Config, type Harness } from "./config.ts";
-import { inspectPersonalWebGateway } from "./delivery/personal-web.ts";
-import { runPersonalWebSetup, type PersonalWebSetupOptions, type PersonalWebSetupResult } from "./delivery/personal-web-setup.ts";
 import {
   isPaLockHeld,
   readPaLockInfo,
@@ -375,6 +373,27 @@ export interface HandshakeSendResult {
   message: string;
 }
 
+export interface PersonalWebSetupArgs {
+  gatewayConfig?: string;
+  socket?: string;
+  url?: string;
+  readTokenFile?: string;
+  noReply?: boolean;
+  env?: NodeJS.ProcessEnv;
+}
+
+export interface PersonalWebSetupSummary {
+  configChanged: boolean;
+  endpointLabel: string;
+  envFile: string;
+  warnings: string[];
+}
+
+export interface PersonalWebGatewayInspection {
+  personalWeb: Pick<DoctorCheck, "status" | "detail" | "fix">;
+  boundary: Pick<DoctorCheck, "status" | "detail" | "fix">;
+}
+
 export interface SetupDeps {
   runProc: (cmd: string, args: string[], opts?: RunOpts) => Promise<ProcResult>;
   isBinExecutable: (bin: string) => boolean;
@@ -382,8 +401,8 @@ export interface SetupDeps {
   createApp: (cfg: Config) => App;
   initApp: (app: App) => Promise<unknown>;
   runDoctor: (app: App, opts?: DoctorOptions) => Promise<DoctorReport>;
-  runPersonalWebSetup: (app: App, opts?: PersonalWebSetupOptions) => Promise<PersonalWebSetupResult>;
-  inspectPersonalWebGateway: typeof inspectPersonalWebGateway;
+  runPersonalWebSetup: (app: App, opts?: PersonalWebSetupArgs) => Promise<PersonalWebSetupSummary>;
+  inspectPersonalWebGateway: (app: App, opts?: { env?: NodeJS.ProcessEnv; timeoutMs?: number }) => Promise<PersonalWebGatewayInspection>;
   startPaDaemon: (opts: { dataDir: string; cliFile: string; env?: NodeJS.ProcessEnv }) => Promise<StartPaDaemonResult>;
   stopPaDaemon: (opts: { dataDir: string; cliFile?: string; env?: NodeJS.ProcessEnv }) => Promise<StopPaDaemonResult>;
   isPaLockHeld: (lockFile: string, env?: NodeJS.ProcessEnv) => boolean;
@@ -516,8 +535,17 @@ export function createDefaultSetupDeps(overrides: Partial<SetupDeps> = {}): Setu
     createApp: appFactory,
     initApp,
     runDoctor,
-    runPersonalWebSetup,
-    inspectPersonalWebGateway,
+    runPersonalWebSetup: async (app, opts) => {
+      if (!app.ext.personalWebSetup) throw new Error("个人 Web 网关接入扩展未注册，请通过完整应用入口运行 pa setup");
+      return await app.ext.personalWebSetup.run(opts);
+    },
+    inspectPersonalWebGateway: async (app, opts) => {
+      if (!app.ext.personalWebSetup) {
+        const skip: DoctorCheck = { id: "personal_web", title: "个人 Web 独立网关", status: "skip", detail: "任务交付模块未注册", fix: "" };
+        return { personalWeb: skip, boundary: { ...skip, id: "personal_web_boundary", title: "个人 Web 令牌隔离边界" } };
+      }
+      return await app.ext.personalWebSetup.inspect(opts);
+    },
     startPaDaemon,
     stopPaDaemon,
     isPaLockHeld,

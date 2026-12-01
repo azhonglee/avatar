@@ -44,20 +44,11 @@ const WEB_SRC_DIR = path.join(ROOT, "web", "src");
 const WEB_API_TYPES_FILE = path.join(WEB_SRC_DIR, "api", "types.ts");
 
 /**
- * 阶段过渡期显式 baseline 白名单（只减不增）：
- *   - Phase 3 已清零 RULE6_BASELINE（工作上下文传递闭包零网关依赖）；
- *   - Phase 4 迁完 dispatch / 删 Web 派单页 / 注入 setup 钩子后清零 RULE8_BASELINE。
+ * 阶段过渡期显式 baseline 白名单（Phase 4 已全部清零，Phase 6 移除变量骨架）。
  */
 const RULE6_BASELINE = new Set<string>([]);
-
 const RULE7_BASELINE = new Set<string>([]);
-
-const RULE8_BASELINE = new Set<string>([
-  "src/setup.ts -> src/delivery/personal-web.ts",
-  "src/setup.ts -> src/delivery/personal-web-setup.ts",
-  "src/api/queries.ts -> src/delivery/body.ts",
-]);
-
+const RULE8_BASELINE = new Set<string>([]);
 const RULE9_CTX_TABLE_BASELINE = new Set<string>([]);
 
 interface ModuleRef {
@@ -379,11 +370,13 @@ test("架构边界 #8：共享内核反向隔离（除 modules.ts 与 api/types.
   );
 });
 
-test("架构边界 #9：SQLite 表归属（ctx_* 表仅限 src/context/**，全仓零 signals 表读写）", () => {
+test("架构边界 #9：SQLite 表归属（ctx_* 表仅限 src/context/**、零 signals 读写）与已下线 Web 路由清理", () => {
   const ctxViolations: string[] = [];
   const signalsViolations: string[] = [];
+  const removedRouteViolations: string[] = [];
   const CTX_TABLE_RE = /\bctx_(?:obs|project|item|evidence|knowledge|update|person|conflict|draft|feedback|mute_conv|conv_pref|pw_alias|session)\b/g;
   const SIGNALS_SQL_RE = /\b(?:FROM|INTO|UPDATE|DELETE\s+FROM|CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?|DROP\s+TABLE)\s+signals\b/gi;
+  const REMOVED_WEB_LITERALS = ["/api/overview", "/api/dispatches", "/api/steps/", "/api/candidates", "DispatchesPage", "CandidatesPage"] as const;
 
   for (const file of listTsFiles(SRC_DIR)) {
     const code = fs.readFileSync(file, "utf8");
@@ -396,6 +389,15 @@ test("架构边界 #9：SQLite 表归属（ctx_* 表仅限 src/context/**，全�
     if (sm) signalsViolations.push(`${rel}: ${[...new Set(sm)].join(", ")}`);
   }
 
+  for (const file of [...listTsFiles(SERVER_DIR), ...listTsFiles(WEB_SRC_DIR)]) {
+    const code = fs.readFileSync(file, "utf8");
+    const rel = relFromRoot(file);
+    for (const lit of REMOVED_WEB_LITERALS) {
+      if (code.includes(lit)) removedRouteViolations.push(`${rel}: 包含已下线标识 "${lit}"`);
+    }
+  }
+
   assert.deepEqual(ctxViolations, [], `ctx_* 表名仅允许出现在 src/context/**：\n${ctxViolations.join("\n")}`);
   assert.deepEqual(signalsViolations, [], `src/** 禁止任何 signals 表 SQL 读写：\n${signalsViolations.join("\n")}`);
+  assert.deepEqual(removedRouteViolations, [], `src/server/** 与 web/src/** 禁止残留已下线派单/候选页面与 API 路由：\n${removedRouteViolations.join("\n")}`);
 });

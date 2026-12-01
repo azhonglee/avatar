@@ -32,7 +32,7 @@ export interface JobView {
 
 export interface HealthItem {
   id: string;
-  kind: "event" | "effect" | "job" | "delivery" | "chat";
+  kind: "event" | "effect" | "job";
   ref: string;
   state: string;
   terminal: boolean;
@@ -132,6 +132,7 @@ export type CommandName =
   | "dispatch.retry"
   | "dispatch.rework"
   | "dispatch.switch_harness"
+  | "dispatch.send_patch"
   | "delivery.create_pr"
   | "delivery.merge_local"
   | "delivery.discard"

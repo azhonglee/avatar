@@ -3,7 +3,6 @@ import type { UsageSummary } from "./platform-types.ts";
 import { setUsageRecorder } from "./harness.ts";
 import type { WorkItem } from "./ledger.ts";
 import { log } from "./util.ts";
-import type { DispatchPayload } from "./workflows/dispatch.ts";
 
 /**
  * 用量与预算（P5 成本与质量）：
@@ -175,7 +174,7 @@ export function usageSummary(app: Pick<App, "cfg" | "ledger">, daysIn: number, n
     .sort((a, b) => b[1] - a[1])
     .slice(0, 10)
     .map(([ref, c]) => {
-      const w = ledger.latest<DispatchPayload>("dispatch", ref);
+      const w = ledger.latest<{ summary?: string }>("dispatch", ref);
       return { dispatch_id: w?.id ?? ref, summary: (w?.payload.summary ?? "").replace(/^\s*\[[\w-]+\]\s*/, "") || ref, usd: round(c) };
     });
   const by_day = [...byDay.values()].sort((a, b) => a.day.localeCompare(b.day)).map((d) => ({ ...d, usd: round(d.usd) }));
@@ -202,7 +201,7 @@ const reached = (spent: number, limit: number) => limit > 0 && spent >= limit - 
  * 派单运行 harness 之前的预算检查。返回非空字符串表示暂停（派单收尾为 needs_human / budget）。
  * 每次都读 cfg.budget（设置热更新会原地修改 cfg）。
  */
-export function budgetGuard(app: Pick<App, "cfg" | "ledger">, it: WorkItem<DispatchPayload>, now = Date.now()): string | undefined {
+export function budgetGuard(app: Pick<App, "cfg" | "ledger">, it: Pick<WorkItem, "id" | "ref">, now = Date.now()): string | undefined {
   const { cfg, ledger } = app;
   const b = cfg.budget;
   if (b.daily_usd > 0) {
@@ -239,6 +238,8 @@ export function registerUsage(app: App): void {
       log("warn", "记录用量失败（不影响执行）", { err: String(e) });
     }
   });
-  app.dispatcher.guard = (it) => budgetGuard(app, it);
-  app.ext.usage = { summary: (days) => usageSummary(app, days) };
+  app.ext.usage = {
+    summary: (days) => usageSummary(app, days),
+    checkDispatchBudget: (it, now) => budgetGuard(app, it, now),
+  };
 }

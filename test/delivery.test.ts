@@ -14,17 +14,17 @@ import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { App } from "../src/app.ts";
 import { createApp } from "../src/modules.ts";
-import { deliveryOf, dispatchDetail } from "../src/api/queries.ts";
 import type { CommandName, DeliveryStatus } from "../src/api/types.ts";
 import { CommandError } from "../src/commands.ts";
 import { loadConfig } from "../src/config.ts";
-import { availableActions } from "../src/core-commands.ts";
 import { denyReason, prBody, prTitle, type DeliveryAction, type DeliveryPayload } from "../src/delivery/body.ts";
-import { maskUrl } from "../src/delivery/index.ts";
+import { buildDispatchCardView } from "../src/delivery/cards.ts";
+import { availableActions } from "../src/delivery/commands.ts";
+import type { DispatchPayload } from "../src/delivery/dispatch.ts";
+import { deliveryStatusOfLedger, maskUrl } from "../src/delivery/index.ts";
 import { parseRemote } from "../src/delivery/git.ts";
 import { apiMessage, codebasePermanent, httpError, parseCodebaseMr } from "../src/delivery/providers.ts";
 import type { WorkItem } from "../src/ledger.ts";
-import type { DispatchPayload } from "../src/workflows/dispatch.ts";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pa-delivery-"));
@@ -114,8 +114,11 @@ function seed(alias: string, o: { state?: string; terminal?: boolean; guid?: str
 const ctx = { source: "web" as const, actor: "owner" };
 const exec = (name: CommandName, args: unknown) => app.commands.exec(name, args, ctx);
 const drain = () => app.engine.drain(["delivery", "effect"]);
-const status = (id: string) => deliveryOf(app, id);
-const actions = async (id: string) => (await dispatchDetail(app, id))!.actions;
+const status = (id: string) => deliveryStatusOfLedger(app.ledger, id);
+const actions = async (id: string): Promise<CommandName[]> => {
+  const w = app.ledger.get<DispatchPayload>(id)!;
+  return buildDispatchCardView(app, w).actions;
+};
 const deliveries = (id: string) => app.ledger.list<DeliveryPayload>({ kinds: ["delivery"], ref: id, limit: 50 });
 const latestOf = (id: string, action: DeliveryPayload["action"]) => deliveries(id).find((d) => d.payload.action === action)!;
 
@@ -351,7 +354,11 @@ test("GitHub：提交未提交的改动、推送 pa/ 分支、创建草稿 PR；
   assert.match(r.message, /草稿 PR/);
   assert.equal(r.target, d.id);
   assert.equal(status(d.id).status, "pending");
-  assert.deepEqual(await actions(d.id), ["dispatch.retry", "dispatch.rework", "dispatch.switch_harness"], "交付进行中不显示交付按钮");
+  assert.deepEqual(
+    (await actions(d.id)).filter((a) => a.startsWith("delivery.")),
+    [],
+    "交付进行中不显示交付按钮",
+  );
   fake.requests.length = 0;
   await drain();
 

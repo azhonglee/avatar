@@ -11,8 +11,11 @@ import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { initApp, type App } from "../src/app.ts";
 import { createApp } from "../src/modules.ts";
-import type { CommandResult, DiffView, DispatchDetail, DoctorReport, Meta, SettingsUpdateResult, SettingsView, UsageSummary } from "../src/api/types.ts";
+import type { CommandResult, DoctorReport, Meta, SettingsUpdateResult, SettingsView, UsageSummary } from "../src/api/types.ts";
 import { loadConfig } from "../src/config.ts";
+import { buildDispatchCardView } from "../src/delivery/cards.ts";
+import { formatDeliveryDiff } from "../src/delivery/cli.ts";
+import type { DispatchPayload } from "../src/delivery/dispatch.ts";
 import { serverToken, startServer, type ConsoleServer } from "../src/server/index.ts";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -172,21 +175,28 @@ test("集成：派单 diff 浏览 + 本地快进合并交付 + 用量与热更�
   app.ledger.endStep(stepId, "ok", "done");
   app.ledger.setStepUsage(stepId, { tokens_in: 10_000, tokens_out: 2_000, cost_usd: 0.06 });
 
-  const detail = (await (await api(`/api/dispatches/${encodeURIComponent(dispatchId)}`)).json()) as DispatchDetail;
-  assert.ok(detail.actions.includes("delivery.merge_local"));
-  assert.equal(detail.cost_usd, 0.06);
+  // Web 控制台已彻底移除派单只读 API，任务交付在飞书卡片与 CLI 闭环
+  assert.equal((await api(`/api/dispatches/${encodeURIComponent(dispatchId)}`)).status, 404);
+  assert.equal((await api(`/api/dispatches/${encodeURIComponent(dispatchId)}/diff`)).status, 404);
+  assert.equal((await api("/api/overview")).status, 404);
 
-  const diff = (await (await api(`/api/dispatches/${encodeURIComponent(dispatchId)}/diff`)).json()) as DiffView;
-  assert.match(diff.patch, /\+v2 from agent/);
+  const wBefore = app.ledger.get<DispatchPayload>(dispatchId)!;
+  const viewBefore = buildDispatchCardView(app, wBefore);
+  assert.ok(viewBefore.actions.includes("delivery.merge_local"));
+  assert.ok(viewBefore.actions.includes("dispatch.send_patch"));
+  assert.equal(viewBefore.costUsd, 0.06);
+
+  const diffText = await formatDeliveryDiff(app, dispatchId);
+  assert.match(diffText, /\+v2 from agent/);
 
   const merged = (await (await cmd("delivery.merge_local", { id: dispatchId })).json()) as CommandResult;
   assert.equal(merged.ok, true);
   await app.engine.drain(["delivery", "effect"]);
   assert.equal(fs.readFileSync(path.join(repoDir, "app.txt"), "utf8"), "v2 from agent\n", "主仓库已快进合并");
 
-  const afterDetail = (await (await api(`/api/dispatches/${encodeURIComponent(dispatchId)}`)).json()) as DispatchDetail;
-  assert.equal(afterDetail.delivery, "merged_local");
-  assert.ok(!afterDetail.actions.includes("delivery.merge_local"), "合并后不再显示合并按钮");
+  const viewAfter = buildDispatchCardView(app, app.ledger.get<DispatchPayload>(dispatchId)!);
+  assert.equal(viewAfter.delivery, "merged_local");
+  assert.ok(!viewAfter.actions.includes("delivery.merge_local"), "合并后不再显示合并按钮");
 
   const usage = (await (await api("/api/usage?days=7")).json()) as UsageSummary;
   assert.equal(usage.metered, true);

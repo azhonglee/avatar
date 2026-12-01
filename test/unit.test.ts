@@ -34,7 +34,7 @@ import {
   rollbackReviewerMutation,
   type CheckResult,
   type DispatchPayload,
-} from "../src/workflows/dispatch.ts";
+} from "../src/delivery/dispatch.ts";
 import { Ledger } from "../src/ledger.ts";
 import { deepFind, findItems, isoWithOffset, render, truncateLine } from "../src/util.ts";
 

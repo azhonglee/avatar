@@ -1,6 +1,6 @@
 import type { Config } from "./config.ts";
 import type { Handler } from "./engine.ts";
-import type { Lark } from "./lark.ts";
+import { resolveSafeDataRelPath, type Lark } from "./lark.ts";
 import type { Effect, Ledger, NotifyKind, WorkItem } from "./ledger.ts";
 import type { Store } from "./store.ts";
 import { deepFind, errMsg } from "./util.ts";
@@ -93,7 +93,7 @@ export function effectHandler(
     maxAttempts: cfg.engine.effect_attempts,
     async run(item) {
       const e = item.payload;
-      if (e.op === "notify" || e.op === "card.upsert") {
+      if (e.op === "notify" || e.op === "card.upsert" || e.op === "file.send") {
         const g = hooks.gate?.(e.args.kind, e);
         if (g === false) return void ledger.transition(item, { state: "skipped", terminal: true });
         if (typeof g === "number" && g > Date.now()) {
@@ -108,6 +108,17 @@ export function effectHandler(
       }
       if (e.op === "card.upsert") {
         await upsertCard(lark, store, cfg.owner.open_id, e.args.key, e.args.card);
+        ledger.transition(item, { state: "done", terminal: true });
+        return;
+      }
+      if (e.op === "file.send") {
+        try {
+          resolveSafeDataRelPath(cfg.dataDir, e.args.rel_path);
+        } catch (err) {
+          ledger.transition(item, { state: "dead", terminal: true, error: errMsg(err) });
+          return;
+        }
+        await lark.sendOwnerFile(e.args.rel_path, item.id);
         ledger.transition(item, { state: "done", terminal: true });
         return;
       }
@@ -137,6 +148,7 @@ export function effectHandler(
 
 export const notify = (markdown: string, kind?: NotifyKind): Effect => ({ op: "notify", args: { markdown, kind } });
 export const card = (key: string, c: Record<string, unknown>, kind?: NotifyKind): Effect => ({ op: "card.upsert", args: { key, card: c, kind } });
+export const sendFile = (rel_path: string, filename?: string, kind?: NotifyKind): Effect => ({ op: "file.send", args: { rel_path, filename, kind } });
 
 /**
  * 同一个 key 只有一张卡片：没发过就以机器人身份私信主人（幂等键 = key），记下 message_id；发过就原地更新。

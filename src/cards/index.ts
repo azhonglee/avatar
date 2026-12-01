@@ -1,35 +1,20 @@
 import type { App } from "../app.ts";
-import { summarize } from "../api/queries.ts";
 import type { BusEvents } from "../bus.ts";
-import { availableActions } from "../core-commands.ts";
 import { card as cardEffect, notify } from "../effects.ts";
+import type { FailureCardDescriptor } from "../ext.ts";
 import type { Effect, NotifyKind, WorkItem } from "../ledger.ts";
 import type { CommandName } from "../platform-types.ts";
 import { consoleBaseUrl, serverToken, signLoginTicket } from "../server/url.ts";
 import { errMsg, log, truncate } from "../util.ts";
-import type { DispatchPayload } from "../workflows/dispatch.ts";
 import { parseAction } from "./actions.ts";
-import {
-  dispatchCard,
-  doFormCard,
-  failureCard,
-  setupHandshakeCard,
-  type Card,
-  type DispatchCardView,
-  type DoFormView,
-  type FailureCardView,
-  type RenderCtx,
-} from "./templates.ts";
+import { failureCard, setupHandshakeCard, type Card, type FailureCardView, type RenderCtx } from "./templates.ts";
 
 /**
- * 卡片服务：把账本里的变化渲染成飞书交互卡片，经 outbox（card.upsert）发送 / 原地更新；
- * 把卡片上的按钮回调（card.action.trigger，经 inbox）交给命令层执行。
- *
- *   一个对象一张卡片：dispatch:<任务 ref>（跟随这张任务的所有派单）、
- *   failure:<work id>、do:<私聊消息 id>（/do 表单）、setup:<nonce>。
- *
- * 总线只是“提示”：进行中的变化按卡片去抖（默认 800ms）合并成一次更新，终态立即渲染（同步写进 outbox，
- * 命令行单次运行也能在 drain 时发出去）。同一张卡片的更新以 card:<key> 为 parent 落库，按顺序投递。
+ * 卡片服务（内核薄外壳）：
+ *   - 维护开放平台卡片按钮回调（card.action.trigger，经 inbox）到命令层的统一分发、主人鉴权与幂等去重；
+ *   - 提供按卡片 key 去抖/立即刷新与 outbox（card.upsert）发送原语；
+ *   - 内置内核卡片（failure:<work id>、setup:<nonce>），各业务域通过 app.ext.cards.register() 自主注册自身卡片类型
+ *     （如工作上下文的 ctx-item/ctx-morning/ctx-draft，任务交付的 dispatch/do），内核零业务域依赖。
  */
 
 export interface CardOptions {
@@ -40,15 +25,6 @@ export interface CardOptions {
 const FAILED = ["dead", "errored"];
 
 const BASE_CMD_TEXT: Partial<Record<CommandName, string>> = {
-  "dispatch.create": "新建派单",
-  "dispatch.cancel": "取消",
-  "dispatch.retry": "重试",
-  "dispatch.rework": "带意见返工",
-  "dispatch.switch_harness": "换执行者重试",
-  "delivery.create_pr": "创建 PR",
-  "delivery.merge_local": "合并到本地分支",
-  "delivery.discard": "放弃",
-  "delivery.restore": "恢复",
   "work.retry": "重试",
   "work.acknowledge": "忽略",
   "setup.send_test_card": "发送联通测试卡",
@@ -56,12 +32,8 @@ const BASE_CMD_TEXT: Partial<Record<CommandName, string>> = {
 };
 
 const BASE_EVENT_TEXT: Record<string, string> = {
-  "im.message.receive_v1": "私聊机器人的消息",
-  "personal_web.agent_trigger": "个人会话 @自己 触发",
   "card.action.trigger": "卡片按钮操作",
 };
-
-const DELIVERY_ACTION_TEXT: Record<string, string> = { create_pr: "创建 PR", merge_local: "合并到本地分支", discard: "放弃", restore: "恢复" };
 
 interface ActionResult {
   ok: boolean;
@@ -69,15 +41,27 @@ interface ActionResult {
   target: string;
 }
 
-export type CardRenderer = (id: string, notice: string, cmd: string, args: Record<string, unknown>, res: { ok: boolean; message: string; target: string }) => void;
+export type CardRenderer = (
+  id: string,
+  notice: string,
+  cmd: string,
+  args: Record<string, unknown>,
+  res: { ok: boolean; message: string; target: string },
+) => void;
+
+export type CardKeyResolver = (cmd: string, args: Record<string, unknown>) => string | undefined;
 
 export class CardService {
   app: App;
   debounceMs: number;
-  /** 其他模块的卡片：key 前缀 → 操作后的重新渲染 */
+  /** 业务域注册的卡片：key 前缀 → 操作后的重新渲染 */
   renderers = new Map<string, CardRenderer>();
-  /** 其他模块的卡片：key 前缀 → 表单兜底时补上的操作对象参数 */
+  /** 业务域注册的卡片：key 前缀 → 表单兜底时补上的操作对象参数 */
   targetResolvers = new Map<string, (id: string) => Record<string, unknown>>();
+  /** 业务域注册的回调反推卡片 key 解析器 */
+  keyResolvers: CardKeyResolver[] = [];
+  /** 业务域注册的失败告警文案构造器（按 work.kind） */
+  failureFormatters = new Map<string, (w: WorkItem) => FailureCardDescriptor | undefined>();
   /** 各模块动态注册的命令与事件中文展示名 */
   cmdLabels = new Map<string, string>(Object.entries(BASE_CMD_TEXT) as [string, string][]);
   eventLabels = new Map<string, string>(Object.entries(BASE_EVENT_TEXT));
@@ -99,10 +83,17 @@ export class CardService {
     app.ext.cards = {
       onAction: (ev) => this.onAction(ev),
       setupHandshakeCard: (nonce, verifiedAt) => setupHandshakeCard({ nonce, verifiedAt }, this.ctx()),
-      sendDoForm: (messageId) => this.sendDoForm(messageId),
+      ctx: (notice) => this.ctx(notice),
+      emit: (key, json, kind, dedupeKey) => this.emit(key, json, kind, dedupeKey),
+      schedule: (key, fn) => this.schedule(key, fn),
+      now: (key, fn) => this.now(key, fn),
+      cancel: (key) => this.cancel(key),
       register: (type, render, target) => {
         this.renderers.set(type, render);
         if (target) this.targetResolvers.set(type, target);
+      },
+      registerKeyResolver: (fn) => {
+        this.keyResolvers.push(fn);
       },
       registerCommandLabels: (labels) => {
         for (const [k, v] of Object.entries(labels)) this.cmdLabels.set(k, v);
@@ -110,10 +101,14 @@ export class CardService {
       registerEventLabels: (labels) => {
         for (const [k, v] of Object.entries(labels)) this.eventLabels.set(k, v);
       },
+      registerFailureFormatter: (kind, fn) => {
+        this.failureFormatters.set(kind, fn);
+      },
       registerWorkWatcher: (fn) => {
         this.workWatchers.push(fn);
       },
     };
+    app.bus.emit("cards.registered", {});
   }
 
   stop(): void {
@@ -153,14 +148,14 @@ export class CardService {
     }
   }
 
-  private cancel(key: string): void {
+  cancel(key: string): void {
     const p = this.timers.get(key);
     if (p) clearTimeout(p.t);
     this.timers.delete(key);
   }
 
   /** 去抖：同一张卡片在窗口内的多次变化只渲染最后一次。 */
-  private schedule(key: string, fn: () => unknown): void {
+  schedule(key: string, fn: () => unknown): void {
     this.cancel(key);
     const t = setTimeout(() => {
       this.timers.delete(key);
@@ -171,7 +166,7 @@ export class CardService {
   }
 
   /** 立即渲染（终态、按钮操作之后）；失败时退回去抖重试一次。 */
-  private now(key: string, fn: () => void): void {
+  now(key: string, fn: () => void): void {
     this.cancel(key);
     try {
       fn();
@@ -181,8 +176,8 @@ export class CardService {
     }
   }
 
-  private emit(key: string, json: Card, kind?: NotifyKind): void {
-    this.app.ledger.emit(`card:${key}`, [cardEffect(key, json, kind)]);
+  emit(key: string, json: Card, kind?: NotifyKind, dedupeKey?: string): void {
+    this.app.ledger.emit(`card:${key}`, [cardEffect(key, json, kind)], dedupeKey);
     this.app.engine.kick();
   }
 
@@ -190,20 +185,7 @@ export class CardService {
 
   private onWork(e: BusEvents["work.changed"]): void {
     for (const w of this.workWatchers) w(e);
-    if (e.kind === "dispatch") this.queueDispatch(e.ref, e.terminal);
-    else if (e.kind === "delivery") {
-      const d = this.app.ledger.get(e.ref);
-      if (d?.kind === "dispatch") this.queueDispatch(d.ref, e.terminal);
-    }
     if (e.kind === "event" || e.kind === "chat" || e.kind === "job" || e.kind === "delivery" || e.kind === "effect") this.onMaybeFailure(e);
-  }
-
-  private queueDispatch(guid: string, immediate: boolean): void {
-    if (!guid) return;
-    const key = `dispatch:${guid}`;
-    const fn = () => this.renderDispatch(guid);
-    if (immediate) this.now(key, fn);
-    else this.schedule(key, fn);
   }
 
   /** 失败落定的事件 / 作业 / 交付 / 飞书写入 → 告警卡片；之后它的状态变化（重试、忽略）更新同一张卡片。 */
@@ -218,55 +200,7 @@ export class CardService {
     this.now(key, () => this.renderFailure(e.id));
   }
 
-  // ───────── 渲染 ─────────
-
-  dispatchView(w: WorkItem<DispatchPayload>): DispatchCardView {
-    const { app } = this;
-    const p = w.payload;
-    const s = summarize(app, w);
-    const all = app.ledger.list({ kinds: ["dispatch"], ref: w.ref, limit: 100 });
-    const last = (p.history ?? []).at(-1);
-    const latest = app.ledger.latest("dispatch", w.ref);
-    const actions = availableActions(w, {
-      delivery: s.delivery,
-      providers: Object.keys(app.cfg.delivery.providers).length,
-      deliveryEnabled: app.commands.has("delivery.merge_local"),
-      isLatest: latest?.id === w.id,
-    }).filter((a) => app.commands.has(a));
-    return {
-      id: w.id,
-      guid: w.ref,
-      taskUrl: s.task_url,
-      summary: s.summary,
-      state: w.state,
-      terminal: w.terminal,
-      reason: w.reason,
-      error: w.error,
-      harness: p.harness ?? "",
-      reviewer: p.reviewer ?? "",
-      round: p.round ?? 0,
-      maxRounds: p.maxRounds ?? 0,
-      attempts: w.attempts,
-      cancelRequested: w.cancel,
-      elapsedMs: (w.terminal ? w.updated : Date.now()) - w.created,
-      costUsd: app.ledger.costOf(all.map((x) => x.id)),
-      dispatchNo: all.findIndex((x) => x.id === w.id) >= 0 ? all.length - all.findIndex((x) => x.id === w.id) : all.length,
-      checks: last?.checks ?? [],
-      checksRound: last?.round ?? 0,
-      branch: p.branch ?? "",
-      delivery: s.delivery,
-      deliveryUrl: s.delivery_url,
-      deliveryError: s.delivery === "failed" ? (app.ledger.latest("delivery", w.id)?.error ?? "") : "",
-      actions,
-    };
-  }
-
-  /** 渲染这张任务最新一次派单的卡片。 */
-  renderDispatch(guid: string, notice?: string): void {
-    const w = this.app.ledger.latest<DispatchPayload>("dispatch", guid);
-    if (!w) return;
-    this.emit(`dispatch:${guid}`, dispatchCard(this.dispatchView(w), this.ctx(notice)), w.terminal ? "result" : "progress");
-  }
+  // ───────── 失败告警卡片（内核） ─────────
 
   failureView(w: WorkItem): FailureCardView {
     const { app } = this;
@@ -274,38 +208,40 @@ export class CardService {
     let title = "工作失败";
     let detail = w.ref;
     let impact = "";
-    switch (w.kind) {
-      case "event":
-        title = "飞书事件处理失败";
-        detail = this.eventLabels.get(w.ref) ?? app.events.label(w.ref) ?? w.ref;
-        impact = "这条事件还没有被处理（例如私聊指令没有回复、评论没有识别成任务）";
-        break;
-      case "chat":
-        title = "对话处理失败";
-        detail = this.eventLabels.get(w.ref) ?? app.events.label(w.ref) ?? w.ref;
-        impact = "这条私聊或个人会话 @自己 触发的 Agent 请求未能完成";
-        break;
-      case "job":
-        title = `作业「${String(p.name ?? w.ref)}」没有完成`;
-        detail = String(p.name ?? w.ref);
-        impact = "作业可能已经执行了一部分；重试会从头再执行一次";
-        break;
-      case "delivery": {
-        const d = app.ledger.get<DispatchPayload>(w.ref);
-        title = `交付失败：${DELIVERY_ACTION_TEXT[String(p.action ?? "")] ?? String(p.action ?? "")}`;
-        detail = d ? (d.payload.summary ?? "").replace(/^\s*\[[\w-]+\]\s*/, "") || d.ref : w.ref;
-        impact = "派单结果还没有交付；可以重试，或在派单卡片上换一种交付方式";
-        break;
-      }
-      case "effect": {
-        const e = w.payload as unknown as Effect;
-        title = "飞书写入失败";
-        detail =
-          e.op === "pw.reply"
-            ? `经个人 Web 回复：${truncate(e.args.text.split("\n")[0], 60)}`
-            : e.op;
-        impact = e.op === "pw.reply" ? "个人 Web 会话回复尚未发出，请检查 send_replies 与网关 allow_reply 配置" : "飞书侧写入暂时未成功，可稍后重试";
-        break;
+    const custom = this.failureFormatters.get(w.kind)?.(w);
+    if (custom) {
+      title = custom.title;
+      detail = custom.detail;
+      impact = custom.impact;
+    } else {
+      switch (w.kind) {
+        case "event":
+          title = "飞书事件处理失败";
+          detail = this.eventLabels.get(w.ref) ?? app.events.label(w.ref) ?? w.ref;
+          impact = "这条事件还没有被处理（例如私聊指令或回调没有完成）";
+          break;
+        case "chat":
+          title = "对话处理失败";
+          detail = this.eventLabels.get(w.ref) ?? app.events.label(w.ref) ?? w.ref;
+          impact = "这条私聊或个人会话触发的 Agent 请求未能完成";
+          break;
+        case "job":
+          title = `作业「${String(p.name ?? w.ref)}」没有完成`;
+          detail = String(p.name ?? w.ref);
+          impact = "作业可能已经执行了一部分；重试会从头再执行一次";
+          break;
+        case "effect": {
+          const e = w.payload as unknown as Effect;
+          title = "飞书写入失败";
+          detail =
+            e.op === "pw.reply"
+              ? `经个人 Web 回复：${truncate(e.args.text.split("\n")[0], 60)}`
+              : e.op === "file.send"
+                ? `发送文件：${e.args.filename ?? e.args.rel_path}`
+                : e.op;
+          impact = e.op === "pw.reply" ? "个人 Web 会话回复尚未发出，请检查 send_replies 与网关 allow_reply 配置" : "飞书侧写入暂时未成功，可稍后重试";
+          break;
+        }
       }
     }
     return {
@@ -331,25 +267,6 @@ export class CardService {
     this.emit(`failure:${id}`, failureCard(this.failureView(w), this.ctx(notice)), "failure");
   }
 
-  private doView(key: string, extra: Partial<DoFormView> = {}): DoFormView {
-    const { cfg } = this.app;
-    return {
-      key,
-      harnesses: Object.keys(cfg.harnesses),
-      defaultHarness: cfg.delivery.dispatch.default_harness || cfg.roles.brain,
-      repos: Object.keys(cfg.delivery.dispatch.repos),
-      ...extra,
-    };
-  }
-
-  /** /do 不带参数：发一张派单表单。同一条私聊消息只发一次。 */
-  sendDoForm(messageId: string): boolean {
-    const key = `do:${messageId}`;
-    this.app.ledger.emit(`card:${key}`, [cardEffect(key, doFormCard(this.doView(key), this.ctx()))], `card-do-${messageId}`);
-    this.app.engine.kick();
-    return true;
-  }
-
   // ───────── 按钮回调 ─────────
 
   /**
@@ -364,10 +281,18 @@ export class CardService {
       return;
     }
     const key = p.card ?? (p.messageId ? this.keyOfMessage(p.messageId) : undefined);
-    // 升级后仍被点击的旧版已下线卡片（如候选任务卡 / 旧简报卡）：温和提示已过期，不报内部错误
-    if (p.cmd.startsWith("candidate.") || key?.startsWith("candidate:") || key?.startsWith("brief:")) {
+    // 升级后仍被点击的旧版已下线卡片（如候选任务卡 / 旧简报卡 / 失联旧版看板派单卡）：温和提示已过期，不报内部错误
+    const isExpiredLegacyCard =
+      p.cmd.startsWith("candidate.") ||
+      key?.startsWith("candidate:") ||
+      key?.startsWith("brief:") ||
+      (key?.startsWith("dispatch:") &&
+        !key.startsWith("dispatch:local:") &&
+        !key.startsWith("dispatch:ctx:") &&
+        !app.ledger.latest("dispatch", key.slice("dispatch:".length)));
+    if (isExpiredLegacyCard) {
       await app.store.once(`card.action.${p.eventKey}`, async () => {
-        app.ledger.emit("card:expired", [notify("ℹ️ 该旧版卡片已过期（对应功能已下线），请在工作上下文或私聊 `/do` 重新发起。")], `card-exp-${p.eventKey}`);
+        app.ledger.emit("card:expired", [notify("ℹ️ 该旧版卡片已失效，请重新发起。")], `card-exp-${p.eventKey}`);
         return "expired";
       });
       app.engine.kick();
@@ -399,29 +324,17 @@ export class CardService {
     const type = key.slice(0, i);
     const id = key.slice(i + 1);
     this.cancel(key);
-    switch (type) {
-      case "dispatch":
-        return this.renderDispatch(id, notice);
-      case "failure":
-        return this.renderFailure(id, notice);
-      case "setup": {
-        const verifiedAt = res.ok ? Date.now() : undefined;
-        return this.emit(key, setupHandshakeCard({ nonce: id, verifiedAt }, this.ctx(res.ok ? undefined : notice)));
-      }
-      default: {
-        // 其他模块注册的卡片类型（如工作上下文的 ctx-item / ctx-morning）
-        const r = this.renderers.get(type);
-        if (r) return r(id, notice, cmd, args, res);
-        return;
-      }
-      case "do": {
-        const values = { summary: String(args.summary ?? ""), description: String(args.description ?? ""), harness: String(args.harness ?? ""), repo: String(args.repo ?? "") };
-        const view = res.ok
-          ? this.doView(key, { submitted: { summary: values.summary, message: res.message, dispatchId: res.target } })
-          : this.doView(key, { values });
-        return this.emit(key, doFormCard(view, this.ctx(res.ok ? undefined : notice)));
-      }
+    if (type === "failure") {
+      this.renderFailure(id, notice);
+      return;
     }
+    if (type === "setup") {
+      const verifiedAt = res.ok ? Date.now() : undefined;
+      this.emit(key, setupHandshakeCard({ nonce: id, verifiedAt }, this.ctx(res.ok ? undefined : notice)));
+      return;
+    }
+    const r = this.renderers.get(type);
+    if (r) r(id, notice, cmd, args, res);
   }
 
   /** 卡片 message_id → key（发送时记在 kv：card.msg.<key> = message_id）。 */
@@ -437,21 +350,17 @@ export class CardService {
     const id = key.slice(i + 1);
     const ext = this.targetResolvers.get(type);
     if (ext) return ext(id);
-    if (type === "dispatch") {
-      const w = this.app.ledger.latest("dispatch", id);
-      return w ? { id: w.id } : {};
-    }
     if (type === "failure") return { id };
     return {};
   }
 
   /** 回调值里没带卡片 key 时，按命令和参数推断该刷新哪张卡片。 */
   private keyFor(cmd: string, args: Record<string, unknown>): string | undefined {
-    const id = typeof args.id === "string" ? args.id : "";
-    if ((cmd.startsWith("dispatch.") || cmd.startsWith("delivery.")) && id) {
-      const w = this.app.ledger.get(id);
-      return w?.kind === "dispatch" ? `dispatch:${w.ref}` : undefined;
+    for (const resolve of this.keyResolvers) {
+      const k = resolve(cmd, args);
+      if (k) return k;
     }
+    const id = typeof args.id === "string" ? args.id : "";
     if (cmd.startsWith("work.") && id && this.app.store.get(`cards.failure.${id}`)) return `failure:${id}`;
     if (cmd === "setup.verify_card" && typeof args.nonce === "string" && args.nonce) return `setup:${args.nonce}`;
     return undefined;

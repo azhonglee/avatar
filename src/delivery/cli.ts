@@ -1,7 +1,11 @@
 import fs from "node:fs";
+import path from "node:path";
 import { parseArgs } from "node:util";
 import type { App } from "../app.ts";
-import { errMsg } from "../util.ts";
+import type { WorkItem } from "../ledger.ts";
+import { errMsg, truncate } from "../util.ts";
+import { readDispatchDiffStat, readDispatchPatch } from "./attachments.ts";
+import type { DispatchPayload } from "./dispatch.ts";
 import {
   CURSOR_KV_KEY,
   createGatewayClientForConfig,
@@ -13,13 +17,224 @@ import {
 } from "./personal-web.ts";
 import { runPersonalWebSetup, type SetupTokenOrigin } from "./personal-web-setup.ts";
 
+export type DeliveryListFilter = "all" | "active" | "attention" | "review" | "done";
+
+const ATTENTION_STATES = new Set(["needs_human", "errored"]);
+const REVIEW_STATES = new Set(["accepted", "unverified"]);
+
+const STATE_ICON: Record<string, string> = {
+  queued: "⏳",
+  executing: "🔄",
+  verifying: "🔍",
+  accepted: "✅",
+  unverified: "⚪",
+  needs_human: "⚠️",
+  errored: "❌",
+  cancelled: "⏹️",
+};
+
+function deliveryTag(app: App, dispatchId: string): string {
+  const d = app.ledger
+    .list<{ action?: string; url?: string }>({ kinds: ["delivery"], ref: dispatchId, limit: 20 })
+    .find((x) => x.payload.action !== "cleanup");
+  if (!d) return "none";
+  if (!d.terminal) return "pending";
+  if (d.state !== "done") return "failed";
+  if (d.payload.action === "create_pr") return d.payload.url ? `pr_open(${d.payload.url})` : "pr_open";
+  if (d.payload.action === "merge_local") return "merged_local";
+  if (d.payload.action === "discard") return "discarded";
+  return "none";
+}
+
+function resolveDispatchWork(app: App, idOrRef: string): WorkItem<DispatchPayload> {
+  const exact = app.ledger.get<DispatchPayload>(idOrRef);
+  if (exact && exact.kind === "dispatch") return exact;
+  const byRef = app.ledger.latest<DispatchPayload>("dispatch", idOrRef);
+  if (byRef) return byRef;
+  throw new Error(`找不到派单：${idOrRef}（运行 pa delivery ls 查看可用派单 ID）`);
+}
+
+/** 命令行单次派单：把当前排队中的派单跑完并返回结果。 */
+export async function runDispatchOnce(app: App): Promise<{ enqueued: number; items: (WorkItem<DispatchPayload> | undefined)[] }> {
+  if (!app.cfg.delivery.enabled) {
+    throw new Error("任务交付域未启用（config.yaml 中 delivery.enabled = false）");
+  }
+  const before = new Set(app.ledger.active("dispatch").map((w) => w.id));
+  await app.engine.drain(["dispatch", "effect"]);
+  return { enqueued: before.size, items: [...before].map((id) => app.ledger.get<DispatchPayload>(id)) };
+}
+
+/** 格式化 `pa delivery ls` 输出（纯函数 + 账本只读查询，便于单测）。 */
+export function formatDeliveryList(
+  app: App,
+  opts: { state?: DeliveryListFilter; limit?: number; json?: boolean } = {},
+): string {
+  const filter = opts.state ?? "all";
+  const limit = Math.min(Math.max(Math.floor(opts.limit ?? 20) || 20, 1), 200);
+  const rows = app.ledger
+    .list<DispatchPayload>({ kinds: ["dispatch"], limit: 500 })
+    .filter((w) => {
+      switch (filter) {
+        case "active":
+          return !w.terminal;
+        case "attention":
+          return ATTENTION_STATES.has(w.state);
+        case "review":
+          return REVIEW_STATES.has(w.state);
+        case "done":
+          return w.terminal;
+        default:
+          return true;
+      }
+    })
+    .slice(0, limit);
+
+  if (opts.json) {
+    return JSON.stringify(
+      rows.map((w) => ({
+        id: w.id,
+        ref: w.ref,
+        state: w.state,
+        terminal: w.terminal,
+        reason: w.reason,
+        harness: w.payload.harness ?? "",
+        branch: w.payload.branch ?? "",
+        summary: (w.payload.summary ?? "").replace(/^\s*\[[\w-]+\]\s*/, "") || w.ref,
+        delivery: deliveryTag(app, w.id),
+        cost_usd: app.ledger.costOf([w.id]),
+        updated: w.updated,
+      })),
+      null,
+      2,
+    );
+  }
+  if (!rows.length) return `没有符合条件的派单（筛选：${filter}）。`;
+  const lines = rows.map((w) => {
+    const icon = STATE_ICON[w.state] ?? "•";
+    const summary = (w.payload.summary ?? "").replace(/^\s*\[[\w-]+\]\s*/, "") || w.ref;
+    const branch = w.payload.branch ? `  branch=${w.payload.branch}` : "";
+    const del = deliveryTag(app, w.id);
+    const delPart = del !== "none" ? `  delivery=${del}` : "";
+    const cost = app.ledger.costOf([w.id]);
+    const costPart = cost > 0 ? `  $${cost < 0.01 ? cost.toFixed(4) : cost.toFixed(2)}` : "";
+    return `${icon} ${w.id}  [${w.state}]  ${truncate(summary, 60)}${branch}${delPart}${costPart}`;
+  });
+  return `${lines.join("\n")}\n\n提示：pa delivery diff <id> 查看补丁 · pa delivery log <id> 查看步骤与日志`;
+}
+
+/** 读取指定派单的 diff / diff --stat 输出。 */
+export async function formatDeliveryDiff(app: App, idOrRef: string, opts: { stat?: boolean } = {}): Promise<string> {
+  const w = resolveDispatchWork(app, idOrRef);
+  const p = w.payload;
+  if (!p.base || !p.cwd || !fs.existsSync(p.cwd)) {
+    return `派单 ${w.id} 没有可用的 git worktree 或已被清理。`;
+  }
+  if (opts.stat) {
+    const stat = await readDispatchDiffStat(p.cwd, p.base);
+    return stat || `派单 ${w.id} 相对基线 ${p.base.slice(0, 8)} 无改动。`;
+  }
+  const patch = await readDispatchPatch(p.cwd, p.base);
+  return patch.trim() ? patch : `派单 ${w.id} 相对基线 ${p.base.slice(0, 8)} 无改动。`;
+}
+
+/** 读取指定派单的步骤列表与日志内容（严格限定在 dataDir 下读取）。 */
+export function formatDeliveryLog(app: App, idOrRef: string, opts: { step?: string; tail?: number } = {}): string {
+  const w = resolveDispatchWork(app, idOrRef);
+  const steps = app.ledger.steps(w.id);
+  if (!steps.length) return `派单 ${w.id} 暂无执行步骤记录。`;
+  const headerLines = [
+    `派单：${w.id}（state=${w.state}${w.reason ? `，reason=${w.reason}` : ""}）`,
+    "步骤列表：",
+    ...steps.map((s) => `  #${s.id}  ${s.name}  [${s.status}]  harness=${s.harness || "-"}  ${s.summary ? truncate(s.summary, 80) : ""}`),
+  ];
+
+  let target = steps.at(-1);
+  if (opts.step) {
+    const num = Number(opts.step);
+    target = steps.find((s) => (Number.isInteger(num) && s.id === num) || s.name === opts.step);
+    if (!target) throw new Error(`派单 ${w.id} 没有匹配的步骤：${opts.step}`);
+  }
+  if (!target?.log) return headerLines.join("\n");
+
+  const root = path.resolve(app.cfg.dataDir);
+  const full = path.resolve(target.log);
+  if (!full.startsWith(root + path.sep) || !fs.existsSync(full)) {
+    return `${headerLines.join("\n")}\n\n（步骤 #${target.id} ${target.name} 无可读日志文件）`;
+  }
+  let text = fs.readFileSync(full, "utf8");
+  if (opts.tail && opts.tail > 0) {
+    const trimmed = text.endsWith("\n") ? text.slice(0, -1) : text;
+    const lines = trimmed.split("\n");
+    text = lines.slice(-opts.tail).join("\n");
+  }
+  return `${headerLines.join("\n")}\n\n--- 日志：#${target.id} ${target.name} ---\n${text}`;
+}
+
 /**
  * 任务交付域 CLI 子命令（`pa delivery ...`）：
- *   - Phase 3 承载个人 Web 网关接入命令（web-setup / web-status / web-unbind / web-logout）；
- *   - Phase 4 追加全局派单查询与审阅命令（ls / diff / log）。
+ *   - 派单查询与审阅：ls / diff / log
+ *   - 个人 Web 网关接入与诊断：web-setup / web-status / web-unbind / web-logout
  */
 export async function runDeliveryCli(app: App, rest: string[]): Promise<void> {
   const [sub, ...more] = rest;
+
+  if (sub === "ls" || sub === "list") {
+    const { values } = parseArgs({
+      args: more,
+      options: {
+        state: { type: "string" },
+        limit: { type: "string" },
+        json: { type: "boolean" },
+        help: { type: "boolean", short: "h" },
+      },
+      allowPositionals: false,
+    });
+    if (values.help) {
+      console.log("用法：pa delivery ls [--state all|active|attention|review|done] [--limit N] [--json]");
+      return;
+    }
+    const state = (values.state ?? "all") as DeliveryListFilter;
+    if (!["all", "active", "attention", "review", "done"].includes(state)) {
+      throw new Error(`无效的 --state：${state}（可选：all | active | attention | review | done）`);
+    }
+    console.log(formatDeliveryList(app, { state, limit: values.limit ? Number(values.limit) : 20, json: values.json }));
+    return;
+  }
+
+  if (sub === "diff") {
+    const { values, positionals } = parseArgs({
+      args: more,
+      options: {
+        stat: { type: "boolean" },
+        help: { type: "boolean", short: "h" },
+      },
+      allowPositionals: true,
+    });
+    if (values.help || !positionals[0]) {
+      console.log("用法：pa delivery diff <dispatchId|ref> [--stat]");
+      return;
+    }
+    console.log(await formatDeliveryDiff(app, positionals[0], { stat: values.stat }));
+    return;
+  }
+
+  if (sub === "log") {
+    const { values, positionals } = parseArgs({
+      args: more,
+      options: {
+        step: { type: "string" },
+        tail: { type: "string" },
+        help: { type: "boolean", short: "h" },
+      },
+      allowPositionals: true,
+    });
+    if (values.help || !positionals[0]) {
+      console.log("用法：pa delivery log <dispatchId|ref> [--step <步骤ID或名称>] [--tail N]");
+      return;
+    }
+    console.log(formatDeliveryLog(app, positionals[0], { step: values.step, tail: values.tail ? Number(values.tail) : undefined }));
+    return;
+  }
 
   if (sub === "web-logout") {
     const legacy = legacyPersonalWebArtifacts(app.cfg);
@@ -186,6 +401,6 @@ export async function runDeliveryCli(app: App, rest: string[]): Promise<void> {
   }
 
   throw new Error(
-    "用法：pa delivery web-setup [选项] | web-status [--verify] | web-unbind | web-logout（个人 Web 扫码登录/登出请使用独立网关命令 feishu-gateway login / logout）",
+    "用法：pa delivery ls [--state <过滤>] [--limit N] | diff <id> [--stat] | log <id> [--step <步骤>] | web-setup [选项] | web-status [--verify] | web-unbind | web-logout",
   );
 }

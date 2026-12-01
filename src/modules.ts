@@ -11,11 +11,11 @@ import { registerUsage } from "./usage.ts";
  * 内核（src/app.ts）绝不反向导入本文件，彻底切断两域经由 app.ts 的传递引用循环。
  */
 export function registerModules(app: App): void {
-  registerDelivery(app);
   registerPlatform(app);
   registerUsage(app);
   registerCards(app);
-  registerContext(app); // 需在卡片之后：注册自己的卡片类型、命令展示名与同步提供者
+  registerDelivery(app); // 在 usage 与 cards 之后：挂预算守卫、注册派单/交付卡片与事件
+  registerContext(app); // 在 cards 之后：注册主动卡片、命令展示名与同步提供者
 }
 
 export function createApp(cfg: Config): App {

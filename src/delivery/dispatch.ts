@@ -2,12 +2,15 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
+import type { App } from "../app.ts";
 import { repoSpec, type Config } from "../config.ts";
+import { sendFile } from "../effects.ts";
 import { checkpoint, type Ctx, type Handler } from "../engine.ts";
 import { loadPrompt, runHarness } from "../harness.ts";
 import type { Effect, Ledger, WorkItem } from "../ledger.ts";
 import type { Store } from "../store.ts";
 import { errMsg, log, render, runProcess, truncate } from "../util.ts";
+import { buildDispatchPatchAttachment, buildOverflowCheckEffects, readDispatchDiffStat } from "./attachments.ts";
 
 export interface DispatchTask {
   guid: string;
@@ -111,16 +114,6 @@ export function decideRound(
   return { next: "accept", reason: "passed" };
 }
 
-const REASON_TEXT: Record<string, string> = {
-  passed: "校验全部通过",
-  rejected: "返工轮次用完，校验仍未通过",
-  verifier_error: "校验器故障（审查超时 / 无输出 / 结论无法解析，或校验命令无法运行），无法判断是否达标",
-  unverified: "没有配置任何校验（无 reviewer、无 verify 命令），结果未经验证",
-  errored: "执行反复失败",
-  cancelled: "派单已取消",
-  budget: "超出用量预算，已暂停",
-};
-
 // ───────────────────────── 状态机 ─────────────────────────
 
 export interface DispatchPayload {
@@ -140,6 +133,10 @@ export interface DispatchPayload {
   report: string;
   feedback: string;
   history: { round: number; checks: CheckResult[] }[];
+  /** 终态采集的 git diff --stat 摘要（供飞书自包含验收卡片同步渲染） */
+  diff_stat?: string;
+  /** 终态自动随卡片发往私聊的附件文件名清单（如 .patch / -review.md / -verify.txt） */
+  attachments?: string[];
   /** 重新派单时指定的执行者（覆盖标题前缀 / 默认执行者） */
   harness_override?: string;
   /** 重新派单（带意见返工）时，第一轮就带上的意见 */
@@ -150,12 +147,20 @@ export interface DispatchPayload {
 
 type Item = WorkItem<DispatchPayload>;
 
+const dispatchers = new WeakMap<App, Dispatcher>();
+export function setDeliveryDispatcher(app: App, d: Dispatcher): void {
+  dispatchers.set(app, d);
+}
+export function getDeliveryDispatcher(app: App): Dispatcher | undefined {
+  return dispatchers.get(app);
+}
+
 /**
  * 派单：queued → executing(第 n 轮) → verifying(第 n 轮) → [executing(n+1) | 终态]
  * 终态：accepted（通过）/ unverified（未验证）/ needs_human（需人工介入）/ errored（执行出错）/ cancelled（已取消）
  *
  * 每一步结束都用 ledger.transition 持久化；崩溃后从当前状态与检查点继续。
- * 进度与结果通过飞书交互卡片原地刷新；执行者与审查者均开放工具权限与飞书 agent 级守卫。
+ * 进度与结果通过飞书交互卡片原地刷新；终态自动把完整 .patch 与超长报告作为文件发往主人私聊。
  */
 export class Dispatcher {
   cfg: Config;
@@ -163,7 +168,7 @@ export class Dispatcher {
   store: Store;
   /**
    * 每次运行 harness 之前调用：返回非空字符串表示不能继续（如超出预算），派单收尾为“需人工介入”。
-   * 由用量模块设置。
+   * 由用量模块通过 app.ext.usage.checkDispatchBudget 提供。
    */
   guard?: (it: WorkItem<DispatchPayload>) => string | undefined;
 
@@ -234,7 +239,7 @@ export class Dispatcher {
       concurrency: this.cfg.delivery.dispatch.max_parallel,
       maxAttempts: this.cfg.delivery.dispatch.max_attempts,
       run: (item, ctx) => this.advance(item, ctx),
-      onExhausted: (item) => ({
+      onExhausted: () => ({
         patch: { state: "errored", outcome: "errored", reason: "errored" },
         effects: [],
       }),
@@ -402,13 +407,34 @@ export class Dispatcher {
       const feedback = checks.filter((c) => c.status === "fail").map((c) => `### ${c.name}\n${c.detail}`).join("\n\n");
       return this.ledger.transition(it, { state: "executing", payload: { ...p, history, round: p.round + 1, feedback } }, []);
     }
-    const final = { ...p, history };
+
+    // 终态前采集 diff --stat 并原子生成 .patch 与超长报告文件发送副作用（同事务落库，绝不漏发）
+    const diff_stat = p.base ? await readDispatchDiffStat(p.cwd, p.base) : "";
+    const terminalEffects: Effect[] = [];
+    const attachments: string[] = [];
+    if (p.base && p.cwd && fs.existsSync(p.cwd)) {
+      const patch = await buildDispatchPatchAttachment(this.cfg.dataDir, it.id, p.cwd, p.base);
+      if (patch) {
+        terminalEffects.push(sendFile(patch.relPath, patch.filename, "result"));
+        attachments.push(patch.filename);
+      }
+    }
+    const overflow = buildOverflowCheckEffects(this.cfg.dataDir, it.id, checks, "result");
+    terminalEffects.push(...overflow.effects);
+    attachments.push(...overflow.filenames);
+
+    const final: DispatchPayload = {
+      ...p,
+      history,
+      ...(diff_stat ? { diff_stat } : {}),
+      ...(attachments.length ? { attachments } : {}),
+    };
     if (d.next === "accept") {
-      this.finish(it, "accepted", d.reason, [], final);
+      this.finish(it, "accepted", d.reason, terminalEffects, final);
     } else if (d.next === "unverified") {
-      this.finish(it, "unverified", d.reason, [], final);
+      this.finish(it, "unverified", d.reason, terminalEffects, final);
     } else {
-      this.finish(it, "needs_human", d.reason, [], final);
+      this.finish(it, "needs_human", d.reason, terminalEffects, final);
     }
     return this.ledger.get<DispatchPayload>(it.id)!;
   }
@@ -432,7 +458,7 @@ export class Dispatcher {
       checkpoint(ctx);
       const ok = r.code === 0 && !r.timedOut;
       this.ledger.endStep(step, ok ? "ok" : "failed", `exit ${r.code}`);
-      const detail = ok ? "通过" : `${r.timedOut ? "超时" : `退出码 ${r.code}`}，输出末尾：\n${out.slice(-1500)}`;
+      const detail = ok ? "通过" : `${r.timedOut ? "超时" : `退出码 ${r.code}`}，输出末尾：\n${out.slice(-8000)}`;
       return { kind: "command", name, status: ok ? "pass" : "fail", detail };
     } catch (e) {
       this.ledger.endStep(step, "failed", String(e));
@@ -473,8 +499,6 @@ export class Dispatcher {
           onSpawn: (pid) => this.ledger.setStepPid(step, pid),
           stepId: step,
         });
-        // 审查者拥有完整工具权限：核验被审查的 git worktree 未被改动、切换分支或产生新提交；
-        // 一旦改动则先回滚工作树（防止未经审查/校验的改动进入交付分支或下一轮返工），再按审查器故障处理。
         if (before) {
           const after = await gitWorktreeSnapshot(p.cwd);
           if (after.branch !== before.branch || after.head !== before.head || after.status !== before.status || after.diff !== before.diff) {
@@ -582,7 +606,6 @@ function parseUntrackedFromPorcelainZ(raw: string): Set<string> {
     if (entry.startsWith("?? ")) {
       out.add(entry.slice(3));
     } else if (/^[RC]/.test(entry[0] ?? "") || /^[RC]/.test(entry[1] ?? "")) {
-      // 重命名/复制在 -z 格式下紧跟一条原路径，需跳过
       i++;
     }
   }
@@ -638,7 +661,6 @@ export async function rollbackReviewerMutation(cwd: string, before: WorktreeSnap
       dir = path.dirname(dir);
     }
   }
-  // 按路径深度从深到浅清理空目录，保留仍含前置未跟踪文件的目录
   for (const dir of [...candidateDirs].sort((a, b) => b.length - a.length)) {
     try {
       if (fs.existsSync(dir) && fs.readdirSync(dir).length === 0) fs.rmdirSync(dir);

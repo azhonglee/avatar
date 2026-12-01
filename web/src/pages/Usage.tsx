@@ -2,7 +2,6 @@ import { useState } from "react";
 import { Link } from "react-router-dom";
 import type { UsageSummary } from "../api/types.ts";
 import { BarChart } from "../components/BarChart.tsx";
-import { dispatchHref } from "../components/dispatch.tsx";
 import { Bar, Card, Empty, PageHeader, QueryView, Stat, Unavailable } from "../components/ui.tsx";
 import { duration, tokens, usd } from "../lib/format.ts";
 import { useMeta } from "../lib/meta.ts";
@@ -135,18 +134,18 @@ export function UsagePage() {
                   </div>
                   <div className="col-side">
                     <Budget u={u} />
-                    <Card title="花费最多的派单">
+                    <Card title="花费最多的任务">
                       {u.top_tasks.length ? (
                         <ol className="top-list">
                           {u.top_tasks.map((t) => (
                             <li key={t.dispatch_id}>
-                              <Link to={dispatchHref(t.dispatch_id)}>{t.summary || t.dispatch_id}</Link>
+                              <span title={t.dispatch_id}>{t.summary || t.dispatch_id}</span>
                               <span className="num">{usd(t.usd)}</span>
                             </li>
                           ))}
                         </ol>
                       ) : (
-                        <Empty title={u.metered ? "没有计费的派单" : "没有费用数据"} />
+                        <Empty title={u.metered ? "没有计费的任务" : "没有费用数据"} />
                       )}
                     </Card>
                   </div>

@@ -86,15 +86,16 @@ context: { enabled: false }
 });
 after(() => fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
 
-test("init：记录主人 open_id 并初始化知识库节点（幂等）", () => {
+test("init：模式 2 下仅记录主人 open_id 并跳过知识库初始化（幂等）", () => {
   const out = pa("init");
   assert.match(out, /ou_owner/);
+  assert.match(out, /知识库：已关闭/);
   const d = db();
   const ownerId = (d.prepare("SELECT v FROM kv WHERE k = 'owner.open_id'").get() as { v: string } | undefined)?.v;
   const kbSpace = (d.prepare("SELECT v FROM kv WHERE k = 'kb.space'").get() as { v: string } | undefined)?.v;
   d.close();
   assert.equal(ownerId, "ou_owner");
-  assert.ok(kbSpace, "知识库空间已记录");
+  assert.equal(kbSpace, undefined, "context.enabled=false 时不初始化知识库");
   pa("init"); // 幂等
 });
 

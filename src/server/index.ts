@@ -246,10 +246,6 @@ export async function startServer(app: App, o: { version: string; port?: number;
     if (m !== "GET" && m !== "HEAD" && !sameOrigin(req)) throw new HttpError(403, "forbidden", "跨站请求被拒绝");
 
     const seg = pathname.slice(5).split("/").map(decodeURIComponent); // 去掉 /api/
-    const need = <T>(v: T | undefined, what: string): T => {
-      if (v === undefined) throw new HttpError(404, "not_found", `${what}不存在`);
-      return v;
-    };
     const ext = <K extends keyof App["ext"]>(k: K): NonNullable<App["ext"][K]> => {
       const v = app.ext[k];
       if (!v) throw new HttpError(501, "unavailable", "该功能未启用");
@@ -260,24 +256,6 @@ export async function startServer(app: App, o: { version: string; port?: number;
       switch (seg[0]) {
         case "meta":
           return send(res, 200, Q.meta(app, o.version));
-        case "overview":
-          return send(res, 200, Q.overview(app));
-        case "dispatches":
-          if (!seg[1])
-            return send(
-              res,
-              200,
-              Q.listDispatches(app, {
-                filter: (url.searchParams.get("filter") as Q.DispatchFilter) ?? "all",
-                q: url.searchParams.get("q") ?? undefined,
-                limit: Number(url.searchParams.get("limit") ?? 200),
-              }),
-            );
-          if (seg[2] === "diff") return send(res, 200, need(await Q.dispatchDiff(app, seg[1]), "派单"));
-          return send(res, 200, need(await Q.dispatchDetail(app, seg[1]), "派单"));
-        case "steps":
-          if (seg[2] === "log") return send(res, 200, need(Q.stepLog(app, Number(seg[1]), Number(url.searchParams.get("offset") ?? 0)), "步骤"));
-          break;
         case "jobs":
           return send(res, 200, Q.jobs(app));
         case "health":

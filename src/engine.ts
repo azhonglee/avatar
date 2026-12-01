@@ -75,6 +75,11 @@ export class Engine {
     this.handlers.set(h.kind, h as unknown as Handler<never>);
   }
 
+  /** 设置某类工作的全局并发上限（跨进程，按有效租约数计）。 */
+  setGlobalLimit(kind: WorkKind, limit: number): void {
+    this.opts.globalLimit = { ...this.opts.globalLimit, [kind]: limit };
+  }
+
   /** 常驻模式：定时领取所有种类的工作。命令行单次运行不调用它，只用 drain。 */
   start(): void {
     this.started = true;

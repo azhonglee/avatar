@@ -809,15 +809,19 @@ function registerKbAndSharedInfra(app: App, kb: KnowledgeBase, getSvc: () => Con
   setContextKb(app, kb);
 
   daemon.addInit(async () => {
-    await kb.init();
+    if (cfg.context.enabled && cfg.context.kb.enabled) await kb.init();
   });
 
   app.events.setLabel("drive.notice.comment_add_v1", "文档评论");
   app.events.setLabel("minutes.minute.generated_v1", "会议妙记");
-  app.ext.cards?.registerEventLabels?.({
-    "drive.notice.comment_add_v1": "文档评论",
-    "minutes.minute.generated_v1": "会议妙记",
-  });
+  const attachEventLabels = () => {
+    app.ext.cards?.registerEventLabels({
+      "drive.notice.comment_add_v1": "文档评论",
+      "minutes.minute.generated_v1": "会议妙记",
+    });
+  };
+  attachEventLabels();
+  app.bus.on("cards.registered", attachEventLabels);
 
   // 知识库写/同步命令归左域所有
   commands.register({
@@ -944,6 +948,7 @@ function registerKbAndSharedInfra(app: App, kb: KnowledgeBase, getSvc: () => Con
       id: "kb",
       title: "个人知识库",
       run: async () => {
+        if (!cfg.context.enabled) return { status: "skip", detail: "工作上下文未启用（context.enabled = false）", fix: "" };
         const kbCfg = cfg.context.kb;
         if (!kbCfg.enabled) return { status: "skip", detail: "知识库未启用（context.kb.enabled = false）", fix: "" };
         if (kbCfg.provider === "llm_wiki") {
@@ -1025,27 +1030,6 @@ export function registerContext(app: App): ContextService | undefined {
 
   if (!app.cfg.context.enabled) {
     app.cli.register("context", (args) => runContextCli(app, undefined, args));
-    if (app.cfg.events.minutes && kbCfg.enabled && kbCfg.minutes_notes) {
-      app.events.subscribe({ key: "minutes.minute.generated_v1", as: "user" }, async (ev) => {
-        triggerMinutesJob(ev);
-      });
-    } else if (kbCfg.enabled && kbCfg.minutes_notes) {
-      app.events.onEvent("minutes.minute.generated_v1", async (ev) => {
-        triggerMinutesJob(ev);
-      });
-    }
-    if (kbCfg.enabled) {
-      app.sync.registerContextProvider({
-        kbSearch: (access, query, opts) => kb.searchForAccess(access, query, opts),
-        createKbDoc: (req) =>
-          kb.createDoc(req.category, req.title, req.markdown, {
-            filename: req.filename,
-            project: req.project,
-            rescan: req.rescan,
-          }),
-        contextStatus: () => ({ enabled: false, last_cycle: null, running: false }),
-      });
-    }
     return undefined;
   }
 
@@ -1516,35 +1500,38 @@ export function registerContext(app: App): ContextService | undefined {
     },
   });
 
-  // 卡片：操作后原地刷新 + 动态注册命令与事件中文展示名
-  const cards = app.ext.cards;
-  if (cards?.register) {
+  // 卡片：操作后原地刷新 + 动态注册命令与事件中文展示名（支持测试后注册 cards 时自动重挂）
+  const attachContextCards = () => {
+    const cards = app.ext.cards;
+    if (!cards) return;
     cards.register("ctx-item", (itemId, notice) => svc.sendItem(itemId, notice), (itemId) => ({ id: itemId }));
     cards.register("ctx-draft", (draftId, notice) => svc.renderDraft(draftId, notice), (draftId) => ({ id: draftId }));
     cards.register("ctx-morning", (date, notice) => svc.renderMorning(date, notice));
     cards.register("ctx-evening", (date, notice) => svc.renderEvening(date, notice));
-  }
-  cards?.registerCommandLabels?.({
-    "context.item_done": "完成",
-    "context.item_reopen": "重新打开",
-    "context.item_snooze": "稍后提醒",
-    "context.item_delegate": "交给 Agent",
-    "context.feedback": "反馈",
-    "context.conflict_resolve": "确认结论",
-    "context.draft_create": "起草",
-    "context.draft_approve": "确认发送",
-    "context.draft_discard": "丢弃草稿",
-    "context.project_mute": "静音项目",
-    "context.conv_mute": "静音会话",
-    "context.conv_focus": "调整会话关注",
-    "context.weekly_report": "起草周报",
-    "context.refresh": "刷新",
-    "context.project_split": "拆分子项目",
-  });
-  cards?.registerEventLabels?.({
-    "drive.notice.comment_add_v1": "文档评论",
-    "minutes.minute.generated_v1": "会议妙记",
-  });
+    cards.registerCommandLabels({
+      "context.item_done": "完成",
+      "context.item_reopen": "重新打开",
+      "context.item_snooze": "稍后提醒",
+      "context.item_delegate": "交给 Agent",
+      "context.feedback": "反馈",
+      "context.conflict_resolve": "确认结论",
+      "context.draft_create": "起草",
+      "context.draft_approve": "确认发送",
+      "context.draft_discard": "丢弃草稿",
+      "context.project_mute": "静音项目",
+      "context.conv_mute": "静音会话",
+      "context.conv_focus": "调整会话关注",
+      "context.weekly_report": "起草周报",
+      "context.refresh": "刷新",
+      "context.project_split": "拆分子项目",
+    });
+    cards.registerEventLabels({
+      "drive.notice.comment_add_v1": "文档评论",
+      "minutes.minute.generated_v1": "会议妙记",
+    });
+  };
+  attachContextCards();
+  app.bus.on("cards.registered", attachContextCards);
 
   // 开放平台事件：文档评论与会议妙记直写 ctx_obs，并 5s 去抖唤醒采集周期
   let refreshTimer: NodeJS.Timeout | undefined;

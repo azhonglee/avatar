@@ -1,5 +1,4 @@
 import { useCallback, useRef, useState } from "react";
-import { useNavigate, useParams } from "react-router-dom";
 import { api, errorMessage } from "../api/client.ts";
 import type { CommandArgs, CommandName, CommandResult } from "../api/types.ts";
 import { invalidate } from "./query.ts";
@@ -14,13 +13,10 @@ export interface CommandRunner {
 }
 
 /**
- * 执行写操作：执行期间对应按钮禁用；成功/失败都 toast 后端的消息；
- * 返回的 target 是一项新派单时跳转过去（除非 navigate: false 或就是当前页）。
+ * 执行写操作：执行期间对应按钮禁用；成功/失败都 toast 后端的消息并刷新当前看板视图。
  */
 export function useCommand(): CommandRunner {
   const toast = useToast();
-  const navigate = useNavigate();
-  const params = useParams();
   const [pending, setPending] = useState<ReadonlySet<string>>(new Set());
   const inflight = useRef(new Set<string>());
 
@@ -34,10 +30,6 @@ export function useCommand(): CommandRunner {
         const r = await api.command(name, args);
         toast.push(r.ok ? "success" : "error", r.message || (r.ok ? "已完成" : "操作未成功"), r.url ? { label: "打开", href: r.url } : undefined);
         invalidate("all");
-        const current = params.id ? decodeURIComponent(params.id) : "";
-        if (r.ok && o.navigate !== false && r.target?.startsWith("dispatch:") && r.target !== current) {
-          navigate(`/dispatches/${encodeURIComponent(r.target)}`);
-        }
         return r;
       } catch (e) {
         toast.push("error", errorMessage(e));
@@ -47,7 +39,7 @@ export function useCommand(): CommandRunner {
         setPending(new Set(inflight.current));
       }
     },
-    [toast, navigate, params.id],
+    [toast],
   );
 
   return { run, pending, isPending: (k: string) => pending.has(k) };

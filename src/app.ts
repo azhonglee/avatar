@@ -8,12 +8,11 @@ import { Engine, type Handler } from "./engine.ts";
 import type { Extensions } from "./ext.ts";
 import { enqueueJob, jobHandler, resolveJobPrompt, type JobPayload } from "./jobs.ts";
 import { extractOwnerOpenId, Lark } from "./lark.ts";
-import { Ledger, type WorkItem } from "./ledger.ts";
+import { Ledger } from "./ledger.ts";
 import { CliRegistry, DaemonRegistry, DoctorRegistry, EventRegistry, RouteRegistry } from "./registries.ts";
 import { Store } from "./store.ts";
 import { DomainSync } from "./sync.ts";
 import { log, truncate } from "./util.ts";
-import { Dispatcher, type DispatchPayload } from "./workflows/dispatch.ts";
 
 export const VERSION = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version as string;
 
@@ -28,7 +27,6 @@ export interface App {
   store: Store;
   ledger: Ledger;
   lark: Lark;
-  dispatcher: Dispatcher;
   engine: Engine;
   bus: Bus;
   commands: Commands;
@@ -52,13 +50,11 @@ export function createKernelApp(cfg: Config): App {
   const ledger = new Ledger(store.db);
   ledger.bus = bus;
   const lark = new Lark(cfg);
-  const dispatcher = new Dispatcher(cfg, ledger, store);
   const engine = new Engine(ledger, {
     leaseMs: cfg.engine.lease_sec * 1000,
     tickMs: cfg.engine.tick_ms,
     retryBaseMs: cfg.engine.retry_base_ms,
     retryMaxMs: cfg.engine.retry_max_ms,
-    globalLimit: { dispatch: cfg.delivery.dispatch.max_parallel },
   });
   const sync = new DomainSync();
   const effects = new EffectRegistry();
@@ -91,7 +87,6 @@ export function createKernelApp(cfg: Config): App {
     store,
     ledger,
     lark,
-    dispatcher,
     engine,
     bus,
     commands,
@@ -107,11 +102,10 @@ export function createKernelApp(cfg: Config): App {
     createApp: undefined,
   };
   engine.register(effectHandler(cfg, ledger, lark, store, effectHooks, effects));
-  engine.register(dispatcher.handler());
   engine.register(jobHandler(cfg, store, ledger, sync));
   engine.register(chatHandler(app));
   engine.register(eventHandler(app));
-  registerCoreCommands(commands, { cfg, ledger, store, dispatcher, ext });
+  registerCoreCommands(commands, { cfg, ledger, store, ext });
   return app;
 }
 
@@ -199,11 +193,4 @@ export async function runConfiguredJob(app: App, name: string): Promise<string> 
   await app.engine.drain(["job", "effect"]);
   const w = app.ledger.get<JobPayload>(`job:${id}`);
   return w?.payload.result ?? `作业状态：${w?.state ?? "未知"}${w?.error ? `（${w.error}）` : ""}`;
-}
-
-/** 命令行单次派单：把当前排队中的派单跑完并返回结果。 */
-export async function runDispatchOnce(app: App): Promise<{ enqueued: number; items: (WorkItem<DispatchPayload> | undefined)[] }> {
-  const before = new Set(app.ledger.active("dispatch").map((w) => w.id));
-  await app.engine.drain(["dispatch", "effect"]);
-  return { enqueued: before.size, items: [...before].map((id) => app.ledger.get<DispatchPayload>(id)) };
 }

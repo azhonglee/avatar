@@ -8,7 +8,7 @@ import YAML from "yaml";
 import { createApp } from "../src/modules.ts";
 import { loadConfig } from "../src/config.ts";
 import { ContextService } from "../src/context/index.ts";
-import { getDeliveryBot, getPersonalWebBridge } from "../src/delivery/index.ts";
+import { getDeliveryBot, getDeliveryDispatcher, getPersonalWebBridge } from "../src/delivery/index.ts";
 import {
   inspectPersonalWebGateway,
   matchPersonalWebAgentTrigger,
@@ -594,21 +594,20 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
       };
 
       let doFormCalled = false;
-      app.ext.cards = {
-        ...app.ext.cards,
-        onAction: app.ext.cards?.onAction ?? (async () => undefined),
-        sendDoForm: () => {
-          doFormCalled = true;
-          return true;
-        },
+      const botRef = getDeliveryBot(app)!;
+      const origDoForm = botRef.doForm;
+      botRef.doForm = () => {
+        doFormCalled = true;
+        return true;
       };
 
       let dispatchCreateCalled = false;
-      const origCreateDispatch = app.dispatcher.create.bind(app.dispatcher);
-      app.dispatcher.create = ((...args: Parameters<typeof origCreateDispatch>) => {
+      const dispatcher = getDeliveryDispatcher(app)!;
+      const origCreateDispatch = dispatcher.create.bind(dispatcher);
+      dispatcher.create = ((...args: Parameters<typeof origCreateDispatch>) => {
         dispatchCreateCalled = true;
         return origCreateDispatch(...args);
-      }) as typeof app.dispatcher.create;
+      }) as typeof dispatcher.create;
       try {
         // 1) 个人 Web 禁用全部内置指令（无论 DM 还是群聊）：不执行、不弹 doForm、不建派单、不跑 harness、不发原会话，仅私信提示改用机器人私聊
         const blockedCmds = [
@@ -764,7 +763,8 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
         });
         assert.doesNotMatch(untrustedStatusReply, /最近 24 小时/, "trustedOwner=false 不得执行 /status 暴露运行记录");
       } finally {
-        app.dispatcher.create = origCreateDispatch;
+        botRef.doForm = origDoForm;
+        dispatcher.create = origCreateDispatch;
       }
 
       // 3) 群聊自由对话 + 引用消息标注【被引用】+ 直接会话回复风格 + 群聊代答后缀
@@ -1435,6 +1435,18 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
       onAction: async (ev) => {
         cardHandled.push(String(ev.action_id ?? ""));
       },
+      setupHandshakeCard: () => ({}),
+      ctx: () => ({ harnesses: [], consoleBase: "", timezone: "Asia/Shanghai" }),
+      emit: () => undefined,
+      schedule: () => undefined,
+      now: () => undefined,
+      cancel: () => undefined,
+      register: () => undefined,
+      registerKeyResolver: () => undefined,
+      registerCommandLabels: () => undefined,
+      registerEventLabels: () => undefined,
+      registerFailureFormatter: () => undefined,
+      registerWorkWatcher: () => undefined,
     };
     const bot = getDeliveryBot(app)!;
     const origOnPersonalWeb = bot.onPersonalWebTrigger.bind(bot);

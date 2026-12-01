@@ -13,7 +13,8 @@ import { loadConfig } from "../src/config.ts";
 import { runHarness } from "../src/harness.ts";
 import type { WorkItem } from "../src/ledger.ts";
 import { budgetGuard, costOf, localDay, parseUsage, usageSummary } from "../src/usage.ts";
-import type { DispatchPayload } from "../src/workflows/dispatch.ts";
+import { getDeliveryDispatcher } from "../src/delivery/index.ts";
+import type { DispatchPayload } from "../src/delivery/dispatch.ts";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const STUBS = path.join(ROOT, "test", "stubs");
@@ -200,7 +201,7 @@ test("预算守卫接入派单：超出预算的派单经引擎驱动后结束�
   seedStep(app, { guid: "g_spent", harness: "claude", started: Date.now() - 1000, usd: 2 });
   app.cfg.budget.daily_usd = 1;
 
-  app.dispatcher.create({ summary: "很贵的任务", harness: "codex", ref: "local:task_budget" });
+  getDeliveryDispatcher(app)!.create({ summary: "很贵的任务", harness: "codex", ref: "local:task_budget" });
   await app.engine.drain(["dispatch", "effect"]);
   const w = app.ledger.latest<DispatchPayload>("dispatch", "local:task_budget")!;
   assert.equal(w.state, "needs_human");

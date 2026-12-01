@@ -11,6 +11,8 @@ export interface BusEvents {
   "effect.settled": { id: string; ref: string; state: string };
   /** 命令执行完成（审计已写入） */
   "command.executed": { name: string; source: string; ok: boolean; target: string };
+  /** 卡片服务完成注册（允许测试或后注册场景重新挂载各域卡片） */
+  "cards.registered": Record<string, never>;
 }
 
 export type BusEvent = keyof BusEvents;

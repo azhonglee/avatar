@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { initApp, runConfiguredJob, runDispatchOnce, type App } from "./app.ts";
+import { initApp, runConfiguredJob, type App } from "./app.ts";
 import { runDaemon } from "./runtime.ts";
 import { ConfigMigrationError, loadConfig } from "./config.ts";
 import {
@@ -53,6 +53,9 @@ const USAGE = `用法：pa <命令>
   kb rescan [--project <项目>] 触发 LLM Wiki 重新扫描源文件并入队索引
   kb sync [--project <项目>]   将工作图谱知识同步到 LLM Wiki 源文件并触发索引
   context split <项目>        把一个大项目拆成子项目（模型归类，可重复执行）
+  delivery ls [--state <过滤>] [--limit N]  列出当前活跃与近期派单（all|active|attention|review|done）
+  delivery diff <dispatchId> [--stat]       查看指定派单相对基线的完整 git diff / diff --stat
+  delivery log <dispatchId> [--step <步骤>]  查看指定派单的步骤记录与执行日志
   delivery web-setup [选项]          自动配置个人 Web 网关地址并同步只读令牌到 <data_dir>/gateway.env（0600）
   delivery web-status [--verify]     查询独立飞书个人 Web 网关的连接与缓存状态（登录/登出请使用 feishu-gateway）
   delivery web-unbind         解除当前工作区与个人 Web 账号的绑定并重置本地网关游标（切换网关账号时使用）
@@ -297,7 +300,7 @@ async function main(): Promise<void> {
       const kbSpace = app.store.get("kb.space");
       const kbRoot = app.store.get("kb.root");
       const kbCfg = cfg.context.kb;
-      const kbInfo = !kbCfg.enabled
+      const kbInfo = !cfg.context.enabled || !kbCfg.enabled
         ? "已关闭"
         : kbCfg.provider === "llm_wiki"
           ? `LLM Wiki（${kbCfg.llm_wiki.url} · 项目 ${app.store.get("kb.llm_wiki.project_name") || kbCfg.llm_wiki.project}）`
@@ -306,14 +309,6 @@ async function main(): Promise<void> {
             : (kbSpace ?? "未初始化");
       console.log(`✅ 初始化完成\n主人 open_id：${cfg.owner.open_id}\n知识库：${kbInfo}`);
       for (const line of notes) console.log(line);
-      return;
-    }
-    case "dispatch": {
-      const r = await runDispatchOnce(app);
-      console.log(`执行派单 ${r.enqueued} 个`);
-      for (const w of r.items) if (w) console.log(`- ${w.state}${w.terminal ? "" : "（未完成，常驻进程会继续）"} ${String(w.payload.summary ?? w.ref)}`);
-      const pending = app.ledger.active("effect").length;
-      if (pending) console.log(`⚠️ 还有 ${pending} 条飞书写入待重试，常驻进程会继续投递`);
       return;
     }
     case "status":

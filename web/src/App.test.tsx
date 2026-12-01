@@ -2,7 +2,7 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
-import type { Meta, Overview } from "./api/types.ts";
+import type { Health, Meta } from "./api/types.ts";
 import { App } from "./App.tsx";
 import { ToastProvider } from "./lib/toast.tsx";
 
@@ -19,11 +19,11 @@ function makeMeta(features?: Partial<Meta["features"]>): Meta {
   };
 }
 
-const OVERVIEW: Overview = {
-  attention: { needs_human: [], to_review: [], failures: 0 },
-  running: [],
-  today: { dispatched: 0, accepted: 0, needs_human: 0, errored: 0, cost_usd: 0, budget_usd: 0 },
-  health: { ok: true, pending_events: 0, pending_effects: 0, dead: 0, daemon_owner: "host:1:abc" },
+const HEALTH: Health = {
+  daemon: { owner: "host:1:abc", last_heartbeat: Date.now() },
+  retrying: [],
+  failed: [],
+  guard: [],
 };
 
 function renderApp(initialPath = "/") {
@@ -46,7 +46,7 @@ describe("App", () => {
         return new Response(JSON.stringify({ error: { code: "unauthorized", message: "未登录" } }), { status: 401 });
       }
       if (url === "/api/meta") return new Response(JSON.stringify(makeMeta({ doctor: false })), { status: 200 });
-      if (url === "/api/overview") return new Response(JSON.stringify(OVERVIEW), { status: 200 });
+      if (url === "/api/health") return new Response(JSON.stringify(HEALTH), { status: 200 });
       return new Response("{}", { status: 200 });
     });
 
@@ -56,7 +56,7 @@ describe("App", () => {
 
     authed = true;
     await user.click(screen.getByRole("button", { name: "我已登录，重试" }));
-    expect(await screen.findByRole("heading", { name: "概览" })).toBeTruthy();
+    expect(await screen.findByRole("heading", { name: "健康" })).toBeTruthy();
   });
 
   it("shows friendly 未启用 state when a feature endpoint returns 501", async () => {
@@ -93,6 +93,7 @@ describe("App", () => {
       expect(screen.queryByRole("link", { name: /花费/ })).toBeNull();
       expect(screen.queryByRole("link", { name: /设置/ })).toBeNull();
       expect(screen.queryByRole("link", { name: /初始化向导/ })).toBeNull();
+      expect(screen.queryByRole("link", { name: /派单/ })).toBeNull();
     });
     expect(fetchSpy.mock.calls.some(([u]) => String(u).startsWith("/api/usage"))).toBe(false);
   });
@@ -101,7 +102,7 @@ describe("App", () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = String(input);
       if (url === "/api/meta") return new Response(JSON.stringify(makeMeta({ doctor: false })), { status: 200 });
-      if (url === "/api/overview") {
+      if (url === "/api/health") {
         return new Response(JSON.stringify({ error: { code: "unauthorized", message: "会话已失效" } }), { status: 401 });
       }
       return new Response("{}", { status: 200 });

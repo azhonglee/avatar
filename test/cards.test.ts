@@ -14,15 +14,8 @@ import { createApp } from "../src/modules.ts";
 import { getDeliveryBot } from "../src/delivery/index.ts";
 import { parseAction } from "../src/cards/actions.ts";
 import { CardService, failureWorthy, registerCards } from "../src/cards/index.ts";
-import {
-  dispatchCard,
-  doFormCard,
-  failureCard,
-  stageLine,
-  type DispatchCardView,
-  type FailureCardView,
-  type RenderCtx,
-} from "../src/cards/templates.ts";
+import { failureCard, type FailureCardView, type RenderCtx } from "../src/cards/templates.ts";
+import { dispatchCard, doFormCard, stageLine, type DispatchCardView } from "../src/delivery/cards.ts";
 import { CommandError } from "../src/commands.ts";
 import { loadConfig } from "../src/config.ts";
 import type { Ctx } from "../src/engine.ts";
@@ -58,7 +51,6 @@ function dview(o: Partial<DispatchCardView> = {}): DispatchCardView {
   return {
     id: "dispatch:g1:1",
     guid: "g1",
-    taskUrl: "https://applink.feishu.cn/client/todo/detail?guid=g1",
     summary: "修登录页",
     state: "executing",
     terminal: false,
@@ -86,7 +78,7 @@ function dview(o: Partial<DispatchCardView> = {}): DispatchCardView {
 
 // ───────── 模板 ─────────
 
-test("派单卡片：进行中只有取消（带确认）和控制台链接；阶段条、轮次、费用", () => {
+test("派单卡片：进行中只有取消（带确认），无 Web 派单链接；阶段条、轮次、费用", () => {
   const c = dispatchCard(dview({ actions: ["dispatch.cancel"] }), ctx);
   assert.equal(c.schema, "2.0");
   assert.equal((c.header as J).template, "blue");
@@ -94,7 +86,7 @@ test("派单卡片：进行中只有取消（带确认）和控制台链接；�
   assert.ok(buttonFor(c, "dispatch.cancel").confirm, "取消要二次确认");
   assert.deepEqual(callbackValue(buttonFor(c, "dispatch.cancel")), { cmd: "dispatch.cancel", args: { id: "dispatch:g1:1" }, card: "dispatch:g1" });
   const link = findAll(c, (n) => n.tag === "button" && (n.behaviors as { type: string }[])[0].type === "open_url").map((b) => (b.behaviors as J[])[0].default_url);
-  assert.ok(link.includes("http://127.0.0.1:7878/dispatches/dispatch%3Ag1%3A1"), JSON.stringify(link));
+  assert.deepEqual(link, [], "自包含派单卡片不携带 Web /dispatches 链接");
   assert.equal(forms(c).length, 0);
   assert.match(text(c), /✅ 准备  →  🔄 执行  →  ⚪ 验收/);
   assert.match(text(c), /1\/2/);
@@ -148,8 +140,7 @@ test("派单卡片：需介入 / 出错 / 取消的颜色与阶段；交付状�
   assert.equal(stageLine({ state: "cancelled", terminal: true, harness: "", checks: [] }), "⏹️ 准备  →  ⚪ 执行  →  ⚪ 验收");
   const pr = dispatchCard(dview({ state: "accepted", terminal: true, reason: "passed", delivery: "pr_open", deliveryUrl: "https://github.com/x/y/pull/1", actions: ["delivery.discard"] }), ctx);
   assert.match(text(pr), /\[🔗 PR 已创建\]\(https:\/\/github.com\/x\/y\/pull\/1\)/);
-  const noConsole = dispatchCard(dview(), { ...ctx, consoleBase: "" });
-  assert.ok(!text(noConsole).includes("在控制台查看"), "没启用控制台时不给链接");
+  assert.ok(!text(pr).includes("在控制台查看"), "自包含派单卡片不含 Web 控制台链接");
 });
 
 function fview(o: Partial<FailureCardView> = {}): FailureCardView {
@@ -195,20 +186,19 @@ test("/do 表单卡片：描述、执行者、仓库字段；提交后显示结�
   assert.equal(findAll(prefilled, (n) => n.name === "harness")[0].initial_option, "codex");
   const done = doFormCard({ key: "do:om_9", harnesses: [], defaultHarness: "", repos: [], submitted: { summary: "修 bug", message: "已创建派单", dispatchId: "dispatch:g:1" } }, ctx);
   assert.equal(forms(done).length, 0);
-  assert.match(text(done), /dispatches\/dispatch%3Ag%3A1/);
+  assert.match(text(done), /dispatch:g:1/);
+  assert.ok(!text(done).includes("/dispatches/"), "/do 结果卡不含 Web 派单链接");
 });
 
-test("卡片控制台链接携带签名票据：自动经 /login?ticket=...&next=... 跳转", () => {
+test("卡片控制台链接携带签名票据：内核失败告警卡经 /login?ticket=...&next=/health 跳转，派单卡零控制台链接", () => {
   const tctx: RenderCtx = { ...ctx, consoleTicket: "1893456000000.sig_abc" };
   const openUrls = (c: unknown) =>
     findAll(c, (n) => n.tag === "button" && (n.behaviors as { type: string }[])[0]?.type === "open_url").map((b) => (b.behaviors as J[])[0].default_url as string);
 
-  const d = openUrls(dispatchCard(dview(), tctx));
-  assert.ok(d.includes("http://127.0.0.1:7878/login?ticket=1893456000000.sig_abc&next=%2Fdispatches%2Fdispatch%253Ag1%253A1"), JSON.stringify(d));
+  assert.deepEqual(openUrls(dispatchCard(dview(), tctx)), []);
   const f = openUrls(failureCard(fview(), tctx));
   assert.ok(f.includes("http://127.0.0.1:7878/login?ticket=1893456000000.sig_abc&next=%2Fhealth"), JSON.stringify(f));
-  const df = openUrls(doFormCard({ key: "do:om_9", harnesses: [], defaultHarness: "", repos: [], submitted: { summary: "修 bug", message: "已创建派单", dispatchId: "dispatch:g:1" } }, tctx));
-  assert.ok(df.includes("http://127.0.0.1:7878/login?ticket=1893456000000.sig_abc&next=%2Fdispatches%2Fdispatch%253Ag%253A1"), JSON.stringify(df));
+  assert.deepEqual(openUrls(doFormCard({ key: "do:om_9", harnesses: [], defaultHarness: "", repos: [], submitted: { summary: "修 bug", message: "已创建派单", dispatchId: "dispatch:g:1" } }, tctx)), []);
 });
 
 // ───────── 回调解析 ─────────
@@ -333,7 +323,7 @@ test("onAction：同一事件重复投递只执行一次命令；表单字段合
   // 旧版已下线候选卡片按钮被点击：不报错、发一条温和提示
   await app.ext.cards!.onAction(ev({ event_id: "legacy_1", action_value: JSON.stringify({ cmd: "candidate.confirm", args: { signal_id: "s1" }, card: "candidate:s1" }) }), ctxStub);
   const expiredFx = app.ledger.list<Effect>({ kinds: ["effect"], ref: "card:expired", limit: 10 });
-  assert.ok(expiredFx.some((f) => f.payload.op === "notify" && f.payload.args.markdown.includes("旧版卡片已过期")));
+  assert.ok(expiredFx.some((f) => f.payload.op === "notify" && f.payload.args.markdown.includes("旧版卡片已失效")));
 });
 
 test("onAction：命令失败 → 私信原因（failure 类型）且卡片底部提示；未知命令同样处理", async () => {
@@ -500,7 +490,11 @@ test("端到端：一次派单只有一张卡片，随状态原地更新；卡�
   assert.equal(done.length, 1);
   assert.ok((done[0].patches as number) >= 3, `原地更新了 ${done[0].patches} 次`);
   assert.match(text(done[0].card), /已通过验收/);
-  assert.deepEqual(cmds(done[0].card), ["delivery.merge_local", "dispatch.retry", "delivery.discard"], "未配置 PR 平台时不显示创建 PR，显示本地合并/重试/放弃");
+  assert.deepEqual(
+    cmds(done[0].card),
+    ["delivery.merge_local", "dispatch.send_patch", "dispatch.retry", "delivery.discard"],
+    "未配置 PR 平台时不显示创建 PR，显示本地合并/发送完整 Diff/重试/放弃",
+  );
 
   // 点卡片上的“重试”
   const retry = callbackValue(buttonFor(done[0].card, "dispatch.retry"))!;
@@ -533,7 +527,7 @@ test("默认配置下模块自动注册（cards.enabled 默认开启）", () => 
   const a = createApp(loadConfig(file));
   assert.ok(a.ext.cards?.onAction);
   assert.ok(a.ext.cards?.setupHandshakeCard);
-  assert.ok(a.ext.cards?.sendDoForm);
+  assert.ok(getDeliveryBot(a)?.doForm);
   a.store.db.close();
 });
 

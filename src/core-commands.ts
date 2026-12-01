@@ -1,129 +1,23 @@
 import { randomBytes } from "node:crypto";
-import fs from "node:fs";
-import path from "node:path";
 import { z } from "zod";
 import { CommandError, S, type Commands } from "./commands.ts";
 import type { Config } from "./config.ts";
 import { card as cardEffect, notify } from "./effects.ts";
 import type { Extensions } from "./ext.ts";
-import type { Ledger, WorkItem } from "./ledger.ts";
-import type { CommandName } from "./platform-types.ts";
-import type { Store } from "./store.ts";
-import type { DeliveryStatus } from "./sync.ts";
-import { expandHome } from "./util.ts";
 import { enqueueJob, resolveJobPrompt } from "./jobs.ts";
-import type { Dispatcher, DispatchPayload } from "./workflows/dispatch.ts";
-
-/** 派单当前可执行的命令（控制台按钮、卡片按钮据此显示）。 */
-export function availableActions(
-  w: WorkItem<DispatchPayload>,
-  o: { delivery: DeliveryStatus; providers: number; deliveryEnabled: boolean; isLatest: boolean },
-): CommandName[] {
-  if (!w.terminal) return w.cancel ? [] : ["dispatch.cancel"];
-  if (!o.isLatest) return []; // 只能操作这张卡片最新的一次派单
-  const acts: CommandName[] = ["dispatch.retry", "dispatch.rework", "dispatch.switch_harness"];
-  const hasBranch = !!w.payload.branch;
-  const deliverable = ["accepted", "unverified", "needs_human"].includes(w.state);
-  if (o.deliveryEnabled && hasBranch) {
-    if (o.delivery === "discarded") acts.push("delivery.restore");
-    else if (deliverable && (o.delivery === "none" || o.delivery === "failed")) {
-      if (o.providers > 0) acts.push("delivery.create_pr");
-      acts.push("delivery.merge_local", "delivery.discard");
-    } else if (o.delivery === "pr_open") acts.push("delivery.discard");
-  }
-  return acts;
-}
+import type { Ledger } from "./ledger.ts";
+import type { Store } from "./store.ts";
 
 export interface CoreDeps {
   cfg: Config;
   ledger: Ledger;
   store?: Store;
-  dispatcher: Dispatcher;
   ext?: Extensions;
 }
 
-function terminalDispatch(ledger: Ledger, id: string): WorkItem<DispatchPayload> {
-  const w = ledger.get<DispatchPayload>(id);
-  if (!w || w.kind !== "dispatch") throw new CommandError("not_found", `没有这项派单：${id}`);
-  if (!w.terminal) throw new CommandError("conflict", "派单还在进行中，请先取消");
-  const latest = ledger.latest("dispatch", w.ref);
-  if (latest && latest.id !== w.id) throw new CommandError("conflict", "该任务已经有更新的派单，请操作最新的一次");
-  return w;
-}
-
-/** 注册不依赖可选模块的核心命令。 */
+/** 注册极简共享内核命令（零业务域依赖）。派单与交付命令由 src/delivery/commands.ts 独立注册。 */
 export function registerCoreCommands(commands: Commands, d: CoreDeps): void {
-  const { cfg, ledger, dispatcher } = d;
-  const harnessName = z.string().refine((h) => !!cfg.harnesses[h], { message: "未定义的执行者" });
-
-  commands.register({
-    name: "dispatch.create",
-    title: "新建派单",
-    schema: z.object({
-      summary: z.string().trim().min(1, "请填写任务描述").max(200),
-      description: z.string().max(5000).optional(),
-      harness: harnessName.optional(),
-      repo: z
-        .string()
-        .refine((r) => !!cfg.delivery.dispatch.repos[r] || fs.existsSync(path.resolve(expandHome(r))), { message: "未配置的仓库别名，且路径不存在" })
-        .optional(),
-    }),
-    target: (a) => a.summary,
-    run: async (a) => {
-      const id = dispatcher.create({ summary: a.summary, description: a.description, harness: a.harness, repo: a.repo });
-      return { ok: true, message: "已创建派单，进度会实时更新", target: id };
-    },
-  });
-
-  commands.register({
-    name: "dispatch.cancel",
-    title: "取消派单",
-    schema: S.id,
-    target: (a) => a.id,
-    run: async (a) => {
-      const w = ledger.get(a.id);
-      if (!w || w.kind !== "dispatch") throw new CommandError("not_found", `没有这项派单：${a.id}`);
-      if (w.terminal) throw new CommandError("conflict", "派单已经结束");
-      ledger.requestCancel(a.id);
-      return { ok: true, message: "已请求取消，正在结束执行中的进程", target: a.id };
-    },
-  });
-
-  commands.register({
-    name: "dispatch.retry",
-    title: "重试（同一执行者）",
-    schema: S.id,
-    target: (a) => a.id,
-    run: async (a) => {
-      const w = terminalDispatch(ledger, a.id);
-      const id = dispatcher.redispatch(w.ref, { reason: "手动重试", harness: w.payload.harness || undefined, from: w.id });
-      return { ok: true, message: "已重新派单", target: id };
-    },
-  });
-
-  commands.register({
-    name: "dispatch.rework",
-    title: "带意见返工",
-    schema: z.object({ id: z.string().min(1), feedback: z.string().trim().min(1, "请写下返工意见").max(5000) }),
-    target: (a) => a.id,
-    run: async (a) => {
-      const w = terminalDispatch(ledger, a.id);
-      const id = dispatcher.redispatch(w.ref, { reason: "带意见返工", feedback: a.feedback, harness: w.payload.harness || undefined, from: w.id });
-      return { ok: true, message: "已带着你的意见重新派单", target: id };
-    },
-  });
-
-  commands.register({
-    name: "dispatch.switch_harness",
-    title: "换执行者重试",
-    schema: z.object({ id: z.string().min(1), harness: harnessName }),
-    target: (a) => a.id,
-    run: async (a) => {
-      const w = terminalDispatch(ledger, a.id);
-      const id = dispatcher.redispatch(w.ref, { reason: `换执行者为 ${a.harness}`, harness: a.harness, from: w.id });
-      return { ok: true, message: `已改由 ${a.harness} 重新执行`, target: id };
-    },
-  });
+  const { cfg, ledger } = d;
 
   commands.register({
     name: "work.retry",
@@ -179,7 +73,7 @@ export function registerCoreCommands(commands: Commands, d: CoreDeps): void {
       }
       const nonce = a.nonce ?? `hs_${randomBytes(6).toString("hex")}`;
       const now = Date.now();
-      const cardJson = d.ext?.cards?.setupHandshakeCard?.(nonce);
+      const cardJson = d.ext?.cards?.setupHandshakeCard(nonce);
       const effect = cardJson
         ? cardEffect(`setup:${nonce}`, cardJson)
         : notify("✅ Avatar 飞书私信通道已连通（当前未启用交互卡片，跳过卡片回调验证）。");

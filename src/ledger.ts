@@ -49,6 +49,8 @@ export type Effect =
    * card 是完整的卡片 JSON（schema 2.0）。
    */
   | { op: "card.upsert"; args: { key: string; card: Record<string, unknown>; kind?: NotifyKind } }
+  /** 以机器人身份给主人私聊发送文件消息（如完整 .patch 补丁或超长审查/校验报告；rel_path 相对 dataDir） */
+  | { op: "file.send"; args: { rel_path: string; filename?: string; kind?: NotifyKind } }
   /** 以你本人身份回复一条消息（只在你确认草稿后产生） */
   | { op: "im.reply"; args: { message_id: string; text: string; draft_id?: string } }
   /** 以你本人身份在会话里发一条消息（只在你确认草稿后产生） */

@@ -39,7 +39,7 @@ import { startGatewayServer } from "../src/gateway/server.ts";
 import { commitGatewayLogin, FeishuGatewayService } from "../src/gateway/service.ts";
 import { GatewayStore } from "../src/gateway/store.ts";
 import { ACK_REACTION_EMOJI, BotHandler, type PersonalWebReactArgs } from "../src/delivery/bot.ts";
-import { getDeliveryBot, getPersonalWebBridge } from "../src/delivery/index.ts";
+import { getDeliveryBot, getDeliveryDispatcher, getPersonalWebBridge } from "../src/delivery/index.ts";
 
 function makeTmp(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -852,7 +852,7 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       assert.ok(savedRetryRid && savedRetryRid.startsWith("rx_"), "临时发信失败时应保留已持久化的 reaction_id 等待重试");
       assert.equal(deleted.length, delBeforeRetry, "临时发信失败不应过早撤回 OnIt");
 
-      const restartedBot = new BotHandler(app.cfg, app.lark, app.store, app.ledger, app.dispatcher);
+      const restartedBot = new BotHandler(app.cfg, app.lark, app.store, app.ledger, getDeliveryDispatcher(app)!);
       await restartedBot.onMessage(
         { sender_id: "ou_owner", chat_type: "p2p", message_id: "om_retry_notify", content: "/help" },
         { signal: new AbortController().signal, attempt: 2 },

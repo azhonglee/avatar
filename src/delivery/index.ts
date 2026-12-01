@@ -2,17 +2,19 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { z } from "zod";
 import type { App } from "../app.ts";
-import type { DeliveryStatus } from "../sync.ts";
 import { CommandError } from "../commands.ts";
 import { repoSpec, type Config, type RepoSpec } from "../config.ts";
 import { notify, PermanentEffectError } from "../effects.ts";
 import type { Handler } from "../engine.ts";
 import type { Effect, Ledger, WorkItem } from "../ledger.ts";
+import type { DeliveryStatus } from "../sync.ts";
 import { errMsg, log, truncate } from "../util.ts";
-import { parseRepo, type DispatchPayload } from "../workflows/dispatch.ts";
 import { denyReason, prBody, prTitle, retentionText, type DeliveryAction, type DeliveryPayload } from "./body.ts";
 import { BotHandler, getDeliveryBot, setDeliveryBot } from "./bot.ts";
-import { runDeliveryCli } from "./cli.ts";
+import { bindDeliveryCards } from "./cards.ts";
+import { runDeliveryCli, runDispatchOnce } from "./cli.ts";
+import { availableActions, registerDispatchCommands } from "./commands.ts";
+import { Dispatcher, getDeliveryDispatcher, parseRepo, setDeliveryDispatcher, type DispatchPayload } from "./dispatch.ts";
 import {
   branchExists,
   commitAll,
@@ -37,15 +39,18 @@ import {
   PersonalWebBridge,
   setPersonalWebBridge,
 } from "./personal-web.ts";
+import { runPersonalWebSetup } from "./personal-web-setup.ts";
 import { DeliveryError, HttpError, makeProvider, openOrReuse, type ProviderCfg } from "./providers.ts";
 
-export { getDeliveryBot, getPersonalWebBridge };
+export { availableActions, getDeliveryBot, getDeliveryDispatcher, getPersonalWebBridge };
 
 /**
- * 交付：把派单结果变成 PR/MR、快进合并到本地分支、放弃（延迟清理 worktree 与分支）、恢复。
+ * 任务交付域（右域）：
+ *   - 独占 feishu-gateway 个人 Web 实时通道（PersonalWebBridge）与主人机器人私聊（BotHandler）；
+ *   - 独占编码派单（Dispatcher）、验收/交叉审查、交付（PR/MR、本地快进合并、放弃与延迟清理、恢复）；
+ *   - 独占自包含飞书派单/表单卡片（20 KB 预算 + .patch/超长报告文件私聊）与 `pa delivery ls/diff/log`。
  *
- * 命令只校验前置条件并把意图写进账本（kind = "delivery"，ref = 派单 id）；真正的 git / 平台操作由引擎领取执行，
- * 每个动作都设计成可重入：推送幂等、创建 PR 前先查已有的、快进合并前先比较提交，崩溃重试不会重复交付。
+ * 严格零依赖 src/context/* 与 src/server/*；跨工作上下文的交互一律经 app.sync（src/sync.ts）。
  */
 
 const DAY = 86_400_000;
@@ -118,12 +123,32 @@ function isPermanent(e: unknown): boolean {
 
 const codeSpan = (s: string) => "`" + s + "`";
 
+/** 扫描尚未终结且使用旧版飞书看板任务 guid 作为 ref 的遗留派单（升级后提醒手动排空/取消）。 */
+export function findLegacyBoardDispatches(ledger: Ledger): WorkItem<DispatchPayload>[] {
+  return ledger
+    .active<DispatchPayload>("dispatch")
+    .filter((w) => !!w.ref && !w.ref.startsWith("local:") && !w.ref.startsWith("ctx:"));
+}
+
 export function registerDelivery(app: App): void {
   const { cfg, ledger, engine, commands, effects, events, doctor, daemon, cli } = app;
   const deps = { bytedcli: cfg.bins.bytedcli };
 
-  // CLI 与体检项始终注册（即使 delivery.enabled=false，仍允许诊断与配置网关）
+  // 引导/体检/CLI 始终注册（即使 delivery.enabled=false，仍允许诊断、查询历史派单或配置网关）
+  app.ext.personalWebSetup = {
+    run: (opts) => runPersonalWebSetup(app, opts),
+    inspect: (opts) => inspectPersonalWebGateway(app, opts),
+  };
+
   cli.register("delivery", (args) => runDeliveryCli(app, args));
+  cli.register("dispatch", async () => {
+    const r = await runDispatchOnce(app);
+    console.log(`执行派单 ${r.enqueued} 个`);
+    for (const w of r.items) if (w) console.log(`- ${w.state}${w.terminal ? "" : "（未完成，常驻进程会继续）"} ${String(w.payload.summary ?? w.ref)}`);
+    const pending = app.ledger.active("effect").length;
+    if (pending) console.log(`⚠️ 还有 ${pending} 条飞书写入待重试，常驻进程会继续投递`);
+  });
+
   doctor.addProvider(({ env, cmdTimeout }) => [
     {
       id: "personal_web_legacy",
@@ -167,10 +192,13 @@ export function registerDelivery(app: App): void {
     evaluateLocalGatewayDenyChats(cfg.delivery.gateway.deny_chats, convIds, convName, chatNameResolved),
   );
 
-  // 右域独占 BotHandler 与 PersonalWebBridge（即使 delivery.enabled=false 也构造实例供单测或 CLI 状态查询）
-  const bot = new BotHandler(cfg, app.lark, app.store, ledger, app.dispatcher, () => engine.kick());
+  // 构造领域核心实例（即使 delivery.enabled=false 也不注册运行时引擎/命令/订阅，保持模式 1 彻底静默）
+  const dispatcher = new Dispatcher(cfg, ledger, app.store);
+  dispatcher.guard = (it) => app.ext.usage?.checkDispatchBudget(it);
+  setDeliveryDispatcher(app, dispatcher);
+
+  const bot = new BotHandler(cfg, app.lark, app.store, ledger, dispatcher, () => engine.kick());
   bot.sync = app.sync;
-  bot.doForm = (messageId) => app.ext.cards?.sendDoForm?.(messageId) ?? false;
   setDeliveryBot(app, bot);
 
   const todayIso = () => new Intl.DateTimeFormat("en-CA", { timeZone: cfg.owner.timezone }).format(new Date());
@@ -255,6 +283,27 @@ export function registerDelivery(app: App): void {
 
   daemon.setFeature("delivery", () => true);
 
+  // 引擎注册派单处理器与并发上限
+  engine.setGlobalLimit("dispatch", cfg.delivery.dispatch.max_parallel);
+  engine.register(dispatcher.handler());
+
+  // 绑定自包含飞书派单/表单卡片（含 20 KB 预算门控与后期 cards.registered 重挂）
+  bindDeliveryCards(app, bot);
+
+  // 注册派单命令（dispatch.{create,cancel,retry,rework,switch_harness,send_patch}）
+  registerDispatchCommands(app, dispatcher);
+
+  // 启动前检查：发现升级前遗留的旧看板未终结派单时给出清晰手工处理指引
+  daemon.addPreflight(() => {
+    const legacy = findLegacyBoardDispatches(ledger);
+    if (!legacy.length) return;
+    log("warn", "检测到升级前遗留的旧版看板在途派单（ref 非 local:/ctx:），建议查看进度或手动取消", {
+      count: legacy.length,
+      ids: legacy.map((w) => w.id),
+      hint: legacy.map((w) => `pa command dispatch.cancel '{"id":"${w.id}"}'`).join(" ; "),
+    });
+  });
+
   daemon.addInit(async () => {
     const notes: string[] = [];
     if (cfg.delivery.gateway.enabled) {
@@ -338,9 +387,9 @@ export function registerDelivery(app: App): void {
     },
   });
 
-  // ───────────────────────── 命令：校验并入队 ─────────────────────────
+  // ───────────────────────── 交付命令：校验并入队 ─────────────────────────
 
-  /** 派单存在、已结束、是这张卡片最新的一次、有分支，且当前交付状态允许这个动作。 */
+  /** 派单存在、已结束、是该任务最新的一次、有分支，且当前交付状态允许这个动作。 */
   function checkTarget(id: string, action: DeliveryAction): { w: Dispatch; status: DeliveryStatus } {
     const w = ledger.get<DispatchPayload>(id);
     if (!w || w.kind !== "dispatch") throw new CommandError("not_found", `没有这项派单：${id}`);
@@ -375,7 +424,7 @@ export function registerDelivery(app: App): void {
       const p = resolveProvider(cfg, repoOf(cfg, w.payload)!);
       if ("error" in p) throw new CommandError("conflict", p.error);
       enqueue(w, "create_pr", { title: a.title || undefined, draft: a.draft ?? cfg.delivery.draft_pr, provider: p.name });
-      return { ok: true, message: `正在推送分支并创建${(a.draft ?? cfg.delivery.draft_pr) ? "草稿 " : " "}${prLabel(p.cfg.type)}，完成后会在任务里评论链接`, target: w.id };
+      return { ok: true, message: `正在推送分支并创建${(a.draft ?? cfg.delivery.draft_pr) ? "草稿 " : " "}${prLabel(p.cfg.type)}，完成后会更新派单卡片`, target: w.id };
     },
   });
 
@@ -415,7 +464,7 @@ export function registerDelivery(app: App): void {
       const { w } = checkTarget(a.id, "restore");
       const cleanup = pendingCleanup(w.id);
       if (!cleanup) throw new CommandError("conflict", "已超过保留期，worktree 和分支已经清理，无法恢复");
-      ledger.requestCancel(cleanup.id); // 先取消清理，再记恢复（清理执行前还会再核对一次）
+      ledger.requestCancel(cleanup.id);
       enqueue(w, "restore", { cleanup_id: cleanup.id });
       return { ok: true, message: "已恢复，可以重新创建 PR 或合并", target: w.id };
     },
@@ -429,7 +478,7 @@ export function registerDelivery(app: App): void {
     return c && !c.terminal ? c : undefined;
   }
 
-  // ───────────────────────── 执行 ─────────────────────────
+  // ───────────────────────── 交付执行 ─────────────────────────
 
   function loadDispatch(id: string): Dispatch {
     const w = ledger.get<DispatchPayload>(id);
@@ -446,8 +495,8 @@ export function registerDelivery(app: App): void {
 
   const say = (_guid: string, _text: string): Effect[] => [];
 
-  function finish(item: Item, payload: DeliveryPayload, effects: Effect[], state = "done"): void {
-    ledger.transition(item, { state, terminal: true, outcome: state, payload }, effects);
+  function finish(item: Item, payload: DeliveryPayload, fx: Effect[], state = "done"): void {
+    ledger.transition(item, { state, terminal: true, outcome: state, payload }, fx);
     log("info", "交付完成", { work: item.id, action: payload.action, state });
   }
 
@@ -500,11 +549,9 @@ export function registerDelivery(app: App): void {
         );
       try {
         if ((await currentBranch(repo)) === target) {
-          // 目标分支正检出在主仓库：只有工作区干净时才合并，且只允许快进
           if (!(await isClean(repo))) throw new DeliveryError(`主仓库 ${repo} 当前检出了 ${target} 且有未提交的改动，为避免覆盖没有合并。请先提交或暂存后重试。`);
           await git(repo, ["merge", "--ff-only", "-q", `refs/heads/${d.branch}`]);
         } else {
-          // 没检出：直接更新分支引用（不带 + 的 refspec 只允许快进；目标分支在别的 worktree 检出时 git 会拒绝）
           await git(repo, ["fetch", "-q", ".", `refs/heads/${d.branch}:refs/heads/${target}`]);
         }
       } catch (e) {
@@ -519,7 +566,6 @@ export function registerDelivery(app: App): void {
   async function discard(item: Item): Promise<void> {
     const p = item.payload;
     const d = loadDispatch(p.dispatch_id).payload;
-    // 清理时间与清理工作 id 都由放弃工作本身确定：重试时不会重复排清理
     const cleanupAt = item.created + cfg.delivery.discard_retention_days * DAY;
     const cleanupId = `delivery:${p.dispatch_id}:cleanup:${item.created}`;
     ledger.enqueue({
@@ -575,7 +621,6 @@ export function registerDelivery(app: App): void {
         removed.push(`本地分支 ${d.branch}`);
       }
     }
-    // 之后再派这张卡片时重新记录基线
     if (w.ref) app.store.set(`worktree.${w.ref}.base`, "");
     const message = removed.length ? `已清理放弃的派单：删除${removed.join("、")}` : "放弃的派单没有需要清理的 worktree 或分支";
     finish(item, { ...p, message }, removed.length ? say(p.guid, `🧹 ${message}`) : []);
@@ -603,7 +648,7 @@ export function registerDelivery(app: App): void {
             throw new DeliveryError(`未知的交付动作：${String((p as { action?: unknown }).action)}`);
         }
       } catch (e) {
-        if (!isPermanent(e)) throw e; // 网络等暂时性错误：交给引擎退避重试
+        if (!isPermanent(e)) throw e;
         const msg = maskUrl(errMsg(e));
         ledger.transition(item, { state: "errored", terminal: true, outcome: "errored", error: msg, payload: { ...p, message: msg } }, say(p.guid, `❌ ${ACTION_TEXT[p.action] ?? "交付"}失败：${msg}`));
         log("warn", "交付失败", { work: item.id, action: p.action, err: msg });
