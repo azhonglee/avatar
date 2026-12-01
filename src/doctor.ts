@@ -3,12 +3,12 @@ import os from "node:os";
 import path from "node:path";
 import YAML from "yaml";
 import type { App } from "./app.ts";
-import type { DoctorCheck, DoctorReport, SetupEventChecklistItem } from "./api/types.ts";
 import type { Config } from "./config.ts";
 import { repoSpec } from "./config.ts";
-import { inspectPersonalWebBoundary, inspectPersonalWebGateway, legacyPersonalWebArtifacts } from "./context/personal-web.ts";
 import { inspectCodexSandbox, resolveBin } from "./harness.ts";
-import { consoleBaseUrl, isLoopbackHost } from "./server/index.ts";
+import type { DoctorCheck, DoctorReport, SetupEventChecklistItem } from "./platform-types.ts";
+import type { DoctorCheckDef, DoctorCheckResult } from "./registries.ts";
+import { consoleBaseUrl, isLoopbackHost } from "./server/url.ts";
 import { validateConfig } from "./settings.ts";
 import { deepFind, errMsg, runProcess, truncate } from "./util.ts";
 
@@ -31,12 +31,8 @@ export interface DoctorOptions {
   now?: () => number;
 }
 
-type Result = Omit<DoctorCheck, "id" | "title"> & { title?: string };
-interface CheckDef {
-  id: string;
-  title: string;
-  run: () => Promise<Result>;
-}
+type Result = DoctorCheckResult;
+type CheckDef = DoctorCheckDef;
 
 const ok = (detail: string, fix = ""): Result => ({ status: "ok", detail, fix });
 const warn = (detail: string, fix: string): Result => ({ status: "warn", detail, fix });
@@ -309,52 +305,6 @@ export async function runDoctor(app: App, o: DoctorOptions = {}): Promise<Doctor
       : fail("还不知道你的 open_id", `登录飞书后运行 ${code("bin/pa init")}（自动从登录信息获取），或在配置里填写 ${code("owner.open_id")}`),
   );
 
-  add("kb", "个人知识库", async () => {
-    if (!cfg.kb.enabled) return skip("知识库未启用（kb.enabled = false）");
-    if (cfg.kb.provider === "llm_wiki") {
-      try {
-        const health = await app.kb.llmWiki.health();
-        if (!health.enabled) {
-          return warn(`LLM Wiki 本地 API 未开启（${cfg.kb.llm_wiki.url}）`, "在 LLM Wiki 中打开 Settings → API Server 并启用本地 HTTP API");
-        }
-        if (health.authRequired && !health.authConfigured) {
-          return warn("LLM Wiki 本地 API 尚未配置令牌", "在 LLM Wiki 中打开 Settings → API Server → Generate new token");
-        }
-        const projects = await app.kb.llmWiki.projects();
-        if (!projects.length) {
-          return warn(
-            `LLM Wiki 已连接（v${health.version || "未知"}，${cfg.kb.llm_wiki.url}），但尚未打开任何知识库项目`,
-            "请在 LLM Wiki 应用中新建或打开一个知识库项目后重试",
-          );
-        }
-        const proj = app.kb.llmWiki.selectProject(projects);
-        if (!proj.path || !fs.existsSync(proj.path)) {
-          return warn(
-            `LLM Wiki 项目「${proj.name}」路径不存在：${proj.path || "（空）"}`,
-            "请确认 LLM Wiki 项目所在目录在本机存在且可访问",
-          );
-        }
-        try {
-          fs.accessSync(proj.path, fs.constants.W_OK);
-        } catch (e) {
-          return warn(
-            `LLM Wiki 项目「${proj.name}」路径不可写（${proj.path}）：${errMsg(e)}`,
-            "请检查该知识库目录的文件系统写权限",
-          );
-        }
-        return ok(`LLM Wiki「${proj.name}」（v${health.version || "未知"} · ${proj.path} · 同步目录 raw/sources/${cfg.kb.llm_wiki.source_subdir}/）`);
-      } catch (e) {
-        return warn(`LLM Wiki 暂不可用：${errMsg(e)}`, `请确认本机 LLM Wiki 正在运行并监听 ${code(cfg.kb.llm_wiki.url)}，令牌文件位于 ${code(cfg.kb.llm_wiki.token_file)}`);
-      }
-    }
-    const space = store.get("kb.space");
-    if (!space) return warn("知识空间尚未创建：会议纪要整理、知识库作业会失败", `运行 ${code("bin/pa init")}`);
-    const missing = cfg.kb.nodes.filter((n) => !store.get(`kb.node.${n}`));
-    if (missing.length) return warn(`缺少节点：${missing.join("、")}`, `运行 ${code("bin/pa init")} 补建`);
-    const root = store.get("kb.root");
-    return ok(root ? `「${cfg.kb.space_name}」（我的文档库 ${space} / 节点 ${root}）` : `「${cfg.kb.space_name}」（${space}）`);
-  });
-
   add("acpx", "acpx（调用各 harness）", async () => {
     const needsAcpx = Object.values(cfg.harnesses).some((h) => h.type === "acpx");
     try {
@@ -531,28 +481,8 @@ export async function runDoctor(app: App, o: DoctorOptions = {}): Promise<Doctor
     return ok(detail, fix);
   });
 
-  add("personal_web_legacy", "旧版个人 Web 凭据残留", async () => {
-    const legacy = legacyPersonalWebArtifacts(cfg, env);
-    if (!legacy.files.length && !legacy.externalFiles.length && !legacy.envKeys.length) return ok("未发现旧版遗留的个人 Web 会话凭据");
-    const parts = [
-      ...(legacy.files.length ? [`数据目录中仍有会话凭据文件 ${legacy.files.join("、")}`] : []),
-      ...(legacy.externalFiles.length ? [`环境变量指向外部凭据文件 ${legacy.externalFiles.join("、")}`] : []),
-      ...(legacy.envKeys.length ? [`运行环境中仍设置了 ${legacy.envKeys.join("、")}`] : []),
-    ];
-    const fixes = [
-      ...(legacy.files.length ? [`运行 ${code("pa context web-logout")} 删除数据目录内的残留文件`] : []),
-      ...(legacy.externalFiles.length ? [`核实外部凭据文件是否仍被新网关使用后再决定是否手动删除`] : []),
-      ...(legacy.envKeys.length ? [`从 Avatar 运行环境移除 ${legacy.envKeys.map((k) => code(k)).join("、")}`] : []),
-    ];
-    return warn(
-      `${parts.join("；")}：同一系统用户下的 worker 仍可能读到个人飞书会话`,
-      `${fixes.join("，")}；登录态只保留在独立网关`,
-    );
-  });
-
-  add("personal_web", "个人 Web 独立网关", async () => (await inspectPersonalWebGateway(app, { env, timeoutMs: Math.min(cmdTimeout, 3_000) })).personalWeb);
-
-  add("personal_web_boundary", "个人 Web 令牌隔离边界", async () => inspectPersonalWebBoundary(app, env));
+  // 汇总各业务域注册的体检项（如知识库、个人 Web 独立网关等）
+  checks.push(...app.doctor.collect({ env, home, now, cmdTimeout, probe }));
 
   add("data_dir", "数据目录", async () => {
     const probeFile = path.join(cfg.dataDir, `.doctor-${process.pid}-${now()}`);

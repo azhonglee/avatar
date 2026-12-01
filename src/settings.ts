@@ -5,7 +5,7 @@ import { Cron } from "croner";
 import YAML, { isMap, type Document } from "yaml";
 import { z } from "zod";
 import type { App } from "./app.ts";
-import type { SettingsUpdateResult, SettingsView } from "./api/types.ts";
+import type { SettingsUpdateResult, SettingsView } from "./platform-types.ts";
 import { ConfigSchema, validateContextScheduleConfig, validateKbConfig, validatePersonalWebConfig } from "./config.ts";
 import { parseHHMM } from "./notify-prefs.ts";
 import { errMsg, log } from "./util.ts";

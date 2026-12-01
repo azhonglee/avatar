@@ -1,11 +1,11 @@
 import type { App } from "../app.ts";
 import { summarize } from "../api/queries.ts";
-import type { CommandName } from "../api/types.ts";
 import type { BusEvents } from "../bus.ts";
 import { availableActions } from "../core-commands.ts";
 import { card as cardEffect, notify } from "../effects.ts";
 import type { Effect, NotifyKind, WorkItem } from "../ledger.ts";
-import { consoleBaseUrl, serverToken, signLoginTicket } from "../server/index.ts";
+import type { CommandName } from "../platform-types.ts";
+import { consoleBaseUrl, serverToken, signLoginTicket } from "../server/url.ts";
 import { errMsg, log, truncate } from "../util.ts";
 import type { DispatchPayload } from "../workflows/dispatch.ts";
 import { parseAction } from "./actions.ts";
@@ -39,7 +39,7 @@ export interface CardOptions {
 
 const FAILED = ["dead", "errored"];
 
-const CMD_TEXT: Partial<Record<CommandName, string>> = {
+const BASE_CMD_TEXT: Partial<Record<CommandName, string>> = {
   "dispatch.create": "新建派单",
   "dispatch.cancel": "取消",
   "dispatch.retry": "重试",
@@ -51,30 +51,13 @@ const CMD_TEXT: Partial<Record<CommandName, string>> = {
   "delivery.restore": "恢复",
   "work.retry": "重试",
   "work.acknowledge": "忽略",
-  "context.item_done": "完成",
-  "context.item_reopen": "重新打开",
-  "context.item_snooze": "稍后提醒",
-  "context.item_delegate": "交给 Agent",
-  "context.feedback": "反馈",
-  "context.conflict_resolve": "确认结论",
-  "context.draft_create": "起草",
-  "context.draft_approve": "确认发送",
-  "context.draft_discard": "丢弃草稿",
-  "context.project_mute": "静音项目",
-  "context.conv_mute": "静音会话",
-  "context.conv_focus": "调整会话关注",
-  "context.weekly_report": "起草周报",
-  "context.refresh": "刷新",
-  "context.project_split": "拆分子项目",
   "setup.send_test_card": "发送联通测试卡",
   "setup.verify_card": "验证卡片回调",
 };
 
-const EVENT_TEXT: Record<string, string> = {
+const BASE_EVENT_TEXT: Record<string, string> = {
   "im.message.receive_v1": "私聊机器人的消息",
   "personal_web.agent_trigger": "个人会话 @自己 触发",
-  "drive.notice.comment_add_v1": "文档评论",
-  "minutes.minute.generated_v1": "会议妙记",
   "card.action.trigger": "卡片按钮操作",
 };
 
@@ -95,6 +78,10 @@ export class CardService {
   renderers = new Map<string, CardRenderer>();
   /** 其他模块的卡片：key 前缀 → 表单兜底时补上的操作对象参数 */
   targetResolvers = new Map<string, (id: string) => Record<string, unknown>>();
+  /** 各模块动态注册的命令与事件中文展示名 */
+  cmdLabels = new Map<string, string>(Object.entries(BASE_CMD_TEXT) as [string, string][]);
+  eventLabels = new Map<string, string>(Object.entries(BASE_EVENT_TEXT));
+  workWatchers: ((e: BusEvents["work.changed"]) => void)[] = [];
   private timers = new Map<string, { t: NodeJS.Timeout; fn: () => unknown }>();
   private offs: (() => void)[] = [];
 
@@ -106,12 +93,24 @@ export class CardService {
   register(): void {
     const { app } = this;
     this.offs.push(app.bus.on("work.changed", (e) => this.onWork(e)));
+    if (app.cfg.events.card_actions) {
+      app.events.addSubscription({ key: "card.action.trigger", as: "bot" });
+    }
     app.ext.cards = {
       onAction: (ev) => this.onAction(ev),
       setupHandshakeCard: (nonce, verifiedAt) => setupHandshakeCard({ nonce, verifiedAt }, this.ctx()),
       register: (type, render, target) => {
         this.renderers.set(type, render);
         if (target) this.targetResolvers.set(type, target);
+      },
+      registerCommandLabels: (labels) => {
+        for (const [k, v] of Object.entries(labels)) this.cmdLabels.set(k, v);
+      },
+      registerEventLabels: (labels) => {
+        for (const [k, v] of Object.entries(labels)) this.eventLabels.set(k, v);
+      },
+      registerWorkWatcher: (fn) => {
+        this.workWatchers.push(fn);
       },
     };
     app.bot.doForm = (messageId) => this.sendDoForm(messageId);
@@ -190,6 +189,7 @@ export class CardService {
   // ───────── 账本变化 ─────────
 
   private onWork(e: BusEvents["work.changed"]): void {
+    for (const w of this.workWatchers) w(e);
     if (e.kind === "dispatch") this.queueDispatch(e.ref, e.terminal);
     else if (e.kind === "delivery") {
       const d = this.app.ledger.get(e.ref);
@@ -277,12 +277,12 @@ export class CardService {
     switch (w.kind) {
       case "event":
         title = "飞书事件处理失败";
-        detail = EVENT_TEXT[w.ref] ?? w.ref;
+        detail = this.eventLabels.get(w.ref) ?? app.events.label(w.ref) ?? w.ref;
         impact = "这条事件还没有被处理（例如私聊指令没有回复、评论没有识别成任务）";
         break;
       case "chat":
         title = "对话处理失败";
-        detail = EVENT_TEXT[w.ref] ?? w.ref;
+        detail = this.eventLabels.get(w.ref) ?? app.events.label(w.ref) ?? w.ref;
         impact = "这条私聊或个人会话 @自己 触发的 Agent 请求未能完成";
         break;
       case "job":
@@ -375,7 +375,7 @@ export class CardService {
     }
     // 兜底识别出的表单提交：操作对象按卡片补上（不能被表单字段覆盖）
     const args = p.inferred ? { ...p.args, ...(key ? this.targetArgs(key) : {}) } : p.args;
-    const label = CMD_TEXT[p.cmd as CommandName] ?? p.cmd;
+    const label = this.cmdLabels.get(p.cmd) ?? app.commands.describe(p.cmd)?.title ?? p.cmd;
     const out = await app.store.once(`card.action.${p.eventKey}`, async () => {
       try {
         const r = await app.commands.exec(p.cmd, args, { source: "card", actor: p.actor });

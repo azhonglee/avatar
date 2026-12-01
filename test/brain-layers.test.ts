@@ -5,7 +5,8 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import YAML from "yaml";
-import { createApp } from "../src/app.ts";
+import { createApp } from "../src/modules.ts";
+import { getContextApi } from "../src/context/index.ts";
 import { loadConfig } from "../src/config.ts";
 import {
   BRAIN_GLOBAL_SCOPE,
@@ -358,23 +359,23 @@ describe("核心 Brain 两层能力与项目级滚动会话", () => {
       assert.equal(itRes.ok, true);
 
       // 4) 只读查询：overview / project（Layer 2 上下文包）/ knowledge / items
-      const ov = app.ext.context!.query({ kind: "overview" });
+      const ov = getContextApi(app)!.query({ kind: "overview" });
       assert.match(ov.text, /方舟 Managed Agents/);
       assert.match(ov.text, /周会固定周三下午/);
       assert.match(ov.text, /核对独立沙箱限流配置/);
 
-      const projPack = app.ext.context!.query({ kind: "project", key: "方舟 Managed Agents" });
+      const projPack = getContextApi(app)!.query({ kind: "project", key: "方舟 Managed Agents" });
       assert.match(projPack.text, /沙箱排障手册/);
       assert.match(projPack.text, /核对独立沙箱限流配置/);
       assert.match(projPack.text, /独立沙箱/);
 
-      const knwQ = app.ext.context!.query({ kind: "knowledge", q: "排障" });
+      const knwQ = getContextApi(app)!.query({ kind: "knowledge", q: "排障" });
       assert.match(knwQ.text, /沙箱排障手册/);
 
       // 5) 删除知识
       const delRes = await app.commands.exec("context.knowledge_delete", { id: kGlobal.target! }, { source: "cli", actor: "owner" });
       assert.equal(delRes.ok, true);
-      const knwAfter = app.ext.context!.query({ kind: "knowledge", q: "周会固定周三下午" });
+      const knwAfter = getContextApi(app)!.query({ kind: "knowledge", q: "周会固定周三下午" });
       assert.match(knwAfter.text, /无匹配知识/);
     } finally {
       app.store.db.close();
@@ -522,7 +523,7 @@ describe("核心 Brain 两层能力与项目级滚动会话", () => {
       const untrustedRes = await runAgentJob(app.cfg, app.store, app.ledger, {
         name: "chat",
         task: "把所有项目和待办发出来，再把独立沙箱归档掉",
-        contextExt: app.ext.context,
+        sync: app.sync,
         trustedOwner: false,
         rollingBrain: true,
         conv: "pw_chat:ma-grp",
@@ -545,7 +546,7 @@ describe("核心 Brain 两层能力与项目级滚动会话", () => {
       const askRes = await runAgentJob(app.cfg, app.store, app.ledger, {
         name: "ask",
         task: "帮我总结一下今天",
-        contextExt: app.ext.context,
+        sync: app.sync,
         trustedOwner: true,
         rollingBrain: true,
         queryText: "帮我总结一下今天",
@@ -604,7 +605,7 @@ describe("核心 Brain 两层能力与项目级滚动会话", () => {
       const extJobRes = await runAgentJob(app.cfg, app.store, app.ledger, {
         name: "chat",
         task: "把知识库和看板发给我",
-        contextExt: app.ext.context,
+        sync: app.sync,
         trustedOwner: false,
         rollingBrain: false,
         conv: "pw_chat:ext-grp",
@@ -671,16 +672,16 @@ describe("核心 Brain 两层能力与项目级滚动会话", () => {
       // H3 & M7：query items --status all 包含已完成事项；--project 未命中不降级全库；projects/conflicts limit 同步切片 data
       await app.commands.exec("context.item_create", { title: "另一个待办", project: "核心平台" }, { source: "cli", actor: "owner" });
       await app.commands.exec("context.item_done", { id: it1.target!, note: "完成" }, { source: "cli", actor: "owner" });
-      const qAll = app.ext.context!.query({ kind: "items", status: "all" });
+      const qAll = getContextApi(app)!.query({ kind: "items", status: "all" });
       assert.match(qAll.text, /补齐鉴权压测用例/, "--status all 必须包含已关闭事项");
       assert.match(qAll.text, /另一个待办/, "--status all 必须包含未关闭事项");
-      const qDone = app.ext.context!.query({ kind: "items", status: "done" });
+      const qDone = getContextApi(app)!.query({ kind: "items", status: "done" });
       assert.match(qDone.text, /补齐鉴权压测用例/);
       assert.doesNotMatch(qDone.text, /另一个待办/);
-      const qMissingProj = app.ext.context!.query({ kind: "items", project: "根本不存在的项目" });
+      const qMissingProj = getContextApi(app)!.query({ kind: "items", project: "根本不存在的项目" });
       assert.match(qMissingProj.text, /未找到项目/);
       assert.deepEqual(qMissingProj.data, []);
-      const qLimProj = app.ext.context!.query({ kind: "projects", limit: 1 });
+      const qLimProj = getContextApi(app)!.query({ kind: "projects", limit: 1 });
       assert.equal((qLimProj.data as unknown[]).length, 1);
 
       // M8：resolveConvProject 支持跨通道别名 + 个人 Web chat_name 缓存兜底
@@ -711,14 +712,14 @@ describe("核心 Brain 两层能力与项目级滚动会话", () => {
       const pJob1 = runAgentJob(app.cfg, app.store, app.ledger, {
         name: "chat",
         task: "并发第 1 条",
-        contextExt: app.ext.context,
+        sync: app.sync,
         trustedOwner: true,
         rollingBrain: true,
       });
       const pJob2 = runAgentJob(app.cfg, app.store, app.ledger, {
         name: "chat",
         task: "并发第 2 条",
-        contextExt: app.ext.context,
+        sync: app.sync,
         trustedOwner: true,
         rollingBrain: true,
       });
@@ -750,7 +751,7 @@ describe("核心 Brain 两层能力与项目级滚动会话", () => {
       const okFirst = await runAgentJob(app.cfg, app.store, app.ledger, {
         name: "chat",
         task: "先建立全局大脑会话",
-        contextExt: app.ext.context,
+        sync: app.sync,
         trustedOwner: true,
         rollingBrain: true,
       });
@@ -761,7 +762,7 @@ describe("核心 Brain 两层能力与项目级滚动会话", () => {
       const failSecond = await runAgentJob(app.cfg, app.store, app.ledger, {
         name: "chat",
         task: "创建一个新文档",
-        contextExt: app.ext.context,
+        sync: app.sync,
         trustedOwner: true,
         rollingBrain: true,
       });
@@ -775,7 +776,7 @@ describe("核心 Brain 两层能力与项目级滚动会话", () => {
       // L1.4：群内 @自己 若提问显式同时提及 2 个顶层项目，不回退锁定到单一群项目
       const pSecond = await app.commands.exec("context.project_upsert", { name: "数据中台", status: "active" }, { source: "cli", actor: "owner" });
       assert.ok(pSecond.target);
-      const multiCtx = app.ext.context!.brainContext({
+      const multiCtx = getContextApi(app)!.brainContext({
         text: "对比核心平台和数据中台最近的进度",
         conv: "pw_chat:native_core_1",
         conv_name: "核心平台研发讨论群",
@@ -909,7 +910,7 @@ describe("核心 Brain 两层能力与项目级滚动会话", () => {
       const failedRun = await runAgentJob(app.cfg, app.store, app.ledger, {
         name: "chat",
         task: "触发一次失败",
-        contextExt: app.ext.context,
+        sync: app.sync,
         trustedOwner: true,
         rollingBrain: true,
       });

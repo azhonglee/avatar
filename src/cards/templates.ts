@@ -1,5 +1,6 @@
-import type { CommandName, DeliveryStatus } from "../api/types.ts";
-import { consoleLinkUrl } from "../server/index.ts";
+import type { CommandName } from "../platform-types.ts";
+import type { DeliveryStatus } from "../sync.ts";
+import { consoleLinkUrl } from "../server/url.ts";
 import { truncate } from "../util.ts";
 import type { CheckResult } from "../workflows/dispatch.ts";
 

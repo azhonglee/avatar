@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import YAML from "yaml";
-import { createApp } from "../src/app.ts";
+import { createApp } from "../src/modules.ts";
 import { loadConfig } from "../src/config.ts";
 import { FeishuGatewayClient } from "../src/gateway/client.ts";
 import { loadGatewayConfig } from "../src/gateway/config.ts";
@@ -1140,17 +1140,17 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
         actor_name: "Owner",
         is_me: true,
       };
-      const countedReact: NonNullable<typeof app.ext.context>["personalWebReact"] = async (args, signal) => {
+      const countedReact: NonNullable<typeof app.ext.personalWeb>["react"] = async (args, signal) => {
         reactCalls++;
-        return app.ext.context?.personalWebReact?.(args, signal);
+        return app.ext.personalWeb?.react(args, signal);
       };
-      const countedClearReact: NonNullable<typeof app.ext.context>["personalWebClearReact"] = async (args, signal) => {
+      const countedClearReact: NonNullable<typeof app.ext.personalWeb>["clearReact"] = async (args, signal) => {
         clearReactCalls++;
-        await app.ext.context?.personalWebClearReact?.(args, signal);
+        await app.ext.personalWeb?.clearReact(args, signal);
       };
       const hooks = {
-        isChatDenied: app.ext.context?.isPersonalWebChatDenied,
-        loadRecentContext: app.ext.context?.personalWebRecentContext,
+        isChatDenied: app.ext.personalWeb?.isChatDenied,
+        loadRecentContext: app.ext.personalWeb?.recentContext,
         react: countedReact,
         clearReact: countedClearReact,
       };
@@ -1452,14 +1452,14 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       // 14) PersonalWebBridge.deleteReaction enforces local fail-closed gates (send_replies=false / context.enabled=false / groups_deny)
       const delBeforeLocalGates = mock.deletedReactions.length;
       app.cfg.context.personal_web.send_replies = false;
-      await app.ext.context?.personalWebClearReact?.({ chat_id: "chat-alpha", message_id: "msg-100", reaction_type: "OnIt", conv_name: "架构评审群" });
+      await app.ext.personalWeb?.clearReact({ chat_id: "chat-alpha", message_id: "msg-100", reaction_type: "OnIt", conv_name: "架构评审群" });
       app.cfg.context.personal_web.send_replies = true;
 
       app.cfg.context.enabled = false;
-      await app.ext.context?.personalWebClearReact?.({ chat_id: "chat-alpha", message_id: "msg-100", reaction_type: "OnIt", conv_name: "架构评审群" });
+      await app.ext.personalWeb?.clearReact({ chat_id: "chat-alpha", message_id: "msg-100", reaction_type: "OnIt", conv_name: "架构评审群" });
       app.cfg.context.enabled = true;
 
-      await app.ext.context?.personalWebClearReact?.({ chat_id: "chat-alpha", message_id: "msg-denied", reaction_type: "OnIt", conv_name: "敏感群" });
+      await app.ext.personalWeb?.clearReact({ chat_id: "chat-alpha", message_id: "msg-denied", reaction_type: "OnIt", conv_name: "敏感群" });
       assert.equal(mock.deletedReactions.length, delBeforeLocalGates, "本地门禁关闭或命中排除名单时绝不能向网关发 DELETE /v1/reactions");
 
       // 15) Concurrent clearPersonalWebAck deduplicates to a single call, and drainPendingAcks waits for it
@@ -1467,10 +1467,10 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       let releasePwDedup!: () => void;
       const pwDedupGate = new Promise<void>((r) => (releasePwDedup = r));
       let pwDedupCalls = 0;
-      const gatedClear: NonNullable<typeof app.ext.context>["personalWebClearReact"] = async (args, sig) => {
+      const gatedClear: NonNullable<typeof app.ext.personalWeb>["clearReact"] = async (args, sig) => {
         pwDedupCalls++;
         await pwDedupGate;
-        await app.ext.context?.personalWebClearReact?.(args, sig);
+        await app.ext.personalWeb?.clearReact(args, sig);
       };
       const pc1 = app.bot.clearPersonalWebAck({ chatId: "chat-alpha", messageId: "msg-pw-dedup" }, gatedClear);
       const pc2 = app.bot.clearPersonalWebAck({ chatId: "chat-alpha", messageId: "msg-pw-dedup" }, gatedClear);

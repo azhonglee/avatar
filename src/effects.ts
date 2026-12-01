@@ -1,10 +1,9 @@
-import { createHash } from "node:crypto";
-import { deepFind, errMsg, runProcess } from "./util.ts";
-import type { Store } from "./store.ts";
 import type { Config } from "./config.ts";
 import type { Handler } from "./engine.ts";
-import type { Effect, Ledger, NotifyKind } from "./ledger.ts";
 import type { Lark } from "./lark.ts";
+import type { Effect, Ledger, NotifyKind, WorkItem } from "./ledger.ts";
+import type { Store } from "./store.ts";
+import { deepFind, errMsg } from "./util.ts";
 
 /** 确定不可重试的副作用失败：立刻落 dead 终态，不进入 10 次退避重试循环 */
 export class PermanentEffectError extends Error {
@@ -15,11 +14,8 @@ export class PermanentEffectError extends Error {
 }
 
 /**
- * 发布器：投递 outbox 里的飞书写操作。
- * 每条 effect 在提交状态迁移的同一事务里落库，所以“本地已到某状态、飞书却没跟上”只会是暂时的——
- * 发布器会一直重试到成功（或耗尽后记为 dead，晨报里提示）。同一工作的 effect 按顺序投递。
- *
- * 幂等：私信用 effect id 作为飞书的 idempotency-key；移动卡片本身幂等；评论在重试时先查重再发。
+ * 发布器：投递 outbox 里的外部写操作。
+ * 内核直接内置 notify 与 card.upsert；各业务域通过 EffectRegistry 注册自己的副作用 op（如 im.reply、meego.comment、doc.create、pw.reply）。
  */
 export interface EffectHooks {
   /**
@@ -28,7 +24,7 @@ export interface EffectHooks {
    */
   gate?: (kind: NotifyKind | undefined, e: Effect) => number | false | undefined;
   /**
-   * 个人 Web 协议回复执行器（由工作上下文模块注册，用于开启 agent_trigger 后本人开头 `@自己` 触发的会话回复，带发送前核验与独立回读确认）。
+   * 个人 Web 协议回复执行器（带发送前核验与独立回读确认）。
    */
   pwReply?: (args: { chat_id: string; message_id: string; root_id?: string; text: string; cid: string }) => Promise<void>;
   /**
@@ -36,19 +32,61 @@ export interface EffectHooks {
    */
   pwClearReaction?: (args: { chat_id: string; message_id: string }) => Promise<void>;
   /**
-   * 自定义文档写入器（当 kb.provider === "llm_wiki" 时由 createApp 注册，将周报等确认草稿落盘到 LLM Wiki 并触发 rescan）。
+   * 自定义文档写入器（当 kb.provider === "llm_wiki" 时由工作上下文注册）。
    */
   createDoc?: (args: { title: string; markdown: string; category?: string }) => Promise<string>;
 }
 
-export function effectHandler(cfg: Config, ledger: Ledger, lark: Lark, store: Store, hooks: EffectHooks = {}): Handler<Effect> {
-  const clearPwReaction = (chatId: string, messageId: string) => {
-    try {
-      void hooks.pwClearReaction?.({ chat_id: chatId, message_id: messageId })?.catch(() => undefined);
-    } catch {
-      // best-effort 撤回确认表情，绝不因自定义 hook 抛错影响主流程
-    }
-  };
+export interface EffectExecContext {
+  cfg: Config;
+  ledger: Ledger;
+  lark: Lark;
+  store: Store;
+  hooks: EffectHooks;
+}
+
+export type EffectOpHandler<E extends Effect = Effect> = (
+  item: WorkItem<E>,
+  ctx: EffectExecContext,
+) => Promise<void>;
+
+export type EffectExhaustedHandler<E extends Effect = Effect> = (
+  item: WorkItem<E>,
+  err: string,
+  ctx: EffectExecContext,
+) => void;
+
+export class EffectRegistry {
+  private ops = new Map<string, EffectOpHandler>();
+  private exhausted = new Map<string, EffectExhaustedHandler>();
+
+  register<O extends Effect["op"]>(
+    op: O,
+    handler: EffectOpHandler<Extract<Effect, { op: O }>>,
+    onExhausted?: EffectExhaustedHandler<Extract<Effect, { op: O }>>,
+  ): void {
+    this.ops.set(op, handler as EffectOpHandler);
+    if (onExhausted) this.exhausted.set(op, onExhausted as EffectExhaustedHandler);
+  }
+
+  get(op: string): EffectOpHandler | undefined {
+    return this.ops.get(op);
+  }
+
+  getOnExhausted(op: string): EffectExhaustedHandler | undefined {
+    return this.exhausted.get(op);
+  }
+}
+
+export function effectHandler(
+  cfg: Config,
+  ledger: Ledger,
+  lark: Lark,
+  store: Store,
+  hooks: EffectHooks = {},
+  registry: EffectRegistry = new EffectRegistry(),
+): Handler<Effect> {
+  const execCtx: EffectExecContext = { cfg, ledger, lark, store, hooks };
   return {
     kind: "effect",
     concurrency: 1,
@@ -63,89 +101,34 @@ export function effectHandler(cfg: Config, ledger: Ledger, lark: Lark, store: St
           return void ledger.release(item.id, { nextAt: g, refund: true });
         }
       }
-      switch (e.op) {
-        case "notify":
-          await lark.notifyOwner(e.args.markdown, item.id);
-          break;
-        case "card.upsert":
-          await upsertCard(lark, store, cfg.owner.open_id, e.args.key, e.args.card);
-          break;
-        // ── 以下只会在你确认草稿 / 开启对应自主动作后产生，均以你本人身份执行 ──
-        case "im.reply":
-          await lark.run(["im", "+messages-reply", "--message-id", e.args.message_id, "--text", "-", "--idempotency-key", item.id.slice(0, 50)], {
-            as: "user",
-            input: e.args.text,
-          });
-          break;
-        case "im.send":
-          await lark.run(["im", "+messages-send", "--chat-id", e.args.chat_id, "--text", "-", "--idempotency-key", item.id.slice(0, 50)], {
-            as: "user",
-            input: e.args.text,
-          });
-          break;
-        case "pw.reply": {
-          if (!hooks.pwReply) throw new Error("个人 Web 回复未注册");
-          // 按草稿 + 正文生成 cid：同一草稿再次确认（新的 effect id）也命中同一条投递记录，不会重复发送；改了正文才算新回复
-          const textHash = createHash("sha256").update(e.args.text.replace(/\r\n/g, "\n").trim()).digest("hex");
-          const key = e.args.draft_id ? `draft:${e.args.draft_id}:${textHash}` : item.id;
-          const cid = createHash("sha256").update(`avatar-pw\0${key}`).digest("hex").slice(0, 32);
-          try {
-            await hooks.pwReply({
-              chat_id: e.args.chat_id,
-              message_id: e.args.message_id,
-              root_id: e.args.root_id,
-              text: e.args.text,
-              cid,
-            });
-          } catch (err) {
-            if (err instanceof PermanentEffectError) {
-              ledger.transition(item, { state: "dead", terminal: true, error: errMsg(err) });
-              clearPwReaction(e.args.chat_id, e.args.message_id);
-              return;
-            }
-            throw err;
-          }
-          clearPwReaction(e.args.chat_id, e.args.message_id);
-          break;
+      if (e.op === "notify") {
+        await lark.notifyOwner(e.args.markdown, item.id);
+        ledger.transition(item, { state: "done", terminal: true });
+        return;
+      }
+      if (e.op === "card.upsert") {
+        await upsertCard(lark, store, cfg.owner.open_id, e.args.key, e.args.card);
+        ledger.transition(item, { state: "done", terminal: true });
+        return;
+      }
+      const custom = registry.get(e.op);
+      if (!custom) throw new Error(`未知或未注册的 effect：${e.op}`);
+      try {
+        await custom(item, execCtx);
+      } catch (err) {
+        if (err instanceof PermanentEffectError) {
+          ledger.transition(item, { state: "dead", terminal: true, error: errMsg(err) });
+          return;
         }
-        case "meego.comment": {
-          const r = await runProcess(cfg.bins.bytedcli, [
-            "meego", "comment", "create", "--project-key", e.args.project_key, "--work-item-id", e.args.work_item_id, "--content", e.args.content, "--json",
-          ], { timeoutMs: 60_000 });
-          if (r.code !== 0) throw new Error(`Meego 评论失败：${(r.stderr || r.stdout).trim().slice(0, 300)}`);
-          break;
-        }
-        case "doc.create": {
-          if (hooks.createDoc) {
-            const loc = await hooks.createDoc({ title: e.args.title, markdown: e.args.markdown, category: "weekly" });
-            if (loc) store.set(`effect.result.${item.id}`, loc);
-            break;
-          }
-          const out = await lark.run(["docs", "+create", "--doc-format", "markdown", "--title", e.args.title, "--parent-position", "my_library", "--content", "-"], {
-            as: "user",
-            input: e.args.markdown,
-          });
-          const url = String(deepFind(out, "url") ?? "");
-          if (url) store.set(`effect.result.${item.id}`, url);
-          break;
-        }
-        case "task.create_own": {
-          await store.once(`task.create_own.${e.args.item_id ?? item.id}`, async () => {
-            const args = ["task", "+create", "--summary", e.args.summary, "--description", e.args.description, "--assignee", cfg.owner.open_id];
-            if (e.args.due) args.push("--due", e.args.due);
-            const out = await lark.run(args, { as: "user" });
-            return String(deepFind(out, "guid") ?? "created");
-          });
-          break;
-        }
-        default:
-          throw new Error(`未知的 effect：${JSON.stringify(e)}`);
+        throw err;
       }
       ledger.transition(item, { state: "done", terminal: true });
     },
-    onExhausted: (item) => {
-      if (item.payload.op === "pw.reply") {
-        clearPwReaction(item.payload.args.chat_id, item.payload.args.message_id);
+    onExhausted: (item, err) => {
+      try {
+        registry.getOnExhausted(item.payload.op)?.(item, err, execCtx);
+      } catch {
+        // best-effort 清理回调，绝不影响 dead 落定
       }
       return { patch: { state: "dead" } };
     },

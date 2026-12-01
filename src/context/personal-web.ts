@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { App } from "../app.ts";
-import type { CtxPersonalWebStatus } from "../api/types.ts";
+import type { CtxPersonalWebStatus } from "./types.ts";
 import type { Config } from "../config.ts";
 import { PermanentEffectError } from "../effects.ts";
 import type { PersonalWebReactArgs } from "../ext.ts";

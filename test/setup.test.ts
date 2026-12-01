@@ -10,7 +10,7 @@ import { promisify } from "node:util";
 import YAML from "yaml";
 import { loadConfig } from "../src/config.ts";
 import { parseLarkAuthStatus } from "../src/doctor.ts";
-import { createApp } from "../src/app.ts";
+import { createApp } from "../src/modules.ts";
 import { serverToken, verifyLoginTicket } from "../src/server/index.ts";
 import { writeConfigAtomic } from "../src/settings.ts";
 import {

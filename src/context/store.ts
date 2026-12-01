@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import type { CtxConvOverride, CtxDraftKind, CtxItemKind, CtxItemStatus, CtxPriority, CtxSource } from "../api/types.ts";
+import type { CtxConvOverride, CtxDraftKind, CtxItemKind, CtxItemStatus, CtxPriority, CtxSource } from "./types.ts";
 
 /**
  * 工作图谱存储：观测（原始信号）→ 项目 / 事项 / 知识 / 动态 / 人 / 冲突 / 草稿，每条事实挂证据。
@@ -425,6 +425,10 @@ export class ContextStore {
 
   mutedConvs(): { conv: string; name: string }[] {
     return this.db.prepare("SELECT conv, name FROM ctx_mute_conv").all() as { conv: string; name: string }[];
+  }
+
+  isConvMuted(conv: string): boolean {
+    return this.db.prepare("SELECT 1 FROM ctx_mute_conv WHERE conv = ?").get(conv) != null;
   }
 
   /** 设置会话关注覆盖模式：muted 统一写 ctx_mute_conv，auto 清空覆盖，focus / digest / cold 写 ctx_conv_pref。 */

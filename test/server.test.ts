@@ -9,7 +9,8 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { createApp, type App } from "../src/app.ts";
+import type { App } from "../src/app.ts";
+import { createApp } from "../src/modules.ts";
 import type { CommandResult, DispatchDetail, DispatchSummary, Meta, Overview } from "../src/api/types.ts";
 import { loadConfig } from "../src/config.ts";
 import {

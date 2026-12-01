@@ -299,3 +299,42 @@ export function validateLlmWikiSourceSubdir(raw: string): string {
   }
   return segs.join("/");
 }
+
+/** 解析 "HH:MM"（也接受 "H:MM"），返回当天第几分钟；格式不对返回 undefined。 */
+export function parseHHMM(s: string): number | undefined {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(s.trim());
+  if (!m) return undefined;
+  const h = Number(m[1]);
+  const mi = Number(m[2]);
+  if (h > 23 || mi > 59) return undefined;
+  return h * 60 + mi;
+}
+
+export const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/** 校验个人 Web 网关 TCP 地址仅允许回环 http://（与 src/gateway/protocol.ts 规则一致，避免 config.ts 依赖 gateway/）。 */
+export function validateLoopbackGatewayUrl(raw: string): URL {
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    throw new Error(`无效的网关地址：${raw}`);
+  }
+  if (u.protocol !== "http:") {
+    throw new Error(`网关 HTTP 地址仅支持 http:// 回环地址，收到协议：${u.protocol}`);
+  }
+  const h = u.hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (h !== "127.0.0.1" && h !== "localhost" && h !== "::1" && h !== "0:0:0:0:0:0:0:1") {
+    throw new Error(`出于安全边界限制，网关 TCP 地址仅允许回环地址（127.0.0.1 / localhost / [::1]），拒绝：${u.hostname}`);
+  }
+  if (u.username || u.password) {
+    throw new Error("网关地址不允许内嵌用户名或密码，请使用独立的令牌环境变量");
+  }
+  if (u.pathname && u.pathname !== "/") {
+    throw new Error(`网关地址不应包含路径后缀：${u.pathname}`);
+  }
+  if (u.search || u.hash) {
+    throw new Error("网关地址不应包含查询参数或片段");
+  }
+  return u;
+}

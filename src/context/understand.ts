@@ -1,7 +1,7 @@
 import path from "node:path";
 import { z } from "zod";
 import type { App } from "../app.ts";
-import type { CtxItemKind, CtxPriority } from "../api/types.ts";
+import type { CtxItemKind, CtxPriority } from "./types.ts";
 import { loadPrompt, runHarness } from "../harness.ts";
 import { errMsg, log, render, truncate } from "../util.ts";
 import {

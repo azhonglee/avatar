@@ -2,6 +2,9 @@ import type { App } from "./app.ts";
 import type { Config } from "./config.ts";
 import type { EffectHooks } from "./effects.ts";
 import type { Effect, NotifyKind } from "./ledger.ts";
+import { parseHHMM } from "./util.ts";
+
+export { parseHHMM };
 
 /**
  * 通知偏好：在 outbox 投递私信/卡片前决定“现在发、延后发、还是不发”。
@@ -14,16 +17,6 @@ import type { Effect, NotifyKind } from "./ledger.ts";
  *
  * 每次都读 app.cfg.notify，设置页热更新后立即生效。
  */
-
-/** 解析 "HH:MM"（也接受 "H:MM"），返回当天第几分钟；格式不对返回 undefined。 */
-export function parseHHMM(s: string): number | undefined {
-  const m = /^(\d{1,2}):(\d{2})$/.exec(s.trim());
-  if (!m) return undefined;
-  const h = Number(m[1]);
-  const mi = Number(m[2]);
-  if (h > 23 || mi > 59) return undefined;
-  return h * 60 + mi;
-}
 
 const formatters = new Map<string, Intl.DateTimeFormat>();
 

@@ -8,7 +8,9 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, beforeEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { createApp, type App } from "../src/app.ts";
+import type { App } from "../src/app.ts";
+import { createApp } from "../src/modules.ts";
+import { getContextApi } from "../src/context/index.ts";
 import type { CtxConvFocusView, CtxCycleReport, CtxItemDetail, CtxItemView, CtxToday } from "../src/api/types.ts";
 import { loadConfig } from "../src/config.ts";
 import { ContextService, shouldRunContextCycle } from "../src/context/index.ts";
@@ -43,8 +45,8 @@ const lastCard = (key: string) => {
   return fx.length ? (fx[0].payload.args as { card: J; kind?: string }) : undefined; // list 按 seq 倒序
 };
 const text = (c: unknown) => JSON.stringify(c);
-const runOnce = (): Promise<CtxCycleReport> => app.ext.context!.runOnce();
-const itemBy = (title: RegExp): CtxItemView | undefined => app.ext.context!.items({ status: "all" }).find((i) => title.test(i.title));
+const runOnce = (): Promise<CtxCycleReport> => getContextApi(app)!.runOnce();
+const itemBy = (title: RegExp): CtxItemView | undefined => getContextApi(app)!.items({ status: "all" }).find((i) => title.test(i.title));
 const exec = (name: string, args: J) => app.commands.exec(name, args, { source: "web", actor: "owner" });
 
 before(() => {
@@ -164,7 +166,7 @@ test("一轮周期：消息去噪 → 理解（无证据的结论被丢弃）→
 
   const proj = svc.store.findProject("Ark v2 发布")!;
   assert.equal(itemBy(/^Ark v2 灰度发布/)!.project_id, proj.id, "Meego 工作项挂到具体项目");
-  const today = app.ext.context!.today();
+  const today = getContextApi(app)!.today();
   assert.equal(today.focus[0].title, "给出 v2 灰度方案结论", "别人在等你 + 高优先级排第一");
   assert.ok(today.needs_review.some((i) => i.title === "没把握的事"), "低置信度进待确认");
   assert.ok(!today.focus.some((i) => i.title === "没把握的事"));
@@ -214,7 +216,7 @@ test("命令：完成 / 稍后（到点自动回来）/ 重新打开 / 静音项
   const c = itemBy(/^周三给王五方案$/)!;
   await exec("context.item_snooze", { id: c.id, hours: 1 });
   assert.equal(itemBy(/^周三给王五方案$/)!.status, "snoozed");
-  assert.ok(!app.ext.context!.today().focus.some((i) => i.id === c.id));
+  assert.ok(!getContextApi(app)!.today().focus.some((i) => i.id === c.id));
   svc.store.wakeSnoozed(Date.now() + 2 * HOUR);
   assert.equal(itemBy(/^周三给王五方案$/)!.status, "open");
 
@@ -224,10 +226,10 @@ test("命令：完成 / 稍后（到点自动回来）/ 重新打开 / 静音项
   await exec("context.item_reopen", { id: c.id });
   assert.equal(itemBy(/^周三给王五方案$/)!.status, "open");
 
-  const cf = app.ext.context!.conflicts("open")[0];
+  const cf = getContextApi(app)!.conflicts("open")[0];
   await exec("context.conflict_resolve", { id: cf.id, choice: 1 });
-  assert.equal(app.ext.context!.conflicts("open").length, 0);
-  const k = app.ext.context!.knowledge({ q: "上线时间" })[0];
+  assert.equal(getContextApi(app)!.conflicts("open").length, 0);
+  const k = getContextApi(app)!.knowledge({ q: "上线时间" })[0];
   assert.equal(k.kind, "decision");
   assert.equal(k.content, "下周一上线");
   assert.equal(k.evidence[0].quote, "改到下周一");
@@ -235,9 +237,9 @@ test("命令：完成 / 稍后（到点自动回来）/ 重新打开 / 静音项
 
   const proj = svc.store.findProject("Ark v2 发布")!;
   await exec("context.project_mute", { id: proj.id, muted: true });
-  assert.ok(!app.ext.context!.today().focus.some((i) => i.project_id === proj.id), "静音项目的事项不进今天");
+  assert.ok(!getContextApi(app)!.today().focus.some((i) => i.project_id === proj.id), "静音项目的事项不进今天");
   await exec("context.project_mute", { id: proj.id, muted: false });
-  assert.ok(app.ext.context!.today().focus.some((i) => i.project_id === proj.id));
+  assert.ok(getContextApi(app)!.today().focus.some((i) => i.project_id === proj.id));
 });
 
 // ───────── 草稿 ─────────
@@ -256,7 +258,7 @@ test("起草 → 确认 → 以你本人身份发送：起草不发任何东西�
   assert.match(r.message, /正在起草/);
   writeFx("draft.txt", "排期我今天下班前确认，晚点同步你。");
   await app.engine.drain(["context"]);
-  const d = app.ext.context!.drafts("proposed").find((x) => x.item_id === it.id)!;
+  const d = getContextApi(app)!.drafts("proposed").find((x) => x.item_id === it.id)!;
   const lastDraft = codexCalls().filter((c) => c.kind === "draft").at(-1)!;
   assert.ok(lastDraft.argv.includes("danger-full-access"), "起草阶段开放完整工具权限");
   assert.equal(lastDraft.guard, "agent", "起草阶段开放飞书 agent 级守卫");
@@ -268,7 +270,7 @@ test("起草 → 确认 → 以你本人身份发送：起草不发任何东西�
   const card = lastCard(`ctx-draft:${d.id}`)!;
   assert.match(text(card.card), /btn_draft_send/);
   assert.match(text(card.card), /排期我今天下班前确认/);
-  const detail = app.ext.context!.item(it.id) as CtxItemDetail;
+  const detail = getContextApi(app)!.item(it.id) as CtxItemDetail;
   assert.equal(detail.drafts[0].id, d.id);
   assert.ok(detail.actions.includes("context.draft_create"));
 
@@ -295,7 +297,7 @@ test("Meego 评论草稿与周报草稿：确认后分别写 Meego、建文档�
   await exec("context.draft_create", { item_id: m.id });
   writeFx("draft.txt", "进展：灰度 5%\n下一步：周一全量");
   await app.engine.drain(["context"]);
-  const d = app.ext.context!.drafts("proposed").find((x) => x.item_id === m.id)!;
+  const d = getContextApi(app)!.drafts("proposed").find((x) => x.item_id === m.id)!;
   assert.equal(d.kind, "meego_comment");
   await exec("context.draft_approve", { id: d.id });
   await app.engine.drain(["effect"]);
@@ -307,23 +309,23 @@ test("Meego 评论草稿与周报草稿：确认后分别写 Meego、建文档�
   writeFx("draft.txt", "# 周报\n- Ark v2：灰度中");
   await exec("context.weekly_report", { days: 7 });
   await app.engine.drain(["context"]);
-  const w = app.ext.context!.drafts("proposed").find((x) => x.kind === "weekly_report")!;
+  const w = getContextApi(app)!.drafts("proposed").find((x) => x.kind === "weekly_report")!;
   assert.match(codexCalls().at(-1)!.prompt!, /Ark v2 发布/, "周报素材按项目汇总");
   await exec("context.draft_approve", { id: w.id, content: "# 周报（改）" });
   await app.engine.drain(["effect"]);
   const doc = calls().filter((x) => x.argv[0] === "docs").at(-1)!;
   assert.equal(doc.input, "# 周报（改）");
-  assert.equal(app.ext.context!.drafts("sent").find((x) => x.id === w.id)!.url, "https://example.feishu.cn/docx/weekly123");
+  assert.equal(getContextApi(app)!.drafts("sent").find((x) => x.id === w.id)!.url, "https://example.feishu.cn/docx/weekly123");
 });
 
 // ───────── 主动反馈 ─────────
 
 test("晨间卡：焦点事项带 完成 / 稍后 / 不对 / 起草；在卡片上点「完成」原地刷新", async () => {
-  app.ext.context!.sendDigest("morning");
+  getContextApi(app)!.sendDigest("morning");
   const date = ymd(Date.now());
   const c = lastCard(`ctx-morning:${date}`)!;
   assert.equal(c.kind, "brief");
-  const t = app.ext.context!.today() as CtxToday;
+  const t = getContextApi(app)!.today() as CtxToday;
   const first = t.focus[0];
   assert.match(text(c.card), new RegExp(first.title));
   for (const cmd of ["context.item_done", "context.item_snooze", "context.feedback"]) assert.match(text(c.card), new RegExp(cmd.replace(".", "\\.")));
@@ -336,10 +338,10 @@ test("晨间卡：焦点事项带 完成 / 稍后 / 不对 / 起草；在卡片�
   assert.match(text(lastCard(`ctx-morning:${date}`)!.card), /✅ 完成：已完成/);
   assert.equal(itemBy(new RegExp(`^${first.title}$`))!.status, "done");
   // 同一天重复发送只发一次
-  app.ext.context!.sendDigest("morning");
+  getContextApi(app)!.sendDigest("morning");
   assert.equal(effects(`card:ctx-morning:${date}`).length, n + 1);
 
-  app.ext.context!.sendDigest("evening");
+  getContextApi(app)!.sendDigest("evening");
   assert.match(text(lastCard(`ctx-evening:${date}`)!.card), /今天关掉了/);
 });
 
@@ -375,7 +377,7 @@ test("容错：单个来源故障不影响其他来源；模型输出无法解�
   assert.ok(r.sources.find((s) => s.source === "minutes")!.error);
   assert.equal(r.sources.find((s) => s.source === "meego")!.error, "");
   assert.ok(r.errors.some((e) => /理解失败/.test(e)));
-  assert.match(app.ext.context!.status().last_error, /理解失败/);
+  assert.match(getContextApi(app)!.status().last_error, /理解失败/);
   assert.equal(svc.store.obs("im:om_p1")!.conv_name, "私聊：李四");
   await runOnce();
   await runOnce();
@@ -470,7 +472,7 @@ test("真实数据回归：标题相近的不同工作项不合并；系统项�
     ],
   });
   await s2.connectors.pullMeego();
-  const titles = app.ext.context!.items({ status: "all", q: "STG冒烟测试" }).map((i) => i.title);
+  const titles = getContextApi(app)!.items({ status: "all", q: "STG冒烟测试" }).map((i) => i.title);
   assert.equal(titles.filter((t) => t.startsWith("MA ")).length, 3, titles.join(","));
   const placeholder = itemBy(/^MA 端到端评测基础能力｜/)!;
   assert.equal(placeholder.due, null, "1970-01-01 是未排期");
@@ -488,8 +490,8 @@ test("真实数据回归：标题相近的不同工作项不合并；系统项�
   const old = svc.store.project("sys_tasks_legacy")!;
   assert.equal(active.status, "active");
   assert.equal(old.status, "legacy");
-  assert.ok(app.ext.context!.today().focus.concat(app.ext.context!.items({})).some((i) => i.title === "提交报销"));
-  assert.ok(!app.ext.context!.items({}).some((i) => i.title === "很久以前的事"), "历史遗留任务不出现");
+  assert.ok(getContextApi(app)!.today().focus.concat(getContextApi(app)!.items({})).some((i) => i.title === "提交报销"));
+  assert.ok(!getContextApi(app)!.items({}).some((i) => i.title === "很久以前的事"), "历史遗留任务不出现");
 });
 
 test("积压的大群：从最早的待处理消息开始分批理解，超过回看窗口的旧消息也不会卡住", async () => {
@@ -537,10 +539,10 @@ test("子项目：理解时归到最具体的子项目；上级项目汇总子�
   const child = svc.store.findProject("独立沙箱")!;
   assert.equal(child.parent_id, parent.id);
   assert.equal(svc.store.findProject("Goal 项目")!.status, "archived", "明确停止的项目归档");
-  const detail = app.ext.context!.project(parent.id)!;
+  const detail = getContextApi(app)!.project(parent.id)!;
   assert.ok(detail.subprojects.some((s) => s.name === "独立沙箱"));
   assert.ok(detail.items.some((i) => i.title === "确认独立沙箱周四能否发布" && i.project_name === "独立沙箱"), "上级详情汇总子项目事项");
-  const sum = app.ext.context!.projects({}).find((p) => p.id === child.id)!;
+  const sum = getContextApi(app)!.projects({}).find((p) => p.id === child.id)!;
   assert.equal(sum.parent_name, "Ark v2 发布");
   assert.match(codexCalls().at(-1)!.prompt!, /两层：上级项目 \/ 子项目/);
   assert.match(codexCalls().at(-1)!.prompt!, /- 阅读申请/, "不重要的类型告诉模型");
@@ -551,11 +553,11 @@ test("子项目：理解时归到最具体的子项目；上级项目汇总子�
   assert.ok(readReq.why.includes("你设为不重要的类型"));
   assert.ok(effects(`card:ctx-item:${readReq.id}`).length === 0, "不重要的事不发实时提醒");
   const sandbox = itemBy(/^确认独立沙箱/)!;
-  const focus = app.ext.context!.today().focus.map((i) => i.id);
+  const focus = getContextApi(app)!.today().focus.map((i) => i.id);
   assert.ok(!focus.includes(readReq.id) || focus.indexOf(readReq.id) > focus.indexOf(sandbox.id));
 
   await exec("context.project_mute", { id: parent.id, muted: true });
-  assert.ok(!app.ext.context!.items({}).some((i) => i.project_id === child.id), "上级静音，子项目的事项也不出现");
+  assert.ok(!getContextApi(app)!.items({}).some((i) => i.project_id === child.id), "上级静音，子项目的事项也不出现");
   await exec("context.project_mute", { id: parent.id, muted: false });
 });
 
@@ -571,7 +573,7 @@ test("拆分子项目：模型归类后移动事项 / 知识 / 动态，只认�
       ...(know.length ? [{ ref: svc.store.findProject("独立沙箱")!.id, name: "独立沙箱", members: [know[0].id, items[2].id] }] : []),
     ],
   });
-  const r = await app.ext.context!.split("Ark v2 发布");
+  const r = await getContextApi(app)!.split("Ark v2 发布");
   const billing = svc.store.findProject("计费改造")!;
   assert.equal(billing.parent_id, parent.id);
   assert.equal(svc.store.item(items[0].id)!.project_id, billing.id);
@@ -1213,7 +1215,7 @@ test("智能群关注（smart）：按未关事项/项目/大群参与度动态�
 
     // 命中 groups_deny 时始终 fail-closed 为 muted（覆盖手动 focus），且 context.conv_focus 明确报错不假成功
     localApp.cfg.context.groups_deny = ["oc_cold"];
-    const deniedList = localApp.ext.context!.convs({ tier: "muted" });
+    const deniedList = getContextApi(localApp)!.convs({ tier: "muted" });
     assert.ok(deniedList.some((c) => c.conv === "oc_cold"), "groups_deny 始终优先于手动 focus");
     await assert.rejects(
       localApp.commands.exec("context.conv_focus", { conv: "oc_cold", mode: "focus" }, { source: "web", actor: "owner" }),

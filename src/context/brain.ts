@@ -1,5 +1,5 @@
 import type { App } from "../app.ts";
-import type { CtxConvTier, CtxItemStatus, CtxItemView, CtxSessionView } from "../api/types.ts";
+import type { CtxConvTier, CtxItemStatus, CtxItemView, CtxSessionView } from "./types.ts";
 import { deleteDoubaoSession, isDoubaoResumed, renameDoubaoSession, type HarnessResult } from "../harness.ts";
 import { errMsg, log, truncate, truncateLine } from "../util.ts";
 import type { FocusManager } from "./focus.ts";

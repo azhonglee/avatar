@@ -1,10 +1,11 @@
 import path from "node:path";
 import type { App } from "../app.ts";
-import type { CtxDraftKind } from "../api/types.ts";
+import type { CtxDraftKind } from "./types.ts";
 import type { Effect } from "../ledger.ts";
 import { loadPrompt, runHarness } from "../harness.ts";
 import { errMsg, log, render, truncate } from "../util.ts";
 import type { ContextStore, DraftRow, ItemRow, Obs } from "./store.ts";
+import { getContextKb, type KnowledgeBase } from "./kb.ts";
 
 /**
  * 草稿（M3 推进）：为事项起草回复 / 跟进 / Meego 评论，或按周起草项目周报。
@@ -27,9 +28,11 @@ export function defaultDraftKind(it: ItemRow): CtxDraftKind | undefined {
 export class Drafter {
   app: App;
   store: ContextStore;
-  constructor(app: App, store: ContextStore) {
+  kb?: KnowledgeBase;
+  constructor(app: App, store: ContextStore, kb?: KnowledgeBase) {
     this.app = app;
     this.store = store;
+    this.kb = kb;
   }
   private get cfg() {
     return this.app.cfg;
@@ -84,11 +87,12 @@ export class Drafter {
 
   /** 起草前做一次有界只读的 LLM Wiki 检索（短超时、最佳努力，绝不阻断起草，也不向起草模型暴露写权限）。 */
   async wikiBackground(query: string, maxHits = 3): Promise<string> {
-    if (!this.app.kb.isLlmWiki()) return "";
+    const kb = this.kb ?? getContextKb(this.app);
+    if (!kb?.isLlmWiki()) return "";
     const q = query.trim();
     if (!q) return "";
     try {
-      const res = await this.app.kb.llmWiki.search(q, { topK: maxHits, includeContent: false, timeoutMs: 5_000 });
+      const res = await kb.llmWiki.search(q, { topK: maxHits, includeContent: false, timeoutMs: 5_000 });
       if (!res.results.length) return "";
       const lines = res.results.slice(0, maxHits).map((h) => {
         const safePath = truncate((h.path || "").replace(/\s+/g, " ").trim(), 120);
@@ -107,7 +111,7 @@ export class Drafter {
     const it = this.store.item(itemId);
     if (!it) throw new Error(`没有这个事项：${itemId}`);
     const k = kind ?? defaultDraftKind(it);
-    if (!k || k === "weekly_report") throw new Error("这个事项没有合适的草稿类型");
+    if (!k || k === "weekly_report" || k === "kb_entry") throw new Error("这个事项没有合适的草稿类型");
     const { target, label, conv } = this.target(it, k);
     const tz = this.cfg.owner.timezone;
     const p = this.store.project(it.project_id);
@@ -209,6 +213,8 @@ export class Drafter {
         return { op: "meego.comment", args: { project_key: d.target.project_key, work_item_id: d.target.work_item_id, content, draft_id: d.id } };
       case "weekly_report":
         return { op: "doc.create", args: { title: d.target.title || "周报", markdown: content, draft_id: d.id } };
+      case "kb_entry":
+        throw new Error("知识沉淀草稿直接写入工作图谱与知识库，不走飞书 outbox");
     }
   }
 }

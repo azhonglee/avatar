@@ -6,7 +6,8 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import YAML from "yaml";
-import { createApp } from "../src/app.ts";
+import { createApp } from "../src/modules.ts";
+import { getContextKb } from "../src/context/kb.ts";
 import { loadConfig } from "../src/config.ts";
 import { draftCard } from "../src/context/cards.ts";
 import { Drafter } from "../src/context/drafts.ts";
@@ -417,7 +418,7 @@ describe("LLM Wiki 知识库集成", () => {
 
       // 打开一个项目后 doctor 通过
       mock.setProjects([{ id: "p-main", name: "个人工作知识库", path: projDir, current: true }]);
-      await app.kb.init();
+      await getContextKb(app)!.init();
       assert.equal(app.store.get("kb.llm_wiki.project_name"), "个人工作知识库");
       const docReady = await runDoctor(app);
       const kbReady = docReady.checks.find((c) => c.id === "kb");
@@ -659,17 +660,17 @@ describe("LLM Wiki 知识库集成", () => {
       const withH1 = formatWikiSourceDoc({ title: "复盘", category: "notes", updated: "2026-11-30" }, "# 复盘\n\n细节");
       assert.equal((withH1.match(/^# 复盘$/gm) ?? []).length, 1);
 
-      const rel1 = await app.kb.createDoc("notes", "周报 2026-11-30", "内容A");
+      const rel1 = await getContextKb(app)!.createDoc("notes", "周报 2026-11-30", "内容A");
       assert.equal(rel1, "raw/sources/avatar/notes/周报-2026-11-30.md");
       const rescansAfterFirst = mock.rescans.length;
-      const rel2 = await app.kb.createDoc("notes", "周报 2026-11-30", "内容A");
+      const rel2 = await getContextKb(app)!.createDoc("notes", "周报 2026-11-30", "内容A");
       assert.equal(rel2, rel1);
       assert.equal(mock.rescans.length, rescansAfterFirst, "同日同内容 createDoc 应幂等跳过 rescan");
 
       // M2a: 并发写入同一文件与不同文件，不发生临时文件冲突且无残留 .tmp
       await Promise.all(
         Array.from({ length: 8 }, (_, i) =>
-          app.kb.llmWiki.writeSource({ category: "notes", filename: "concurrent-same", content: `# 版本 ${i}\n`, rescan: false }),
+          getContextKb(app)!.llmWiki.writeSource({ category: "notes", filename: "concurrent-same", content: `# 版本 ${i}\n`, rescan: false }),
         ),
       );
       const notesFiles = fs.readdirSync(path.join(projDir, "raw", "sources", "avatar", "notes"));
@@ -771,7 +772,7 @@ describe("LLM Wiki 知识库集成", () => {
       assert.match(disabledPrompt, /kb\.enabled = false/);
       assert.doesNotMatch(disabledPrompt, /变更日志/);
       assert.doesNotMatch(disabledPrompt, /kb search/);
-      await assert.rejects(() => app.kb.createDoc("notes", "禁止写入", "正文"), /知识库未启用/);
+      await assert.rejects(() => getContextKb(app)!.createDoc("notes", "禁止写入", "正文"), /知识库未启用/);
       await assert.rejects(
         () => app.commands.exec("kb.write", { title: "禁止写入", content: "正文" }, { source: "cli", actor: "owner" }),
         /知识库未启用/,
@@ -838,7 +839,7 @@ describe("LLM Wiki 知识库集成", () => {
       fs.symlinkSync(secretOutside, path.join(projDir, "raw", "sources", "avatar", "notes", "leak.md"));
 
       mock.setEmptySearch(true);
-      const s1 = await app.kb.llmWiki.search("PgBouncer 事务池", { includeContent: true });
+      const s1 = await getContextKb(app)!.llmWiki.search("PgBouncer 事务池", { includeContent: true });
       assert.equal(s1.mode, "raw_source_fallback");
       assert.equal(s1.results.length, 1);
       assert.equal(s1.results[0].source, "raw_source");
@@ -847,12 +848,12 @@ describe("LLM Wiki 知识库集成", () => {
       assert.equal(s1.results.some((h) => h.path.includes("leak.md")), false, "软链文件不得被检索读入");
 
       // 再经 LLM Wiki readFile API 读回刚写入的源文档，确认完整可读
-      const readBack = await app.kb.llmWiki.readFile(wRes.target!);
+      const readBack = await getContextKb(app)!.llmWiki.readFile(wRes.target!);
       assert.match(readBack.content, /回滚镜像与告警静默窗口/);
 
       // 4) 当 LLM Wiki 编织出 wiki/ 页面后，原生 wiki/ 命中永远排在 raw_source 兜底之前
       mock.setEmptySearch(false);
-      const s2 = await app.kb.llmWiki.search("PgBouncer", { topK: 5 });
+      const s2 = await getContextKb(app)!.llmWiki.search("PgBouncer", { topK: 5 });
       assert.equal(s2.mode, "hybrid");
       assert.equal(s2.results[0].source, "wiki");
       assert.equal(s2.results[0].path, "wiki/concepts/sandbox.md");
@@ -963,7 +964,7 @@ describe("LLM Wiki 知识库集成", () => {
 
       // 落盘后即便 LLM Wiki 尚未完成异步编织，新写入的知识经 raw_source 兜底仍立即可搜
       mock.setEmptySearch(true);
-      const immediateHit = await app.kb.llmWiki.search("延迟休眠 200 秒");
+      const immediateHit = await getContextKb(app)!.llmWiki.search("延迟休眠 200 秒");
       assert.equal(immediateHit.results.length, 1);
       assert.equal(immediateHit.results[0].path, "raw/sources/avatar/knowledge/project-prj_ma_sub_prj_sbx.md");
       mock.setEmptySearch(false);
@@ -1230,7 +1231,7 @@ describe("LLM Wiki 知识库集成", () => {
 
       // projects() 延迟 > timeoutMs 时，search() 在总超时预算内立即失败（不会等默认 20s）
       mock.setProjectsDelayMs(200);
-      await assert.rejects(() => app.kb.llmWiki.search("超时测试", { timeoutMs: 50 }), /超时/);
+      await assert.rejects(() => getContextKb(app)!.llmWiki.search("超时测试", { timeoutMs: 50 }), /超时/);
       mock.setProjectsDelayMs(0);
 
       // feishu 模式下短路返回空字符串

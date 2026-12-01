@@ -10,7 +10,7 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import YAML from "yaml";
 import { WebSocketServer } from "ws";
-import { createApp } from "../src/app.ts";
+import { createApp } from "../src/modules.ts";
 import { loadConfig } from "../src/config.ts";
 import { ContextService } from "../src/context/index.ts";
 import { PersonalWebBridge } from "../src/context/personal-web.ts";

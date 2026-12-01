@@ -1,10 +1,22 @@
+import type { App } from "../app.ts";
 import type { Config } from "../config.ts";
 import type { Lark } from "../lark.ts";
 import type { Store } from "../store.ts";
-import { deepFind, errMsg, findItems, log } from "../util.ts";
+import type { AccessContext, KbSearchHit, KbSearchOpts, KbSearchResult } from "../sync.ts";
+import { deepFind, errMsg, findItems, log, truncate } from "../util.ts";
 import { formatWikiSourceDoc, LlmWikiClient, sanitizeWikiSegment } from "./llm-wiki.ts";
 
 const isPermissionError = (e: unknown): boolean => /permission|forbidden|无权限|没有权限|权限不足|99991672|131006/i.test(errMsg(e));
+
+const KB_BY_APP = new WeakMap<App, KnowledgeBase>();
+
+export function setContextKb(app: App, kb: KnowledgeBase): void {
+  KB_BY_APP.set(app, kb);
+}
+
+export function getContextKb(app: App): KnowledgeBase | undefined {
+  return KB_BY_APP.get(app);
+}
 
 export class KnowledgeBase {
   cfg: Config;
@@ -161,5 +173,86 @@ export class KnowledgeBase {
       { as: "user", input: markdown },
     );
     return String(deepFind(created, "url") ?? deepFind(created, "document_id") ?? "");
+  }
+
+  /**
+   * 依据调用方事实（AccessContext）执行受控只读知识库检索：
+   *   - owner_dm（actorId === owner.open_id）或 cli：允许检索全库；
+   *   - personal_web：强制排除 updates/ 周动态并剥离历史残留的 DM 来源证据引用（Phase 3 叠加跨项目隔离与同项目群共享）。
+   */
+  async searchForAccess(access: AccessContext, query: string, opts: KbSearchOpts = {}): Promise<KbSearchResult> {
+    if (opts.signal?.aborted || !this.isLlmWiki()) return { text: "", hits: [] };
+    const q = query.replace(/\s+/g, " ").trim().slice(0, 160);
+    if (!q) return { text: "", hits: [] };
+    const isTrustedOwner =
+      access.channel === "cli" ||
+      (access.channel === "owner_dm" && (!this.cfg.owner.open_id || access.actorId === this.cfg.owner.open_id));
+    let res: Awaited<ReturnType<LlmWikiClient["search"]>>;
+    try {
+      res = await this.llmWiki.search(q, {
+        topK: opts.topK ?? 5,
+        includeContent: opts.includeContent ?? true,
+        timeoutMs: 5_000,
+      });
+    } catch (e) {
+      if (opts.signal?.aborted) throw e;
+      log("warn", "预检索 LLM Wiki 知识库失败（已降级跳过）", { channel: access.channel, err: errMsg(e) });
+      return { text: "", hits: [] };
+    }
+    if (opts.signal?.aborted) throw new Error("aborted");
+
+    const rawSubdir = this.cfg.kb.llm_wiki.source_subdir.trim().replace(/^\/+|\/+$/g, "");
+    const updatesPrefix = rawSubdir ? `raw/sources/${rawSubdir}/updates/` : "";
+    const normHitPath = (p: string) => p.replace(/\\/g, "/").replace(/^(?:\.\/|\/)+/, "");
+    const filtered = res.results
+      .filter((h) => {
+        if (isTrustedOwner) return true;
+        return !(updatesPrefix && normHitPath(h.path || "").startsWith(updatesPrefix));
+      })
+      .slice(0, opts.topK ?? 4);
+    if (!filtered.length) return { text: "", hits: [] };
+
+    const maxChars = opts.maxChars ?? 3600;
+    const blocks: string[] = [];
+    const hits: KbSearchHit[] = [];
+    let totalLen = 0;
+    for (const h of filtered) {
+      const hitPath = normHitPath(h.path || "");
+      const safePath = truncate(hitPath.replace(/\s+/g, " ").trim(), 120);
+      const safeTitle = truncate((h.title || "").replace(/\s+/g, " ").trim(), 80);
+      const isRawSource = h.source === "raw_source" || hitPath.startsWith("raw/sources/");
+      const rawContent = typeof h.content === "string" ? h.content : "";
+      const hasContent = rawContent.trim().length > 0;
+      let body = rawContent.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, "").trim();
+      if (!isTrustedOwner && body && isRawSource) {
+        body = body
+          .replace(/^[ \t]*-\s*私聊(?:：|\s*·)[^\r\n]*(?:\r?\n|$)/gm, "")
+          .replace(/^- 来源证据：[ \t]*(?:\r?\n(?![ \t]+-\s)|$)/gm, "")
+          .replace(/\n{3,}/g, "\n\n")
+          .trim();
+      }
+      const rawSnippet = truncate((h.snippet || "").replace(/\s+/g, " ").trim(), 240);
+      // 纵深防御：非可信主人通道下 raw/sources 命中若无正文 content，绝不回退未净化 snippet
+      const text = hasContent ? body : !isTrustedOwner && isRawSource ? "" : rawSnippet;
+      const bounded = truncate(text, 900);
+      if (!bounded) continue;
+      hits.push({
+        path: safePath,
+        title: safeTitle,
+        snippet: rawSnippet,
+        ...(hasContent ? { content: bounded } : {}),
+        ...(typeof h.score === "number" ? { score: h.score } : {}),
+      });
+      const block = `### [${safePath}] ${safeTitle}\n${bounded}`;
+      const sepLen = blocks.length ? 2 : 0;
+      if (totalLen + sepLen + block.length > maxChars) {
+        const remaining = maxChars - totalLen - sepLen;
+        if (remaining > 120) blocks.push(truncate(block, remaining));
+        break;
+      }
+      blocks.push(block);
+      totalLen += sepLen + block.length;
+    }
+    return { text: blocks.join("\n\n"), hits };
   }
 }

@@ -1,15 +1,20 @@
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import { Cron } from "croner";
 import { z } from "zod";
 import type { App } from "../app.ts";
-import type { CtxCycleReport, CtxDraftKind, CtxItemStatus, CtxItemView, CommandResult } from "../api/types.ts";
-import type { ContextSchedule } from "../config.ts";
-import { consoleBaseUrl, serverToken, signLoginTicket } from "../server/index.ts";
+import { ROOT, type ContextSchedule } from "../config.ts";
+import { consoleBaseUrl, serverToken, signLoginTicket } from "../server/url.ts";
 import { CommandError } from "../commands.ts";
-import { card as cardEffect, notify } from "../effects.ts";
+import { card as cardEffect, notify, PermanentEffectError } from "../effects.ts";
 import type { Handler } from "../engine.ts";
+import { loadPrompt } from "../harness.ts";
 import type { Effect, NotifyKind } from "../ledger.ts";
 import { localMinutes, parseHHMM } from "../notify-prefs.ts";
-import { deepFind, errMsg, log, truncate } from "../util.ts";
+import type { CommandResult } from "../platform-types.ts";
+import type { AccessContext } from "../sync.ts";
+import { deepFind, errMsg, log, render, runProcess, truncate } from "../util.ts";
 import { draftCard, eveningCard, itemCard, KIND_LABEL, morningCard, type CtxRenderCtx } from "./cards.ts";
 import {
   BRAIN_GLOBAL_SCOPE,
@@ -25,13 +30,34 @@ import {
   type ContextQueryArgs,
   type ScopeTarget,
 } from "./brain.ts";
+import { runContextCli, runKbCli } from "./cli.ts";
 import { Connectors, relinkMeegoItems } from "./connectors.ts";
 import { defaultDraftKind, Drafter } from "./drafts.ts";
 import { FocusManager } from "./focus.ts";
+import { getContextKb, KnowledgeBase, setContextKb } from "./kb.ts";
 import { bestEffortSyncKnowledgeToLlmWiki, hasDueLlmWikiSync, syncContextKnowledgeToLlmWiki } from "./kb-sync.ts";
 import type { GatewayAnchor } from "../gateway/protocol.ts";
-import { legacyPersonalWebArtifacts, PersonalWebBridge } from "./personal-web.ts";
+import { inspectPersonalWebBoundary, inspectPersonalWebGateway, legacyPersonalWebArtifacts, PersonalWebBridge } from "./personal-web.ts";
 import { ContextStore, norm, type ItemRow, type ProjectRow } from "./store.ts";
+import type {
+  CtxConflictView,
+  CtxConvFocusView,
+  CtxConvTier,
+  CtxCycleReport,
+  CtxDraftKind,
+  CtxDraftView,
+  CtxItemDetail,
+  CtxItemStatus,
+  CtxItemView,
+  CtxKnowledgeView,
+  CtxPersonView,
+  CtxProjectDetail,
+  CtxProjectSummary,
+  CtxSessionView,
+  CtxStatus,
+  CtxToday,
+  CtxUpdateView,
+} from "./types.ts";
 import { splitProject, Understander, UnderstandParseError, type SplitResult } from "./understand.ts";
 import { ContextViews, startOfDay } from "./views.ts";
 
@@ -96,7 +122,7 @@ export class ContextService {
   personalWeb: PersonalWebBridge;
   running = false;
 
-  constructor(app: App) {
+  constructor(app: App, kb?: KnowledgeBase) {
     this.app = app;
     this.store = new ContextStore(app.store.db);
     this.focus = new FocusManager(app, this.store);
@@ -104,7 +130,7 @@ export class ContextService {
     this.connectors = new Connectors(app, this.store, this.focus);
     this.understander = new Understander(app, this.store, this.sessions);
     this.views = new ContextViews(app, this.store, this.focus, this.sessions);
-    this.drafter = new Drafter(app, this.store);
+    this.drafter = new Drafter(app, this.store, kb);
     this.personalWeb = new PersonalWebBridge(app, this.store, {
       onAgentTrigger: (t) => {
         if (
@@ -274,7 +300,7 @@ export class ContextService {
       if (
         rep.knowledge > 0 ||
         rep.updates > 0 ||
-        (this.app.kb.isLlmWiki() && this.cfg.kb.llm_wiki.sync_context && hasDueLlmWikiSync(this.app.store, this.cfg.kb.llm_wiki.rescan_cooldown_min))
+        (getContextKb(this.app)?.isLlmWiki() && this.cfg.kb.llm_wiki.sync_context && hasDueLlmWikiSync(this.app.store, this.cfg.kb.llm_wiki.rescan_cooldown_min))
       ) {
         await bestEffortSyncKnowledgeToLlmWiki(this.app, this.store);
       }
@@ -643,11 +669,381 @@ export class ContextService {
   }
 }
 
+export interface ContextApi {
+  today(): CtxToday;
+  projects(o: { legacy?: boolean }): CtxProjectSummary[];
+  project(id: string): CtxProjectDetail | undefined;
+  items(f: { status?: string; kind?: string; project?: string; q?: string }): CtxItemView[];
+  item(id: string): CtxItemDetail | undefined;
+  knowledge(f: { q?: string; project?: string }): CtxKnowledgeView[];
+  updates(f: { days?: number; project?: string }): CtxUpdateView[];
+  people(): CtxPersonView[];
+  convs(f?: { tier?: CtxConvTier | "all" }): CtxConvFocusView[];
+  conflicts(status?: "open" | "resolved"): CtxConflictView[];
+  drafts(status?: string): CtxDraftView[];
+  sessions(): CtxSessionView[];
+  status(): CtxStatus;
+  query(args: ContextQueryArgs): { text: string; data: unknown };
+  brainContext(opts: { text: string; conv?: string; conv_name?: string; trustedOwner: boolean }): {
+    globalOverview: string;
+    projectContext: string;
+    matchedProjectName: string;
+    matchedProjectId: string;
+  };
+  runOnce(): Promise<CtxCycleReport>;
+  split(key: string): Promise<SplitResult>;
+  sendDigest(mode: "morning" | "evening"): void;
+  refresh(): void;
+  syncKb(project?: string): Promise<Awaited<ReturnType<typeof syncContextKnowledgeToLlmWiki>>>;
+  service: ContextService;
+}
+
+const CONTEXT_API_MAP = new WeakMap<App, ContextApi>();
+
+export function getContextApi(app: App): ContextApi | undefined {
+  return CONTEXT_API_MAP.get(app);
+}
+
+export { getContextKb };
+
 const id = z.string().min(1);
+const codeSpan = (s: string) => "`" + s + "`";
+
+function registerKbAndSharedInfra(app: App, kb: KnowledgeBase, getSvc: () => ContextService | undefined): void {
+  const { cfg, commands, effects, doctor, daemon, cli } = app;
+  setContextKb(app, kb);
+
+  daemon.addInit(async () => {
+    await kb.init();
+    const notes: string[] = [];
+    if (cfg.context.enabled && cfg.context.personal_web.enabled) {
+      const icon: Record<string, string> = { ok: "✅", warn: "⚠️ ", fail: "❌", skip: "⏭️ " };
+      try {
+        const pw = await inspectPersonalWebGateway(app, { timeoutMs: 3_000 });
+        notes.push(`个人 Web 网关：${icon[pw.personalWeb.status]} ${pw.personalWeb.detail}`);
+        if ((pw.personalWeb.status === "warn" || pw.personalWeb.status === "fail") && pw.personalWeb.fix) {
+          notes.push(`  指引：${pw.personalWeb.fix}`);
+        }
+        if (pw.boundary.status === "warn" || pw.boundary.status === "fail") {
+          notes.push(`个人 Web 边界提醒：${icon[pw.boundary.status]} ${pw.boundary.detail}`);
+          if (pw.boundary.fix) notes.push(`  指引：${pw.boundary.fix}`);
+        }
+      } catch (e) {
+        notes.push(`个人 Web 网关：⚠️  只读检测异常（${errMsg(e)}），可稍后运行 bin/pa doctor 核查`);
+      }
+    } else if (cfg.context.enabled) {
+      notes.push("个人 Web 网关：未启用（可选：部署独立网关后运行 bin/pa context web-setup 接入）");
+    }
+    return notes;
+  });
+
+  app.events.setLabel("drive.notice.comment_add_v1", "文档评论");
+  app.events.setLabel("minutes.minute.generated_v1", "会议妙记");
+  app.ext.cards?.registerEventLabels?.({
+    "drive.notice.comment_add_v1": "文档评论",
+    "minutes.minute.generated_v1": "会议妙记",
+  });
+
+  // 知识库写/同步命令归左域所有
+  commands.register({
+    name: "kb.write",
+    title: "写入文档到知识库（LLM Wiki 源文档或飞书个人知识库）",
+    schema: z.object({
+      title: z.string().trim().min(1, "请填写文档标题").max(200),
+      content: z.string().min(1, "请填写文档内容").max(200_000),
+      category: z.string().trim().min(1).max(80).optional(),
+      filename: z.string().trim().min(1).max(120).optional(),
+      project: z.string().trim().min(1).max(200).optional(),
+      rescan: z.boolean().default(true),
+    }),
+    target: (a) => a.title,
+    run: async (a) => {
+      if (!cfg.kb.enabled) throw new CommandError("unavailable", "知识库未启用（kb.enabled = false）");
+      const category = a.category ?? (kb.isLlmWiki() ? "notes" : (cfg.kb.nodes[0] ?? "00 Inbox"));
+      const loc = await kb.createDoc(category, a.title, a.content, {
+        filename: a.filename,
+        project: a.project,
+        rescan: a.rescan,
+      });
+      const isUrl = /^https?:\/\//i.test(loc);
+      return {
+        ok: true,
+        message: kb.isLlmWiki() ? `已写入 LLM Wiki 源文件：${loc}` : `已写入知识库：${a.title}`,
+        target: loc,
+        ...(isUrl ? { url: loc } : {}),
+      };
+    },
+  });
+
+  commands.register({
+    name: "kb.sync",
+    title: "同步工作图谱知识到 LLM Wiki 并触发索引",
+    schema: z.object({ project: z.string().trim().min(1).max(200).optional() }),
+    target: (a) => a.project ?? cfg.kb.llm_wiki.project,
+    run: async (a) => {
+      if (!cfg.kb.enabled || cfg.kb.provider !== "llm_wiki") {
+        throw new CommandError("unavailable", "当前知识库不是 llm_wiki（请在 config.yaml 设置 kb.provider: llm_wiki）");
+      }
+      const svc = getSvc();
+      if (!svc) throw new CommandError("unavailable", "工作上下文未启用，无法同步图谱知识");
+      const r = await syncContextKnowledgeToLlmWiki(app, svc.store, { project: a.project, forceRescan: true });
+      if (r.skipped) return { ok: true, message: r.reason ?? "已跳过同步", target: a.project ?? "" };
+      if (r.rescan_deferred) {
+        return {
+          ok: true,
+          message: `LLM Wiki「${r.project_name}」当前处于同步冷却窗口，已延后批量落盘与编织`,
+          target: r.project_name ?? "",
+        };
+      }
+      const rescanNote = r.rescanned ? "（已触发重新索引）" : "";
+      return {
+        ok: true,
+        message: `已同步到 LLM Wiki「${r.project_name}」：更新 ${r.written.length} 份、无变化 ${r.unchanged} 份${r.removed ? `、清理 ${r.removed} 份` : ""}${rescanNote}`,
+        target: r.project_name ?? "",
+      };
+    },
+  });
+
+  // 草稿与个人 Web 副作用处理器通过 EffectRegistry 声明式注册（内核不再硬编码业务域 op）
+  effects.register("im.reply", async (item, { lark }) => {
+    const e = item.payload;
+    await lark.run(["im", "+messages-reply", "--message-id", e.args.message_id, "--text", "-", "--idempotency-key", item.id.slice(0, 50)], {
+      as: "user",
+      input: e.args.text,
+    });
+  });
+
+  effects.register("im.send", async (item, { lark }) => {
+    const e = item.payload;
+    await lark.run(["im", "+messages-send", "--chat-id", e.args.chat_id, "--text", "-", "--idempotency-key", item.id.slice(0, 50)], {
+      as: "user",
+      input: e.args.text,
+    });
+  });
+
+  effects.register("meego.comment", async (item, { cfg: c }) => {
+    const e = item.payload;
+    const r = await runProcess(
+      c.bins.bytedcli,
+      ["meego", "comment", "create", "--project-key", e.args.project_key, "--work-item-id", e.args.work_item_id, "--content", e.args.content, "--json"],
+      { timeoutMs: 60_000 },
+    );
+    if (r.code !== 0) throw new Error(`Meego 评论失败：${(r.stderr || r.stdout).trim().slice(0, 300)}`);
+  });
+
+  effects.register("doc.create", async (item, { lark, store, hooks }) => {
+    const e = item.payload;
+    if (hooks.createDoc) {
+      const loc = await hooks.createDoc({ title: e.args.title, markdown: e.args.markdown, category: "weekly" });
+      if (loc) store.set(`effect.result.${item.id}`, loc);
+      return;
+    }
+    if (kb.isLlmWiki()) {
+      const loc = await kb.createDoc("weekly", e.args.title, e.args.markdown);
+      if (loc) store.set(`effect.result.${item.id}`, loc);
+      return;
+    }
+    const out = await lark.run(["docs", "+create", "--doc-format", "markdown", "--title", e.args.title, "--parent-position", "my_library", "--content", "-"], {
+      as: "user",
+      input: e.args.markdown,
+    });
+    const url = String(deepFind(out, "url") ?? "");
+    if (url) store.set(`effect.result.${item.id}`, url);
+  });
+
+  effects.register("task.create_own", async (item, { cfg: c, lark, store }) => {
+    const e = item.payload;
+    await store.once(`task.create_own.${e.args.item_id ?? item.id}`, async () => {
+      const args = ["task", "+create", "--summary", e.args.summary, "--description", e.args.description, "--assignee", c.owner.open_id];
+      if (e.args.due) args.push("--due", e.args.due);
+      const out = await lark.run(args, { as: "user" });
+      return String(deepFind(out, "guid") ?? "created");
+    });
+  });
+
+  const clearPwReaction = (hooks: App["effectHooks"], chatId: string, messageId: string) => {
+    try {
+      void hooks.pwClearReaction?.({ chat_id: chatId, message_id: messageId })?.catch(() => undefined);
+    } catch {
+      // best-effort 撤回确认表情
+    }
+  };
+
+  // Phase 2 过渡：个人 Web 回复 op 经 EffectRegistry 注册；Phase 3 随 personal-web 迁入 src/delivery/
+  effects.register(
+    "pw.reply",
+    async (item, { hooks }) => {
+      const e = item.payload;
+      if (!hooks.pwReply) throw new Error("个人 Web 回复未注册");
+      const textHash = createHash("sha256").update(e.args.text.replace(/\r\n/g, "\n").trim()).digest("hex");
+      const key = e.args.draft_id ? `draft:${e.args.draft_id}:${textHash}` : item.id;
+      const cid = createHash("sha256").update(`avatar-pw\0${key}`).digest("hex").slice(0, 32);
+      try {
+        await hooks.pwReply({
+          chat_id: e.args.chat_id,
+          message_id: e.args.message_id,
+          root_id: e.args.root_id,
+          text: e.args.text,
+          cid,
+        });
+      } catch (err) {
+        if (err instanceof PermanentEffectError) {
+          clearPwReaction(hooks, e.args.chat_id, e.args.message_id);
+        }
+        throw err;
+      }
+      clearPwReaction(hooks, e.args.chat_id, e.args.message_id);
+    },
+    (item, _err, { hooks }) => {
+      clearPwReaction(hooks, item.payload.args.chat_id, item.payload.args.message_id);
+    },
+  );
+
+  // 体检项：知识库 + 个人 Web（个人 Web 检查项于 Phase 3 迁入 src/delivery/）
+  doctor.addProvider(({ env, cmdTimeout }) => [
+    {
+      id: "kb",
+      title: "个人知识库",
+      run: async () => {
+        if (!cfg.kb.enabled) return { status: "skip", detail: "知识库未启用（kb.enabled = false）", fix: "" };
+        if (cfg.kb.provider === "llm_wiki") {
+          try {
+            const health = await kb.llmWiki.health();
+            if (!health.enabled) {
+              return { status: "warn", detail: `LLM Wiki 本地 API 未开启（${cfg.kb.llm_wiki.url}）`, fix: "在 LLM Wiki 中打开 Settings → API Server 并启用本地 HTTP API" };
+            }
+            if (health.authRequired && !health.authConfigured) {
+              return { status: "warn", detail: "LLM Wiki 本地 API 尚未配置令牌", fix: "在 LLM Wiki 中打开 Settings → API Server → Generate new token" };
+            }
+            const projects = await kb.llmWiki.projects();
+            if (!projects.length) {
+              return {
+                status: "warn",
+                detail: `LLM Wiki 已连接（v${health.version || "未知"}，${cfg.kb.llm_wiki.url}），但尚未打开任何知识库项目`,
+                fix: "请在 LLM Wiki 应用中新建或打开一个知识库项目后重试",
+              };
+            }
+            const proj = kb.llmWiki.selectProject(projects);
+            if (!proj.path || !fs.existsSync(proj.path)) {
+              return {
+                status: "warn",
+                detail: `LLM Wiki 项目「${proj.name}」路径不存在：${proj.path || "（空）"}`,
+                fix: "请确认 LLM Wiki 项目所在目录在本机存在且可访问",
+              };
+            }
+            try {
+              fs.accessSync(proj.path, fs.constants.W_OK);
+            } catch (e) {
+              return {
+                status: "warn",
+                detail: `LLM Wiki 项目「${proj.name}」路径不可写（${proj.path}）：${errMsg(e)}`,
+                fix: "请检查该知识库目录的文件系统写权限",
+              };
+            }
+            return { status: "ok", detail: `LLM Wiki「${proj.name}」（v${health.version || "未知"} · ${proj.path} · 同步目录 raw/sources/${cfg.kb.llm_wiki.source_subdir}/）`, fix: "" };
+          } catch (e) {
+            return {
+              status: "warn",
+              detail: `LLM Wiki 暂不可用：${errMsg(e)}`,
+              fix: `请确认本机 LLM Wiki 正在运行并监听 ${codeSpan(cfg.kb.llm_wiki.url)}，令牌文件位于 ${codeSpan(cfg.kb.llm_wiki.token_file)}`,
+            };
+          }
+        }
+        const space = app.store.get("kb.space");
+        if (!space) return { status: "warn", detail: "知识空间尚未创建：会议纪要整理、知识库作业会失败", fix: `运行 ${codeSpan("bin/pa init")}` };
+        const missing = cfg.kb.nodes.filter((n) => !app.store.get(`kb.node.${n}`));
+        if (missing.length) return { status: "warn", detail: `缺少节点：${missing.join("、")}`, fix: `运行 ${codeSpan("bin/pa init")} 补建` };
+        const root = app.store.get("kb.root");
+        return { status: "ok", detail: root ? `「${cfg.kb.space_name}」（我的文档库 ${space} / 节点 ${root}）` : `「${cfg.kb.space_name}」（${space}）`, fix: "" };
+      },
+    },
+    {
+      id: "personal_web_legacy",
+      title: "旧版个人 Web 凭据残留",
+      run: async () => {
+        const legacy = legacyPersonalWebArtifacts(cfg, env);
+        if (!legacy.files.length && !legacy.externalFiles.length && !legacy.envKeys.length) {
+          return { status: "ok", detail: "未发现旧版遗留的个人 Web 会话凭据", fix: "" };
+        }
+        const parts = [
+          ...(legacy.files.length ? [`数据目录中仍有会话凭据文件 ${legacy.files.join("、")}`] : []),
+          ...(legacy.externalFiles.length ? [`环境变量指向外部凭据文件 ${legacy.externalFiles.join("、")}`] : []),
+          ...(legacy.envKeys.length ? [`运行环境中仍设置了 ${legacy.envKeys.join("、")}`] : []),
+        ];
+        const fixes = [
+          ...(legacy.files.length ? [`运行 ${codeSpan("pa context web-logout")} 删除数据目录内的残留文件`] : []),
+          ...(legacy.externalFiles.length ? ["核实外部凭据文件是否仍被新网关使用后再决定是否手动删除"] : []),
+          ...(legacy.envKeys.length ? [`从 Avatar 运行环境移除 ${legacy.envKeys.map(codeSpan).join("、")}`] : []),
+        ];
+        return {
+          status: "warn",
+          detail: `${parts.join("；")}：同一系统用户下的 worker 仍可能读到个人飞书会话`,
+          fix: `${fixes.join("，")}；登录态只保留在独立网关`,
+        };
+      },
+    },
+    {
+      id: "personal_web",
+      title: "个人 Web 独立网关",
+      run: async () => (await inspectPersonalWebGateway(app, { env, timeoutMs: Math.min(cmdTimeout, 3_000) })).personalWeb,
+    },
+    {
+      id: "personal_web_boundary",
+      title: "个人 Web 令牌隔离边界",
+      run: async () => inspectPersonalWebBoundary(app, env),
+    },
+  ]);
+
+  cli.register("kb", (args) => runKbCli(app, kb, args));
+}
 
 export function registerContext(app: App): ContextService | undefined {
-  if (!app.cfg.context.enabled) return undefined;
-  const svc = new ContextService(app);
+  const kb = new KnowledgeBase(app.cfg, app.lark, app.store);
+  let svcRef: ContextService | undefined;
+  registerKbAndSharedInfra(app, kb, () => svcRef);
+
+  const triggerMinutesJob = (ev: Record<string, unknown>) => {
+    const token = String(ev.minute_token ?? "");
+    if (!app.cfg.kb.enabled || !app.cfg.kb.minutes_notes || !token) return;
+    const promptFile = app.cfg.kb.provider === "llm_wiki" ? "kb-minutes-llm-wiki.md" : "kb-minutes.md";
+    const task = render(loadPrompt(promptFile), {
+      minute_token: token,
+      title: String(ev.title ?? ""),
+      pa_bin: path.join(ROOT, "bin", "pa"),
+    });
+    if (app.ledger.enqueue({ id: `job:kb-minutes:${token}`, kind: "job", ref: "kb-minutes", payload: { name: "kb-minutes", task, notify: false } })) {
+      app.engine.kick();
+    }
+  };
+
+  if (!app.cfg.context.enabled) {
+    app.cli.register("context", (args) => runContextCli(app, undefined, args));
+    if (app.cfg.events.minutes && app.cfg.kb.enabled && app.cfg.kb.minutes_notes) {
+      app.events.subscribe({ key: "minutes.minute.generated_v1", as: "user" }, async (ev) => {
+        triggerMinutesJob(ev);
+      });
+    } else if (app.cfg.kb.enabled && app.cfg.kb.minutes_notes) {
+      app.events.onEvent("minutes.minute.generated_v1", async (ev) => {
+        triggerMinutesJob(ev);
+      });
+    }
+    if (app.cfg.kb.enabled) {
+      app.sync.registerContextProvider({
+        kbSearch: (access, query, opts) => kb.searchForAccess(access, query, opts),
+        createKbDoc: (req) =>
+          kb.createDoc(req.category, req.title, req.markdown, {
+            filename: req.filename,
+            project: req.project,
+            rescan: req.rescan,
+          }),
+        contextStatus: () => ({ enabled: false, last_cycle: null, running: false }),
+      });
+    }
+    return undefined;
+  }
+
+  const svc = new ContextService(app, kb);
+  svcRef = svc;
   const { commands, ledger, bus } = app;
   app.effectHooks.pwReply = async (args) => {
     await svc.personalWeb.sendVerifiedReply(args);
@@ -1116,7 +1512,7 @@ export function registerContext(app: App): ContextService | undefined {
     },
   });
 
-  // 卡片：操作后原地刷新
+  // 卡片：操作后原地刷新 + 动态注册命令与事件中文展示名
   const cards = app.ext.cards;
   if (cards?.register) {
     cards.register("ctx-item", (itemId, notice) => svc.sendItem(itemId, notice), (itemId) => ({ id: itemId }));
@@ -1124,8 +1520,56 @@ export function registerContext(app: App): ContextService | undefined {
     cards.register("ctx-morning", (date, notice) => svc.renderMorning(date, notice));
     cards.register("ctx-evening", (date, notice) => svc.renderEvening(date, notice));
   }
+  cards?.registerCommandLabels?.({
+    "context.item_done": "完成",
+    "context.item_reopen": "重新打开",
+    "context.item_snooze": "稍后提醒",
+    "context.item_delegate": "交给 Agent",
+    "context.feedback": "反馈",
+    "context.conflict_resolve": "确认结论",
+    "context.draft_create": "起草",
+    "context.draft_approve": "确认发送",
+    "context.draft_discard": "丢弃草稿",
+    "context.project_mute": "静音项目",
+    "context.conv_mute": "静音会话",
+    "context.conv_focus": "调整会话关注",
+    "context.weekly_report": "起草周报",
+    "context.refresh": "刷新",
+    "context.project_split": "拆分子项目",
+  });
+  cards?.registerEventLabels?.({
+    "drive.notice.comment_add_v1": "文档评论",
+    "minutes.minute.generated_v1": "会议妙记",
+  });
 
-  app.ext.context = {
+  // 开放平台事件：文档评论与会议妙记直写 ctx_obs，并 5s 去抖唤醒采集周期
+  let refreshTimer: NodeJS.Timeout | undefined;
+  const refreshSoon = () => {
+    clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(() => {
+      void svc.enqueue(`cycle:hint-${Math.floor(Date.now() / 60_000)}`, { task: "cycle" });
+    }, 5_000);
+    refreshTimer.unref();
+  };
+  const onDocComment = async (ev: Record<string, unknown>) => {
+    if (await svc.connectors.ingestCommentEvent(ev)) refreshSoon();
+  };
+  if (app.cfg.events.doc_comments) {
+    app.events.subscribe({ key: "drive.notice.comment_add_v1", as: "user" }, onDocComment);
+  } else {
+    app.events.onEvent("drive.notice.comment_add_v1", onDocComment);
+  }
+  const onMinutes = async (ev: Record<string, unknown>) => {
+    if (await svc.connectors.ingestMinutesEvent(ev)) refreshSoon();
+    triggerMinutesJob(ev);
+  };
+  if (app.cfg.events.minutes) {
+    app.events.subscribe({ key: "minutes.minute.generated_v1", as: "user" }, onMinutes);
+  } else {
+    app.events.onEvent("minutes.minute.generated_v1", onMinutes);
+  }
+
+  const api: ContextApi = {
     today: () => (svc.syncDrafts(), svc.views.today(svc.running, svc.personalWeb.status())),
     projects: (o) => svc.views.projects(!!o.legacy),
     project: (pid) => svc.views.projectDetail(pid),
@@ -1139,32 +1583,128 @@ export function registerContext(app: App): ContextService | undefined {
     drafts: (status) => (svc.syncDrafts(), svc.store).drafts(status ? { status: status.split(",") as never } : {}).map((d) => svc.views.draftView(d)),
     sessions: () => svc.sessions.views(),
     status: () => svc.views.status(svc.running, svc.personalWeb.status()),
-    syncKb: (project) => syncContextKnowledgeToLlmWiki(app, svc.store, { project, forceRescan: true }),
     query: (args) => svc.query(args),
     brainContext: (opts) => svc.brainContext(opts),
-    runBrainSession: (opts) =>
+    runOnce: () => svc.runOnce(),
+    split: (key) => svc.splitNow(key),
+    sendDigest: (mode) => svc.sendDigest(mode),
+    refresh: () => void svc.enqueue(`cycle:hint-${Math.floor(Date.now() / 60_000)}`, { task: "cycle" }),
+    syncKb: (project) => syncContextKnowledgeToLlmWiki(app, svc.store, { project, forceRescan: true }),
+    service: svc,
+  };
+  CONTEXT_API_MAP.set(app, api);
+
+  // Web 看板 HTTP 路由（单向投影）
+  app.routes.register("GET", "context", ({ seg, url }) => {
+    const q = (k: string) => url.searchParams.get(k) ?? undefined;
+    const need = <T>(v: T | undefined, what: string): T => {
+      if (v === undefined) throw new CommandError("not_found", `${what}不存在`);
+      return v;
+    };
+    switch (seg[1]) {
+      case "today":
+        return { body: api.today() };
+      case "projects":
+        if (seg[2]) return { body: need(api.project(seg[2]), "项目") };
+        return { body: api.projects({ legacy: q("legacy") === "1" }) };
+      case "items":
+        if (seg[2]) return { body: need(api.item(seg[2]), "事项") };
+        return { body: api.items({ status: q("status"), kind: q("kind"), project: q("project"), q: q("q") }) };
+      case "knowledge":
+        return { body: api.knowledge({ q: q("q"), project: q("project") }) };
+      case "updates":
+        return { body: api.updates({ days: Number(q("days") ?? 7) || 7, project: q("project") }) };
+      case "people":
+        return { body: api.people() };
+      case "convs": {
+        const rawTier = q("tier");
+        const tier =
+          rawTier === "focus" || rawTier === "digest" || rawTier === "cold" || rawTier === "muted" || rawTier === "all"
+            ? (rawTier as CtxConvTier | "all")
+            : undefined;
+        return { body: api.convs({ tier }) };
+      }
+      case "conflicts":
+        return { body: api.conflicts((q("status") as "open" | "resolved" | undefined) ?? undefined) };
+      case "drafts":
+        return { body: api.drafts(q("status")) };
+      case "sessions":
+        return { body: api.sessions() };
+      case "status":
+        return { body: api.status() };
+      default:
+        return undefined;
+    }
+  });
+
+  app.cli.register("context", (args) => runContextCli(app, api, args));
+  app.daemon.setFeature("context", () => true);
+  app.daemon.addService(() => {
+    const handle = svc.start();
+    return {
+      stop: () => {
+        clearTimeout(refreshTimer);
+        handle.stop();
+      },
+    };
+  });
+
+  // 注册唯一跨域同步提供者（传事实 AccessContext，由工作上下文自主验权）
+  const isTrustedAccess = (access: AccessContext): boolean =>
+    access.channel === "cli" ||
+    (access.channel === "owner_dm" && (!app.cfg.owner.open_id || access.actorId === app.cfg.owner.open_id));
+
+  app.sync.registerContextProvider({
+    kbSearch: (access, query, opts) => kb.searchForAccess(access, query, opts),
+    brainSnapshot: (access, req) =>
+      svc.brainContext({
+        text: req.text,
+        conv: req.conv,
+        conv_name: req.convName,
+        trustedOwner: isTrustedAccess(access),
+      }),
+    runBrainSession: (access, opts) =>
       svc.sessions.run({
         scope: BRAIN_GLOBAL_SCOPE,
         title: BRAIN_GLOBAL_TITLE,
         harness: opts.harness,
-        stateless: opts.stateless,
+        stateless: opts.stateless || !isTrustedAccess(access),
         signal: opts.signal,
         invoke: opts.invoke,
         parse: opts.parse,
         sessionHashes: opts.sessionHashes,
         canFallback: opts.canFallback,
       }),
-    start: () => svc.start(),
-    refresh: () => void svc.enqueue(`cycle:hint-${Math.floor(Date.now() / 60_000)}`, { task: "cycle" }),
-    onCommentEvent: (ev) => svc.connectors.ingestCommentEvent(ev),
-    onMinutesEvent: (ev) => svc.connectors.ingestMinutesEvent(ev),
-    runOnce: () => svc.runOnce(),
-    split: (key) => svc.splitNow(key),
-    sendDigest: (mode) => svc.sendDigest(mode),
-    isPersonalWebChatDenied: (chatId, convName = "") => svc.personalWeb.isChatDeniedWithKnownName(chatId, convName),
-    personalWebRecentContext: (opts, signal) => svc.personalWebRecentContext(opts, signal),
-    personalWebReact: (args, signal) => svc.personalWeb.sendReaction(args, signal),
-    personalWebClearReact: (args, signal) => svc.personalWeb.deleteReaction(args, signal),
+    isConvDenied: (convIds, convName, chatNameResolved) => {
+      for (const cid of convIds) {
+        const cleanId = cid.startsWith("pw_chat:") ? cid.slice("pw_chat:".length) : cid;
+        if (svc.personalWeb.isChatDeniedWithKnownName(cleanId, convName)) return true;
+        if (svc.focus.isConfigDenied(cid, convName) || svc.store.isConvMuted(cid)) return true;
+      }
+      if (!chatNameResolved && app.cfg.context.groups_deny.length > 0) return true;
+      return false;
+    },
+    contextStatus: () => {
+      const st = api.status();
+      return { enabled: true, last_cycle: st.last_cycle, running: st.running };
+    },
+    syncKb: (project) => api.syncKb(project),
+    createKbDoc: (req) =>
+      kb.createDoc(req.category, req.title, req.markdown, {
+        filename: req.filename,
+        project: req.project,
+        rescan: req.rescan,
+      }),
+    refreshContext: () => api.refresh(),
+  });
+
+  // Phase 2 过渡挂点：Phase 3 随 personal-web 迁入 src/delivery/ 后移除
+  app.ext.personalWeb = {
+    isChatDenied: (chatId, convName = "") => svc.personalWeb.isChatDeniedWithKnownName(chatId, convName),
+    recentContext: (opts, signal) => svc.personalWebRecentContext(opts as { conv: string; conv_name: string; exclude_obs_id?: string; anchor?: GatewayAnchor }, signal),
+    react: (args, signal) => svc.personalWeb.sendReaction(args, signal),
+    clearReact: (args, signal) => svc.personalWeb.deleteReaction(args, signal),
   };
+
   return svc;
 }

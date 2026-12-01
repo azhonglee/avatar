@@ -2,14 +2,14 @@ import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import type { CommandName, DeliveryStatus } from "./api/types.ts";
 import { CommandError, S, type Commands } from "./commands.ts";
 import type { Config } from "./config.ts";
-import type { KnowledgeBase } from "./context/kb.ts";
 import { card as cardEffect, notify } from "./effects.ts";
 import type { Extensions } from "./ext.ts";
 import type { Ledger, WorkItem } from "./ledger.ts";
+import type { CommandName } from "./platform-types.ts";
 import type { Store } from "./store.ts";
+import type { DeliveryStatus } from "./sync.ts";
 import { expandHome } from "./util.ts";
 import { enqueueJob, resolveJobPrompt } from "./workflows/agent.ts";
 import type { Dispatcher, DispatchPayload } from "./workflows/dispatch.ts";
@@ -38,7 +38,6 @@ export interface CoreDeps {
   cfg: Config;
   ledger: Ledger;
   store?: Store;
-  kb?: KnowledgeBase;
   dispatcher: Dispatcher;
   ext?: Extensions;
 }
@@ -161,65 +160,6 @@ export function registerCoreCommands(commands: Commands, d: CoreDeps): void {
       const id = `${a.name}:manual-${Date.now()}`;
       enqueueJob(ledger, id, { name: a.name, task: resolveJobPrompt(cfg, j.prompt), harness: j.harness, notify: j.notify });
       return { ok: true, message: "作业已排队", target: `job:${id}` };
-    },
-  });
-
-  commands.register({
-    name: "kb.write",
-    title: "写入文档到知识库（LLM Wiki 源文档或飞书个人知识库）",
-    schema: z.object({
-      title: z.string().trim().min(1, "请填写文档标题").max(200),
-      content: z.string().min(1, "请填写文档内容").max(200_000),
-      category: z.string().trim().min(1).max(80).optional(),
-      filename: z.string().trim().min(1).max(120).optional(),
-      project: z.string().trim().min(1).max(200).optional(),
-      rescan: z.boolean().default(true),
-    }),
-    target: (a) => a.title,
-    run: async (a) => {
-      if (!cfg.kb.enabled) throw new CommandError("unavailable", "知识库未启用（kb.enabled = false）");
-      if (!d.kb) throw new CommandError("unavailable", "知识库模块未初始化");
-      const category = a.category ?? (d.kb.isLlmWiki() ? "notes" : (cfg.kb.nodes[0] ?? "00 Inbox"));
-      const loc = await d.kb.createDoc(category, a.title, a.content, {
-        filename: a.filename,
-        project: a.project,
-        rescan: a.rescan,
-      });
-      const isUrl = /^https?:\/\//i.test(loc);
-      return {
-        ok: true,
-        message: d.kb.isLlmWiki() ? `已写入 LLM Wiki 源文件：${loc}` : `已写入知识库：${a.title}`,
-        target: loc,
-        ...(isUrl ? { url: loc } : {}),
-      };
-    },
-  });
-
-  commands.register({
-    name: "kb.sync",
-    title: "同步工作图谱知识到 LLM Wiki 并触发索引",
-    schema: z.object({ project: z.string().trim().min(1).max(200).optional() }),
-    target: (a) => a.project ?? cfg.kb.llm_wiki.project,
-    run: async (a) => {
-      if (!cfg.kb.enabled || cfg.kb.provider !== "llm_wiki") {
-        throw new CommandError("unavailable", "当前知识库不是 llm_wiki（请在 config.yaml 设置 kb.provider: llm_wiki）");
-      }
-      if (!d.ext?.context?.syncKb) throw new CommandError("unavailable", "工作上下文未启用，无法同步图谱知识");
-      const r = await d.ext.context.syncKb(a.project);
-      if (r.skipped) return { ok: true, message: r.reason ?? "已跳过同步", target: a.project ?? "" };
-      if (r.rescan_deferred) {
-        return {
-          ok: true,
-          message: `LLM Wiki「${r.project_name}」当前处于同步冷却窗口，已延后批量落盘与编织`,
-          target: r.project_name ?? "",
-        };
-      }
-      const rescanNote = r.rescanned ? "（已触发重新索引）" : "";
-      return {
-        ok: true,
-        message: `已同步到 LLM Wiki「${r.project_name}」：更新 ${r.written.length} 份、无变化 ${r.unchanged} 份${r.removed ? `、清理 ${r.removed} 份` : ""}${rescanNote}`,
-        target: r.project_name ?? "",
-      };
     },
   });
 

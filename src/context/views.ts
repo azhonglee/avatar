@@ -14,7 +14,7 @@ import type {
   CtxStatus,
   CtxToday,
   CtxUpdateView,
-} from "../api/types.ts";
+} from "./types.ts";
 import { defaultDraftKind } from "./drafts.ts";
 import { FocusManager } from "./focus.ts";
 import { SessionManager } from "./brain.ts";

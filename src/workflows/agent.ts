@@ -1,15 +1,15 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
-import type { KnowledgeBase } from "../context/kb.ts";
 import { ROOT, type Config } from "../config.ts";
 import { notify } from "../effects.ts";
 import { checkpoint, type Ctx, type Handler } from "../engine.ts";
-import type { Extensions, PersonalWebReactArgs } from "../ext.ts";
+import type { PersonalWebReactArgs } from "../ext.ts";
 import { GatewayHttpError, MAX_REPLY_TEXT_BYTES, type GatewayAnchor } from "../gateway/protocol.ts";
 import { assertStrictNoToolsHarness, loadPrompt, runHarness, type HarnessResult } from "../harness.ts";
 import type { Effect, Ledger } from "../ledger.ts";
 import type { Lark } from "../lark.ts";
 import type { Store } from "../store.ts";
+import type { AccessContext, DomainSync } from "../sync.ts";
 import { errMsg, log, render, truncate } from "../util.ts";
 import type { Dispatcher } from "./dispatch.ts";
 
@@ -32,67 +32,6 @@ export interface SuperagentContextOpts {
 
 function escapePromptBoundaries(text: string): string {
   return text.replace(/<(\/?(?:knowledge_base|recent_messages))([^>]*)>/gi, "[$1$2]");
-}
-
-/**
- * 仅按主人本次提问对 LLM Wiki 做有界只读检索（绝不传入不可信会话背景 <recent_messages>，
- * 排除 updates 周动态并剥离历史残留的 DM 来源证据引用），供个人 Web 零工具隔离作答注入参考。
- */
-export async function loadPersonalWebKbContext(kb: KnowledgeBase, query: string, signal?: AbortSignal): Promise<string> {
-  if (signal?.aborted || !kb.isLlmWiki()) return "";
-  const q = query.replace(/\s+/g, " ").trim().slice(0, 160);
-  if (!q) return "";
-  let res: Awaited<ReturnType<KnowledgeBase["llmWiki"]["search"]>>;
-  try {
-    res = await kb.llmWiki.search(q, { topK: 5, includeContent: true, timeoutMs: 5_000 });
-  } catch (e) {
-    if (signal?.aborted) throw e;
-    log("warn", "个人 Web 预检索 LLM Wiki 知识库失败（已降级跳过）", { err: errMsg(e) });
-    return "";
-  }
-  if (signal?.aborted) throw new Error("aborted");
-
-  const rawSubdir = kb.cfg.kb.llm_wiki.source_subdir.trim().replace(/^\/+|\/+$/g, "");
-  const updatesPrefix = rawSubdir ? `raw/sources/${rawSubdir}/updates/` : "";
-  const normHitPath = (p: string) => p.replace(/\\/g, "/").replace(/^(?:\.\/|\/)+/, "");
-  const filtered = res.results
-    .filter((h) => !(updatesPrefix && normHitPath(h.path || "").startsWith(updatesPrefix)))
-    .slice(0, 4);
-  if (!filtered.length) return "";
-
-  const blocks: string[] = [];
-  let totalLen = 0;
-  for (const h of filtered) {
-    const hitPath = normHitPath(h.path || "");
-    const safePath = truncate(hitPath.replace(/\s+/g, " ").trim(), 120);
-    const safeTitle = truncate((h.title || "").replace(/\s+/g, " ").trim(), 80);
-    const isRawSource = h.source === "raw_source" || hitPath.startsWith("raw/sources/");
-    const rawContent = typeof h.content === "string" ? h.content : "";
-    const hasContent = rawContent.trim().length > 0;
-    let body = rawContent.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, "").trim();
-    if (body && isRawSource) {
-      body = body
-        .replace(/^[ \t]*-\s*私聊(?:：|\s*·)[^\r\n]*(?:\r?\n|$)/gm, "")
-        .replace(/^- 来源证据：[ \t]*(?:\r?\n(?![ \t]+-\s)|$)/gm, "")
-        .replace(/\n{3,}/g, "\n\n")
-        .trim();
-    }
-    const rawSnippet = truncate((h.snippet || "").replace(/\s+/g, " ").trim(), 240);
-    // 纵深防御：raw/sources 命中若服务端未返回正文 content，绝不回退未按行净化的 snippet，防止 DM 引用绕过剥离
-    const text = hasContent ? body : isRawSource ? "" : rawSnippet;
-    const bounded = truncate(text, 900);
-    if (!bounded) continue;
-    const block = `### [${safePath}] ${safeTitle}\n${bounded}`;
-    const sepLen = blocks.length ? 2 : 0;
-    if (totalLen + sepLen + block.length > 3600) {
-      const remaining = 3600 - totalLen - sepLen;
-      if (remaining > 120) blocks.push(truncate(block, remaining));
-      break;
-    }
-    blocks.push(block);
-    totalLen += sepLen + block.length;
-  }
-  return blocks.join("\n\n");
 }
 
 function hashSnapshot(s: string | undefined): string {
@@ -263,8 +202,10 @@ export interface AgentJobOpts {
   harness?: string;
   workId?: string;
   signal?: AbortSignal;
-  /** 可选工作上下文扩展：用于注入 Layer 1 全局图谱、Layer 2 项目上下文包及全局大脑滚动会话 */
-  contextExt?: Extensions["context"];
+  /** 可选跨域同步契约：用于经 DomainSync 获取大脑快照与滚动会话 */
+  sync?: DomainSync;
+  /** 调用方事实上下文：由工作上下文域自主判定可见范围与滚动会话权限 */
+  access?: AccessContext;
   /** 是否为主人本人可信请求（默认 true）；纵深防御中若为 false 则隔离隐私并禁用工具 */
   trustedOwner?: boolean;
   /** 是否复用 Layer 1 全局大脑滚动会话（仅主人纯私聊/CLI 开启，含外部会话背景的触发一律 false） */
@@ -299,7 +240,15 @@ export async function runAgentJob(
   if (strictNoTools) {
     assertStrictNoToolsHarness(cfg, harness);
   }
-  const useRolling = Boolean(!strictNoTools && job.rollingBrain && job.contextExt?.runBrainSession);
+  const access: AccessContext =
+    job.access ??
+    (strictNoTools
+      ? { channel: "personal_web", chatKind: "group", chatId: job.conv ?? "", actorId: "" }
+      : job.replyMode === "owner_dm"
+        ? { channel: "owner_dm", actorId: cfg.owner.open_id }
+        : { channel: "cli", actorId: "owner" });
+  const hasContext = Boolean(job.sync?.hasContext());
+  const useRolling = Boolean(!strictNoTools && job.rollingBrain && hasContext);
   const injectSnapshot = job.injectContextSnapshot !== false;
   // 延迟到已持有 brain:global 锁时（或无状态调用前夕）实时读取图谱快照，避免并发私聊拿到排队前的陈旧权威状态
   const loadCtxOpts = (): SuperagentContextOpts => {
@@ -311,13 +260,12 @@ export async function runAgentJob(
         ...(isPersonalWeb && trustedOwner && job.kbContext?.trim() ? { kbContext: job.kbContext } : {}),
       };
     }
-    if (!job.contextExt) return { trustedOwner, contextEnabled: false, replyMode: job.replyMode };
+    if (!hasContext || !job.sync) return { trustedOwner, contextEnabled: false, replyMode: job.replyMode };
     if (!injectSnapshot) return { trustedOwner, contextEnabled: true, replyMode: job.replyMode };
-    const brainCtx = job.contextExt.brainContext({
+    const brainCtx = job.sync.brainSnapshot(access, {
       text: job.queryText ?? job.task,
       conv: job.conv,
-      conv_name: job.convName,
-      trustedOwner,
+      convName: job.convName,
     });
     return {
       trustedOwner,
@@ -334,10 +282,10 @@ export async function runAgentJob(
   let invokeCount = 0;
   try {
     let r: HarnessResult;
-    if (useRolling && job.contextExt?.runBrainSession) {
+    if (useRolling && job.sync) {
       let pendingHashes: { overviewHash?: string; projectHash?: string } = {};
       try {
-        const ran = await job.contextExt.runBrainSession<HarnessResult>({
+        const ran = await job.sync.runBrainSession<HarnessResult>(access, {
           harness,
           stateless: false,
           signal: job.signal,
@@ -441,7 +389,7 @@ export function enqueueJob(ledger: Ledger, id: string, p: JobPayload): boolean {
  * 作业执行器。agent 作业会写飞书（文档、任务），没有幂等保证，所以是“至多一次”：
  * 执行中途进程退出不会自动重跑（可能写了一半），而是落到 errored 并私信告诉你。
  */
-export function jobHandler(cfg: Config, store: Store, ledger: Ledger, ext?: Extensions): Handler<JobPayload> {
+export function jobHandler(cfg: Config, store: Store, ledger: Ledger, sync?: DomainSync): Handler<JobPayload> {
   return {
     kind: "job",
     concurrency: 1,
@@ -455,7 +403,8 @@ export function jobHandler(cfg: Config, store: Store, ledger: Ledger, ext?: Exte
         harness: p.harness,
         workId: item.id,
         signal: ctx.signal,
-        contextExt: ext?.context,
+        sync,
+        access: { channel: "cli", actorId: "owner" },
         trustedOwner: true,
         rollingBrain: false,
         injectContextSnapshot: false,
@@ -619,10 +568,8 @@ export class BotHandler {
   ledger: Ledger;
   dispatcher: Dispatcher;
   kick: () => void;
-  /** 可选扩展引用（由 createApp 注入，用于读取 Layer 1/2 工作上下文与全局大脑滚动会话） */
-  ext?: Extensions;
-  /** 可选知识库引用（由 createApp 注入，用于个人 Web 只读预检索 LLM Wiki） */
-  kb?: KnowledgeBase;
+  /** 跨域同步契约（由内核注入，用于读取大脑快照、滚动会话与个人 Web 只读知识库检索） */
+  sync?: DomainSync;
   /** /do 不带参数时发派单表单卡片（由卡片模块设置）；返回 false 表示没有发 */
   doForm?: (messageId: string) => boolean;
   /** 跟踪在途的确认表情添加与撤回请求：防止并发重入与「先删后贴」竞态，并供优雅停机排空 */
@@ -1021,9 +968,15 @@ export class BotHandler {
           }
           // 5) 仅按主人本次提问做只读知识库预检索（绝不把 <recent_messages> 拼入检索词，防外部消息诱导套库）
           let kbContext = "";
+          const pwAccess: AccessContext = {
+            channel: "personal_web",
+            chatKind: conversationKind === "dm" ? "dm" : "group",
+            chatId,
+            actorId: actorId || this.cfg.owner.open_id,
+          };
           const loadKb =
             hooks.loadKbContext ??
-            (this.kb ? (q: string, s?: AbortSignal) => loadPersonalWebKbContext(this.kb!, q, s) : undefined);
+            (this.sync ? async (q: string, s?: AbortSignal) => (await this.sync!.kbSearch(pwAccess, q, { signal: s })).text : undefined);
           if (loadKb) {
             try {
               kbContext = await loadKb(prompt, ctx.signal);
@@ -1216,7 +1169,10 @@ export class BotHandler {
       task: ctx.chatTaskPrompt ?? `主人在飞书私聊里对你说：\n\n${text}\n\n完成后用中文简洁回复（你的最终回复会原样发给主人）。`,
       workId: ctx.workId,
       signal: ctx.signal,
-      contextExt: isPersonalWeb ? undefined : this.ext?.context,
+      sync: isPersonalWeb ? undefined : this.sync,
+      access: isPersonalWeb
+        ? { channel: "personal_web", chatKind: "group", chatId: ctx.conv ?? "", actorId: "" }
+        : { channel: "owner_dm", actorId: this.cfg.owner.open_id },
       kbContext: ctx.kbContext,
       trustedOwner,
       rollingBrain: isPersonalWeb ? false : rollingBrain,

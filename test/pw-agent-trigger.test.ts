@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import YAML from "yaml";
-import { createApp } from "../src/app.ts";
+import { createApp } from "../src/modules.ts";
 import { loadConfig } from "../src/config.ts";
 import { ContextService } from "../src/context/index.ts";
 import {
@@ -791,7 +791,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
           ],
         }),
       };
-      app.ext.context!.personalWebRecentContext = (opts, sig) => ctxSvc.personalWeb.readRecentContext(opts, sig);
+      app.ext.personalWeb!.recentContext = (opts, sig) => ctxSvc.personalWeb.readRecentContext(opts as Parameters<typeof ctxSvc.personalWeb.readRecentContext>[0], sig);
       app.ledger.enqueue({
         id: "chat:pw:msg-free",
         kind: "chat",
@@ -1111,7 +1111,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
       // 7) 占位 conv_name 但别名缓存已学到黑名单真名（TOCTOU）-> 入口直接拦截、不跑 harness
       fs.rmSync(promptFile, { force: true });
       ctxSvc.store.setPwAlias("chat_name", "chat-placeholder-denied", "敏感群");
-      assert.equal(app.ext.context?.isPersonalWebChatDenied?.("chat-placeholder-denied", "群聊(denied)"), true);
+      assert.equal(app.ext.personalWeb?.isChatDenied("chat-placeholder-denied", "群聊(denied)"), true);
       app.ledger.enqueue({
         id: "chat:pw:msg-alias-denied",
         kind: "chat",
@@ -1205,7 +1205,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
         },
         { signal: new AbortController().signal, attempt: 1 },
         {
-          isChatDenied: (cid, name) => app.ext.context?.isPersonalWebChatDenied?.(cid, name) ?? false,
+          isChatDenied: (cid, name) => app.ext.personalWeb?.isChatDenied(cid, name) ?? false,
           loadRecentContext: async () => {
             // 模拟 readRecentContext 从网关发现该会话实为被排除的「敏感群」并缓存了 chat_name
             ctxSvc.store.setPwAlias("chat_name", "chat-late-denied", "敏感群");

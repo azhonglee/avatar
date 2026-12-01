@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import YAML, { isMap } from "yaml";
-import { createApp, initApp, type App } from "./app.ts";
+import { createKernelApp, initApp, type App } from "./app.ts";
 import { ConfigSchema, ROOT, defaultConfigPath, loadConfig, type Config, type Harness } from "./config.ts";
 import { inspectPersonalWebGateway } from "./context/personal-web.ts";
 import { runPersonalWebSetup, type PersonalWebSetupOptions, type PersonalWebSetupResult } from "./context/personal-web-setup.ts";
@@ -27,7 +27,7 @@ import {
   type DoctorOptions,
   type ParsedLarkAuthStatus,
 } from "./doctor.ts";
-import type { DoctorCheck, DoctorReport } from "./api/types.ts";
+import type { DoctorCheck, DoctorReport } from "./platform-types.ts";
 import { GatewayConfigSchema, expandHomePath } from "./gateway/config.ts";
 import { ENV_NAME_RE, isLoopbackHostname, validateLoopbackGatewayUrl } from "./gateway/protocol.ts";
 import { inspectCodexSandbox, resolveBin } from "./harness.ts";
@@ -380,7 +380,7 @@ export interface SetupDeps {
   isBinExecutable: (bin: string) => boolean;
   resolveBin: (bin: string) => string;
   createApp: (cfg: Config) => App;
-  initApp: (app: App) => Promise<void>;
+  initApp: (app: App) => Promise<unknown>;
   runDoctor: (app: App, opts?: DoctorOptions) => Promise<DoctorReport>;
   runPersonalWebSetup: (app: App, opts?: PersonalWebSetupOptions) => Promise<PersonalWebSetupResult>;
   inspectPersonalWebGateway: typeof inspectPersonalWebGateway;
@@ -456,7 +456,7 @@ async function execDaemonOrLocalCommand(
   }
 }
 
-async function defaultSendHandshakeCard(cfg: Config, createAppFn: (cfg: Config) => App = createApp): Promise<HandshakeSendResult> {
+async function defaultSendHandshakeCard(cfg: Config, createAppFn: (cfg: Config) => App = createKernelApp): Promise<HandshakeSendResult> {
   const r = await execDaemonOrLocalCommand(cfg, createAppFn, "setup.send_test_card", {});
   return {
     ok: r.ok,
@@ -466,7 +466,7 @@ async function defaultSendHandshakeCard(cfg: Config, createAppFn: (cfg: Config) 
   };
 }
 
-async function defaultTriggerContextRefresh(cfg: Config, createAppFn: (cfg: Config) => App = createApp): Promise<{ ok: boolean; message: string }> {
+async function defaultTriggerContextRefresh(cfg: Config, createAppFn: (cfg: Config) => App = createKernelApp): Promise<{ ok: boolean; message: string }> {
   const r = await execDaemonOrLocalCommand(cfg, createAppFn, "context.refresh", {});
   return { ok: r.ok, message: r.message };
 }
@@ -508,7 +508,7 @@ async function defaultWaitForHandshakeVerified(cfg: Config, nonce: string, signa
 
 export function createDefaultSetupDeps(overrides: Partial<SetupDeps> = {}): SetupDeps {
   const rootDir = overrides.rootDir ?? ROOT;
-  const appFactory = overrides.createApp ?? createApp;
+  const appFactory = overrides.createApp ?? createKernelApp;
   return {
     runProc: runProcess,
     isBinExecutable: defaultIsBinExecutable,

@@ -1,12 +1,18 @@
 /**
  * 架构与模块边界约束测试（零新增依赖，复用 devDependencies 中的 TypeScript AST 解析器）。
- * 守护 docs/开发规范.md 与 AGENTS.md 中的核心硬约束：
+ * 守护 docs/开发规范.md 与 AGENTS.md 中的 9 条硬约束：
  *   1. src/gateway/ 独立部署边界：零依赖 Avatar 上层业务模块；
  *   2. 网关客户端隔离边界：Avatar 主进程仅允许从 src/gateway/ 导入 {client,protocol,config,daemon-core}.ts，
  *      且这些公开白名单文件自身的本地依赖也必须封闭在白名单内，防止直接或间接引入网关服务端与 feishu-web 协议层；
  *   3. 前后端契约边界：web/src/ 禁止任何逃出 web/src/ 的本地导入，唯一例外是 web/src/api/types.ts
  *      对 src/api/types.ts 的顶层纯类型导入/再导出（确保 verbatimModuleSyntax 下零运行时依赖）；
- *   4. Node 内置模块必须显式带 node: 前缀。
+ *   4. Node 内置模块必须显式带 node: 前缀；
+ *   5. 双域传递闭包零互引（全仓有向 import 图传递闭包）+ 两域禁导 src/api/types.ts + modules.ts 仅允许被 cli.ts（及测试）导入；
+ *   6. 工作上下文传递闭包零网关依赖（Phase 3 清零 baseline）；
+ *   7. 任务交付传递闭包零 Web 控制台依赖（Phase 4 清零 baseline）；
+ *   8. 内核反向隔离：除 modules.ts（仅导入域 index.ts）与 src/api/types.ts（仅纯类型导出 context/types.ts）外，
+ *      共享内核禁止导入 src/context/** 或 src/delivery/**（Phase 4 清零 baseline）；
+ *   9. SQLite 表归属与下线清理：ctx_* 表名仅允许出现在 src/context/**，src/** 禁止读写 signals 表（Phase 4 追加已下线路由清理）。
  */
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -19,6 +25,11 @@ import ts from "typescript";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SRC_DIR = path.join(ROOT, "src");
 const GATEWAY_DIR = path.join(SRC_DIR, "gateway");
+const CONTEXT_DIR = path.join(SRC_DIR, "context");
+const DELIVERY_DIR = path.join(SRC_DIR, "delivery");
+const SERVER_DIR = path.join(SRC_DIR, "server");
+const MODULES_FILE = path.join(SRC_DIR, "modules.ts");
+const CLI_FILE = path.join(SRC_DIR, "cli.ts");
 const GATEWAY_PUBLIC_CLIENT_FILES = new Set([
   path.join(GATEWAY_DIR, "client.ts"),
   path.join(GATEWAY_DIR, "protocol.ts"),
@@ -26,8 +37,35 @@ const GATEWAY_PUBLIC_CLIENT_FILES = new Set([
   path.join(GATEWAY_DIR, "daemon-core.ts"),
 ]);
 const API_TYPES_FILE = path.join(SRC_DIR, "api", "types.ts");
+const CONTEXT_TYPES_FILE = path.join(CONTEXT_DIR, "types.ts");
+const CONTEXT_INDEX_FILE = path.join(CONTEXT_DIR, "index.ts");
+const DELIVERY_INDEX_FILE = path.join(DELIVERY_DIR, "index.ts");
 const WEB_SRC_DIR = path.join(ROOT, "web", "src");
 const WEB_API_TYPES_FILE = path.join(WEB_SRC_DIR, "api", "types.ts");
+
+/**
+ * 阶段过渡期显式 baseline 白名单（只减不增）：
+ *   - Phase 3 迁走 personal-web*.ts 后清零 RULE6_BASELINE；
+ *   - Phase 4 迁完 dispatch / 删 Web 派单页后清零 RULE7_BASELINE、RULE8_BASELINE、RULE9_CTX_TABLE_BASELINE。
+ */
+const RULE6_BASELINE = new Set<string>([
+  "src/context/cli.ts",
+  "src/context/connectors.ts",
+  "src/context/index.ts",
+  "src/context/personal-web-setup.ts",
+  "src/context/personal-web.ts",
+  "src/context/views.ts",
+]);
+
+const RULE7_BASELINE = new Set<string>([]);
+
+const RULE8_BASELINE = new Set<string>([
+  "src/setup.ts -> src/context/personal-web.ts",
+  "src/setup.ts -> src/context/personal-web-setup.ts",
+  "src/api/queries.ts -> src/delivery/body.ts",
+]);
+
+const RULE9_CTX_TABLE_BASELINE = new Set<string>([]);
 
 interface ModuleRef {
   specifier: string;
@@ -116,7 +154,36 @@ function extractModuleRefs(file: string): ModuleRef[] {
   return refs;
 }
 
-test("架构边界：src/gateway/ 不得依赖目录之外的 Avatar 业务模块", () => {
+/** 构建全仓 src/ 文件级有向依赖图，并计算任意起点的传递可达集（附最短路径供报错诊断）。 */
+function buildSrcImportGraph(): Map<string, string[]> {
+  const graph = new Map<string, string[]>();
+  for (const file of listTsFiles(SRC_DIR)) {
+    const edges: string[] = [];
+    for (const ref of extractModuleRefs(file)) {
+      const resolved = resolveLocalPath(file, ref.specifier);
+      if (resolved && fs.existsSync(resolved)) edges.push(resolved);
+    }
+    graph.set(file, edges);
+  }
+  return graph;
+}
+
+function reachableWithPath(graph: Map<string, string[]>, start: string): Map<string, string[]> {
+  const paths = new Map<string, string[]>();
+  const queue: [string, string[]][] = [[start, [start]]];
+  while (queue.length) {
+    const [cur, trail] = queue.shift()!;
+    for (const next of graph.get(cur) ?? []) {
+      if (paths.has(next)) continue;
+      const nextTrail = [...trail, next];
+      paths.set(next, nextTrail);
+      queue.push([next, nextTrail]);
+    }
+  }
+  return paths;
+}
+
+test("架构边界 #1：src/gateway/ 不得依赖目录之外的 Avatar 业务模块", () => {
   const violations: string[] = [];
   for (const file of listTsFiles(GATEWAY_DIR)) {
     for (const ref of extractModuleRefs(file)) {
@@ -134,7 +201,7 @@ test("架构边界：src/gateway/ 不得依赖目录之外的 Avatar 业务模�
   );
 });
 
-test("架构边界：Avatar 主进程仅允许导入 src/gateway/{client,protocol,config,daemon-core}.ts 且公开模块不得传递引入服务端/协议层", () => {
+test("架构边界 #2：Avatar 主进程仅允许导入 src/gateway/{client,protocol,config,daemon-core}.ts 且公开模块不得传递引入服务端/协议层", () => {
   const violations: string[] = [];
   for (const file of listTsFiles(SRC_DIR)) {
     if (isInside(file, GATEWAY_DIR)) continue;
@@ -163,7 +230,7 @@ test("架构边界：Avatar 主进程仅允许导入 src/gateway/{client,protoco
   );
 });
 
-test("架构边界：web/src/ 仅允许 web/src/api/types.ts 顶层纯类型引用 src/api/types.ts", () => {
+test("架构边界 #3：web/src/ 仅允许 web/src/api/types.ts 顶层纯类型引用 src/api/types.ts", () => {
   const violations: string[] = [];
   for (const file of listTsFiles(WEB_SRC_DIR)) {
     for (const ref of extractModuleRefs(file)) {
@@ -183,7 +250,7 @@ test("架构边界：web/src/ 仅允许 web/src/api/types.ts 顶层纯类型引�
   );
 });
 
-test("编码规范：全仓 Node 内置模块导入必须显式带 node: 前缀", () => {
+test("编码规范 #4：全仓 Node 内置模块导入必须显式带 node: 前缀", () => {
   const targets = [
     ...listTsFiles(SRC_DIR),
     ...listTsFiles(path.join(ROOT, "test")),
@@ -206,4 +273,138 @@ test("编码规范：全仓 Node 内置模块导入必须显式带 node: 前缀"
     [],
     `Node 内置模块必须显式使用 node: 前缀：\n${violations.join("\n")}`,
   );
+});
+
+test("架构边界 #5：双域传递闭包零互引、两域禁导 src/api/types.ts、src/modules.ts 仅允许被 src/cli.ts 导入", () => {
+  const graph = buildSrcImportGraph();
+  const violations: string[] = [];
+
+  for (const file of listTsFiles(CONTEXT_DIR)) {
+    const reach = reachableWithPath(graph, file);
+    for (const [target, trail] of reach) {
+      if (isInside(target, DELIVERY_DIR)) {
+        violations.push(`[context -> delivery] ${trail.map(relFromRoot).join(" -> ")}`);
+      }
+      if (target === API_TYPES_FILE) {
+        violations.push(`[context -> api/types] ${trail.map(relFromRoot).join(" -> ")}`);
+      }
+    }
+  }
+
+  for (const file of listTsFiles(DELIVERY_DIR)) {
+    const reach = reachableWithPath(graph, file);
+    for (const [target, trail] of reach) {
+      if (isInside(target, CONTEXT_DIR)) {
+        violations.push(`[delivery -> context] ${trail.map(relFromRoot).join(" -> ")}`);
+      }
+      if (target === API_TYPES_FILE) {
+        violations.push(`[delivery -> api/types] ${trail.map(relFromRoot).join(" -> ")}`);
+      }
+    }
+  }
+
+  for (const file of listTsFiles(SRC_DIR)) {
+    if (file === CLI_FILE || file === MODULES_FILE) continue;
+    for (const ref of extractModuleRefs(file)) {
+      const resolved = resolveLocalPath(file, ref.specifier);
+      if (resolved === MODULES_FILE) {
+        violations.push(`[modules.ts 仅允许 cli.ts 导入] ${relFromRoot(file)}:${ref.line} -> ${ref.specifier}`);
+      }
+    }
+  }
+
+  assert.deepEqual(
+    violations,
+    [],
+    `双域传递闭包与装配根隔离违例：\n${violations.join("\n")}`,
+  );
+});
+
+test("架构边界 #6：工作上下文传递闭包零网关依赖（含 Phase 2 过渡 baseline）", () => {
+  const graph = buildSrcImportGraph();
+  const violations: string[] = [];
+  for (const file of listTsFiles(CONTEXT_DIR)) {
+    if (RULE6_BASELINE.has(relFromRoot(file))) continue;
+    const reach = reachableWithPath(graph, file);
+    for (const [target, trail] of reach) {
+      if (isInside(target, GATEWAY_DIR)) {
+        // Phase 2 过渡边：src/workflows/agent.ts 将在 Phase 3 迁入 src/delivery/bot.ts 后自动消除
+        if (trail.some((p) => relFromRoot(p) === "src/workflows/agent.ts")) continue;
+        violations.push(`${trail.map(relFromRoot).join(" -> ")}`);
+        break;
+      }
+    }
+  }
+  assert.deepEqual(
+    violations,
+    [],
+    `src/context/ 传递闭包禁止依赖 src/gateway/：\n${violations.join("\n")}`,
+  );
+});
+
+test("架构边界 #7：任务交付传递闭包零 Web 控制台依赖（含 Phase 2 过渡 baseline）", () => {
+  const graph = buildSrcImportGraph();
+  const violations: string[] = [];
+  for (const file of listTsFiles(DELIVERY_DIR)) {
+    if (RULE7_BASELINE.has(relFromRoot(file))) continue;
+    const reach = reachableWithPath(graph, file);
+    for (const [target, trail] of reach) {
+      if (isInside(target, SERVER_DIR)) {
+        violations.push(`${trail.map(relFromRoot).join(" -> ")}`);
+        break;
+      }
+    }
+  }
+  assert.deepEqual(
+    violations,
+    [],
+    `src/delivery/ 传递闭包禁止依赖 src/server/：\n${violations.join("\n")}`,
+  );
+});
+
+test("架构边界 #8：共享内核反向隔离（除 modules.ts 与 api/types.ts 外禁止导入两域）", () => {
+  const violations: string[] = [];
+  for (const file of listTsFiles(SRC_DIR)) {
+    if (isInside(file, CONTEXT_DIR) || isInside(file, DELIVERY_DIR) || isInside(file, GATEWAY_DIR)) continue;
+    for (const ref of extractModuleRefs(file)) {
+      const resolved = resolveLocalPath(file, ref.specifier);
+      if (!resolved) continue;
+      const inContext = isInside(resolved, CONTEXT_DIR);
+      const inDelivery = isInside(resolved, DELIVERY_DIR);
+      if (!inContext && !inDelivery) continue;
+
+      if (file === MODULES_FILE && (resolved === CONTEXT_INDEX_FILE || resolved === DELIVERY_INDEX_FILE)) continue;
+      if (file === API_TYPES_FILE && resolved === CONTEXT_TYPES_FILE && ref.typeOnly) continue;
+
+      const edge = `${relFromRoot(file)} -> ${relFromRoot(resolved)}`;
+      if (RULE8_BASELINE.has(edge)) continue;
+      violations.push(`${relFromRoot(file)}:${ref.line} -> ${ref.specifier}`);
+    }
+  }
+  assert.deepEqual(
+    violations,
+    [],
+    `共享内核禁止反向导入 src/context/** 或 src/delivery/**：\n${violations.join("\n")}`,
+  );
+});
+
+test("架构边界 #9：SQLite 表归属（ctx_* 表仅限 src/context/**，全仓零 signals 表读写）", () => {
+  const ctxViolations: string[] = [];
+  const signalsViolations: string[] = [];
+  const CTX_TABLE_RE = /\bctx_(?:obs|project|item|evidence|knowledge|update|person|conflict|draft|feedback|mute_conv|conv_pref|pw_alias|session)\b/g;
+  const SIGNALS_SQL_RE = /\b(?:FROM|INTO|UPDATE|DELETE\s+FROM|CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?|DROP\s+TABLE)\s+signals\b/gi;
+
+  for (const file of listTsFiles(SRC_DIR)) {
+    const code = fs.readFileSync(file, "utf8");
+    const rel = relFromRoot(file);
+    if (!isInside(file, CONTEXT_DIR) && !RULE9_CTX_TABLE_BASELINE.has(rel)) {
+      const m = code.match(CTX_TABLE_RE);
+      if (m) ctxViolations.push(`${rel}: ${[...new Set(m)].join(", ")}`);
+    }
+    const sm = code.match(SIGNALS_SQL_RE);
+    if (sm) signalsViolations.push(`${rel}: ${[...new Set(sm)].join(", ")}`);
+  }
+
+  assert.deepEqual(ctxViolations, [], `ctx_* 表名仅允许出现在 src/context/**：\n${ctxViolations.join("\n")}`);
+  assert.deepEqual(signalsViolations, [], `src/** 禁止任何 signals 表 SQL 读写：\n${signalsViolations.join("\n")}`);
 });

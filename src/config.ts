@@ -3,9 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import YAML from "yaml";
 import { z } from "zod";
-import { ENV_NAME_RE, validateLoopbackGatewayUrl } from "./gateway/protocol.ts";
-import { parseHHMM } from "./notify-prefs.ts";
-import { expandHome, registerScrubbedEnvKeys, validateLlmWikiSourceSubdir, validateLlmWikiUrl } from "./util.ts";
+import { ENV_NAME_RE, expandHome, parseHHMM, registerScrubbedEnvKeys, validateLlmWikiSourceSubdir, validateLlmWikiUrl, validateLoopbackGatewayUrl } from "./util.ts";
 
 /** 项目根目录（prompts/、bin/guard/ 都相对它）。 */
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");

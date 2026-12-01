@@ -1,4 +1,4 @@
-import type { DeliveryStatus } from "../api/types.ts";
+import type { DeliveryStatus } from "../sync.ts";
 import { truncate } from "../util.ts";
 import type { CheckResult, DispatchPayload } from "../workflows/dispatch.ts";
 

@@ -1,6 +1,7 @@
-import type { CommandName, CtxConflictView, CtxDraftView, CtxItemDetail, CtxItemView, CtxMeeting, CtxToday, CtxUpdateView } from "../api/types.ts";
+import type { CommandName } from "../platform-types.ts";
+import type { CtxConflictView, CtxDraftView, CtxItemDetail, CtxItemView, CtxMeeting, CtxToday, CtxUpdateView } from "./types.ts";
 import { button, buttonRow, card, esc, form, grey, header, input, linkButton, md, noticeEl, type ActionValue, type Card } from "../cards/templates.ts";
-import { consoleLinkUrl } from "../server/index.ts";
+import { consoleLinkUrl } from "../server/url.ts";
 import { truncate } from "../util.ts";
 
 /**

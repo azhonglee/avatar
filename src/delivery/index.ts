@@ -1,8 +1,7 @@
 import fs from "node:fs";
 import { z } from "zod";
 import type { App } from "../app.ts";
-import { deliveryOf, taskUrl } from "../api/queries.ts";
-import type { DeliveryStatus } from "../api/types.ts";
+import type { DeliveryStatus } from "../sync.ts";
 import { CommandError } from "../commands.ts";
 import { repoSpec, type Config, type RepoSpec } from "../config.ts";
 import type { Handler } from "../engine.ts";
@@ -53,6 +52,30 @@ export function latestDelivery(ledger: Ledger, dispatchId: string): Item | undef
   return ledger.list<DeliveryPayload>({ kinds: ["delivery"], ref: dispatchId, limit: 50 }).find((d) => d.payload.action !== "cleanup");
 }
 
+/** 派单的交付状态（由最新非清理的 delivery 工作推导）。 */
+export function deliveryStatusOfLedger(ledger: Ledger, dispatchId: string): { status: DeliveryStatus; url: string } {
+  const d = latestDelivery(ledger, dispatchId);
+  if (!d) return { status: "none", url: "" };
+  if (!d.terminal) return { status: "pending", url: "" };
+  if (d.state !== "done") return { status: "failed", url: "" };
+  const url = d.payload.url ?? "";
+  switch (d.payload.action) {
+    case "create_pr":
+      return { status: "pr_open", url };
+    case "merge_local":
+      return { status: "merged_local", url };
+    case "discard":
+      return { status: "discarded", url };
+    default:
+      return { status: "none", url };
+  }
+}
+
+function dispatchTaskUrl(cfg: Config, ref: string): string {
+  if (!ref || ref.startsWith("local:") || ref.startsWith("ctx:")) return "";
+  return `https://${cfg.applink_host}/client/todo/detail?guid=${encodeURIComponent(ref)}`;
+}
+
 /** 派单所在仓库（任务描述里的 `repo:`）。 */
 function repoOf(cfg: Config, d: DispatchPayload): RepoSpec | undefined {
   const ref = parseRepo({ description: d.description ?? "" });
@@ -92,7 +115,7 @@ export function registerDelivery(app: App): void {
     const latest = ledger.latest("dispatch", w.ref);
     if (latest && latest.id !== w.id) throw new CommandError("conflict", "这张卡片已经有更新的派单，请操作最新的一次");
     if (!w.payload.branch) throw new CommandError("conflict", "这次派单没有在 git worktree 中执行（任务描述里没有 repo:），没有可交付的分支");
-    const { status } = deliveryOf(app, id);
+    const { status } = deliveryStatusOfLedger(ledger, id);
     const why = denyReason(action, w.state, status);
     if (why) throw new CommandError("conflict", why);
     if (action !== "discard" && !fs.existsSync(w.payload.cwd)) throw new CommandError("conflict", `worktree 已不存在：${w.payload.cwd}`);
@@ -217,7 +240,7 @@ export function registerDelivery(app: App): void {
       const msg = `推送 ${d.branch} 到 ${prov.cfg.remote} 失败：${maskUrl(pushed.message)}`;
       throw pushed.rejected ? new DeliveryError(`${msg}\n远端分支有本地没有的提交，请检查后重试。`) : new Error(msg);
     }
-    const body = prBody(d, { taskUrl: taskUrl(app, w.ref), dispatchId: w.id, diffStat: await diffStat(d.cwd, d.base) });
+    const body = prBody(d, { taskUrl: dispatchTaskUrl(cfg, w.ref), dispatchId: w.id, diffStat: await diffStat(d.cwd, d.base) });
     const pr = await openOrReuse(provider, { source: d.branch, target, title: prTitle(d.summary, p.title), body, draft: !!p.draft });
     const label = prLabel(prov.cfg.type);
     const message = `已${pr.reused ? "复用已有的" : "创建"} ${label}${p.draft && !pr.reused ? "（草稿）" : ""}：${pr.url}`;

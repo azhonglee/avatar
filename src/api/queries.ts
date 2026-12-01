@@ -117,7 +117,7 @@ export function meta(app: App, version: string): Meta {
       usage: !!app.ext.usage,
       settings: !!app.ext.settings,
       doctor: !!app.ext.doctor,
-      context: !!app.ext.context,
+      context: app.daemon.hasFeature("context"),
     },
     lark_web: cfg.lark_web,
   };
@@ -411,7 +411,7 @@ export function setupStatus(app: App): SetupStatusView {
     verifiedAt && (!lastNonce || verifiedNonce === lastNonce || (sentAt !== null && verifiedAt >= sentAt)),
   );
 
-  const ctxStatus = app.ext.context?.status();
+  const ctxStatus = app.sync.contextStatus();
   return {
     events: listLarkEventChecklist(app.cfg),
     handshake: {
@@ -422,9 +422,9 @@ export function setupStatus(app: App): SetupStatusView {
       verified,
     },
     context: {
-      enabled: Boolean(app.cfg.context.enabled && app.ext.context),
-      last_cycle: ctxStatus?.last_cycle ?? null,
-      running: Boolean(ctxStatus?.running),
+      enabled: Boolean(app.cfg.context.enabled && ctxStatus.enabled),
+      last_cycle: ctxStatus.last_cycle,
+      running: ctxStatus.running,
     },
     repos_count: Object.keys(app.cfg.dispatch.repos).length,
     cards_enabled: Boolean(app.cfg.cards.enabled && app.ext.cards),

@@ -9,7 +9,8 @@ import path from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
-import { createApp, initApp, type App } from "../src/app.ts";
+import { initApp, type App } from "../src/app.ts";
+import { createApp } from "../src/modules.ts";
 import { parseAction } from "../src/cards/actions.ts";
 import { CardService, failureWorthy, registerCards } from "../src/cards/index.ts";
 import {

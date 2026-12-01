@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { App } from "../app.ts";
+import { getContextKb, KnowledgeBase } from "./kb.ts";
 import { formatWikiSourceDoc, lstatOrUndefined, resolveSafeManagedDir } from "./llm-wiki.ts";
 import { errMsg, log, truncate } from "../util.ts";
 import { activeTopProjects, projectFamilyIds } from "./brain.ts";
@@ -357,8 +358,9 @@ async function doSyncContextKnowledgeToLlmWiki(
   const now = opts.now ?? Date.now();
   const tz = app.cfg.owner.timezone;
   const minConf = app.cfg.kb.llm_wiki.sync_min_confidence;
-  const allProjects = await app.kb.llmWiki.projects();
-  const targetProject = app.kb.llmWiki.selectProject(allProjects, opts.project);
+  const kb = getContextKb(app) ?? new KnowledgeBase(app.cfg, app.lark, app.store);
+  const allProjects = await kb.llmWiki.projects();
+  const targetProject = kb.llmWiki.selectProject(allProjects, opts.project);
 
   // 清理已在 LLM Wiki 中删除的孤儿项目 pending / deferred / cooldown 键，并记录当前默认目标项目 ID 供周期唤醒精确匹配
   const validProjectIds = new Set(allProjects.map((p) => p.id));
@@ -439,7 +441,7 @@ async function doSyncContextKnowledgeToLlmWiki(
         if (!subEntries.length) continue;
         anyChildKnowledge = true;
         const subDigest = renderSubprojectDigest(store, top, topSafeId, sub, subEntries, tz);
-        const r = await app.kb.llmWiki.writeSource({
+        const r = await kb.llmWiki.writeSource({
           category: "knowledge",
           filename: subDigest.filename,
           content: subDigest.content,
@@ -453,7 +455,7 @@ async function doSyncContextKnowledgeToLlmWiki(
 
       if (directEntries.length || anyChildKnowledge) {
         const overviewDigest = renderProjectOverviewDigest(store, top, topSafeId, children, directEntries, tz);
-        const r = await app.kb.llmWiki.writeSource({
+        const r = await kb.llmWiki.writeSource({
           category: "knowledge",
           filename: overviewDigest.filename,
           content: overviewDigest.content,
@@ -480,7 +482,7 @@ async function doSyncContextKnowledgeToLlmWiki(
       }
       for (const [wk, list] of byWeek) {
         const updDigest = renderWeeklyUpdatesDigest(store, top, topSafeId, wk, list, tz);
-        const r = await app.kb.llmWiki.writeSource({
+        const r = await kb.llmWiki.writeSource({
           category: "updates",
           filename: updDigest.filename,
           content: updDigest.content,
@@ -503,7 +505,7 @@ async function doSyncContextKnowledgeToLlmWiki(
     });
     if (globalEntries.length) {
       const digest = renderGlobalDigest(store, globalEntries, tz);
-      const r = await app.kb.llmWiki.writeSource({
+      const r = await kb.llmWiki.writeSource({
         category: "knowledge",
         filename: digest.filename,
         content: digest.content,
@@ -514,7 +516,7 @@ async function doSyncContextKnowledgeToLlmWiki(
       if (r.changed) written.push(r.relPath);
       else unchanged++;
     } else {
-      const del = await app.kb.llmWiki.removeManagedSource({
+      const del = await kb.llmWiki.removeManagedSource({
         category: "knowledge",
         filename: "global",
         resolvedProject: targetProject,
@@ -543,7 +545,7 @@ async function doSyncContextKnowledgeToLlmWiki(
         const abs = path.join(knwDir, name);
         const st = lstatOrUndefined(abs);
         if (!st || st.isSymbolicLink()) continue;
-        const del = await app.kb.llmWiki.removeManagedSource({
+        const del = await kb.llmWiki.removeManagedSource({
           category: "knowledge",
           filename: name,
           resolvedProject: targetProject,
@@ -574,7 +576,7 @@ async function doSyncContextKnowledgeToLlmWiki(
         const abs = path.join(updDir, name);
         const st = lstatOrUndefined(abs);
         if (!st || st.isSymbolicLink()) continue;
-        const del = await app.kb.llmWiki.removeManagedSource({
+        const del = await kb.llmWiki.removeManagedSource({
           category: "updates",
           filename: name,
           resolvedProject: targetProject,
@@ -595,7 +597,7 @@ async function doSyncContextKnowledgeToLlmWiki(
   let rescanned = false;
   if (needsRescan) {
     try {
-      await app.kb.llmWiki.rescan(targetProject);
+      await kb.llmWiki.rescan(targetProject);
       rescanned = true;
       app.store.set(lastRescanKey, String(now));
       if (hadPendingRescan) app.store.set(pendingKey, "");
