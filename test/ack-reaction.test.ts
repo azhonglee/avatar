@@ -127,6 +127,8 @@ async function startMockFeishuForReactions() {
     ["msg-pw-exhaust", buildMessageBytes({ id: "msg-pw-exhaust", chatId: "chat-alpha", actorId: OWNER_ID, text: "@Owner 耗尽重试", cid: "c-pwexh", position: 28 })],
     ["msg-pw-off-recover", buildMessageBytes({ id: "msg-pw-off-recover", chatId: "chat-alpha", actorId: OWNER_ID, text: "@Owner 关闭后恢复", cid: "c-pwoffrec", position: 29 })],
     ["msg-pw-dedup", buildMessageBytes({ id: "msg-pw-dedup", chatId: "chat-alpha", actorId: OWNER_ID, text: "@Owner 并发去重", cid: "c-pwdedup", position: 30 })],
+    ["msg-pw-legacy-added", buildMessageBytes({ id: "msg-pw-legacy-added", chatId: "chat-alpha", actorId: OWNER_ID, text: "@Owner 升级前裸added恢复", cid: "c-pwlegadd", position: 31 })],
+    ["msg-pw-pending-typing", buildMessageBytes({ id: "msg-pw-pending-typing", chatId: "chat-alpha", actorId: OWNER_ID, text: "@Owner 新版pending:Typing恢复", cid: "c-pwpendtyp", position: 32 })],
   ]);
 
   const reactions: Array<{ messageId: string; reactionType: string; at: number }> = [];
@@ -737,7 +739,8 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       await waitFor(() => deleted.length >= 1);
       await getDeliveryBot(app)!.drainPendingAcks(2_000);
       assert.deepEqual(events.slice(0, 3), [`react:om_help_1:${ACK_REACTION_EMOJI}`, "reply:reply-om_help_1", "unreact:om_help_1:rx_1"]);
-      assert.deepEqual(reacted[0], { messageId: "om_help_1", emoji: "OnIt", as: "bot", reactionId: "rx_1" });
+      assert.equal(ACK_REACTION_EMOJI, "Typing");
+      assert.deepEqual(reacted[0], { messageId: "om_help_1", emoji: "Typing", as: "bot", reactionId: "rx_1" });
       assert.deepEqual(deleted[0], { messageId: "om_help_1", reactionId: "rx_1", as: "bot" });
       assert.equal(app.store.get("bot.ack.om_help_1"), "done");
       assert.match(sent[0].markdown, /可用指令/);
@@ -1078,13 +1081,13 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       assert.equal(mock.reactions.length, 1);
       assert.deepEqual(
         { messageId: mock.reactions[0].messageId, reactionType: mock.reactions[0].reactionType },
-        { messageId: "msg-100", reactionType: "OnIt" },
+        { messageId: "msg-100", reactionType: "Typing" },
       );
       assert.equal(mock.replies.length, 1);
       assert.match(mock.replies[0].text, /进度一切正常，今晚发布。/);
       assert.deepEqual(
         { messageId: mock.deletedReactions[0].messageId, reactionType: mock.deletedReactions[0].reactionType },
-        { messageId: "msg-100", reactionType: "OnIt" },
+        { messageId: "msg-100", reactionType: "Typing" },
       );
       assert.ok(mock.deletedReactions[0].at >= mock.replies[0].at, "撤回 OnIt 必须发生在回复发出之后");
       assert.equal(app.store.get("pw.agent.ack.msg-100"), "done");
@@ -1127,12 +1130,12 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       assert.equal(mock.reactions.length, 2);
       assert.deepEqual(
         { messageId: mock.reactions[1].messageId, reactionType: mock.reactions[1].reactionType },
-        { messageId: "msg-dm-1", reactionType: "OnIt" },
+        { messageId: "msg-dm-1", reactionType: "Typing" },
       );
       assert.equal(mock.replies.length, 2);
       assert.deepEqual(
         { messageId: mock.deletedReactions[1].messageId, reactionType: mock.deletedReactions[1].reactionType },
-        { messageId: "msg-dm-1", reactionType: "OnIt" },
+        { messageId: "msg-dm-1", reactionType: "Typing" },
       );
       assert.ok(mock.deletedReactions[1].at >= mock.replies[1].at, "DM 撤回 OnIt 必须发生在回复发出之后");
       assert.equal(app.store.get("pw.agent.ack.msg-dm-1"), "done");
@@ -1367,9 +1370,9 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       await getDeliveryBot(app)!.drainPendingAcks(2_000);
       assert.equal(app.store.get("pw.agent.ack.msg-pw-fail"), "done");
 
-      // 9) Crash recovery (attempt > 1 with persisted "added") clears OnIt without re-adding
+      // 9) Crash recovery (attempt > 1 with persisted "added:Typing") clears Typing without re-adding
       const reactsBeforeCrash = mock.reactions.length;
-      app.store.set("pw.agent.ack.msg-pw-crash", "added");
+      app.store.set("pw.agent.ack.msg-pw-crash", "added:Typing");
       const crashFx = await getDeliveryBot(app)!.onPersonalWebTrigger(
         { ...baseEv, message_id: "msg-pw-crash", root_id: "msg-pw-crash" },
         { signal: new AbortController().signal, attempt: 2 },
@@ -1379,11 +1382,12 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       assert.equal(crashFx[0].op, "notify");
       await waitFor(() => mock.deletedReactions.some((r) => r.messageId === "msg-pw-crash"));
       await getDeliveryBot(app)!.drainPendingAcks(2_000);
-      assert.equal(mock.reactions.length, reactsBeforeCrash, "中断恢复不得重新贴 OnIt");
+      assert.equal(mock.reactions.length, reactsBeforeCrash, "中断恢复不得重新贴 Typing");
+      assert.equal(mock.deletedReactions.find((r) => r.messageId === "msg-pw-crash")?.reactionType, "Typing");
       assert.equal(app.store.get("pw.agent.ack.msg-pw-crash"), "done");
 
-      // 10) PermanentEffectError on pw.reply (e.g. text_too_large -> 400 permanent) marks dead AND clears OnIt
-      app.store.set("pw.agent.ack.msg-pw-perm", "added");
+      // 10) PermanentEffectError on pw.reply (e.g. text_too_large -> 400 permanent) marks dead AND clears Typing
+      app.store.set("pw.agent.ack.msg-pw-perm", "added:Typing");
       app.ledger.enqueue({
         id: "eff:pw-perm",
         kind: "effect",
@@ -1401,10 +1405,11 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       assert.equal(app.ledger.get("eff:pw-perm")?.state, "dead");
       await waitFor(() => mock.deletedReactions.some((r) => r.messageId === "msg-pw-perm"));
       await getDeliveryBot(app)!.drainPendingAcks(2_000);
+      assert.equal(mock.deletedReactions.find((r) => r.messageId === "msg-pw-perm")?.reactionType, "Typing");
       assert.equal(app.store.get("pw.agent.ack.msg-pw-perm"), "done");
 
-      // 11) Upstream DELETE /v1/reactions failure (500 -> 502, transient) degrades gracefully, never fails pw.reply, preserves "added" for recovery
-      app.store.set("pw.agent.ack.msg-dm-degraded", "added");
+      // 11) Upstream DELETE /v1/reactions failure (500 -> 502, transient) degrades gracefully, never fails pw.reply, preserves "added:Typing" for recovery
+      app.store.set("pw.agent.ack.msg-dm-degraded", "added:Typing");
       mock.setDeleteReactionFailStatus(500);
       let delFailSettled = false;
       const origPwClear = app.effectHooks.pwClearReaction;
@@ -1433,12 +1438,12 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       app.effectHooks.pwClearReaction = origPwClear;
       mock.setDeleteReactionFailStatus(0);
       assert.equal(app.ledger.get("eff:pw-del-fail")?.state, "done");
-      assert.equal(app.store.get("pw.agent.ack.msg-dm-degraded"), "added", "瞬时 502 删除失败不得提前写 done，保留状态供补清");
+      assert.equal(app.store.get("pw.agent.ack.msg-dm-degraded"), "added:Typing", "瞬时 502 删除失败不得提前写 done，保留状态供补清");
       await getDeliveryBot(app)!.clearPersonalWebAck({ chatId: "chat-dm", messageId: "msg-dm-degraded" }, hooks.clearReact);
       assert.equal(app.store.get("pw.agent.ack.msg-dm-degraded"), "done");
-      assert.ok(mock.deletedReactions.some((r) => r.messageId === "msg-dm-degraded"));
+      assert.equal(mock.deletedReactions.find((r) => r.messageId === "msg-dm-degraded")?.reactionType, "Typing");
 
-      // 12) Orphan "pending" from crash mid-POST /v1/reactions is still cleaned up on recovery
+      // 12) Orphan "pending:Typing" AND pre-upgrade legacy bare "pending"/"added" states are cleaned up with their original emoji
       app.store.set("pw.agent.ack.msg-pw-pending", "pending");
       await getDeliveryBot(app)!.onPersonalWebTrigger(
         { ...baseEv, message_id: "msg-pw-pending", root_id: "msg-pw-pending" },
@@ -1447,7 +1452,18 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       );
       await waitFor(() => mock.deletedReactions.some((r) => r.messageId === "msg-pw-pending"));
       await getDeliveryBot(app)!.drainPendingAcks(2_000);
+      assert.equal(mock.deletedReactions.find((r) => r.messageId === "msg-pw-pending")?.reactionType, "OnIt", "旧版裸 pending 恢复必须撤回历史 OnIt");
       assert.equal(app.store.get("pw.agent.ack.msg-pw-pending"), "done");
+
+      app.store.set("pw.agent.ack.msg-pw-legacy-added", "added");
+      await getDeliveryBot(app)!.clearPersonalWebAck({ chatId: "chat-alpha", messageId: "msg-pw-legacy-added" }, hooks.clearReact);
+      assert.equal(mock.deletedReactions.find((r) => r.messageId === "msg-pw-legacy-added")?.reactionType, "OnIt", "旧版裸 added 恢复必须撤回历史 OnIt");
+      assert.equal(app.store.get("pw.agent.ack.msg-pw-legacy-added"), "done");
+
+      app.store.set("pw.agent.ack.msg-pw-pending-typing", "pending:Typing");
+      await getDeliveryBot(app)!.clearPersonalWebAck({ chatId: "chat-alpha", messageId: "msg-pw-pending-typing" }, hooks.clearReact);
+      assert.equal(mock.deletedReactions.find((r) => r.messageId === "msg-pw-pending-typing")?.reactionType, "Typing");
+      assert.equal(app.store.get("pw.agent.ack.msg-pw-pending-typing"), "done");
 
       // 13) Confirmed work-context draft pw.reply (no pw.agent.ack.<mid>) NEVER calls DELETE /v1/reactions
       const delBeforeDraft = mock.deletedReactions.length;
@@ -1473,18 +1489,18 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       // 14) PersonalWebBridge.deleteReaction enforces local fail-closed gates (send_replies=false / delivery.enabled=false / groups_deny)
       const delBeforeLocalGates = mock.deletedReactions.length;
       app.cfg.delivery.gateway.send_replies = false;
-      await pwBridge.deleteReaction({ chat_id: "chat-alpha", message_id: "msg-100", reaction_type: "OnIt", conv_name: "架构评审群" });
+      await pwBridge.deleteReaction({ chat_id: "chat-alpha", message_id: "msg-100", reaction_type: "Typing", conv_name: "架构评审群" });
       app.cfg.delivery.gateway.send_replies = true;
 
       app.cfg.delivery.enabled = false;
-      await pwBridge.deleteReaction({ chat_id: "chat-alpha", message_id: "msg-100", reaction_type: "OnIt", conv_name: "架构评审群" });
+      await pwBridge.deleteReaction({ chat_id: "chat-alpha", message_id: "msg-100", reaction_type: "Typing", conv_name: "架构评审群" });
       app.cfg.delivery.enabled = true;
 
-      await pwBridge.deleteReaction({ chat_id: "chat-alpha", message_id: "msg-denied", reaction_type: "OnIt", conv_name: "敏感群" });
+      await pwBridge.deleteReaction({ chat_id: "chat-alpha", message_id: "msg-denied", reaction_type: "Typing", conv_name: "敏感群" });
       assert.equal(mock.deletedReactions.length, delBeforeLocalGates, "本地门禁关闭或命中排除名单时绝不能向网关发 DELETE /v1/reactions");
 
       // 15) Concurrent clearPersonalWebAck deduplicates to a single call, and drainPendingAcks waits for it
-      app.store.set("pw.agent.ack.msg-pw-dedup", "added");
+      app.store.set("pw.agent.ack.msg-pw-dedup", "added:Typing");
       let releasePwDedup!: () => void;
       const pwDedupGate = new Promise<void>((r) => (releasePwDedup = r));
       let pwDedupCalls = 0;
@@ -1507,8 +1523,8 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       assert.equal(pwDrained, true);
       assert.equal(app.store.get("pw.agent.ack.msg-pw-dedup"), "done");
 
-      // 16) effectHandler.onExhausted clears OnIt when transient pw.reply errors exhaust effect_attempts
-      app.store.set("pw.agent.ack.msg-pw-exhaust", "added");
+      // 16) effectHandler.onExhausted clears Typing when transient pw.reply errors exhaust effect_attempts
+      app.store.set("pw.agent.ack.msg-pw-exhaust", "added:Typing");
       const origPwReply = app.effectHooks.pwReply;
       app.effectHooks.pwReply = async () => {
         throw new Error("transient gateway timeout");
@@ -1528,17 +1544,18 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       });
       await app.engine.drain(["effect"]);
       assert.equal(app.ledger.get("eff:pw-exhaust")?.state, "pending");
-      assert.equal(mock.deletedReactions.some((r) => r.messageId === "msg-pw-exhaust"), false, "第 1 次失败未耗尽前保留 OnIt");
+      assert.equal(mock.deletedReactions.some((r) => r.messageId === "msg-pw-exhaust"), false, "第 1 次失败未耗尽前保留 Typing");
       await new Promise((r) => setTimeout(r, 160));
       await app.engine.drain(["effect"]);
       app.effectHooks.pwReply = origPwReply;
       assert.equal(app.ledger.get("eff:pw-exhaust")?.state, "dead");
       await waitFor(() => mock.deletedReactions.some((r) => r.messageId === "msg-pw-exhaust"));
       await getDeliveryBot(app)!.drainPendingAcks(2_000);
+      assert.equal(mock.deletedReactions.find((r) => r.messageId === "msg-pw-exhaust")?.reactionType, "Typing");
       assert.equal(app.store.get("pw.agent.ack.msg-pw-exhaust"), "done");
 
-      // 17) Restart recovery when agent_trigger was turned off (send_replies still on) symmetrically clears persisted OnIt
-      app.store.set("pw.agent.ack.msg-pw-off-recover", "added");
+      // 17) Restart recovery when agent_trigger was turned off (send_replies still on) symmetrically clears persisted Typing
+      app.store.set("pw.agent.ack.msg-pw-off-recover", "added:Typing");
       app.cfg.delivery.gateway.agent_trigger = false;
       const offRecFx = await getDeliveryBot(app)!.onPersonalWebTrigger(
         { ...baseEv, message_id: "msg-pw-off-recover", root_id: "msg-pw-off-recover" },

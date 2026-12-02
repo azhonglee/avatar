@@ -28,7 +28,7 @@ export interface EffectHooks {
    */
   pwReply?: (args: { chat_id: string; message_id: string; root_id?: string; text: string; cid: string }) => Promise<void>;
   /**
-   * 个人 Web 回复投递完成或永久失败后，异步撤回触发消息上的 OnIt 确认表情（best-effort，不阻塞投递）。
+   * 个人 Web 回复投递完成或永久失败后，异步撤回触发消息上的 Typing（敲键盘）确认表情（best-effort，不阻塞投递）。
    */
   pwClearReaction?: (args: { chat_id: string; message_id: string }) => Promise<void>;
   /**

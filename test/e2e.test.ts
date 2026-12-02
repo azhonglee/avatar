@@ -349,16 +349,16 @@ context:
     assert.equal(replies.length, 1, "重复事件只处理一次，陌生人的消息被忽略");
     assert.match(replies[0].markdown ?? "", /worker|job|dispatch|✅|❌/);
     const rxEvents = (s.reactionEvents ?? []) as Array<{ op: string; reaction_id: string; message_id: string; emoji_type?: string; as: string }>;
-    assert.equal(rxEvents.length, 2, "主人私信指令应先贴一次 OnIt、回答后再撤回一次，重复事件与陌生人消息不得贴表情");
+    assert.equal(rxEvents.length, 2, "主人私信指令应先贴一次 Typing、回答后再撤回一次，重复事件与陌生人消息不得贴表情");
     assert.deepEqual(
       { op: rxEvents[0].op, message_id: rxEvents[0].message_id, emoji_type: rxEvents[0].emoji_type, as: rxEvents[0].as },
-      { op: "create", message_id: "om_cmd", emoji_type: "OnIt", as: "bot" },
+      { op: "create", message_id: "om_cmd", emoji_type: "Typing", as: "bot" },
     );
     assert.deepEqual(
       { op: rxEvents[1].op, message_id: rxEvents[1].message_id, reaction_id: rxEvents[1].reaction_id, as: rxEvents[1].as },
       { op: "delete", message_id: "om_cmd", reaction_id: rxEvents[0].reaction_id, as: "bot" },
     );
-    assert.deepEqual(s.reactions ?? [], [], "回答完成后原消息上的 OnIt 表情应已撤回");
+    assert.deepEqual(s.reactions ?? [], [], "回答完成后原消息上的 Typing 表情应已撤回");
     assert.match(output, /忽略非主人的机器人消息/);
     assert.match(output, /工作失败，稍后重试[\s\S]*注入的临时故障/, "第一次拉评论失败后被重试");
 

@@ -15,7 +15,19 @@ import type { Dispatcher, DispatchPayload } from "./dispatch.ts";
 /** 超过该时效的历史重放或积压消息不再自动触发个人 Web Agent 回复 */
 export const MAX_AGENT_TRIGGER_AGE_MS = 10 * 60_000;
 
-export const ACK_REACTION_EMOJI = "OnIt";
+/** 飞书消息处理中确认表情（敲键盘） */
+export const ACK_REACTION_EMOJI = "Typing";
+/** 升级兼容：旧版个人 Web 在途确认表情未记录表情名时默认曾贴 OnIt */
+const LEGACY_PW_ACK_EMOJI = "OnIt";
+
+/** 解析 `pw.agent.ack.<mid>` 持久化的在途/已贴确认表情名；已结束或未贴时返回 undefined。 */
+function parsePendingPwAckEmoji(saved: string | undefined): string | undefined {
+  if (!saved) return undefined;
+  if (saved === "added" || saved === "pending") return LEGACY_PW_ACK_EMOJI;
+  if (saved.startsWith("added:")) return saved.slice("added:".length).trim() || undefined;
+  if (saved.startsWith("pending:")) return saved.slice("pending:".length).trim() || undefined;
+  return undefined;
+}
 
 export interface PersonalWebReactArgs {
   chat_id: string;
@@ -207,7 +219,7 @@ export class BotHandler {
     this.kick = kick;
   }
 
-  /** 优雅停机前排空在途的贴表情/撤回请求（带上限超时），避免提前关库或停网关导致漏删 OnIt。 */
+  /** 优雅停机前排空在途的贴表情/撤回请求（带上限超时），避免提前关库或停网关导致漏删确认表情（Typing）。 */
   async drainPendingAcks(timeoutMs = 3_000): Promise<void> {
     const deadline = Date.now() + Math.max(0, timeoutMs);
     while (true) {
@@ -314,28 +326,30 @@ export class BotHandler {
     if (existing) return existing;
     const ackKey = `pw.agent.ack.${mid}`;
     if (this.store.get(ackKey)) return Promise.resolve(false);
-    this.store.set(ackKey, "pending");
+    const emoji = ACK_REACTION_EMOJI;
+    const pendingVal = `pending:${emoji}`;
+    this.store.set(ackKey, pendingVal);
     const task = (async (): Promise<boolean> => {
       try {
         const res = await react(
           {
             chat_id: args.chatId,
             message_id: mid,
-            reaction_type: ACK_REACTION_EMOJI,
+            reaction_type: emoji,
             conv_name: args.convName,
           },
           ctx.signal,
         );
         const added = res !== false;
         try {
-          this.store.set(ackKey, added ? "added" : "failed");
+          this.store.set(ackKey, added ? `added:${emoji}` : "failed");
         } catch {
           // 忽略
         }
         return added;
       } catch (e) {
         try {
-          if (this.store.get(ackKey) === "pending") this.store.set(ackKey, "failed");
+          if (this.store.get(ackKey) === pendingVal) this.store.set(ackKey, "failed");
         } catch {
           // 忽略
         }
@@ -343,7 +357,7 @@ export class BotHandler {
         log("warn", "个人 Web 会话添加确认表情失败（忽略并继续回答）", {
           chat_id: args.chatId,
           message_id: mid,
-          emoji: ACK_REACTION_EMOJI,
+          emoji,
           err: errMsg(e),
         });
         return false;
@@ -374,15 +388,17 @@ export class BotHandler {
           // 忽略
         }
       };
+      let emoji = ACK_REACTION_EMOJI;
       try {
         const pending = this.pendingPwAcks.get(mid);
         if (pending) await pending;
-        const saved = this.store.get(ackKey);
-        if (saved !== "added" && saved !== "pending") return;
+        const parsed = parsePendingPwAckEmoji(this.store.get(ackKey));
+        if (!parsed) return;
+        emoji = parsed;
         await clearReact({
           chat_id: cid,
           message_id: mid,
-          reaction_type: ACK_REACTION_EMOJI,
+          reaction_type: emoji,
           ...(args.convName ? { conv_name: args.convName } : {}),
         });
         markDone();
@@ -393,7 +409,7 @@ export class BotHandler {
         log("warn", "个人 Web 会话撤回确认表情失败（忽略）", {
           chat_id: cid,
           message_id: mid,
-          emoji: ACK_REACTION_EMOJI,
+          emoji,
           err: errMsg(e),
         });
       }
