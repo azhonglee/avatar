@@ -5,22 +5,24 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import YAML from "yaml";
-import { createApp } from "../src/app.ts";
+import { createApp } from "../src/modules.ts";
 import { loadConfig } from "../src/config.ts";
 import { ContextService } from "../src/context/index.ts";
+import { getDeliveryBot, getDeliveryDispatcher, getPersonalWebBridge } from "../src/delivery/index.ts";
 import {
   inspectPersonalWebGateway,
   matchPersonalWebAgentTrigger,
   MAX_AGENT_TRIGGER_AGE_MS,
   type PersonalWebAgentTrigger,
-} from "../src/context/personal-web.ts";
+} from "../src/delivery/personal-web.ts";
 import { loadGatewayConfig } from "../src/gateway/config.ts";
 import { GATEWAY_USER_SENDER_TYPE, MAX_REPLY_TEXT_BYTES, type GatewayMessagePayload } from "../src/gateway/protocol.ts";
 import { startGatewayServer } from "../src/gateway/server.ts";
 import { FeishuGatewayService } from "../src/gateway/service.ts";
 import { GatewayStore } from "../src/gateway/store.ts";
 import { isHotPath } from "../src/settings.ts";
-import { runAgentJob, truncateUtf8Bytes } from "../src/workflows/agent.ts";
+import { runAgentJob } from "../src/jobs.ts";
+import { truncateUtf8Bytes } from "../src/delivery/bot.ts";
 
 function makeTmp(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -82,6 +84,7 @@ function makeApp(
   fs.writeFileSync(
     cfgPath,
     YAML.stringify({
+      config_version: 2,
       data_dir: dir,
       owner: { open_id: "ou_owner" },
       cards: { enabled: false },
@@ -96,13 +99,16 @@ function makeApp(
       roles: {
         brain: overrides.brain ?? "brain",
       },
-      ...(overrides.kb ? { kb: overrides.kb } : {}),
       context: {
         enabled: true,
         understand: true,
         groups: "spoken",
         groups_deny: overrides.groups_deny ?? ["敏感群"],
-        personal_web: {
+        ...(overrides.kb ? { kb: overrides.kb } : {}),
+      },
+      delivery: {
+        enabled: true,
+        gateway: {
           enabled: true,
           gateway_socket: defaultSock,
           read_token_env: "TEST_PW_AGENT_READ_TOKEN",
@@ -273,11 +279,12 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
 
   it("truncateUtf8Bytes respects UTF-8 byte ceiling and optional tail suffix without splitting multibyte chars or surrogate pairs", () => {
     const plain = "简短回复";
-    assert.equal(truncateUtf8Bytes(plain, 100), plain);
-    assert.equal(truncateUtf8Bytes(plain, 100, "\n\n— AI 代答"), "简短回复\n\n— AI 代答");
+    const tail = "\n──────────────────\nAI 代答，未经本人确认，仅供参考。";
+    const tailBytes = Buffer.byteLength(tail, "utf8");
+    assert.equal(truncateUtf8Bytes(plain, 200), plain);
+    assert.equal(truncateUtf8Bytes(plain, 200, tail), `${plain}${tail}`);
 
     const longChinese = "测".repeat(7000) + "🚀".repeat(200);
-    const tail = "\n\n— AI 代答";
     const cut = truncateUtf8Bytes(longChinese, MAX_REPLY_TEXT_BYTES - 512, tail);
     assert.ok(Buffer.byteLength(cut, "utf8") <= MAX_REPLY_TEXT_BYTES - 512);
     assert.ok(!cut.includes("\uFFFD"), "不应产生非法 UTF-8 替换字符");
@@ -289,11 +296,12 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
     const smallChinese = truncateUtf8Bytes("测".repeat(10), 10, "");
     assert.ok(Buffer.byteLength(smallChinese, "utf8") <= 10);
     assert.equal(smallChinese, "测测测");
-    const tightWithTail = truncateUtf8Bytes("a".repeat(50), 40, tail);
-    assert.ok(Buffer.byteLength(tightWithTail, "utf8") <= 40);
+    const tightBudget = tailBytes + 25;
+    const tightWithTail = truncateUtf8Bytes("a".repeat(50), tightBudget, tail);
+    assert.ok(Buffer.byteLength(tightWithTail, "utf8") <= tightBudget);
     assert.ok(tightWithTail.endsWith(tail), "预算足够放后缀时应保留后缀，避免硬塞截断提示导致越界");
-    assert.equal(truncateUtf8Bytes("你好世界", 15, tail), tail);
-    assert.ok(Buffer.byteLength(truncateUtf8Bytes("你好世界", 14, tail), "utf8") <= 14);
+    assert.equal(truncateUtf8Bytes("你好世界", tailBytes, tail), tail);
+    assert.ok(Buffer.byteLength(truncateUtf8Bytes("你好世界", tailBytes - 1, tail), "utf8") <= tailBytes - 1);
   });
 
   it("PersonalWebBridge enforces agent_trigger toggle, rules, zero ctx_obs writes, anti-loop, deny, and freshness", () => {
@@ -303,8 +311,9 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
       const now = 1_800_000_000_000;
       const agentTriggers: PersonalWebAgentTrigger[] = [];
       const svc = new ContextService(app);
+      const pwBridge = getPersonalWebBridge(app)!;
       const hooks = (
-        svc.personalWeb as unknown as {
+        pwBridge as unknown as {
           hooks: {
             onAgentTrigger?: (t: PersonalWebAgentTrigger) => void;
             now?: () => number;
@@ -315,7 +324,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
       hooks.now = () => now;
 
       // 1) agent_trigger=false 时不触发 Agent
-      svc.personalWeb.handleGatewayMessage(
+      pwBridge.handleGatewayMessage(
         makeGatewayMsg({
           id: "off-self",
           conversationKind: "dm",
@@ -328,11 +337,11 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
       assert.equal(agentTriggers.length, 0);
 
       // 2) 热开启 agent_trigger=true（验证 isHotPath）
-      assert.equal(isHotPath(["context", "personal_web", "agent_trigger"]), true);
-      app.cfg.context.personal_web.agent_trigger = true;
+      assert.equal(isHotPath(["delivery", "gateway", "agent_trigger"]), true);
+      app.cfg.delivery.gateway.agent_trigger = true;
 
       // 本人私聊 @自己 -> 触发 Agent，且不写入 ctx_obs
-      svc.personalWeb.handleGatewayMessage(
+      pwBridge.handleGatewayMessage(
         makeGatewayMsg({
           id: "self-dm",
           conversationId: "dm-self",
@@ -350,7 +359,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
       assert.equal(svc.store.obs("pw:self-dm"), undefined);
 
       // 本人群聊 @自己 -> 触发 Agent
-      svc.personalWeb.handleGatewayMessage(
+      pwBridge.handleGatewayMessage(
         makeGatewayMsg({
           id: "self-group",
           conversationId: "grp-1",
@@ -366,7 +375,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
       assert.equal(agentTriggers[1].prompt, "/brief");
 
       // Agent 回复回流（isMe=true, mentions=[]，即使文本包含 @李迎忠 /pa）-> 绝不自触发
-      svc.personalWeb.handleGatewayMessage(
+      pwBridge.handleGatewayMessage(
         makeGatewayMsg({
           id: "self-reply-echo",
           conversationId: "grp-1",
@@ -381,7 +390,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
       assert.equal(agentTriggers.length, 2);
 
       // 他人 @我（含带 /pa）-> 均不触发 Agent，也不写入 ctx_obs
-      svc.personalWeb.handleGatewayMessage(
+      pwBridge.handleGatewayMessage(
         makeGatewayMsg({
           id: "other-normal-at",
           conversationId: "grp-1",
@@ -392,7 +401,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
           createdAtMs: now,
         }),
       );
-      svc.personalWeb.handleGatewayMessage(
+      pwBridge.handleGatewayMessage(
         makeGatewayMsg({
           id: "other-dm-pa",
           conversationId: "dm-other",
@@ -403,7 +412,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
           createdAtMs: now,
         }),
       );
-      svc.personalWeb.handleGatewayMessage(
+      pwBridge.handleGatewayMessage(
         makeGatewayMsg({
           id: "other-group-pa",
           conversationId: "grp-2",
@@ -418,7 +427,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
       assert.equal(svc.store.obs("pw:other-normal-at"), undefined);
 
       // 本人非开头 @自己 或空正文 @自己 -> 均不触发 Agent
-      svc.personalWeb.handleGatewayMessage(
+      pwBridge.handleGatewayMessage(
         makeGatewayMsg({
           id: "self-mid-at",
           conversationId: "grp-1",
@@ -430,7 +439,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
           createdAtMs: now,
         }),
       );
-      svc.personalWeb.handleGatewayMessage(
+      pwBridge.handleGatewayMessage(
         makeGatewayMsg({
           id: "self-empty-at",
           conversationId: "grp-1",
@@ -444,7 +453,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
       assert.equal(agentTriggers.length, 2);
 
       // 同一消息重复到达 -> 幂等不重触发
-      svc.personalWeb.handleGatewayMessage(
+      pwBridge.handleGatewayMessage(
         makeGatewayMsg({
           id: "self-group",
           conversationId: "grp-1",
@@ -458,7 +467,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
       assert.equal(agentTriggers.length, 2);
 
       // 机器人账号发送 @我 /pa -> 不触发
-      svc.personalWeb.handleGatewayMessage(
+      pwBridge.handleGatewayMessage(
         makeGatewayMsg({
           id: "bot-pa",
           conversationId: "grp-1",
@@ -472,7 +481,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
       assert.equal(agentTriggers.length, 2);
 
       // 黑名单群 -> 不触发
-      svc.personalWeb.handleGatewayMessage(
+      pwBridge.handleGatewayMessage(
         makeGatewayMsg({
           id: "denied-grp",
           conversationId: "grp-denied",
@@ -485,7 +494,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
       assert.equal(agentTriggers.length, 2);
 
       // 历史过期重放消息（超过 MAX_AGENT_TRIGGER_AGE_MS）或缺失/非法 createdAtMs（fail-closed）-> 不触发
-      svc.personalWeb.handleGatewayMessage(
+      pwBridge.handleGatewayMessage(
         makeGatewayMsg({
           id: "stale-self",
           conversationId: "grp-1",
@@ -494,7 +503,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
           createdAtMs: now - MAX_AGENT_TRIGGER_AGE_MS - 1_000,
         }),
       );
-      svc.personalWeb.handleGatewayMessage(
+      pwBridge.handleGatewayMessage(
         makeGatewayMsg({
           id: "zero-ts-self",
           conversationId: "grp-1",
@@ -503,7 +512,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
           createdAtMs: 0,
         }),
       );
-      svc.personalWeb.handleGatewayMessage(
+      pwBridge.handleGatewayMessage(
         makeGatewayMsg({
           id: "nan-ts-self",
           conversationId: "grp-1",
@@ -531,7 +540,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
           meta: { chat_type: "group", sender_type: "user", at_me: true },
         },
       ]);
-      svc.personalWeb.handleGatewayMessage(
+      pwBridge.handleGatewayMessage(
         makeGatewayMsg({
           id: "pw-cross-1",
           conversationId: "native-cross-grp",
@@ -548,7 +557,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
       assert.equal(svc.store.obs("pw:pw-cross-1"), undefined);
 
       // 再次重放同一条 pw-cross-1 -> 幂等不得重复触发
-      svc.personalWeb.handleGatewayMessage(
+      pwBridge.handleGatewayMessage(
         makeGatewayMsg({
           id: "pw-cross-1",
           conversationId: "native-cross-grp",
@@ -585,25 +594,26 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
       };
 
       let doFormCalled = false;
-      app.bot.doForm = () => {
+      const botRef = getDeliveryBot(app)!;
+      const origDoForm = botRef.doForm;
+      botRef.doForm = () => {
         doFormCalled = true;
         return true;
       };
 
-      let boardCreateCalled = false;
-      const origCreateTask = app.board.createTask.bind(app.board);
-      app.board.createTask = async (...args) => {
-        boardCreateCalled = true;
-        return origCreateTask(...args);
-      };
+      let dispatchCreateCalled = false;
+      const dispatcher = getDeliveryDispatcher(app)!;
+      const origCreateDispatch = dispatcher.create.bind(dispatcher);
+      dispatcher.create = ((...args: Parameters<typeof origCreateDispatch>) => {
+        dispatchCreateCalled = true;
+        return origCreateDispatch(...args);
+      }) as typeof dispatcher.create;
       try {
         // 1) 个人 Web 禁用全部内置指令（无论 DM 还是群聊）：不执行、不弹 doForm、不建派单、不跑 harness、不发原会话，仅私信提示改用机器人私聊
         const blockedCmds = [
           { id: "msg-cmd-help", prompt: "/help", conv: "pw_chat:dm-self", conv_name: "私聊：本人", kind: "dm" as const, chat_id: "dm-self" },
           { id: "msg-cmd-help-upper", prompt: "/HELP", conv: "pw_chat:grp-1", conv_name: "研发讨论群", kind: "group" as const, chat_id: "grp-1" },
-          { id: "msg-cmd-brief", prompt: "/brief", conv: "pw_chat:grp-1", conv_name: "研发讨论群", kind: "group" as const, chat_id: "grp-1" },
-          { id: "msg-cmd-capture", prompt: "/capture", conv: "pw_chat:grp-1", conv_name: "研发讨论群", kind: "group" as const, chat_id: "grp-1" },
-          { id: "msg-cmd-dispatch", prompt: "/dispatch", conv: "pw_chat:dm-self", conv_name: "私聊：本人", kind: "dm" as const, chat_id: "dm-self" },
+          { id: "msg-cmd-list", prompt: "/list", conv: "pw_chat:dm-self", conv_name: "私聊：本人", kind: "dm" as const, chat_id: "dm-self" },
           { id: "msg-cmd-do-empty", prompt: "/do", conv: "pw_chat:grp-1", conv_name: "研发讨论群", kind: "group" as const, chat_id: "grp-1" },
           { id: "msg-cmd-do-task", prompt: "/do 改代码", conv: "pw_chat:grp-1", conv_name: "研发讨论群", kind: "group" as const, chat_id: "grp-1" },
           { id: "msg-cmd-status", prompt: "/status", conv: "pw_chat:dm-self", conv_name: "私聊：本人", kind: "dm" as const, chat_id: "dm-self" },
@@ -632,7 +642,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
         await app.engine.drain(["event", "chat", "effect"]);
         assert.equal(sentReplies.length, 0, "个人 Web 内置指令绝不得发送到原会话");
         assert.equal(doFormCalled, false, "个人 Web 禁用内置指令不得触发 doForm");
-        assert.equal(boardCreateCalled, false, "个人 Web 禁用内置指令不得通过 /do 建派单");
+        assert.equal(dispatchCreateCalled, false, "个人 Web 禁用内置指令不得通过 /do 建派单");
         assert.equal(fs.existsSync(promptFile), false, "个人 Web 命中被禁用内置指令时不得调用 harness");
         assert.equal(notifyEffects.length, blockedCmds.length);
         for (const msg of notifyEffects) {
@@ -640,7 +650,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
         }
 
         // 1b) 直接调用 bot.handle() 且 replyMode=personal_web_chat 时同样不得执行内置指令，且隔离执行
-        const directPwDo = await app.bot.handle("/do 改代码", {
+        const directPwDo = await getDeliveryBot(app)!.handle("/do 改代码", {
           signal: new AbortController().signal,
           attempt: 1,
           messageId: "msg-direct-pw-do",
@@ -648,14 +658,14 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
           rollingBrain: false,
           replyMode: "personal_web_chat",
         });
-        assert.equal(boardCreateCalled, false);
+        assert.equal(dispatchCreateCalled, false);
         assert.equal(directPwDo, "今天有 2 件待办：评审设计文档、完成发布检查。");
         const directMeta = JSON.parse(fs.readFileSync(metaFile, "utf8")) as { argv: string[]; guard: string | null; paConfig: string | null };
         assert.equal(directMeta.guard, "none");
         assert.equal(directMeta.paConfig, null);
         assert.ok(directMeta.argv.includes("ask_always"));
 
-        // 2) 本人 DM 自由对话 -> 零工具隔离执行并附加「— AI 代答」
+        // 2) 本人 DM 自由对话 -> 零工具隔离执行并附加浅灰分隔线与免责尾标
         fs.rmSync(promptFile, { force: true });
         app.ledger.enqueue({
           id: "event:personal_web.agent_trigger:msg-dm-free",
@@ -680,7 +690,10 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
         assert.equal(sentReplies.length, 1);
         assert.equal(sentReplies[0].chat_id, "dm-self");
         assert.equal(sentReplies[0].root_id, "root-10");
-        assert.equal(sentReplies[0].text, "今天有 2 件待办：评审设计文档、完成发布检查。\n\n— AI 代答");
+        assert.equal(
+          sentReplies[0].text,
+          "今天有 2 件待办：评审设计文档、完成发布检查。\n──────────────────\nAI 代答，未经本人确认，仅供参考。",
+        );
         const dmMeta = JSON.parse(fs.readFileSync(metaFile, "utf8")) as { argv: string[]; guard: string | null; paConfig: string | null };
         assert.equal(dmMeta.guard, "none", "个人 Web DM 必须锁定 lark-cli none 守卫");
         assert.equal(dmMeta.paConfig, null, "个人 Web DM 绝不得暴露 PA_CONFIG");
@@ -688,7 +701,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
         assert.doesNotMatch(fs.readFileSync(promptFile, "utf8"), /tl_secret_board_e2e|ou_owner|lark-cli/, "个人 Web DM 不得暴露看板/open_id/CLI 文档");
 
         // 2b) 纵深防御：is_me=false 进入 onPersonalWebTrigger 必须直接拒绝（不执行 /do，不建派单，不发 pw.reply）
-        const externalDoEffects = await app.bot.onPersonalWebTrigger(
+        const externalDoEffects = await getDeliveryBot(app)!.onPersonalWebTrigger(
           {
             trigger_kind: "self_mention",
             prompt: "/do 改代码",
@@ -706,10 +719,10 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
           { signal: new AbortController().signal, attempt: 1 },
         );
         assert.deepEqual(externalDoEffects, [], "非本人消息不得在个人 Web 触发任何动作");
-        assert.equal(boardCreateCalled, false, "非本人消息绝不得触发 /do 建派单");
+        assert.equal(dispatchCreateCalled, false, "非本人消息绝不得触发 /do 建派单");
 
         // 严格布尔校验：字符串 "false" 等非 true 值必须按 fail-closed 拒绝
-        const strBoolEffects = await app.bot.onPersonalWebTrigger(
+        const strBoolEffects = await getDeliveryBot(app)!.onPersonalWebTrigger(
           {
             trigger_kind: "self_mention",
             prompt: "帮我看下进度",
@@ -730,18 +743,18 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
 
         // 直接调用 handle() 且 trustedOwner=false 时也必须跳过所有内置指令
         fs.rmSync(promptFile, { force: true });
-        const untrustedDoReply = await app.bot.handle("/do 改代码", {
+        const untrustedDoReply = await getDeliveryBot(app)!.handle("/do 改代码", {
           signal: new AbortController().signal,
           attempt: 1,
           messageId: "msg-handle-untrusted-do",
           trustedOwner: false,
           rollingBrain: false,
         });
-        assert.equal(boardCreateCalled, false, "trustedOwner=false 绝不得执行内置 /do 指令");
+        assert.equal(dispatchCreateCalled, false, "trustedOwner=false 绝不得执行内置 /do 指令");
         assert.equal(fs.existsSync(promptFile), true, "trustedOwner=false 的内置指令词应落入只读自由对话而非指令分派");
         assert.equal(untrustedDoReply, "今天有 2 件待办：评审设计文档、完成发布检查。");
 
-        const untrustedStatusReply = await app.bot.handle("/status", {
+        const untrustedStatusReply = await getDeliveryBot(app)!.handle("/status", {
           signal: new AbortController().signal,
           attempt: 1,
           messageId: "msg-handle-untrusted-status",
@@ -750,14 +763,16 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
         });
         assert.doesNotMatch(untrustedStatusReply, /最近 24 小时/, "trustedOwner=false 不得执行 /status 暴露运行记录");
       } finally {
-        app.board.createTask = origCreateTask;
+        botRef.doForm = origDoForm;
+        dispatcher.create = origCreateDispatch;
       }
 
       // 3) 群聊自由对话 + 引用消息标注【被引用】+ 直接会话回复风格 + 群聊代答后缀
       const ctxSvc = new ContextService(app);
+      const pwBridge = getPersonalWebBridge(app)!;
       ctxSvc.store.setPwAlias("actor", "actor-2", "张三");
       const freeNow = Date.now();
-      (ctxSvc.personalWeb as unknown as { hooks: { gatewayClient?: unknown } }).hooks.gatewayClient = {
+      (pwBridge as unknown as { hooks: { gatewayClient?: unknown } }).hooks.gatewayClient = {
         readContext: async () => ({
           owner_id: "owner-1",
           owner_name: "李迎忠",
@@ -788,7 +803,6 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
           ],
         }),
       };
-      app.ext.context!.personalWebRecentContext = (opts, sig) => ctxSvc.personalWeb.readRecentContext(opts, sig);
       app.ledger.enqueue({
         id: "chat:pw:msg-free",
         kind: "chat",
@@ -821,7 +835,10 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
       assert.equal(sentReplies.length, 2);
       assert.equal(sentReplies[1].chat_id, "grp-chat");
       assert.equal(sentReplies[1].message_id, "msg-free");
-      assert.equal(sentReplies[1].text, "今天有 2 件待办：评审设计文档、完成发布检查。\n\n— AI 代答");
+      assert.equal(
+        sentReplies[1].text,
+        "今天有 2 件待办：评审设计文档、完成发布检查。\n──────────────────\nAI 代答，未经本人确认，仅供参考。",
+      );
       assert.equal(ctxSvc.store.obs("pw:bg-quoted-old"), undefined, "按需拉取的会话背景不得写入 ctx_obs");
       const capturedPrompt = fs.readFileSync(promptFile, "utf8");
       assert.match(capturedPrompt, /项目协作群/);
@@ -834,9 +851,9 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
       assert.ok(groupMeta.argv.includes("ask_always"));
 
       // 3b) parentId 为空时回退标注 rootId 为【被引用】、parentId 存在但不可见时不打标签，且同时间戳按 position 稳定排序
-      const origReadCtxClient = (ctxSvc.personalWeb as unknown as { hooks: { gatewayClient?: unknown } }).hooks.gatewayClient;
+      const origReadCtxClient = (pwBridge as unknown as { hooks: { gatewayClient?: unknown } }).hooks.gatewayClient;
       try {
-        (ctxSvc.personalWeb as unknown as { hooks: { gatewayClient?: unknown } }).hooks.gatewayClient = {
+        (pwBridge as unknown as { hooks: { gatewayClient?: unknown } }).hooks.gatewayClient = {
           readContext: async () => ({
             owner_id: "owner-1",
             owner_name: "李迎忠",
@@ -867,7 +884,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
             ],
           }),
         };
-        const fallbackCtx = await ctxSvc.personalWeb.readRecentContext({
+        const fallbackCtx = await pwBridge.readRecentContext({
           conv: "pw_chat:grp-chat",
           conv_name: "项目协作群",
           exclude_obs_id: "pw:msg-quote-miss-parent",
@@ -887,7 +904,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
         assert.match(fbLines[1], /第二条同毫秒/, "同毫秒消息应按 position 升序排列");
 
         // parentId 存在但不可见（图片/空文本被过滤、已删除）时不得回退把 rootId 标成【被引用】
-        const missParentCtx = await ctxSvc.personalWeb.readRecentContext({
+        const missParentCtx = await pwBridge.readRecentContext({
           conv: "pw_chat:grp-chat",
           conv_name: "项目协作群",
           exclude_obs_id: "pw:msg-quote-miss-parent",
@@ -903,11 +920,11 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
         });
         assert.doesNotMatch(missParentCtx, /【被引用】/, "parentId 不可见时不得把 rootId 误标为【被引用】");
       } finally {
-        (ctxSvc.personalWeb as unknown as { hooks: { gatewayClient?: unknown } }).hooks.gatewayClient = origReadCtxClient;
+        (pwBridge as unknown as { hooks: { gatewayClient?: unknown } }).hooks.gatewayClient = origReadCtxClient;
       }
 
       // 4) send_replies=false 时：不跑 harness，向主人发送明确的 failure 通知
-      app.cfg.context.personal_web.send_replies = false;
+      app.cfg.delivery.gateway.send_replies = false;
       const notifyBase = notifyEffects.length;
       const repliesBefore = sentReplies.length;
       app.ledger.enqueue({
@@ -935,10 +952,10 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
       assert.match(notifyEffects[notifyBase], /send_replies: true/);
 
       // 4b) 四类内部文案严禁发送到群聊：空正文 / 进程中断 / harness 非零失败 & 空输出 / 执行抛错
-      app.cfg.context.personal_web.send_replies = true;
+      app.cfg.delivery.gateway.send_replies = true;
 
       // (a) 空 prompt -> 静默返回 []，不发 HELP，也不私信告警
-      const emptyEffects = await app.bot.onPersonalWebTrigger(
+      const emptyEffects = await getDeliveryBot(app)!.onPersonalWebTrigger(
         {
           trigger_kind: "self_mention",
           prompt: "   ",
@@ -1046,7 +1063,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
       }
 
       // 5) 会话被静音后（TOCTOU）拒绝发送回复
-      app.cfg.context.personal_web.send_replies = true;
+      app.cfg.delivery.gateway.send_replies = true;
       ctxSvc.store.muteConv("pw_chat:grp-muted", "静音群", true);
       app.ledger.enqueue({
         id: "chat:pw:msg-muted",
@@ -1073,7 +1090,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
       // 6) 自由对话中断后重试（attempt > 1）不重复跑 harness 且不无意义调用 loadRecentContext，仅返回 notify 私信主人（不发 pw.reply）
       fs.rmSync(promptFile, { force: true });
       let loadRecentCalled = false;
-      const interruptEffects = await app.bot.onPersonalWebTrigger(
+      const interruptEffects = await getDeliveryBot(app)!.onPersonalWebTrigger(
         {
           trigger_kind: "self_mention",
           prompt: "帮我整理今天的工作",
@@ -1105,7 +1122,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
       // 7) 占位 conv_name 但别名缓存已学到黑名单真名（TOCTOU）-> 入口直接拦截、不跑 harness
       fs.rmSync(promptFile, { force: true });
       ctxSvc.store.setPwAlias("chat_name", "chat-placeholder-denied", "敏感群");
-      assert.equal(app.ext.context?.isPersonalWebChatDenied?.("chat-placeholder-denied", "群聊(denied)"), true);
+      assert.equal(pwBridge.isChatDeniedWithKnownName("chat-placeholder-denied", "群聊(denied)"), true);
       app.ledger.enqueue({
         id: "chat:pw:msg-alias-denied",
         kind: "chat",
@@ -1131,7 +1148,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
 
       // 8) 执行期间热关闭 agent_trigger=false（TOCTOU）-> 中止执行、不跑 harness 也不入队 pw.reply；入口关闭则直接跳过
       fs.rmSync(promptFile, { force: true });
-      const midFlightEffects = await app.bot.onPersonalWebTrigger(
+      const midFlightEffects = await getDeliveryBot(app)!.onPersonalWebTrigger(
         {
           trigger_kind: "self_mention",
           prompt: "查一下进度",
@@ -1149,7 +1166,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
         { signal: new AbortController().signal, attempt: 1 },
         {
           loadRecentContext: async () => {
-            app.cfg.context.personal_web.agent_trigger = false;
+            app.cfg.delivery.gateway.agent_trigger = false;
             return "";
           },
         },
@@ -1159,7 +1176,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
       assert.equal(app.store.get("op.pw.agent.reply.msg-hot-off"), undefined, "中止执行不得污染 store.once 缓存");
 
       fs.rmSync(promptFile, { force: true });
-      const entryOffEffects = await app.bot.onPersonalWebTrigger(
+      const entryOffEffects = await getDeliveryBot(app)!.onPersonalWebTrigger(
         {
           trigger_kind: "self_mention",
           prompt: "查一下进度",
@@ -1178,11 +1195,11 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
       );
       assert.deepEqual(entryOffEffects, [], "agent_trigger 关闭时入口直接跳过");
       assert.equal(fs.existsSync(promptFile), false);
-      app.cfg.context.personal_web.agent_trigger = true;
+      app.cfg.delivery.gateway.agent_trigger = true;
 
       // 9) M5 回归：loadRecentContext 刚从网关学到被排除/静音的会话真名 -> 调用 Agent 前立即中止，不执行 harness 写副作用也不写 store.once
       fs.rmSync(promptFile, { force: true });
-      const lateDeniedEffects = await app.bot.onPersonalWebTrigger(
+      const lateDeniedEffects = await getDeliveryBot(app)!.onPersonalWebTrigger(
         {
           trigger_kind: "self_mention",
           prompt: "帮我改一下配置",
@@ -1199,7 +1216,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
         },
         { signal: new AbortController().signal, attempt: 1 },
         {
-          isChatDenied: (cid, name) => app.ext.context?.isPersonalWebChatDenied?.(cid, name) ?? false,
+          isChatDenied: (cid, name) => pwBridge.isChatDeniedWithKnownName(cid, name),
           loadRecentContext: async () => {
             // 模拟 readRecentContext 从网关发现该会话实为被排除的「敏感群」并缓存了 chat_name
             ctxSvc.store.setPwAlias("chat_name", "chat-late-denied", "敏感群");
@@ -1244,7 +1261,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
     const tokens = gwStore.resolveTokens();
     const server = await startGatewayServer(gwCfg, gwSvc, tokens);
     const app = makeApp(dir, { agent_trigger: true, send_replies: false });
-    app.cfg.context.personal_web.gateway_socket = sockPath;
+    app.cfg.delivery.gateway.gateway_socket = sockPath;
     try {
       const inspected = await inspectPersonalWebGateway(app, {
         env: { TEST_PW_AGENT_READ_TOKEN: tokens.readToken },
@@ -1380,7 +1397,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
       assert.match(notified[4], /进程中断/);
       assert.doesNotMatch(notified[4], /仍未执行，已取消/);
 
-      const attempt2AndOld = await app.bot.onPersonalWebTrigger(
+      const attempt2AndOld = await getDeliveryBot(app)!.onPersonalWebTrigger(
         basePayload("msg-attempt2-and-old", {
           anchor: {
             id: "msg-attempt2-and-old",
@@ -1418,9 +1435,22 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
       onAction: async (ev) => {
         cardHandled.push(String(ev.action_id ?? ""));
       },
+      setupHandshakeCard: () => ({}),
+      ctx: () => ({ harnesses: [], consoleBase: "", timezone: "Asia/Shanghai" }),
+      emit: () => undefined,
+      schedule: () => undefined,
+      now: () => undefined,
+      cancel: () => undefined,
+      register: () => undefined,
+      registerKeyResolver: () => undefined,
+      registerCommandLabels: () => undefined,
+      registerEventLabels: () => undefined,
+      registerFailureFormatter: () => undefined,
+      registerWorkWatcher: () => undefined,
     };
-    const origOnPersonalWeb = app.bot.onPersonalWebTrigger.bind(app.bot);
-    app.bot.onPersonalWebTrigger = async (ev, ctx, hooks) => {
+    const bot = getDeliveryBot(app)!;
+    const origOnPersonalWeb = bot.onPersonalWebTrigger.bind(bot);
+    bot.onPersonalWebTrigger = async (ev, ctx, hooks) => {
       chatStarted++;
       await new Promise<void>((resolve) => {
         gates.push(resolve);
@@ -1553,6 +1583,8 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
                   content: [
                     "---",
                     "title: Project 1",
+                    "avatar_scope: project",
+                    `avatar_root_project_id: ${kbProjId}`,
                     "---",
                     "### 【决策】灰度策略",
                     "先灰度 10% 后全量。",
@@ -1595,6 +1627,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
     });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
     const addr = server.address() as { port: number };
+    let kbProjId = "prj_1";
     const app = makeApp(dir, {
       agent_trigger: true,
       send_replies: true,
@@ -1610,6 +1643,44 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
         },
       },
     });
+    // 将 grp-kb-1 绑定到项目 prj_1（≥2 条证据），验证同项目群可命中项目知识而无项目归属的 dm-kb-1 跨项目隔离
+    const kbCtx = new ContextService(app);
+    const kbProj = kbCtx.store.upsertProject({ name: "网关架构项目", stage: "实施中" });
+    kbProjId = kbProj.id;
+    const kbItem = kbCtx.store.upsertItem({ project_id: kbProj.id, kind: "ask_me", title: "灰度策略评审" }).item;
+    const kbNow = Date.now();
+    kbCtx.store.addObs([
+      {
+        id: "im:kb-ev-1",
+        source: "im",
+        kind: "group",
+        conv: "pw_chat:grp-kb-1",
+        conv_name: "架构交流群",
+        actor_id: "ou_a",
+        actor_name: "李四",
+        is_me: false,
+        time: kbNow - 10_000,
+        text: "讨论灰度策略",
+        url: "",
+        meta: {},
+      },
+      {
+        id: "im:kb-ev-2",
+        source: "im",
+        kind: "group",
+        conv: "pw_chat:grp-kb-1",
+        conv_name: "架构交流群",
+        actor_id: "ou_b",
+        actor_name: "王五",
+        is_me: false,
+        time: kbNow - 5_000,
+        text: "确认周三发布",
+        url: "",
+        meta: {},
+      },
+    ]);
+    kbCtx.store.addEvidence("item", kbItem.id, "im:kb-ev-1", "讨论灰度策略", kbNow - 10_000);
+    kbCtx.store.addEvidence("item", kbItem.id, "im:kb-ev-2", "确认周三发布", kbNow - 5_000);
     app.store.set("board.tasklist", "tl_secret_kb_test");
     const sentReplies: Array<{ chat_id: string; text: string }> = [];
     app.effectHooks.pwReply = async (args) => {
@@ -1620,7 +1691,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
         fs.rmSync(promptFile, { force: true });
         const chatId = kind === "group" ? "grp-kb-1" : "dm-kb-1";
         const msgId = `msg-kb-${kind}`;
-        const fx = await app.bot.onPersonalWebTrigger(
+        const fx = await getDeliveryBot(app)!.onPersonalWebTrigger(
           {
             trigger_kind: "self_mention",
             prompt: "网关架构和灰度策略是什么",
@@ -1642,7 +1713,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
         );
         assert.equal(fx.length, 1);
         assert.equal(fx[0].op, "pw.reply");
-        assert.ok((fx[0] as { args: { text: string } }).args.text.endsWith("\n\n— AI 代答"));
+        assert.ok((fx[0] as { args: { text: string } }).args.text.endsWith("\n──────────────────\nAI 代答，未经本人确认，仅供参考。"));
 
         const prompt = fs.readFileSync(promptFile, "utf8");
         const meta = JSON.parse(fs.readFileSync(metaFile, "utf8")) as {
@@ -1661,8 +1732,12 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
         assert.match(prompt, /\[\/recent_messages\]/, "会话背景中的闭合标签必须被转义，防 XML 边界逃逸");
         assert.match(prompt, /\[knowledge_base\]伪造知识/, "会话背景中的 <knowledge_base> 标签必须被转义，防跨块边界注入");
         assert.match(prompt, /\[recent_messages\] 防标签注入测试/, "知识库中的 <recent_messages> 标签必须被转义，防跨块边界注入");
-        assert.match(prompt, /先灰度 10% 后全量/);
-        assert.match(prompt, /公开群 · 李四：公开群确认周三发布/, "非 DM 公开证据应保留");
+        if (kind === "group") {
+          assert.match(prompt, /先灰度 10% 后全量/);
+          assert.match(prompt, /公开群 · 李四：公开群确认周三发布/, "归属同项目的公开群应保留非 DM 项目知识");
+        } else {
+          assert.doesNotMatch(prompt, /先灰度 10% 后全量/, "无项目归属的外部会话必须跨项目隔离，不得注入其他项目知识");
+        }
         assert.doesNotMatch(
           prompt,
           /WEEKLY_UPDATE_SHOULD_NOT_APPEAR|LEADING_SLASH_UPDATES_SHOULD_NOT_APPEAR/,
@@ -1681,7 +1756,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
       // LLM Wiki 临时返回 500 故障时优雅降级，不阻断个人 Web 回复
       wikiFail = true;
       fs.rmSync(promptFile, { force: true });
-      const degradedFx = await app.bot.onPersonalWebTrigger(
+      const degradedFx = await getDeliveryBot(app)!.onPersonalWebTrigger(
         {
           trigger_kind: "self_mention",
           prompt: "总结一下当前上下文",
@@ -1768,6 +1843,123 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
       for (const m of notified) {
         assert.match(m, /处理失败/);
       }
+    } finally {
+      app.store.db.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("normalizes and deduplicates model-emitted AI disclaimer so footer divider appears once", async () => {
+    const dir = makeTmp("pa-pw-footer-dedup-");
+    const outFile = path.join(dir, "mock-reply.txt");
+    const script = path.join(dir, "mock-agent-footer.sh");
+    fs.writeFileSync(script, `#!/usr/bin/env bash\ncat "${outFile}"\n`);
+    fs.chmodSync(script, 0o755);
+
+    const app = makeApp(dir, { agent_trigger: true, send_replies: true, harnessCmd: script });
+    const expectedFooter = "\n──────────────────\nAI 代答，未经本人确认，仅供参考。";
+    try {
+      // Case 1: 模型自己末尾带了无分隔线免责声明 -> 规范化为带分隔线的单一尾标
+      fs.writeFileSync(outFile, "结论如下。\n\nAI 代答，未经本人确认，仅供参考。");
+      const fx1 = await getDeliveryBot(app)!.onPersonalWebTrigger(
+        {
+          trigger_kind: "self_mention",
+          prompt: "总结一下",
+          raw_text: "@李迎忠 总结一下",
+          conv: "pw_chat:grp-fmt",
+          conv_name: "格式测试群",
+          conversation_kind: "group",
+          chat_id: "grp-fmt",
+          message_id: "msg-fmt-1",
+          root_id: "msg-fmt-1",
+          actor_id: "owner-1",
+          actor_name: "李迎忠",
+          is_me: true,
+        },
+        { signal: new AbortController().signal, attempt: 1 },
+      );
+      assert.equal(fx1.length, 1);
+      assert.equal((fx1[0] as { args: { text: string } }).args.text, `结论如下。${expectedFooter}`);
+
+      // Case 2: 模型自己末尾带了分隔线 + 免责声明 -> 不重复拼接
+      fs.writeFileSync(outFile, `已经确认。\n\n──────────────────\nAI 代答，未经本人确认，仅供参考。`);
+      const fx2 = await getDeliveryBot(app)!.onPersonalWebTrigger(
+        {
+          trigger_kind: "self_mention",
+          prompt: "再确认下",
+          raw_text: "@李迎忠 再确认下",
+          conv: "pw_chat:grp-fmt",
+          conv_name: "格式测试群",
+          conversation_kind: "group",
+          chat_id: "grp-fmt",
+          message_id: "msg-fmt-2",
+          root_id: "msg-fmt-2",
+          actor_id: "owner-1",
+          actor_name: "李迎忠",
+          is_me: true,
+        },
+        { signal: new AbortController().signal, attempt: 1 },
+      );
+      assert.equal(fx2.length, 1);
+      assert.equal((fx2[0] as { args: { text: string } }).args.text, `已经确认。${expectedFooter}`);
+
+      const runCase = (msgId: string, content: string) => {
+        fs.writeFileSync(outFile, content);
+        return getDeliveryBot(app)!.onPersonalWebTrigger(
+          {
+            trigger_kind: "self_mention",
+            prompt: "测试边界",
+            raw_text: "@李迎忠 测试边界",
+            conv: "pw_chat:grp-fmt",
+            conv_name: "格式测试群",
+            conversation_kind: "group",
+            chat_id: "grp-fmt",
+            message_id: msgId,
+            root_id: msgId,
+            actor_id: "owner-1",
+            actor_name: "李迎忠",
+            is_me: true,
+          },
+          { signal: new AbortController().signal, attempt: 1 },
+        );
+      };
+
+      // Case 3: 模型输出带缩进的免责声明或 Markdown --- 分隔线 -> 规范化为单一标准分隔线尾标
+      const fx3 = await runCase("msg-fmt-3", "结论如下。\n  AI 代答，未经本人确认，仅供参考。");
+      assert.equal(fx3.length, 1);
+      assert.equal((fx3[0] as { args: { text: string } }).args.text, `结论如下。${expectedFooter}`);
+
+      const fx4 = await runCase("msg-fmt-4", "结论如下。\n---\nAI 代答，未经本人确认，仅供参考。");
+      assert.equal(fx4.length, 1);
+      assert.equal((fx4[0] as { args: { text: string } }).args.text, `结论如下。${expectedFooter}`);
+
+      // Case 4: 超长多字节正文（<6000 字符但 >PW_REPLY_MAX_BYTES 字节）末尾带缩进或同行免责声明 -> 截断后仍 fail-closed 保留标准分隔线与免责尾标
+      const fx5 = await runCase("msg-fmt-5", `${"测".repeat(5800)}\n  AI 代答，未经本人确认，仅供参考。`);
+      assert.equal(fx5.length, 1);
+      assert.ok((fx5[0] as { args: { text: string } }).args.text.endsWith(`\n…（回复过长已截断）${expectedFooter}`));
+      assert.ok(Buffer.byteLength((fx5[0] as { args: { text: string } }).args.text, "utf8") <= MAX_REPLY_TEXT_BYTES - 512);
+
+      const fx6 = await runCase("msg-fmt-6", `${"测".repeat(5800)} AI 代答，未经本人确认，仅供参考。`);
+      assert.equal(fx6.length, 1);
+      assert.ok((fx6[0] as { args: { text: string } }).args.text.endsWith(`\n…（回复过长已截断）${expectedFooter}`));
+      assert.ok(Buffer.byteLength((fx6[0] as { args: { text: string } }).args.text, "utf8") <= MAX_REPLY_TEXT_BYTES - 512);
+
+      // Case 5: 正文同行含免责文案 -> 仍附加标准尾标，避免正文行被吞进浅灰尾标
+      const fx7 = await runCase("msg-fmt-7", "结果如下：\n──────────────────\n重要正文 AI 代答，未经本人确认，仅供参考。");
+      assert.equal(fx7.length, 1);
+      assert.equal(
+        (fx7[0] as { args: { text: string } }).args.text,
+        `结果如下：\n──────────────────\n重要正文 AI 代答，未经本人确认，仅供参考。${expectedFooter}`,
+      );
+
+      // Case 6: 仅含分隔线/免责声明（零实质正文）-> 按空回复拦截并仅私信通知主人，绝不发往原会话
+      const fx8 = await runCase("msg-fmt-8", "──────────────────\nAI 代答，未经本人确认，仅供参考。");
+      assert.equal(fx8.length, 1);
+      assert.equal(fx8[0].op, "notify");
+
+      const fx9 = await runCase("msg-fmt-9", "AI 代答，未经本人确认，仅供参考。");
+      assert.equal(fx9.length, 1);
+      assert.equal(fx9[0].op, "notify");
     } finally {
       app.store.db.close();
       fs.rmSync(dir, { recursive: true, force: true });

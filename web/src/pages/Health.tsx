@@ -1,28 +1,23 @@
-import { Link } from "react-router-dom";
 import type { Health, HealthItem } from "../api/types.ts";
 import { Card, Collapsible, Empty, PageHeader, Pill, Pre, QueryView, RelTime, Spinner } from "../components/ui.tsx";
 import { useCommand } from "../lib/command.ts";
 import { absTime, useNow } from "../lib/format.ts";
 import { useQuery } from "../lib/query.ts";
 
-const KIND_LABEL: Record<HealthItem["kind"], string> = { event: "飞书事件", chat: "对话", effect: "飞书写入", job: "作业", delivery: "交付" };
-const KIND_HINT: Record<HealthItem["kind"], string> = {
-  event: "收到的飞书事件处理失败，相关的消息/评论可能没有被识别。",
-  chat: "私聊或个人会话触发的 Agent 对话未能完成。",
-  effect: "要写回飞书的评论、移动卡片或私信没有成功。",
-  job: "定时作业没有跑完。",
-  delivery: "推送分支 / 创建 PR / 合并没有成功。",
+const KIND_LABEL: Record<HealthItem["kind"], string> = {
+  event: "飞书事件",
+  effect: "飞书写入",
+  job: "作业",
+  chat: "对话",
+  delivery: "交付",
 };
-
-function refLink(it: HealthItem) {
-  if (it.ref.startsWith("dispatch:"))
-    return (
-      <Link to={`/dispatches/${encodeURIComponent(it.ref)}`} className="small">
-        查看派单
-      </Link>
-    );
-  return null;
-}
+const KIND_HINT: Record<HealthItem["kind"], string> = {
+  event: "收到的飞书事件处理失败，相关的消息/评论或卡片回调可能未完成。",
+  effect: "要写回飞书的私信、卡片、草稿或文件消息没有成功。",
+  job: "定时作业没有跑完。",
+  chat: "私聊机器人或个人 Web 触发的对话处理失败。",
+  delivery: "交付动作（创建 PR / 本地合并 / 清理）失败，可在派单卡片或 CLI 重新操作。",
+};
 
 function FailedItem({ it }: { it: HealthItem }) {
   const cmd = useCommand();
@@ -40,14 +35,15 @@ function FailedItem({ it }: { it: HealthItem }) {
             <span>{KIND_HINT[it.kind]}</span>
             <span>已尝试 {it.attempts} 次</span>
             <RelTime ts={it.updated} />
-            {refLink(it)}
           </div>
         </div>
         {!it.acknowledged ? (
           <div className="row-gap">
-            <button className="btn btn-sm btn-primary" disabled={cmd.isPending(kr)} onClick={() => void cmd.run("work.retry", { id: it.id }, { key: kr, navigate: false })}>
-              {cmd.isPending(kr) && <Spinner />}重试
-            </button>
+            {it.kind !== "delivery" && (
+              <button className="btn btn-sm btn-primary" disabled={cmd.isPending(kr)} onClick={() => void cmd.run("work.retry", { id: it.id }, { key: kr, navigate: false })}>
+                {cmd.isPending(kr) && <Spinner />}重试
+              </button>
+            )}
             <button className="btn btn-sm" disabled={cmd.isPending(ka)} onClick={() => void cmd.run("work.acknowledge", { id: it.id }, { key: ka, navigate: false })}>
               {cmd.isPending(ka) && <Spinner />}忽略
             </button>
@@ -129,7 +125,6 @@ export function HealthPage() {
                           <div className="muted small row-gap">
                             <span>已尝试 {it.attempts} 次</span>
                             {it.next_at > 0 && <RelTime ts={it.next_at} prefix="下次重试 " />}
-                            {refLink(it)}
                           </div>
                           {it.error && <Pre className="pre-danger">{it.error}</Pre>}
                         </li>

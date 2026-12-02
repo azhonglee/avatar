@@ -1,3 +1,4 @@
+import type http from "node:http";
 import WebSocket, { type RawData } from "ws";
 import { WebHttpError } from "./http.ts";
 import { MAX_WIRE_BYTES } from "./proto.ts";
@@ -23,6 +24,7 @@ export interface DialWebSocketOptions {
   maxFrameBytes?: number;
   maxQueueBytes?: number;
   maxQueueFrames?: number;
+  lookup?: http.RequestOptions["lookup"];
   signal?: AbortSignal;
 }
 
@@ -85,6 +87,7 @@ export class BinaryWebSocket {
         handshakeTimeout: handshakeTimeoutMs,
         maxPayload: maxFrameBytes,
         perMessageDeflate: false,
+        ...(opts.lookup ? { lookup: opts.lookup } : {}),
       });
 
       const finish = (fn: () => void) => {

@@ -1,14 +1,39 @@
-import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
-import os from "node:os";
 import path from "node:path";
 import type { App } from "../app.ts";
-import type { ApiError, CtxConvTier, ServerEvent } from "../api/types.ts";
 import * as Q from "../api/queries.ts";
 import { CommandError } from "../commands.ts";
 import { ROOT } from "../config.ts";
+import type { ApiError, ServerEvent } from "../platform-types.ts";
 import { errMsg, log } from "../util.ts";
+import {
+  consoleBaseUrl,
+  consoleLinkUrl,
+  detectLanIp,
+  formatHost,
+  isLoopbackHost,
+  isWildcardHost,
+  resolveConsoleHost,
+  safeEqual,
+  safeNextPath,
+  serverToken,
+  signLoginTicket,
+  verifyLoginTicket,
+} from "./url.ts";
+
+export {
+  consoleBaseUrl,
+  consoleLinkUrl,
+  detectLanIp,
+  isLoopbackHost,
+  isWildcardHost,
+  resolveConsoleHost,
+  safeNextPath,
+  serverToken,
+  signLoginTicket,
+  verifyLoginTicket,
+};
 
 /**
  * 控制台服务：REST API + SSE + 静态页面。
@@ -21,124 +46,9 @@ import { errMsg, log } from "../util.ts";
  *   - 写请求要求 JSON 且同源（Origin 与 Host 一致），防 CSRF
  */
 
-const VIRTUAL_IFACE = /^(lo|docker|br-|veth|virbr|cni|flannel|kube|podman|cilium|dummy)/i;
-const TUNNEL_IFACE = /^(utun|tun|tap|wg|tailscale|zt)/i;
-
-function isPrivateLanIpv4(ip: string): boolean {
-  const parts = ip.split(".").map(Number);
-  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
-  const [a, b] = parts;
-  return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
-}
-
-function isCgnatIpv4(ip: string): boolean {
-  const parts = ip.split(".").map(Number);
-  return parts.length === 4 && parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127;
-}
-
-/** 选一个最合适的局域网 IPv4（优先物理网卡上的私网地址，避开 docker/网桥/link-local）。 */
-export function detectLanIp(ifaces?: NodeJS.Dict<os.NetworkInterfaceInfo[]>): string | undefined {
-  let map = ifaces;
-  if (!map) {
-    try {
-      map = os.networkInterfaces();
-    } catch {
-      return undefined;
-    }
-  }
-  let best: { ip: string; score: number } | undefined;
-  for (const [name, list] of Object.entries(map)) {
-    for (const info of list ?? []) {
-      const family = String(info.family);
-      if (info.internal || family !== "IPv4" || !info.address || info.address === "0.0.0.0" || info.address.startsWith("169.254.")) continue;
-      let score = VIRTUAL_IFACE.test(name) ? 10 : TUNNEL_IFACE.test(name) ? 50 : 100;
-      score += isPrivateLanIpv4(info.address) ? 30 : isCgnatIpv4(info.address) ? 20 : 10;
-      if (!best || score > best.score) best = { ip: info.address, score };
-    }
-  }
-  return best?.ip;
-}
-
-export function isWildcardHost(host: string): boolean {
-  const h = host.trim().replace(/^\[|\]$/g, "");
-  return !h || h === "0.0.0.0" || h === "::";
-}
-
-export function isLoopbackHost(host: string): boolean {
-  const h = host.trim().toLowerCase().replace(/^\[|\]$/g, "");
-  return h === "127.0.0.1" || h === "localhost" || h === "::1";
-}
-
-function formatHost(host: string): string {
-  const h = host.trim().replace(/^\[|\]$/g, "");
-  return h.includes(":") ? `[${h}]` : h;
-}
-
-/** 解析对外展示的控制台主机名：监听通配地址（0.0.0.0 / ::）时优先使用本机局域网 IP，无可用网卡时回退 127.0.0.1。 */
-export function resolveConsoleHost(host: string, ifaces?: NodeJS.Dict<os.NetworkInterfaceInfo[]>): string {
-  return isWildcardHost(host) ? (detectLanIp(ifaces) ?? "127.0.0.1") : host.trim().replace(/^\[|\]$/g, "");
-}
-
-/** 构造控制台基址（形如 http://<局域网IP>:7878）。 */
-export function consoleBaseUrl(host: string, port: number, ifaces?: NodeJS.Dict<os.NetworkInterfaceInfo[]>): string {
-  return `http://${formatHost(resolveConsoleHost(host, ifaces))}:${port}`;
-}
-
 const COOKIE = "pa_session";
-const LOGIN_TICKET_TTL_MS = 7 * 86_400_000;
 const MAX_BODY = 1024 * 1024;
 const WEB_DIST = path.join(ROOT, "web", "dist");
-
-export function serverToken(app: App, rotate = false): string {
-  let t = app.store.get("server.token");
-  if (!t || rotate) {
-    t = randomBytes(24).toString("base64url");
-    app.store.set("server.token", t);
-  }
-  return t;
-}
-
-/** 用主令牌签发短期无状态登录票据（`<expMs>.<hmac-sha256-base64url>`），供发给本人的飞书卡片链接免登；轮换主令牌即刻失效。 */
-export function signLoginTicket(token: string, ttlMs = LOGIN_TICKET_TTL_MS, now = Date.now()): string {
-  const exp = String(Math.floor(now + ttlMs));
-  const sig = createHmac("sha256", token).update(`login:${exp}`).digest("base64url");
-  return `${exp}.${sig}`;
-}
-
-export function verifyLoginTicket(token: string, ticket: string, now = Date.now()): boolean {
-  if (!token || !ticket) return false;
-  const parts = ticket.split(".");
-  if (parts.length !== 2) return false;
-  const [expStr, sig] = parts;
-  if (!/^\d+$/.test(expStr) || !sig) return false;
-  const exp = Number(expStr);
-  if (!Number.isSafeInteger(exp) || exp < now) return false;
-  const expected = createHmac("sha256", token).update(`login:${expStr}`).digest("base64url");
-  return safeEqual(sig, expected);
-}
-
-/** 校验并规范化登录后跳转的站内相对路径，拦截开放重定向（`//evil`、`/\evil`、外链、控制字符等）。 */
-export function safeNextPath(raw: string | null | undefined): string {
-  if (!raw || !raw.startsWith("/") || raw.startsWith("//") || raw.startsWith("/\\") || /[\x00-\x1f\x7f]/.test(raw)) return "/";
-  try {
-    const u = new URL(raw, "http://local.invalid");
-    if (u.origin !== "http://local.invalid") return "/";
-    return `${u.pathname}${u.search}${u.hash}`;
-  } catch {
-    return "/";
-  }
-}
-
-/** 构造控制台链接；提供 ticket 时经 `/login?ticket=...&next=...` 写入 Cookie 后再跳目标页。 */
-export function consoleLinkUrl(base: string, targetPath = "/", ticket?: string): string {
-  if (!base) return "";
-  const clean = base.replace(/\/+$/, "");
-  const next = safeNextPath(targetPath);
-  if (!ticket) return `${clean}${next}`;
-  const qs = new URLSearchParams({ ticket });
-  if (next !== "/") qs.set("next", next);
-  return `${clean}/login?${qs.toString()}`;
-}
 
 class HttpError extends Error {
   status: number;
@@ -159,12 +69,6 @@ const STATUS: Record<ApiError["error"]["code"], number> = {
   unavailable: 503,
   internal: 500,
 };
-
-function safeEqual(a: string, b: string): boolean {
-  const x = Buffer.from(a);
-  const y = Buffer.from(b);
-  return x.length === y.length && timingSafeEqual(x, y);
-}
 
 function cookies(req: http.IncomingMessage): Record<string, string> {
   const out: Record<string, string> = {};
@@ -274,10 +178,6 @@ export async function startServer(app: App, o: { version: string; port?: number;
       lastBus = Date.now();
       broadcast({ type: "work", ...e });
     }),
-    app.bus.on("candidate.created", (e) => {
-      lastBus = Date.now();
-      broadcast({ type: "candidate", signal_id: e.signalId });
-    }),
     app.bus.on("command.executed", (e) => broadcast({ type: "command", name: e.name, ok: e.ok, target: e.target })),
     // 飞书写入落定（如草稿已发送）：控制台据此刷新对应资源
     app.bus.on("effect.settled", (e) => broadcast({ type: "work", id: e.id, kind: "effect", ref: e.ref, state: e.state, terminal: true })),
@@ -346,10 +246,6 @@ export async function startServer(app: App, o: { version: string; port?: number;
     if (m !== "GET" && m !== "HEAD" && !sameOrigin(req)) throw new HttpError(403, "forbidden", "跨站请求被拒绝");
 
     const seg = pathname.slice(5).split("/").map(decodeURIComponent); // 去掉 /api/
-    const need = <T>(v: T | undefined, what: string): T => {
-      if (v === undefined) throw new HttpError(404, "not_found", `${what}不存在`);
-      return v;
-    };
     const ext = <K extends keyof App["ext"]>(k: K): NonNullable<App["ext"][K]> => {
       const v = app.ext[k];
       if (!v) throw new HttpError(501, "unavailable", "该功能未启用");
@@ -360,33 +256,6 @@ export async function startServer(app: App, o: { version: string; port?: number;
       switch (seg[0]) {
         case "meta":
           return send(res, 200, Q.meta(app, o.version));
-        case "overview":
-          return send(res, 200, Q.overview(app));
-        case "dispatches":
-          if (!seg[1])
-            return send(
-              res,
-              200,
-              Q.listDispatches(app, {
-                filter: (url.searchParams.get("filter") as Q.DispatchFilter) ?? "all",
-                q: url.searchParams.get("q") ?? undefined,
-                limit: Number(url.searchParams.get("limit") ?? 200),
-              }),
-            );
-          if (seg[2] === "diff") return send(res, 200, need(await Q.dispatchDiff(app, seg[1]), "派单"));
-          return send(res, 200, need(await Q.dispatchDetail(app, seg[1]), "派单"));
-        case "steps":
-          if (seg[2] === "log") return send(res, 200, need(Q.stepLog(app, Number(seg[1]), Number(url.searchParams.get("offset") ?? 0)), "步骤"));
-          break;
-        case "candidates":
-          return send(
-            res,
-            200,
-            ext("candidates").list({
-              days: Number(url.searchParams.get("days") ?? 14),
-              feedback: (url.searchParams.get("feedback") as "" | "confirmed" | "rejected" | "all") ?? "all",
-            }),
-          );
         case "jobs":
           return send(res, 200, Q.jobs(app));
         case "health":
@@ -404,43 +273,6 @@ export async function startServer(app: App, o: { version: string; port?: number;
           return send(res, 200, Q.auditViews(app, url.searchParams.get("target") ?? undefined, Number(url.searchParams.get("limit") ?? 100)));
         case "commands":
           return send(res, 200, app.commands.names());
-        case "context": {
-          const c = ext("context");
-          const q = (k: string) => url.searchParams.get(k) ?? undefined;
-          switch (seg[1]) {
-            case "today":
-              return send(res, 200, c.today());
-            case "projects":
-              if (seg[2]) return send(res, 200, need(c.project(seg[2]), "项目"));
-              return send(res, 200, c.projects({ legacy: q("legacy") === "1" }));
-            case "items":
-              if (seg[2]) return send(res, 200, need(c.item(seg[2]), "事项"));
-              return send(res, 200, c.items({ status: q("status"), kind: q("kind"), project: q("project"), q: q("q") }));
-            case "knowledge":
-              return send(res, 200, c.knowledge({ q: q("q"), project: q("project") }));
-            case "updates":
-              return send(res, 200, c.updates({ days: Number(q("days") ?? 7) || 7, project: q("project") }));
-            case "people":
-              return send(res, 200, c.people());
-            case "convs": {
-              const rawTier = q("tier");
-              const tier =
-                rawTier === "focus" || rawTier === "digest" || rawTier === "cold" || rawTier === "muted" || rawTier === "all"
-                  ? (rawTier as CtxConvTier | "all")
-                  : undefined;
-              return send(res, 200, c.convs({ tier }));
-            }
-            case "conflicts":
-              return send(res, 200, c.conflicts((q("status") as "open" | "resolved" | undefined) ?? undefined));
-            case "drafts":
-              return send(res, 200, c.drafts(q("status")));
-            case "sessions":
-              return send(res, 200, c.sessions());
-            case "status":
-              return send(res, 200, c.status());
-          }
-          break;
-        }
         case "events": {
           res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store", Connection: "keep-alive", ...SECURITY_HEADERS });
           res.write(`data: ${JSON.stringify({ type: "ping", at: Date.now() } satisfies ServerEvent)}\n\n`);
@@ -458,6 +290,15 @@ export async function startServer(app: App, o: { version: string; port?: number;
       const body = await readJson(req);
       const r = await ext("settings").put(body);
       return send(res, r.ok ? 200 : 400, r);
+    }
+    const domainRes = await app.routes.dispatch({
+      method: m,
+      seg,
+      url,
+      readJson: () => readJson(req),
+    });
+    if (domainRes !== undefined) {
+      return send(res, domainRes.status ?? 200, domainRes.body);
     }
     throw new HttpError(404, "not_found", `没有这个接口：${m} ${pathname}`);
   };

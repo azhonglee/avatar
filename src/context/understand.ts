@@ -1,7 +1,7 @@
 import path from "node:path";
 import { z } from "zod";
 import type { App } from "../app.ts";
-import type { CtxItemKind, CtxPriority } from "../api/types.ts";
+import type { CtxItemKind, CtxPriority } from "./types.ts";
 import { loadPrompt, runHarness } from "../harness.ts";
 import { errMsg, log, render, truncate } from "../util.ts";
 import {
@@ -355,7 +355,7 @@ export class Understander {
   apply(out: UnderstandOut, obs: Obs[], fresh: string[]): ApplyResult {
     const res = emptyResult();
     const byId = new Map(obs.map((o) => [o.id, o]));
-    const auto = this.cfg.context.autonomy;
+    const auto = this.cfg.context.proactive.autonomy;
     const minConf = this.cfg.context.min_confidence;
     const validEv = (evs: { obs_id: string; quote: string }[]) => evs.filter((e) => byId.has(e.obs_id));
     const latestTime = (evs: { obs_id: string }[]) => Math.max(0, ...evs.map((e) => byId.get(e.obs_id)?.time ?? 0)) || Date.now();

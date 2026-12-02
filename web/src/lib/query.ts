@@ -32,7 +32,7 @@ export interface QueryState<T> {
 }
 
 export interface QueryOptions {
-  /** 被这些标签 invalidate 时重新拉取；缺省用路径第一段（/api/overview → overview） */
+  /** 被这些标签 invalidate 时重新拉取；缺省用路径第一段（/api/health → health） */
   tags?: readonly string[];
   /** 合并短时间内的多次 invalidate（毫秒） */
   debounceMs?: number;

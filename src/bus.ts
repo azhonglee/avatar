@@ -7,12 +7,12 @@ import { EventEmitter } from "node:events";
 export interface BusEvents {
   /** 账本里一项工作发生了变化（入队、状态迁移、取消请求、重新激活） */
   "work.changed": { id: string; kind: string; ref: string; state: string; terminal: boolean };
-  /** 分诊识别出候选任务并已建卡 */
-  "candidate.created": { signalId: string; taskGuid: string; summary: string; section: string };
   /** 一条飞书写入（outbox effect）落定：成功、跳过或重试耗尽。ref 是产生它的工作 */
   "effect.settled": { id: string; ref: string; state: string };
   /** 命令执行完成（审计已写入） */
   "command.executed": { name: string; source: string; ok: boolean; target: string };
+  /** 卡片服务完成注册（允许测试或后注册场景重新挂载各域卡片） */
+  "cards.registered": Record<string, never>;
 }
 
 export type BusEvent = keyof BusEvents;

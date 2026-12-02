@@ -1,6 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import type { CtxConvOverride, CtxDraftKind, CtxItemKind, CtxItemStatus, CtxPriority, CtxSource } from "../api/types.ts";
+import { isRealActorName, isRealConvName, realConvName } from "../util.ts";
+import type { CtxConvOverride, CtxDraftKind, CtxItemKind, CtxItemStatus, CtxPriority, CtxSource } from "./types.ts";
+
+export { isRealActorName, isRealConvName, realConvName };
 
 /**
  * 工作图谱存储：观测（原始信号）→ 项目 / 事项 / 知识 / 动态 / 人 / 冲突 / 草稿，每条事实挂证据。
@@ -163,28 +166,6 @@ export function norm(s: string): string {
 }
 
 /** 提取真实会话名：剥离 "私聊：" 前缀后排除占位名（空 / "私聊" / "本人" / 纯数字）；群聊排除 "群聊" / "群聊(...)" */
-export function realConvName(s: string): string {
-  const t = s.trim();
-  if (!t) return "";
-  if (t.startsWith("私聊：")) {
-    const rest = t.slice("私聊：".length).trim();
-    if (!rest || rest === "私聊" || rest === "本人" || !isRealActorName(rest)) return "";
-    return rest;
-  }
-  if (/^(群聊|私聊)($|\()/.test(t)) return "";
-  return t;
-}
-
-/** 占位会话名（个人 Web 未查到名称时的“群聊(…)”/“私聊：数字”，或 lark-cli 缺 chat_name 时的“群聊”/“私聊”）不能证明是同一会话 */
-export function isRealConvName(s: string): boolean {
-  return !!realConvName(s);
-}
-
-/** 个人 Web 拿不到姓名时 actor_name 是原生数字 ID，不能用来比对 */
-export function isRealActorName(s: string): boolean {
-  return !!s && !/^\d+$/.test(s);
-}
-
 function grams(s: string): Set<string> {
   const n = norm(s);
   const g = new Set<string>();
@@ -425,6 +406,10 @@ export class ContextStore {
 
   mutedConvs(): { conv: string; name: string }[] {
     return this.db.prepare("SELECT conv, name FROM ctx_mute_conv").all() as { conv: string; name: string }[];
+  }
+
+  isConvMuted(conv: string): boolean {
+    return this.db.prepare("SELECT 1 FROM ctx_mute_conv WHERE conv = ?").get(conv) != null;
   }
 
   /** 设置会话关注覆盖模式：muted 统一写 ctx_mute_conv，auto 清空覆盖，focus / digest / cold 写 ctx_conv_pref。 */
@@ -771,6 +756,14 @@ export class ContextStore {
     return Number(this.db.prepare("UPDATE ctx_item SET status = 'open', snooze_until = NULL WHERE status = 'snoozed' AND snooze_until IS NOT NULL AND snooze_until <= ?").run(now).changes);
   }
 
+  /** 查询带委托记录（meta.delegations[] 非空）的事项，供工作上下文周期对账使用。 */
+  itemsWithDelegations(limit = 500): ItemRow[] {
+    const rows = this.db
+      .prepare("SELECT * FROM ctx_item WHERE json_type(meta, '$.delegations') = 'array' AND json_array_length(meta, '$.delegations') > 0 ORDER BY last_seen DESC LIMIT ?")
+      .all(limit) as Row[];
+    return rows.map((r) => this.toItem(r));
+  }
+
   // ───────── 证据 ─────────
 
   addEvidence(entity: string, entityId: string, obsId: string, quote: string, time: number): void {
@@ -841,6 +834,14 @@ export class ContextStore {
     const id = newId("upd");
     this.db.prepare("INSERT INTO ctx_update (id, project_id, time, summary, created) VALUES (?, ?, ?, ?, ?)").run(id, u.project_id, u.time, u.summary, Date.now());
     return { id, ...u, created: Date.now() };
+  }
+
+  /** 按确定性主键（如 `dlv:<dispatchId>:<milestone>`）幂等写入项目动态，重复事件与对账绝不重复落库。 */
+  addDedupUpdate(id: string, u: { project_id: string; time: number; summary: string }): boolean {
+    const r = this.db
+      .prepare("INSERT OR IGNORE INTO ctx_update (id, project_id, time, summary, created) VALUES (?, ?, ?, ?, ?)")
+      .run(id, u.project_id, u.time, u.summary, Date.now());
+    return Number(r.changes ?? 0) > 0;
   }
 
   updates(f: { since?: number; project_id?: string; limit?: number } = {}): UpdateRow[] {
@@ -963,12 +964,27 @@ export class ContextStore {
     return rows.map((r) => this.toDraft(r)).filter((d) => (!f.status || f.status.includes(d.status)) && (!f.item_id || d.item_id === f.item_id));
   }
 
-  setDraft(id: string, patch: { status?: DraftRow["status"]; content?: string; error?: string; target?: Record<string, string> }): void {
+  /** 查找同一来源与标题尚未确认的知识沉淀提案草稿（幂等防重）。 */
+  findProposedKbDraft(provenanceRef: string, title: string): DraftRow | undefined {
+    return this.drafts({ status: ["proposed"] }).find(
+      (d) => d.kind === "kb_entry" && d.target.provenance_ref === provenanceRef && norm(d.target.title ?? "") === norm(title),
+    );
+  }
+
+  setDraft(id: string, patch: { status?: DraftRow["status"]; content?: string; error?: string; target?: Record<string, string>; target_label?: string }): void {
     const d = this.draft(id);
     if (!d) return;
     this.db
-      .prepare("UPDATE ctx_draft SET status = ?, content = ?, error = ?, target = ?, updated = ? WHERE id = ?")
-      .run(patch.status ?? d.status, patch.content ?? d.content, patch.error ?? d.error, JSON.stringify(patch.target ?? d.target), Date.now(), id);
+      .prepare("UPDATE ctx_draft SET status = ?, content = ?, error = ?, target = ?, target_label = ?, updated = ? WHERE id = ?")
+      .run(
+        patch.status ?? d.status,
+        patch.content ?? d.content,
+        patch.error ?? d.error,
+        JSON.stringify(patch.target ?? d.target),
+        patch.target_label ?? d.target_label,
+        Date.now(),
+        id,
+      );
   }
 
   /** 草稿状态的比较并交换：只有当前状态在 from 里才改（卡片和控制台同时操作只有一次生效） */

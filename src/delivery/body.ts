@@ -1,6 +1,6 @@
-import type { DeliveryStatus } from "../api/types.ts";
+import type { DeliveryStatus } from "../sync.ts";
 import { truncate } from "../util.ts";
-import type { CheckResult, DispatchPayload } from "../workflows/dispatch.ts";
+import type { CheckResult, DispatchPayload } from "./dispatch.ts";
 
 /** 交付的纯函数：标题、正文、前置条件判断（单元测试覆盖）。 */
 
@@ -31,6 +31,8 @@ export interface DeliveryPayload {
   url?: string;
   /** 结果说明 / 失败原因（中文） */
   message?: string;
+  /** 事务内单调递增修订号（源自 kv['delivery.rev']，防反向同步乱序覆盖） */
+  delivery_rev?: number;
 }
 
 const DELIVERABLE = ["accepted", "unverified", "needs_human"];

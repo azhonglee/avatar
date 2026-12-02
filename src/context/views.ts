@@ -1,6 +1,7 @@
 import type { App } from "../app.ts";
 import type {
   CtxConflictView,
+  CtxDelegationRecord,
   CtxDraftView,
   CtxEvidenceView,
   CtxItemDetail,
@@ -14,7 +15,7 @@ import type {
   CtxStatus,
   CtxToday,
   CtxUpdateView,
-} from "../api/types.ts";
+} from "./types.ts";
 import { defaultDraftKind } from "./drafts.ts";
 import { FocusManager } from "./focus.ts";
 import { SessionManager } from "./brain.ts";
@@ -30,6 +31,54 @@ const HOUR = 3_600_000;
 
 const KIND_BASE: Record<string, number> = { ask_me: 30, my_commitment: 25, risk: 25, meeting_action: 15, todo: 15, waiting_on: 8 };
 const KIND_TEXT: Record<string, string> = { ask_me: "别人在等你", my_commitment: "你答应过", risk: "风险", meeting_action: "会议行动项", todo: "待办", waiting_on: "你在等别人" };
+
+const VALID_DISPATCH_STATES = new Set<CtxDelegationRecord["state"]>([
+  "queued",
+  "executing",
+  "verifying",
+  "accepted",
+  "unverified",
+  "needs_human",
+  "errored",
+  "cancelled",
+]);
+const VALID_DELIVERY_STATUSES = new Set<CtxDelegationRecord["delivery"]>([
+  "none",
+  "pending",
+  "pr_open",
+  "merged_local",
+  "discarded",
+  "failed",
+]);
+
+export function parseItemDelegations(meta: Record<string, unknown>): CtxDelegationRecord[] {
+  const raw = meta.delegations;
+  if (!Array.isArray(raw)) return [];
+  const out: CtxDelegationRecord[] = [];
+  for (const r of raw) {
+    if (!r || typeof r !== "object") continue;
+    const o = r as Record<string, unknown>;
+    if (typeof o.dispatch_id !== "string" || !o.dispatch_id) continue;
+    const state =
+      typeof o.state === "string" && VALID_DISPATCH_STATES.has(o.state as CtxDelegationRecord["state"])
+        ? (o.state as CtxDelegationRecord["state"])
+        : "queued";
+    const delivery =
+      typeof o.delivery === "string" && VALID_DELIVERY_STATUSES.has(o.delivery as CtxDelegationRecord["delivery"])
+        ? (o.delivery as CtxDelegationRecord["delivery"])
+        : "none";
+    out.push({
+      dispatch_id: o.dispatch_id,
+      rev: typeof o.rev === "number" ? o.rev : 0,
+      state,
+      delivery,
+      delivery_url: typeof o.delivery_url === "string" ? o.delivery_url : "",
+      summary: typeof o.summary === "string" ? o.summary : "",
+      updated: typeof o.updated === "number" ? o.updated : 0,
+    });
+  }
+  return out.sort((a, b) => b.rev - a.rev || b.updated - a.updated);
+}
 
 export function startOfDay(tz: string, now = Date.now()): number {
   const parts = new Intl.DateTimeFormat("en-US", { timeZone: tz, hour: "numeric", minute: "numeric", second: "numeric", hourCycle: "h23" })
@@ -153,6 +202,7 @@ export class ContextViews {
       feedback: it.feedback,
       url: String(it.meta.url ?? "") || this.store.lastEvidenceObs("item", it.id)?.url || "",
       draft_kind: it.status === "open" ? (defaultDraftKind(it) ?? "") : "",
+      ...(parseItemDelegations(it.meta).length ? { delegations: parseItemDelegations(it.meta) } : {}),
     };
   }
 

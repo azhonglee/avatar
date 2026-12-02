@@ -46,16 +46,13 @@ afterEach(() => {
 
 describe("eventTags", () => {
   it("maps ServerEvent variants to affected query tags", () => {
-    expect(eventTags({ type: "work", id: "dispatch:1", kind: "dispatch", ref: "t1", state: "executing", terminal: false })).toEqual([
-      "overview",
-      "dispatches",
-      "dispatch:dispatch:1",
-      "card:t1",
+    expect(eventTags({ type: "work", id: "dispatch:1", kind: "dispatch", ref: "ctx:i1", state: "executing", terminal: false })).toEqual([
+      "context",
       "usage",
     ]);
-    expect(eventTags({ type: "work", id: "job:1", kind: "job", ref: "kb", state: "done", terminal: true })).toEqual(["jobs", "health", "overview"]);
-    expect(eventTags({ type: "candidate", signal_id: "s1" })).toEqual(["candidates", "overview"]);
-    expect(eventTags({ type: "command", name: "dispatch.cancel", ok: true, target: "dispatch:1" })).toEqual(["dispatch:dispatch:1", "audit"]);
+    expect(eventTags({ type: "work", id: "job:1", kind: "job", ref: "kb", state: "done", terminal: true })).toEqual(["jobs", "health"]);
+    expect(eventTags({ type: "work", id: "ctx:1", kind: "context", ref: "cycle", state: "done", terminal: true })).toEqual(["context", "setup"]);
+    expect(eventTags({ type: "command", name: "context.item_done", ok: true, target: "itm_1" })).toEqual(["context", "audit"]);
     expect(eventTags({ type: "command", name: "setup.verify_card", ok: true, target: "hs_1" })).toEqual(["setup", "audit"]);
     expect(eventTags({ type: "work", id: "fx:1", kind: "effect", ref: "card:setup:hs_1", state: "done", terminal: true })).toEqual(["setup", "health"]);
     expect(eventTags({ type: "refresh" })).toBe("all");
@@ -66,12 +63,12 @@ describe("eventTags", () => {
 describe("useServerEvents + useQuery integration", () => {
   function Harness() {
     const live = useServerEvents(true);
-    const dispatch = useQuery<{ count: number }>("/api/dispatches/dispatch%3A1", { tags: ["dispatch:dispatch:1"], debounceMs: 10 });
+    const context = useQuery<{ count: number }>("/api/context/today", { tags: ["context"], debounceMs: 10 });
     const jobs = useQuery<{ count: number }>("/api/jobs", { tags: ["jobs"], debounceMs: 10 });
     return (
       <div>
         <div data-testid="live">{live}</div>
-        <div data-testid="dispatch">{dispatch.data?.count ?? "loading"}</div>
+        <div data-testid="context">{context.data?.count ?? "loading"}</div>
         <div data-testid="jobs">{jobs.data?.count ?? "loading"}</div>
       </div>
     );
@@ -79,12 +76,12 @@ describe("useServerEvents + useQuery integration", () => {
 
   it("refetches only matching queries on work event and all queries on refresh", async () => {
     globalThis.EventSource = MockEventSource as unknown as typeof EventSource;
-    const calls: Record<string, number> = { dispatch: 0, jobs: 0 };
+    const calls: Record<string, number> = { context: 0, jobs: 0 };
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = String(input);
-      if (url.startsWith("/api/dispatches/")) {
-        calls.dispatch++;
-        return new Response(JSON.stringify({ count: calls.dispatch }), { status: 200 });
+      if (url === "/api/context/today") {
+        calls.context++;
+        return new Response(JSON.stringify({ count: calls.context }), { status: 200 });
       }
       if (url === "/api/jobs") {
         calls.jobs++;
@@ -95,7 +92,7 @@ describe("useServerEvents + useQuery integration", () => {
 
     render(<Harness />);
     await waitFor(() => {
-      expect(screen.getByTestId("dispatch").textContent).toBe("1");
+      expect(screen.getByTestId("context").textContent).toBe("1");
       expect(screen.getByTestId("jobs").textContent).toBe("1");
     });
 
@@ -106,12 +103,12 @@ describe("useServerEvents + useQuery integration", () => {
     act(() => es.emitOpen());
     expect(screen.getByTestId("live").textContent).toBe("open");
 
-    // Matching dispatch event -> refetches dispatch only
+    // Matching context event -> refetches context only
     act(() => {
-      es.emitData({ type: "work", id: "dispatch:1", kind: "dispatch", ref: "task1", state: "verifying", terminal: false });
+      es.emitData({ type: "work", id: "ctx:1", kind: "context", ref: "cycle", state: "done", terminal: true });
     });
     await waitFor(() => {
-      expect(screen.getByTestId("dispatch").textContent).toBe("2");
+      expect(screen.getByTestId("context").textContent).toBe("2");
     });
     expect(screen.getByTestId("jobs").textContent).toBe("1");
 
@@ -120,7 +117,7 @@ describe("useServerEvents + useQuery integration", () => {
       es.emitData({ type: "refresh" });
     });
     await waitFor(() => {
-      expect(screen.getByTestId("dispatch").textContent).toBe("3");
+      expect(screen.getByTestId("context").textContent).toBe("3");
       expect(screen.getByTestId("jobs").textContent).toBe("2");
     });
 
@@ -130,7 +127,7 @@ describe("useServerEvents + useQuery integration", () => {
     act(() => es.emitOpen());
     expect(screen.getByTestId("live").textContent).toBe("open");
     await waitFor(() => {
-      expect(screen.getByTestId("dispatch").textContent).toBe("4");
+      expect(screen.getByTestId("context").textContent).toBe("4");
       expect(screen.getByTestId("jobs").textContent).toBe("3");
     });
   });

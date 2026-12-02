@@ -1,3 +1,6 @@
+import { randomBytes } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import type { Config } from "./config.ts";
 import { deepFind, runProcess } from "./util.ts";
 
@@ -79,6 +82,17 @@ export class Lark {
     await this.run(args, { as: "bot", input: markdown });
   }
 
+  /**
+   * 以机器人身份给本人发送文件消息（如完整 .patch 补丁或超长审查/校验报告）。
+   * relPath 必须是相对 dataDir 的安全路径（不含 .. 且不越界），与 lark-cli --file 约束一致。
+   */
+  async sendOwnerFile(relPath: string, idempotencyKey?: string): Promise<void> {
+    const clean = resolveSafeDataRelPath(this.cfg.dataDir, relPath);
+    const args = ["im", "+messages-send", "--user-id", this.cfg.owner.open_id, "--file", clean.relPosix];
+    if (idempotencyKey) args.push("--idempotency-key", idempotencyKey.slice(0, 50));
+    await this.run(args, { as: "bot" });
+  }
+
   /** 给指定消息添加飞书表情回应（默认以机器人身份调用开放平台 im.reactions.create），返回 reaction_id（若有）。 */
   async addReaction(
     messageId: string,
@@ -124,6 +138,25 @@ export class Lark {
       { as: opts.as ?? "bot", timeoutMs: opts.timeoutMs ?? 10_000, signal: opts.signal },
     );
   }
+
+  /** 按开放平台 chat_id（`oc_*`）查询群名称；用于模式 2 独立解析 `delivery.gateway.deny_chats` 中的 `oc_*` 规则。 */
+  async getChatName(openChatId: string, opts: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<string> {
+    const cid = openChatId.trim();
+    if (!cid.startsWith("oc_")) return "";
+    const args = ["im", "chats", "get", "--params", JSON.stringify({ chat_id: cid })];
+    const timeoutMs = opts.timeoutMs ?? 5_000;
+    for (const as of ["user", "bot"] as const) {
+      if (opts.signal?.aborted) return "";
+      try {
+        const out = await this.run(args, { as, timeoutMs, signal: opts.signal });
+        const name = deepFind(out, "name");
+        if (typeof name === "string" && name.trim()) return name.trim();
+      } catch {
+        // 降级尝试另一身份或返回空交由调用方 fail-closed 处理
+      }
+    }
+    return "";
+  }
 }
 
 /** 从 lark-cli auth status（裸 JSON 或信封解包后）里提取当前用户的 open_id。 */
@@ -131,6 +164,138 @@ export function extractOwnerOpenId(status: Record<string, unknown>): string {
   const ids = (status.identities ?? {}) as Record<string, { openId?: string; open_id?: string } | undefined>;
   const id = ids.user?.openId ?? ids.user?.open_id ?? deepFind(status, "open_id") ?? deepFind(status, "user_open_id") ?? deepFind(status, "openId") ?? "";
   return String(id);
+}
+
+/** 校验并规范化相对 dataDir 的附件路径（拒绝绝对路径、..、符号链接与 realpath 越界）。 */
+export function resolveSafeDataRelPath(dataDir: string, relPath: string): { relPosix: string; fullPath: string } {
+  const raw = relPath.trim().replace(/\\/g, "/");
+  if (!raw || raw.startsWith("/") || raw.split("/").some((seg) => seg === "" || seg === "." || seg === "..")) {
+    throw new Error(`非法的附件相对路径：${relPath}`);
+  }
+  const root = path.resolve(dataDir);
+  const fullPath = path.resolve(root, raw);
+  if (!fullPath.startsWith(root + path.sep)) {
+    throw new Error(`附件路径越界：${relPath}`);
+  }
+  if (!fs.existsSync(fullPath)) {
+    throw new Error(`附件文件不存在：${raw}`);
+  }
+  const lst = fs.lstatSync(fullPath);
+  if (lst.isSymbolicLink() || !lst.isFile()) {
+    throw new Error(`附件文件非法或不允许符号链接：${raw}`);
+  }
+  const realRoot = fs.realpathSync(root);
+  const realFull = fs.realpathSync(fullPath);
+  if (!realFull.startsWith(realRoot + path.sep)) {
+    throw new Error(`附件路径越界（符号链接逃逸）：${relPath}`);
+  }
+  return { relPosix: path.relative(realRoot, realFull).split(path.sep).join("/"), fullPath: realFull };
+}
+
+const DEFAULT_ATTACHMENT_MAX_AGE_MS = 14 * 86_400_000;
+const DEFAULT_ATTACHMENT_MAX_FILES = 200;
+const DEFAULT_ATTACHMENT_GRACE_MS = 60_000;
+
+/**
+ * 清理 `<dataDir>/attachments/` 下过旧或超额的补丁/报告附件（防止磁盘无限累积）。
+ * 跳过符号链接、子目录与最近 minGraceMs（默认 60s）内写入的在途附件。
+ */
+export function pruneAttachmentFiles(
+  dataDir: string,
+  opts: { maxAgeMs?: number; maxFiles?: number; minGraceMs?: number; now?: number } = {},
+): number {
+  const dir = path.join(path.resolve(dataDir), "attachments");
+  let entries: fs.Dirent[];
+  try {
+    if (fs.lstatSync(dir).isSymbolicLink()) return 0;
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  const now = opts.now ?? Date.now();
+  const maxAgeMs = opts.maxAgeMs ?? DEFAULT_ATTACHMENT_MAX_AGE_MS;
+  const maxFiles = opts.maxFiles ?? DEFAULT_ATTACHMENT_MAX_FILES;
+  const minGraceMs = opts.minGraceMs ?? DEFAULT_ATTACHMENT_GRACE_MS;
+
+  const files: { full: string; mtimeMs: number }[] = [];
+  for (const ent of entries) {
+    if (!ent.isFile() || ent.isSymbolicLink()) continue;
+    const full = path.join(dir, ent.name);
+    try {
+      const st = fs.lstatSync(full);
+      if (!st.isFile() || st.isSymbolicLink()) continue;
+      files.push({ full, mtimeMs: st.mtimeMs });
+    } catch {
+      // ignore races
+    }
+  }
+  files.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  let removed = 0;
+  for (let i = 0; i < files.length; i++) {
+    const f = files[i];
+    const age = now - f.mtimeMs;
+    if (age < minGraceMs) continue;
+    if (age > maxAgeMs || i >= maxFiles) {
+      try {
+        fs.unlinkSync(f.full);
+        removed++;
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return removed;
+}
+
+/** 将内容写入 `<dataDir>/attachments/<safeName>`，返回供 `file.send` / `lark-cli --file` 使用的相对路径。 */
+export function writeAttachmentFile(dataDir: string, filename: string, content: string): string {
+  const safe = path.basename(filename).replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^\.+/, "") || `file-${Date.now()}.txt`;
+  const root = path.resolve(dataDir);
+  fs.mkdirSync(root, { recursive: true });
+  const dir = path.join(root, "attachments");
+  try {
+    if (fs.lstatSync(dir).isSymbolicLink()) throw new Error(`附件目录不允许符号链接：${dir}`);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+  }
+  fs.mkdirSync(dir, { recursive: true });
+  const realRoot = fs.realpathSync(root);
+  const realDir = fs.realpathSync(dir);
+  if (!realDir.startsWith(realRoot + path.sep)) {
+    throw new Error(`附件目录越界（符号链接逃逸）：${dir}`);
+  }
+  // 独占临时文件（O_CREAT | O_EXCL | O_NOFOLLOW）+ 原子 rename 覆盖目标（rename 替换而非跟随符号链接，消除 TOCTOU）
+  const tmp = path.join(realDir, `.tmp-${process.pid}-${randomBytes(6).toString("hex")}`);
+  const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0);
+  const fd = fs.openSync(tmp, flags, 0o600);
+  try {
+    fs.writeFileSync(fd, content, "utf8");
+  } catch (e) {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // ignore
+    }
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      // ignore
+    }
+    throw e;
+  }
+  fs.closeSync(fd);
+  try {
+    fs.renameSync(tmp, path.join(realDir, safe));
+  } catch (e) {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      // ignore
+    }
+    throw e;
+  }
+  pruneAttachmentFiles(realRoot);
+  return `attachments/${safe}`;
 }
 
 function parseEnvelope(text: string): { ok?: boolean; data?: unknown; error?: unknown } | undefined {

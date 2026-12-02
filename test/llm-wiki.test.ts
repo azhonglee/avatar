@@ -6,7 +6,8 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import YAML from "yaml";
-import { createApp } from "../src/app.ts";
+import { createApp } from "../src/modules.ts";
+import { getContextKb } from "../src/context/kb.ts";
 import { loadConfig } from "../src/config.ts";
 import { draftCard } from "../src/context/cards.ts";
 import { Drafter } from "../src/context/drafts.ts";
@@ -31,10 +32,11 @@ import {
   sanitizeWikiSegment,
   validateLlmWikiSourceSubdir,
   validateLlmWikiUrl,
-} from "../src/llm-wiki.ts";
+} from "../src/context/llm-wiki.ts";
 import { isHotPath, SettingsService } from "../src/settings.ts";
+import { getPersonalWebBridge } from "../src/delivery/index.ts";
 import { scrubPersonalWebEnv } from "../src/util.ts";
-import { resolveJobPrompt, superagentContext } from "../src/workflows/agent.ts";
+import { resolveJobPrompt, superagentContext } from "../src/jobs.ts";
 
 function makeTmp(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -241,27 +243,31 @@ function makeWikiApp(dir: string, wikiUrl: string, tokenFile: string, overrides:
   fs.writeFileSync(
     cfgPath,
     YAML.stringify({
+      config_version: 2,
       data_dir: path.join(dir, "data"),
       owner: { open_id: "ou_owner", timezone: "Asia/Shanghai" },
       cards: { enabled: false },
       bins: { lark: path.resolve("test/stubs/lark-cli"), acpx: path.resolve("test/stubs/acpx") },
       harnesses: { brain: { type: "acpx", agent: "claude" } },
       roles: { brain: "brain" },
-      context: { enabled: true, understand: false },
-      kb: {
+      context: {
         enabled: true,
-        provider: "llm_wiki",
-        minutes_notes: true,
-        llm_wiki: {
-          url: wikiUrl,
-          project: "current",
-          token_env: "TEST_CUSTOM_WIKI_TOKEN",
-          token_file: tokenFile,
-          source_subdir: "avatar",
-          sync_context: true,
-          sync_min_confidence: 0.7,
-          rescan_cooldown_min: 0,
-          ...overrides,
+        understand: false,
+        kb: {
+          enabled: true,
+          provider: "llm_wiki",
+          minutes_notes: true,
+          llm_wiki: {
+            url: wikiUrl,
+            project: "current",
+            token_env: "TEST_CUSTOM_WIKI_TOKEN",
+            token_file: tokenFile,
+            source_subdir: "avatar",
+            sync_context: true,
+            sync_min_confidence: 0.7,
+            rescan_cooldown_min: 0,
+            ...overrides,
+          },
         },
       },
     }),
@@ -291,9 +297,9 @@ describe("LLM Wiki 知识库集成", () => {
     fs.writeFileSync(tokenFile, "secret-wiki-token-123\n", { mode: 0o600 });
     const { app } = makeWikiApp(dir, "http://127.0.0.1:19828", tokenFile);
     try {
-      assert.equal(isHotPath(["kb", "llm_wiki", "sync_context"]), true);
-      assert.equal(isHotPath(["kb", "llm_wiki", "project"]), true);
-      assert.equal(isHotPath(["kb", "provider"]), false);
+      assert.equal(isHotPath(["context", "kb", "llm_wiki", "sync_context"]), true);
+      assert.equal(isHotPath(["context", "kb", "llm_wiki", "project"]), true);
+      assert.equal(isHotPath(["context", "kb", "provider"]), false);
 
       // 令牌环境变量必须被子进程环境剥离
       const scrubbed = scrubPersonalWebEnv({
@@ -305,18 +311,18 @@ describe("LLM Wiki 知识库集成", () => {
       assert.equal(scrubbed.TEST_CUSTOM_WIKI_TOKEN, undefined);
 
       const settings = new SettingsService(app);
-      const rUrl = await settings.put({ kb: { llm_wiki: { url: "http://127.0.0.1:19999" } } });
+      const rUrl = await settings.put({ context: { kb: { llm_wiki: { url: "http://127.0.0.1:19999" } } } });
       assert.equal(rUrl.ok, false);
-      assert.match(rUrl.errors[0].path, /kb\.llm_wiki\.url/);
+      assert.match(rUrl.errors[0].path, /context\.kb\.llm_wiki\.url/);
 
-      const rTok = await settings.put({ kb: { llm_wiki: { token_file: "/etc/shadow" } } });
+      const rTok = await settings.put({ context: { kb: { llm_wiki: { token_file: "/etc/shadow" } } } });
       assert.equal(rTok.ok, false);
-      assert.match(rTok.errors[0].path, /kb\.llm_wiki\.token_file/);
+      assert.match(rTok.errors[0].path, /context\.kb\.llm_wiki\.token_file/);
 
-      const rHot = await settings.put({ kb: { llm_wiki: { sync_context: false } } });
+      const rHot = await settings.put({ context: { kb: { llm_wiki: { sync_context: false } } } });
       assert.equal(rHot.ok, true);
       assert.equal(rHot.restart_required, false);
-      assert.equal(app.cfg.kb.llm_wiki.sync_context, false);
+      assert.equal(app.cfg.context.kb.llm_wiki.sync_context, false);
     } finally {
       app.store.db.close();
       fs.rmSync(dir, { recursive: true, force: true });
@@ -417,7 +423,7 @@ describe("LLM Wiki 知识库集成", () => {
 
       // 打开一个项目后 doctor 通过
       mock.setProjects([{ id: "p-main", name: "个人工作知识库", path: projDir, current: true }]);
-      await app.kb.init();
+      await getContextKb(app)!.init();
       assert.equal(app.store.get("kb.llm_wiki.project_name"), "个人工作知识库");
       const docReady = await runDoctor(app);
       const kbReady = docReady.checks.find((c) => c.id === "kb");
@@ -603,11 +609,11 @@ describe("LLM Wiki 知识库集成", () => {
       await assert.rejects(() => client.health(), /非 JSON 响应/);
       mock.setReturnHtml(false);
 
-      // L5: Settings 同步禁改 kb.llm_wiki.token_env；doctor 校验不存在的项目路径给出 warn
+      // L5: Settings 同步禁改 context.kb.llm_wiki.token_env；doctor 校验不存在的项目路径给出 warn
       const settings = new SettingsService(app);
-      const rEnv = await settings.put({ kb: { llm_wiki: { token_env: "OTHER_TOKEN" } } });
+      const rEnv = await settings.put({ context: { kb: { llm_wiki: { token_env: "OTHER_TOKEN" } } } });
       assert.equal(rEnv.ok, false);
-      assert.match(rEnv.errors[0].path, /kb\.llm_wiki\.token_env/);
+      assert.match(rEnv.errors[0].path, /context\.kb\.llm_wiki\.token_env/);
 
       mock.setProjects([{ id: "p-missing", name: "缺失目录", path: path.join(dir, "does-not-exist"), current: true }]);
       const docMissing = await runDoctor(app);
@@ -625,7 +631,7 @@ describe("LLM Wiki 知识库集成", () => {
       if (ipv6Mock) {
         try {
           const v6Cfg = structuredClone(cfg);
-          v6Cfg.kb.llm_wiki.url = ipv6Mock.url;
+          v6Cfg.context.kb.llm_wiki.url = ipv6Mock.url;
           const v6Client = new LlmWikiClient(v6Cfg);
           const h = await v6Client.health();
           assert.equal(h.ok, true);
@@ -659,17 +665,17 @@ describe("LLM Wiki 知识库集成", () => {
       const withH1 = formatWikiSourceDoc({ title: "复盘", category: "notes", updated: "2026-11-30" }, "# 复盘\n\n细节");
       assert.equal((withH1.match(/^# 复盘$/gm) ?? []).length, 1);
 
-      const rel1 = await app.kb.createDoc("notes", "周报 2026-11-30", "内容A");
+      const rel1 = await getContextKb(app)!.createDoc("notes", "周报 2026-11-30", "内容A");
       assert.equal(rel1, "raw/sources/avatar/notes/周报-2026-11-30.md");
       const rescansAfterFirst = mock.rescans.length;
-      const rel2 = await app.kb.createDoc("notes", "周报 2026-11-30", "内容A");
+      const rel2 = await getContextKb(app)!.createDoc("notes", "周报 2026-11-30", "内容A");
       assert.equal(rel2, rel1);
       assert.equal(mock.rescans.length, rescansAfterFirst, "同日同内容 createDoc 应幂等跳过 rescan");
 
       // M2a: 并发写入同一文件与不同文件，不发生临时文件冲突且无残留 .tmp
       await Promise.all(
         Array.from({ length: 8 }, (_, i) =>
-          app.kb.llmWiki.writeSource({ category: "notes", filename: "concurrent-same", content: `# 版本 ${i}\n`, rescan: false }),
+          getContextKb(app)!.llmWiki.writeSource({ category: "notes", filename: "concurrent-same", content: `# 版本 ${i}\n`, rescan: false }),
         ),
       );
       const notesFiles = fs.readdirSync(path.join(projDir, "raw", "sources", "avatar", "notes"));
@@ -766,12 +772,12 @@ describe("LLM Wiki 知识库集成", () => {
       assert.match(withCtxPrompt, /\*\*工作图谱\*\*/);
       assert.doesNotMatch(withCtxPrompt, /\$\{cfg\.kb\.llm_wiki\.source_subdir\}/);
 
-      app.cfg.kb.enabled = false;
+      app.cfg.context.kb.enabled = false;
       const disabledPrompt = superagentContext(app.cfg, app.store, { trustedOwner: true });
       assert.match(disabledPrompt, /kb\.enabled = false/);
       assert.doesNotMatch(disabledPrompt, /变更日志/);
       assert.doesNotMatch(disabledPrompt, /kb search/);
-      await assert.rejects(() => app.kb.createDoc("notes", "禁止写入", "正文"), /知识库未启用/);
+      await assert.rejects(() => getContextKb(app)!.createDoc("notes", "禁止写入", "正文"), /知识库未启用/);
       await assert.rejects(
         () => app.commands.exec("kb.write", { title: "禁止写入", content: "正文" }, { source: "cli", actor: "owner" }),
         /知识库未启用/,
@@ -838,7 +844,7 @@ describe("LLM Wiki 知识库集成", () => {
       fs.symlinkSync(secretOutside, path.join(projDir, "raw", "sources", "avatar", "notes", "leak.md"));
 
       mock.setEmptySearch(true);
-      const s1 = await app.kb.llmWiki.search("PgBouncer 事务池", { includeContent: true });
+      const s1 = await getContextKb(app)!.llmWiki.search("PgBouncer 事务池", { includeContent: true });
       assert.equal(s1.mode, "raw_source_fallback");
       assert.equal(s1.results.length, 1);
       assert.equal(s1.results[0].source, "raw_source");
@@ -847,12 +853,12 @@ describe("LLM Wiki 知识库集成", () => {
       assert.equal(s1.results.some((h) => h.path.includes("leak.md")), false, "软链文件不得被检索读入");
 
       // 再经 LLM Wiki readFile API 读回刚写入的源文档，确认完整可读
-      const readBack = await app.kb.llmWiki.readFile(wRes.target!);
+      const readBack = await getContextKb(app)!.llmWiki.readFile(wRes.target!);
       assert.match(readBack.content, /回滚镜像与告警静默窗口/);
 
       // 4) 当 LLM Wiki 编织出 wiki/ 页面后，原生 wiki/ 命中永远排在 raw_source 兜底之前
       mock.setEmptySearch(false);
-      const s2 = await app.kb.llmWiki.search("PgBouncer", { topK: 5 });
+      const s2 = await getContextKb(app)!.llmWiki.search("PgBouncer", { topK: 5 });
       assert.equal(s2.mode, "hybrid");
       assert.equal(s2.results[0].source, "wiki");
       assert.equal(s2.results[0].path, "wiki/concepts/sandbox.md");
@@ -963,7 +969,7 @@ describe("LLM Wiki 知识库集成", () => {
 
       // 落盘后即便 LLM Wiki 尚未完成异步编织，新写入的知识经 raw_source 兜底仍立即可搜
       mock.setEmptySearch(true);
-      const immediateHit = await app.kb.llmWiki.search("延迟休眠 200 秒");
+      const immediateHit = await getContextKb(app)!.llmWiki.search("延迟休眠 200 秒");
       assert.equal(immediateHit.results.length, 1);
       assert.equal(immediateHit.results[0].path, "raw/sources/avatar/knowledge/project-prj_ma_sub_prj_sbx.md");
       mock.setEmptySearch(false);
@@ -1204,12 +1210,12 @@ describe("LLM Wiki 知识库集成", () => {
 
       app.store.set("kb.llm_wiki.last_rescan_at.proj-a", String(t0 + 451 * 60_000));
       assert.equal(hasDueLlmWikiSync(app.store, 120, t0 + 452 * 60_000), false);
-      assert.equal(isHotPath(["kb", "llm_wiki", "rescan_cooldown_min"]), true);
+      assert.equal(isHotPath(["context", "kb", "llm_wiki", "rescan_cooldown_min"]), true);
       const settings = new SettingsService(app);
-      const putRes = await settings.put({ kb: { llm_wiki: { rescan_cooldown_min: 0 } } });
+      const putRes = await settings.put({ context: { kb: { llm_wiki: { rescan_cooldown_min: 0 } } } });
       assert.equal(putRes.ok, true);
       assert.equal(putRes.restart_required, false);
-      assert.equal(hasDueLlmWikiSync(app.store, app.cfg.kb.llm_wiki.rescan_cooldown_min, t0 + 452 * 60_000), true);
+      assert.equal(hasDueLlmWikiSync(app.store, app.cfg.context.kb.llm_wiki.rescan_cooldown_min, t0 + 452 * 60_000), true);
       // 设为 0 后冷却期内变动立即落盘并 rescan
       ctxStore.upsertKnowledge({ project_id: "", kind: "fact", title: "热更新立即同步", content: "now", confidence: 1 });
       const rZero = await syncContextKnowledgeToLlmWiki(app, ctxStore, { now: t0 + 452 * 60_000 });
@@ -1230,11 +1236,11 @@ describe("LLM Wiki 知识库集成", () => {
 
       // projects() 延迟 > timeoutMs 时，search() 在总超时预算内立即失败（不会等默认 20s）
       mock.setProjectsDelayMs(200);
-      await assert.rejects(() => app.kb.llmWiki.search("超时测试", { timeoutMs: 50 }), /超时/);
+      await assert.rejects(() => getContextKb(app)!.llmWiki.search("超时测试", { timeoutMs: 50 }), /超时/);
       mock.setProjectsDelayMs(0);
 
       // feishu 模式下短路返回空字符串
-      app.cfg.kb.provider = "feishu";
+      app.cfg.context.kb.provider = "feishu";
       assert.equal(await drafter.wikiBackground("独立沙箱"), "");
     } finally {
       app.store.db.close();
@@ -1306,6 +1312,7 @@ describe("LLM Wiki 知识库集成", () => {
     fs.writeFileSync(
       cfgPath,
       YAML.stringify({
+        config_version: 2,
         data_dir: path.join(dir, "data"),
         owner: { open_id: "ou_owner", timezone: "Asia/Shanghai" },
         bins: {
@@ -1323,25 +1330,28 @@ describe("LLM Wiki 知识库集成", () => {
           harness: "cx",
           understand: true,
           sources: { meego: false, im: true, minutes: false, calendar: false, tasks: false, docs: false },
-          personal_web: {
+          kb: {
+            enabled: true,
+            provider: "llm_wiki",
+            llm_wiki: {
+              url: mock.url,
+              project: "current",
+              token_env: "TEST_PW_UNIFIED_TOKEN",
+              token_file: path.join(dir, "missing-token"),
+              source_subdir: "avatar",
+              sync_context: true,
+              sync_min_confidence: 0.7,
+              rescan_cooldown_min: 0,
+            },
+          },
+        },
+        delivery: {
+          enabled: true,
+          gateway: {
             enabled: true,
             gateway_socket: path.join(dir, "gw.sock"),
             agent_trigger: true,
             send_replies: true,
-          },
-        },
-        kb: {
-          enabled: true,
-          provider: "llm_wiki",
-          llm_wiki: {
-            url: mock.url,
-            project: "current",
-            token_env: "TEST_PW_UNIFIED_TOKEN",
-            token_file: path.join(dir, "missing-token"),
-            source_subdir: "avatar",
-            sync_context: true,
-            sync_min_confidence: 0.7,
-            rescan_cooldown_min: 0,
           },
         },
       }),
@@ -1349,6 +1359,7 @@ describe("LLM Wiki 知识库集成", () => {
 
     const app = createApp(loadConfig(cfgPath));
     const svc = new ContextService(app);
+    const pwBridge = getPersonalWebBridge(app)!;
     const nowMs = Date.now();
     const knwDir = path.join(projDir, "raw", "sources", "avatar", "knowledge");
     const updDir = path.join(projDir, "raw", "sources", "avatar", "updates");
@@ -1358,7 +1369,7 @@ describe("LLM Wiki 知识库集成", () => {
 
       // 2) feishu-gateway 实时消息（普通消息、他人 @我 /pa、本人开头 @自己）与 readRecentContext 绝不写 ctx_obs，也不触发知识库同步
       const triggered: string[] = [];
-      const hooks = (svc.personalWeb as unknown as { hooks: { onAgentTrigger?: (t: { message_id: string }) => void; gatewayClient?: unknown } }).hooks;
+      const hooks = (pwBridge as unknown as { hooks: { onAgentTrigger?: (t: { message_id: string }) => void; gatewayClient?: unknown } }).hooks;
       hooks.onAgentTrigger = (t) => triggered.push(t.message_id);
       hooks.gatewayClient = {
         readContext: async () => ({
@@ -1389,7 +1400,7 @@ describe("LLM Wiki 知识库集成", () => {
         }),
       };
 
-      svc.personalWeb.handleGatewayMessage({
+      pwBridge.handleGatewayMessage({
         id: "pw-plain-1",
         conversationId: "c-pw",
         conversationKind: "group",
@@ -1408,7 +1419,7 @@ describe("LLM Wiki 知识库集成", () => {
         ownerId: "owner-1",
         ownerName: "Owner",
       });
-      svc.personalWeb.handleGatewayMessage({
+      pwBridge.handleGatewayMessage({
         id: "pw-other-pa-1",
         conversationId: "c-pw",
         conversationKind: "group",
@@ -1427,7 +1438,7 @@ describe("LLM Wiki 知识库集成", () => {
         ownerId: "owner-1",
         ownerName: "Owner",
       });
-      svc.personalWeb.handleGatewayMessage({
+      pwBridge.handleGatewayMessage({
         id: "pw-self-1",
         conversationId: "c-pw",
         conversationKind: "group",
@@ -1446,7 +1457,7 @@ describe("LLM Wiki 知识库集成", () => {
         ownerId: "owner-1",
         ownerName: "Owner",
       });
-      const recent = await svc.personalWebRecentContext({
+      const recent = await pwBridge.readRecentContext({
         conv: "pw_chat:c-pw",
         conv_name: "网关群",
         exclude_obs_id: "pw:pw-self-1",

@@ -78,6 +78,8 @@ const PA_PROFILE: DaemonProfile = {
   },
   systemdStopHint: (pid) =>
     `当前 personal-agent 由 systemd 托管运行（PID ${pid}），请使用 \`systemctl --user stop personal-agent\`（或重启 \`systemctl --user restart personal-agent\`）`,
+  /** EX_CONFIG (78)：配置未迁移至 config_version: 2 等致命配置错误不进入重启循环 */
+  nonRetryableExitCodes: [78],
   runner: {
     spawnHost(cmd, args, opts) {
       return spawnDaemonProcess(cmd, args, { ...opts, preserveHostEnv: true });

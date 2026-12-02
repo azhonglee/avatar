@@ -1,5 +1,5 @@
 import type { App } from "../app.ts";
-import type { CtxConvFocusView, CtxConvOverride, CtxConvTier } from "../api/types.ts";
+import type { CtxConvFocusView, CtxConvOverride, CtxConvTier } from "./types.ts";
 import { realConvName, type ContextStore, type ProjectRow } from "./store.ts";
 
 /**

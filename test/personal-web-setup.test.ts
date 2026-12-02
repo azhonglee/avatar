@@ -8,7 +8,7 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import YAML from "yaml";
-import { createApp } from "../src/app.ts";
+import { createApp } from "../src/modules.ts";
 import { loadConfig } from "../src/config.ts";
 import { ContextStore } from "../src/context/store.ts";
 import {
@@ -18,8 +18,8 @@ import {
   readGatewayEnvFile,
   resolveGatewayClientConfig,
   writeGatewayEnvFile,
-} from "../src/context/personal-web.ts";
-import { runPersonalWebSetup } from "../src/context/personal-web-setup.ts";
+} from "../src/delivery/personal-web.ts";
+import { runPersonalWebSetup } from "../src/delivery/personal-web-setup.ts";
 import { runDoctor } from "../src/doctor.ts";
 import { loadGatewayConfig } from "../src/gateway/config.ts";
 import { GATEWAY_USER_SENDER_TYPE } from "../src/gateway/protocol.ts";
@@ -49,6 +49,7 @@ function writeCommentedAvatarConfig(
   fs.writeFileSync(
     cfgFile,
     `# 顶部注释必须保留
+config_version: 2
 owner:
   open_id: ou_owner
   timezone: Asia/Shanghai
@@ -63,7 +64,9 @@ roles:
   brain: brain
 context:
   enabled: true # 保留工作上下文注释
-  personal_web:
+delivery:
+  enabled: true
+  gateway:
     enabled: ${pw.enabled ?? false} # 保留开关注释
     gateway_socket: "${pw.gateway_socket ?? ""}" # 保留地址注释
     gateway_url: "${pw.gateway_url ?? ""}"
@@ -148,7 +151,7 @@ describe("gateway.env 凭据自动加载、pa context web-setup 与 pa init 只�
       assert.equal(manualParsed.FEISHU_GW_READ_TOKEN, "tok-exp");
       assert.equal(manualParsed.FEISHU_GW_REPLY_TOKEN, "plain-val");
 
-      const pwCfg = loadConfig(writeCommentedAvatarConfig(dir, { dataDir, personalWeb: { enabled: true, gateway_socket: path.join(dir, "s.sock") } })).context.personal_web;
+      const pwCfg = loadConfig(writeCommentedAvatarConfig(dir, { dataDir, personalWeb: { enabled: true, gateway_socket: path.join(dir, "s.sock") } })).delivery.gateway;
 
       // 2) 仅 gateway.env -> source=env_file
       const rFile = resolveGatewayClientConfig(pwCfg, {}, { dataDir });
@@ -219,9 +222,9 @@ describe("gateway.env 凭据自动加载、pa context web-setup 与 pa init 只�
       assert.ok(!updatedYaml.includes(gw.tokens.readToken), "config.yaml 绝不能写入明文 read_token");
       assert.ok(!updatedYaml.includes(gw.tokens.replyToken), "config.yaml 绝不能写入明文 reply_token");
       const reloaded = loadConfig(cfgFile);
-      assert.equal(reloaded.context.personal_web.enabled, true);
-      assert.equal(reloaded.context.personal_web.gateway_socket, gw.sockPath);
-      assert.equal(reloaded.context.personal_web.send_replies, false);
+      assert.equal(reloaded.delivery.gateway.enabled, true);
+      assert.equal(reloaded.delivery.gateway.gateway_socket, gw.sockPath);
+      assert.equal(reloaded.delivery.gateway.send_replies, false);
 
       // 验证 gateway.env 为 0600，仅含 read_token，不含 reply_token
       const envRead1 = readGatewayEnvFile(app.cfg.dataDir);
@@ -244,12 +247,12 @@ describe("gateway.env 凭据自动加载、pa context web-setup 与 pa init 只�
       assert.equal(fs.readFileSync(res1.envFile, "utf8"), beforeEnvText);
 
       // 4) 工作区账号绑定冲突必须 fail-fast，不覆盖文件
-      app.store.set("ctx.personal_web.bound_owner_id", "9999-other-owner");
+      app.store.set("pw.bound_owner_id", "9999-other-owner");
       await assert.rejects(
         runPersonalWebSetup(app, { gatewayConfig: gw.gwCfgFile, env: {} }),
         /web-unbind/,
       );
-      app.store.db.prepare("DELETE FROM kv WHERE k = ?").run("ctx.personal_web.bound_owner_id");
+      app.store.db.prepare("DELETE FROM kv WHERE k = ?").run("pw.bound_owner_id");
 
       // 5) 网关轮换 read_token 并重启后，重新执行 web-setup 自动更新 gateway.env 且不重写未变的 config.yaml
       const rotated = gw.gwStore.resolveTokens({ rotateRead: true });
@@ -322,8 +325,8 @@ describe("gateway.env 凭据自动加载、pa context web-setup 与 pa init 只�
         assert.equal(resUrl.gatewayUrl, "http://127.0.0.1:19999");
         assert.ok(resUrl.warnings.some((w) => w.includes("无法连接到网关")));
         const reloadedUrl = loadConfig(cfgFile);
-        assert.equal(reloadedUrl.context.personal_web.gateway_socket, "");
-        assert.equal(reloadedUrl.context.personal_web.gateway_url, "http://127.0.0.1:19999");
+        assert.equal(reloadedUrl.delivery.gateway.gateway_socket, "");
+        assert.equal(reloadedUrl.delivery.gateway.gateway_url, "http://127.0.0.1:19999");
 
         // 非回环 URL 拒绝
         await assert.rejects(
@@ -363,8 +366,8 @@ describe("gateway.env 凭据自动加载、pa context web-setup 与 pa init 只�
       assert.match(initDisabledOut, /✅ 初始化完成/);
       assert.match(initDisabledOut, /个人 Web 网关：未启用/);
 
-      // 2) 运行 pa context web-setup（完全不设置 FEISHU_GW_READ_TOKEN）
-      const { stdout: setupOut } = await execFileAsync(paBin, ["context", "web-setup", "--gateway-config", gw.gwCfgFile], {
+      // 2) 运行 pa delivery web-setup（完全不设置 FEISHU_GW_READ_TOKEN）
+      const { stdout: setupOut } = await execFileAsync(paBin, ["delivery", "web-setup", "--gateway-config", gw.gwCfgFile], {
         env: cleanEnv,
         encoding: "utf8",
         cwd: dir,
@@ -375,8 +378,8 @@ describe("gateway.env 凭据自动加载、pa context web-setup 与 pa init 只�
       assert.ok(!setupOut.includes(gw.tokens.readToken), "CLI 输出绝不能泄露明文 read_token");
       assert.ok(!setupOut.includes(gw.tokens.replyToken), "CLI 输出绝不能泄露明文 reply_token");
 
-      // 3) 运行 pa context web-status（无环境变量，自动从 gateway.env 加载）
-      const { stdout: statusOut } = await execFileAsync(paBin, ["context", "web-status"], { env: cleanEnv, encoding: "utf8", cwd: dir });
+      // 3) 运行 pa delivery web-status（无环境变量，自动从 gateway.env 加载）
+      const { stdout: statusOut } = await execFileAsync(paBin, ["delivery", "web-status"], { env: cleanEnv, encoding: "utf8", cwd: dir });
       assert.match(statusOut, /只读令牌：已配置（gateway\.env）/);
       assert.match(statusOut, /网关账号：测试主人/);
 
@@ -391,7 +394,7 @@ describe("gateway.env 凭据自动加载、pa context web-setup 与 pa init 只�
       const { stdout: initMissingOut } = await execFileAsync(paBin, ["init"], { env: cleanEnv, encoding: "utf8", cwd: dir });
       assert.match(initMissingOut, /✅ 初始化完成/);
       assert.match(initMissingOut, /个人 Web 网关：❌ 缺少网关只读令牌/);
-      assert.match(initMissingOut, /pa context web-setup/);
+      assert.match(initMissingOut, /pa delivery web-setup/);
     } finally {
       await gw.close();
       if (prevKey === undefined) delete process.env.FEISHU_GW_KEY;
@@ -450,13 +453,14 @@ describe("gateway.env 凭据自动加载、pa context web-setup 与 pa init 只�
       const cfgFile = path.join(dir, "config-0600.yaml");
       fs.writeFileSync(
         cfgFile,
-        `owner: { open_id: ou_owner }
+        `config_version: 2
+owner: { open_id: ou_owner }
 data_dir: ${path.join(dir, "d1")}
 harnesses: { brain: { agent: claude } }
 roles: { brain: brain }
-context:
+delivery:
   enabled: false
-  personal_web:
+  gateway:
     enabled: false
     read_token_env: ""
     reply_token_env: ""
@@ -503,12 +507,12 @@ context:
         });
         assert.equal(res1.readTokenOrigin, "env");
         assert.equal(res1.reachable, true);
-        // context.enabled: false 应给出明确提醒
-        assert.ok(res1.warnings.some((w) => w.includes("context.enabled 为 false")));
+        // delivery.enabled: false 应给出明确提醒
+        assert.ok(res1.warnings.some((w) => w.includes("delivery.enabled 为 false")));
         // 原来为空的 read_token_env 必须已写回 config.yaml，重启后凭 gateway.env 可直接解析
         const reloaded1 = loadConfig(cfgFile);
-        assert.equal(reloaded1.context.personal_web.read_token_env, "FEISHU_GW_READ_TOKEN");
-        assert.equal(resolveGatewayClientConfig(reloaded1.context.personal_web, {}, { dataDir: reloaded1.dataDir }).readToken, gw.tokens.readToken);
+        assert.equal(reloaded1.delivery.gateway.read_token_env, "FEISHU_GW_READ_TOKEN");
+        assert.equal(resolveGatewayClientConfig(reloaded1.delivery.gateway, {}, { dataDir: reloaded1.dataDir }).readToken, gw.tokens.readToken);
         // .bak 权限必须严格保持 0600
         assert.equal(fs.statSync(`${cfgFile}.bak`).mode & 0o777, 0o600, "config.yaml.bak 必须保持 0600 权限");
 
@@ -573,7 +577,8 @@ context:
       const minCfgFile = path.join(dir, "minimal-config.yaml");
       fs.writeFileSync(
         minCfgFile,
-        `owner: { open_id: ou_owner }
+        `config_version: 2
+owner: { open_id: ou_owner }
 data_dir: ${path.join(dir, "d2")}
 harnesses: { brain: { agent: claude } }
 roles: { brain: brain }
@@ -611,8 +616,8 @@ roles: { brain: brain }
         assert.ok(resV6.warnings.some((w) => w.includes("allow_reply 为 false")));
         assert.ok(resV6.warnings.some((w) => w.includes("环境变量优先级更高")));
         const reloadedMin = loadConfig(minCfgFile);
-        assert.equal(reloadedMin.context.personal_web.enabled, true);
-        assert.equal(reloadedMin.context.personal_web.gateway_url, "http://[::1]:19789");
+        assert.equal(reloadedMin.delivery.gateway.enabled, true);
+        assert.equal(reloadedMin.delivery.gateway.gateway_url, "http://[::1]:19789");
       } finally {
         app2.store.db.close();
       }
@@ -629,12 +634,12 @@ roles: { brain: brain }
         personalWeb: { enabled: true, gateway_socket: gw.sockPath, send_replies: false },
       });
       const bridgeApp = createApp(loadConfig(bridgeCfgFile));
-      bridgeApp.cfg.context.personal_web.agent_trigger = true;
+      bridgeApp.cfg.delivery.gateway.agent_trigger = true;
       try {
         writeGatewayEnvFile(bridgeApp.cfg.dataDir, { FEISHU_GW_READ_TOKEN: gw.tokens.readToken });
         const ctxStore = new ContextStore(bridgeApp.store.db);
         const triggers: { message_id: string; prompt: string }[] = [];
-        const bridge = new PersonalWebBridge(bridgeApp, ctxStore, {
+        const bridge = new PersonalWebBridge(bridgeApp, {
           onAgentTrigger: (t) => triggers.push({ message_id: t.message_id, prompt: t.prompt }),
           onNeedsLogin: () => undefined,
           watchIntervalMs: 50,

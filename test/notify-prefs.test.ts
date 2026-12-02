@@ -8,7 +8,8 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, mock, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { createApp, type App } from "../src/app.ts";
+import type { App } from "../src/app.ts";
+import { createApp } from "../src/modules.ts";
 import { loadConfig, type Config } from "../src/config.ts";
 import { card, notify } from "../src/effects.ts";
 import { notifyGate, parseHHMM, quietUntil } from "../src/notify-prefs.ts";
@@ -55,7 +56,7 @@ test("免打扰时段按 owner.timezone 计算", () => {
 function fakeApp(notifyCfg: Partial<Config["notify"]> = {}, kv: Record<string, string> = {}) {
   const cfg = {
     owner: { open_id: "ou_owner", timezone: SH },
-    notify: { quiet_start: "", quiet_end: "", types: { candidate: true, progress: true, result: true, failure: true, brief: true }, ...notifyCfg },
+    notify: { quiet_start: "", quiet_end: "", types: { progress: true, result: true, failure: true, brief: true, nudge: true }, ...notifyCfg },
   } as unknown as Config;
   return { cfg, store: { get: (k: string) => kv[k] } } as unknown as App;
 }
@@ -63,11 +64,11 @@ function fakeApp(notifyCfg: Partial<Config["notify"]> = {}, kv: Record<string, s
 test("门控：按类型关闭、失败总是发送、未标注类型的私信照发、已有卡片原地更新不延后、读取实时配置", () => {
   const night = T("2026-01-15T15:00:00Z");
   const end = T("2026-01-16T00:00:00Z");
-  const app = fakeApp({ ...NIGHT, types: { candidate: false, progress: true, result: true, failure: false, brief: true, nudge: true } }, { "card.msg.dispatch:g_old": "om_1" });
+  const app = fakeApp({ ...NIGHT, types: { progress: true, result: true, failure: false, brief: true, nudge: false } }, { "card.msg.dispatch:g_old": "om_1" });
   const gate = notifyGate(app, () => night);
   // 按类型关闭
-  assert.equal(gate("candidate", notify("x", "candidate")), false);
-  assert.equal(gate(undefined, card("candidate:s1", {})), false, "从卡片 key 推断类型");
+  assert.equal(gate("nudge", notify("x", "nudge")), false);
+  assert.equal(gate(undefined, card("nudge:s1", {})), false, "从卡片 key 推断类型");
   // 失败告警：关不掉，也不延后
   assert.equal(gate("failure", notify("x", "failure")), undefined);
   assert.equal(gate(undefined, card("failure:w1", {})), undefined);
@@ -102,6 +103,7 @@ before(() => {
   fs.writeFileSync(
     file,
     JSON.stringify({
+      config_version: 2,
       data_dir: path.join(tmp, "data"),
       bins: { lark: path.join(ROOT, "test/stubs/lark-cli"), acpx: path.join(ROOT, "test/stubs/acpx") },
       harnesses: { claude: { agent: "claude" } },

@@ -3,10 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import YAML, { isMap } from "yaml";
-import { createApp, initApp, type App } from "./app.ts";
-import { ConfigSchema, ROOT, defaultConfigPath, loadConfig, type Config, type Harness } from "./config.ts";
-import { inspectPersonalWebGateway } from "./context/personal-web.ts";
-import { runPersonalWebSetup, type PersonalWebSetupOptions, type PersonalWebSetupResult } from "./context/personal-web-setup.ts";
+import { createKernelApp, initApp, type App } from "./app.ts";
+import { ConfigSchema, ROOT, defaultConfigPath, loadConfig, migrateConfigYamlToV2, type Config, type Harness } from "./config.ts";
 import {
   isPaLockHeld,
   readPaLockInfo,
@@ -27,7 +25,7 @@ import {
   type DoctorOptions,
   type ParsedLarkAuthStatus,
 } from "./doctor.ts";
-import type { DoctorCheck, DoctorReport } from "./api/types.ts";
+import type { DoctorCheck, DoctorReport } from "./platform-types.ts";
 import { GatewayConfigSchema, expandHomePath } from "./gateway/config.ts";
 import { ENV_NAME_RE, isLoopbackHostname, validateLoopbackGatewayUrl } from "./gateway/protocol.ts";
 import { inspectCodexSandbox, resolveBin } from "./harness.ts";
@@ -167,7 +165,7 @@ export interface GatewayCliStatusJson {
 }
 
 export interface LocalGatewayMatch {
-  /** Avatar 配置是否启用了个人 Web 实时通道（context.enabled && personal_web.enabled） */
+  /** Avatar 配置是否启用了个人 Web 实时通道（delivery.enabled && delivery.gateway.enabled） */
   enabled: boolean;
   /** 目标网关端点是否与本机 gateway.yaml 匹配，适合由本机 CLI 联动启停 */
   isLocalManaged: boolean;
@@ -218,12 +216,12 @@ export function inspectLocalGatewayMatch(
   const rootDir = opts.rootDir ?? ROOT;
   const explicit = opts.gatewayConfig?.trim() || env.FEISHU_GW_CONFIG?.trim();
   const gwCfgPath = resolveGatewayConfigPath(opts.gatewayConfig, env, rootDir);
-  const pw = cfg.context.personal_web;
+  const pw = cfg.delivery.gateway;
   const cfgSock = pw.gateway_socket.trim();
   const cfgUrl = pw.gateway_url.trim();
   const endpointLabel = cfgSock ? `unix://${path.resolve(expandHome(cfgSock))}` : cfgUrl || "（未配置）";
 
-  if (!cfg.context.enabled || !pw.enabled) {
+  if (!cfg.delivery.enabled || !pw.enabled) {
     return {
       enabled: false,
       isLocalManaged: false,
@@ -375,15 +373,36 @@ export interface HandshakeSendResult {
   message: string;
 }
 
+export interface PersonalWebSetupArgs {
+  gatewayConfig?: string;
+  socket?: string;
+  url?: string;
+  readTokenFile?: string;
+  noReply?: boolean;
+  env?: NodeJS.ProcessEnv;
+}
+
+export interface PersonalWebSetupSummary {
+  configChanged: boolean;
+  endpointLabel: string;
+  envFile: string;
+  warnings: string[];
+}
+
+export interface PersonalWebGatewayInspection {
+  personalWeb: Pick<DoctorCheck, "status" | "detail" | "fix">;
+  boundary: Pick<DoctorCheck, "status" | "detail" | "fix">;
+}
+
 export interface SetupDeps {
   runProc: (cmd: string, args: string[], opts?: RunOpts) => Promise<ProcResult>;
   isBinExecutable: (bin: string) => boolean;
   resolveBin: (bin: string) => string;
   createApp: (cfg: Config) => App;
-  initApp: (app: App) => Promise<void>;
+  initApp: (app: App) => Promise<unknown>;
   runDoctor: (app: App, opts?: DoctorOptions) => Promise<DoctorReport>;
-  runPersonalWebSetup: (app: App, opts?: PersonalWebSetupOptions) => Promise<PersonalWebSetupResult>;
-  inspectPersonalWebGateway: typeof inspectPersonalWebGateway;
+  runPersonalWebSetup: (app: App, opts?: PersonalWebSetupArgs) => Promise<PersonalWebSetupSummary>;
+  inspectPersonalWebGateway: (app: App, opts?: { env?: NodeJS.ProcessEnv; timeoutMs?: number }) => Promise<PersonalWebGatewayInspection>;
   startPaDaemon: (opts: { dataDir: string; cliFile: string; env?: NodeJS.ProcessEnv }) => Promise<StartPaDaemonResult>;
   stopPaDaemon: (opts: { dataDir: string; cliFile?: string; env?: NodeJS.ProcessEnv }) => Promise<StopPaDaemonResult>;
   isPaLockHeld: (lockFile: string, env?: NodeJS.ProcessEnv) => boolean;
@@ -456,7 +475,7 @@ async function execDaemonOrLocalCommand(
   }
 }
 
-async function defaultSendHandshakeCard(cfg: Config, createAppFn: (cfg: Config) => App = createApp): Promise<HandshakeSendResult> {
+async function defaultSendHandshakeCard(cfg: Config, createAppFn: (cfg: Config) => App = createKernelApp): Promise<HandshakeSendResult> {
   const r = await execDaemonOrLocalCommand(cfg, createAppFn, "setup.send_test_card", {});
   return {
     ok: r.ok,
@@ -466,7 +485,7 @@ async function defaultSendHandshakeCard(cfg: Config, createAppFn: (cfg: Config) 
   };
 }
 
-async function defaultTriggerContextRefresh(cfg: Config, createAppFn: (cfg: Config) => App = createApp): Promise<{ ok: boolean; message: string }> {
+async function defaultTriggerContextRefresh(cfg: Config, createAppFn: (cfg: Config) => App = createKernelApp): Promise<{ ok: boolean; message: string }> {
   const r = await execDaemonOrLocalCommand(cfg, createAppFn, "context.refresh", {});
   return { ok: r.ok, message: r.message };
 }
@@ -508,7 +527,7 @@ async function defaultWaitForHandshakeVerified(cfg: Config, nonce: string, signa
 
 export function createDefaultSetupDeps(overrides: Partial<SetupDeps> = {}): SetupDeps {
   const rootDir = overrides.rootDir ?? ROOT;
-  const appFactory = overrides.createApp ?? createApp;
+  const appFactory = overrides.createApp ?? createKernelApp;
   return {
     runProc: runProcess,
     isBinExecutable: defaultIsBinExecutable,
@@ -516,8 +535,17 @@ export function createDefaultSetupDeps(overrides: Partial<SetupDeps> = {}): Setu
     createApp: appFactory,
     initApp,
     runDoctor,
-    runPersonalWebSetup,
-    inspectPersonalWebGateway,
+    runPersonalWebSetup: async (app, opts) => {
+      if (!app.ext.personalWebSetup) throw new Error("个人 Web 网关接入扩展未注册，请通过完整应用入口运行 pa setup");
+      return await app.ext.personalWebSetup.run(opts);
+    },
+    inspectPersonalWebGateway: async (app, opts) => {
+      if (!app.ext.personalWebSetup) {
+        const skip: DoctorCheck = { id: "personal_web", title: "个人 Web 独立网关", status: "skip", detail: "任务交付模块未注册", fix: "" };
+        return { personalWeb: skip, boundary: { ...skip, id: "personal_web_boundary", title: "个人 Web 令牌隔离边界" } };
+      }
+      return await app.ext.personalWebSetup.inspect(opts);
+    },
     startPaDaemon,
     stopPaDaemon,
     isPaLockHeld,
@@ -673,7 +701,7 @@ export async function probeEnvironment(deps: SetupDeps, bins = { lark: "lark-cli
 export function buildHarnessCandidates(
   probe: EnvironmentProbe,
   existingHarnesses: Record<string, Harness> = {},
-  opts: { mode?: "full" | "deterministic" | "dispatch_only"; isBinExecutable?: (bin: string) => boolean } = {},
+  opts: { mode?: "full" | "context_only" | "deterministic" | "dispatch_only"; isBinExecutable?: (bin: string) => boolean } = {},
 ): DetectedHarnessOption[] {
   const options: DetectedHarnessOption[] = [];
   const seen = new Set<string>();
@@ -828,7 +856,9 @@ export function buildHarnessCandidates(
   });
 }
 
-const FALLBACK_CONFIG_TEMPLATE = `# personal-agent 配置（由 pa setup 生成，请勿提交到版本库）。
+const FALLBACK_CONFIG_TEMPLATE = `# personal-agent 配置（v2，由 pa setup 生成，请勿提交到版本库）。
+config_version: 2
+
 owner:
   open_id: ""
   timezone: Asia/Shanghai
@@ -844,10 +874,6 @@ roles:
   brain: claude
   reviewer: ""
 
-dispatch:
-  default_harness: claude
-  repos: {}
-
 server:
   enabled: true
   host: 0.0.0.0
@@ -857,7 +883,10 @@ context:
   enabled: true
   understand: true
   harness: ""
-  personal_web:
+
+delivery:
+  enabled: true
+  gateway:
     enabled: false
     gateway_socket: ""
     gateway_url: ""
@@ -865,6 +894,10 @@ context:
     reply_token_env: FEISHU_GW_REPLY_TOKEN
     send_replies: false
     agent_trigger: false
+    deny_chats: []
+  dispatch:
+    default_harness: claude
+    repos: {}
 `;
 
 function readConfigTemplate(rootDir: string): string {
@@ -899,7 +932,7 @@ function isValidHarnessEntry(raw: unknown): boolean {
 }
 
 export interface CoreConfigSelection {
-  mode: "full" | "deterministic" | "dispatch_only";
+  mode: "full" | "context_only" | "deterministic" | "dispatch_only";
   brain: DetectedHarnessOption;
   reviewer?: DetectedHarnessOption;
   larkWeb: string;
@@ -919,6 +952,7 @@ interface ConfigHint {
   roles?: { brain?: string; reviewer?: string };
   server?: { enabled: boolean; host: string; port: number };
   context?: { enabled?: boolean; understand?: boolean };
+  delivery?: { enabled?: boolean };
 }
 
 function asPlainObject(v: unknown): Record<string, unknown> | undefined {
@@ -965,13 +999,17 @@ function extractConfigHint(rawObj: Record<string, unknown>): ConfigHint {
     : undefined;
 
   // 若受损配置中声明了自定义个人 Web 令牌环境变量名，提前注册剥离清单，与正常路径 loadConfig 保持一致
-  const rawPw = asPlainObject(rawCtx?.personal_web);
-  const customEnvKeys = [rawPw?.read_token_env, rawPw?.reply_token_env].filter(
+  const rawDelivery = asPlainObject(rawObj.delivery);
+  const delivery = rawDelivery
+    ? { enabled: typeof rawDelivery.enabled === "boolean" ? rawDelivery.enabled : undefined }
+    : undefined;
+  const rawGw = asPlainObject(rawDelivery?.gateway) ?? asPlainObject(rawCtx?.personal_web);
+  const customEnvKeys = [rawGw?.read_token_env, rawGw?.reply_token_env].filter(
     (k): k is string => typeof k === "string" && ENV_NAME_RE.test(k.trim()),
   );
   if (customEnvKeys.length) registerScrubbedEnvKeys(customEnvKeys);
 
-  return { bins, lark_web: larkWeb, harnesses, roles, server, context };
+  return { bins, lark_web: larkWeb, harnesses, roles, server, context, delivery };
 }
 
 /**
@@ -1052,9 +1090,11 @@ export function buildRecommendedSelection(
   const mode: CoreConfigSelection["mode"] =
     cfgHint?.context?.enabled === false
       ? "dispatch_only"
-      : cfgHint?.context?.understand === false
-        ? "deterministic"
-        : "full";
+      : cfgHint?.delivery?.enabled === false
+        ? "context_only"
+        : cfgHint?.context?.understand === false
+          ? "deterministic"
+          : "full";
 
   const harnessCandidates = buildHarnessCandidates(probe, cfgHint?.harnesses, {
     mode,
@@ -1119,7 +1159,7 @@ function saveCoreConfig(
 ): { changed: boolean; created: boolean } {
   const isEmptyExisting = existingText !== undefined && existingText.trim() === "";
   const created = existingText === undefined || isEmptyExisting;
-  const baseText = created ? readConfigTemplate(rootDir) : existingText;
+  const baseText = created ? readConfigTemplate(rootDir) : migrateConfigYamlToV2(existingText).yaml;
   const doc = YAML.parseDocument(baseText);
   if (doc.errors.length) {
     throw new Error(`配置文件 ${cfgFile} 语法错误：${doc.errors.map((e) => e.message).join("；")}`);
@@ -1157,11 +1197,12 @@ function saveCoreConfig(
   }
 
   const rawRoles = asPlainObject(rawObj.roles) ?? {};
-  const rawDispatch = asPlainObject(rawObj.dispatch) ?? {};
+  const rawDelivery = asPlainObject(rawObj.delivery) ?? {};
+  const rawDispatch = asPlainObject(rawDelivery.dispatch) ?? asPlainObject(rawObj.dispatch) ?? {};
   const rawContext = asPlainObject(rawObj.context) ?? {};
   const oldBrain = curData?.roles.brain ?? (typeof rawRoles.brain === "string" ? rawRoles.brain : undefined);
   const oldDispatchDefault =
-    curData?.dispatch.default_harness ?? (typeof rawDispatch.default_harness === "string" ? rawDispatch.default_harness : "");
+    curData?.delivery.dispatch.default_harness ?? (typeof rawDispatch.default_harness === "string" ? rawDispatch.default_harness : "");
   const oldContextHarness =
     curData?.context.harness ?? (typeof rawContext.harness === "string" ? rawContext.harness : "");
 
@@ -1203,7 +1244,7 @@ function saveCoreConfig(
 
   const contextPatch: Record<string, unknown> = {
     enabled: selection.mode !== "dispatch_only",
-    understand: selection.mode === "full",
+    understand: selection.mode === "full" || selection.mode === "context_only",
     harness: nextContextHarness,
   };
   if (typeof rawContext.schedule === "string") {
@@ -1211,13 +1252,17 @@ function saveCoreConfig(
   }
 
   const patch: Record<string, unknown> = {
+    config_version: 2,
     lark_web: selection.larkWeb,
     roles: {
       brain: selection.brain.name,
       reviewer: selection.reviewer?.name ?? "",
     },
-    dispatch: {
-      default_harness: nextDispatchDefault,
+    delivery: {
+      enabled: selection.mode !== "context_only",
+      dispatch: {
+        default_harness: nextDispatchDefault,
+      },
     },
     server: serverPatch,
     context: contextPatch,
@@ -1239,15 +1284,15 @@ function saveCoreConfig(
   return { changed, created };
 }
 
-/** 仅当 config.yaml 中显式开启了 personal_web.enabled=true 时关闭它（保注释原子写入）。 */
+/** 仅当 config.yaml 中显式开启了 delivery.gateway.enabled=true 时关闭它（保注释原子写入）。 */
 function disablePersonalWebInConfig(cfgFile: string): boolean {
   const raw = fs.readFileSync(cfgFile, "utf8");
   const doc = YAML.parseDocument(raw);
   if (doc.errors.length) {
     throw new Error(`配置文件 ${cfgFile} 语法错误：${doc.errors.map((e) => e.message).join("；")}`);
   }
-  if (doc.getIn(["context", "personal_web", "enabled"]) !== true) return false;
-  doc.setIn(["context", "personal_web", "enabled"], false);
+  if (doc.getIn(["delivery", "gateway", "enabled"]) !== true) return false;
+  doc.setIn(["delivery", "gateway", "enabled"], false);
   const v = validateConfig(doc.toJS());
   if (!v.ok) {
     throw new Error(`更新配置文件校验失败：${v.errors.map((e) => `${e.path || "配置"}：${e.message}`).join("；")}`);
@@ -1368,19 +1413,22 @@ function validateHttpUrl(v: string): string | undefined {
 // ───────── 文案与预览卡片格式化 ─────────
 
 function modeLabelOf(mode: CoreConfigSelection["mode"]): string {
-  if (mode === "dispatch_only") return "仅派单模式（关闭工作上下文，只做看板派单与交付）";
+  if (mode === "context_only") return "仅工作上下文（信息拉取、主动服务、知识库与 Web 看板，不启任务交付）";
+  if (mode === "dispatch_only") return "仅任务交付（关闭工作上下文，只启机器人交付与 Gateway 代答）";
   if (mode === "deterministic") return "仅确定性采集（采集 Meego / 飞书任务 / 日历，不发消息给模型）";
-  return "完整模式（自动整理工作上下文 + 看板派单）";
+  return "完整模式（工作上下文 + 任务交付，双向同步）";
 }
 
 function modeShortName(mode: CoreConfigSelection["mode"]): string {
-  if (mode === "dispatch_only") return "仅派单模式";
+  if (mode === "context_only") return "仅工作上下文";
+  if (mode === "dispatch_only") return "仅任务交付";
   if (mode === "deterministic") return "仅确定性采集";
   return "完整模式";
 }
 
 function modeShortLabel(cfg: Config): string {
-  if (!cfg.context.enabled) return "仅派单模式";
+  if (!cfg.context.enabled) return "仅任务交付";
+  if (!cfg.delivery.enabled) return "仅工作上下文";
   return cfg.context.understand ? "完整模式" : "仅确定性采集";
 }
 
@@ -1409,9 +1457,11 @@ function formatSelectionDiffLines(sel: CoreConfigSelection, prev: Config): strin
   const diffs: string[] = [];
   const prevMode: CoreConfigSelection["mode"] = !prev.context.enabled
     ? "dispatch_only"
-    : prev.context.understand
-      ? "full"
-      : "deterministic";
+    : !prev.delivery.enabled
+      ? "context_only"
+      : prev.context.understand
+        ? "full"
+        : "deterministic";
   if (prevMode !== sel.mode) diffs.push(`工作模式    ${modeShortName(prevMode)} → ${modeShortName(sel.mode)}`);
   if (prev.roles.brain !== sel.brain.name) diffs.push(`主力 AI     ${prev.roles.brain} → ${sel.brain.name}`);
   const nextRev = sel.reviewer?.name ?? "";
@@ -1647,9 +1697,11 @@ async function runCustomCoreForm(
   let mode: CoreConfigSelection["mode"] =
     cfgHint?.context?.enabled === false
       ? "dispatch_only"
-      : cfgHint?.context?.understand === false
-        ? "deterministic"
-        : "full";
+      : cfgHint?.delivery?.enabled === false
+        ? "context_only"
+        : cfgHint?.context?.understand === false
+          ? "deterministic"
+          : "full";
   let brainName = cfgHint?.roles?.brain ?? "";
   let reviewerName = cfgHint?.roles?.reviewer ?? "";
   let larkWeb = cfgHint?.lark_web ?? "https://feishu.cn";
@@ -1685,9 +1737,10 @@ async function runCustomCoreForm(
         mode = await io.choose<CoreConfigSelection["mode"]>(
           "选择工作模式",
           [
-            { value: "full", label: "完整模式（工作上下文 + 派单）", hint: "自动识别事项/冲突/草稿，并支持派单" },
+            { value: "full", label: "完整模式（工作上下文 + 任务交付）", hint: "两侧全部启用并双向同步（推荐）" },
+            { value: "context_only", label: "仅工作上下文（信息整理与 Web 看板）", hint: "只做拉取/主动服务/知识库/看板，不启派单与 Gateway" },
+            { value: "dispatch_only", label: "仅任务交付（机器人交付与 Gateway 代答）", hint: "关闭工作上下文，只做飞书卡片交付与代码派单" },
             { value: "deterministic", label: "仅确定性采集（不发消息给模型）", hint: "只采集 Meego / 飞书任务 / 日历" },
-            { value: "dispatch_only", label: "仅派单模式", hint: "关闭工作上下文，只做看板派单与交付" },
           ],
           mode,
           { allowBack: true, summaryLabel: "工作模式" },
@@ -1714,7 +1767,7 @@ async function runCustomCoreForm(
           { allowBack: true, summaryLabel: "主力 AI" },
         );
         brainOpt = harnessCandidates.find((c) => c.name === brainName) ?? harnessCandidates[0];
-        if (!brainOpt.supportsDispatch && mode !== "deterministic") {
+        if (!brainOpt.supportsDispatch && mode !== "deterministic" && mode !== "context_only") {
           const sbHint =
             brainOpt.harness.type === "codex-exec" && inspectCodexSandbox(brainOpt.harness).explicitInArgs
               ? "如需派单与完整工具请移除 extraArgs 中的只读沙箱参数并设置 sandbox: danger-full-access"
@@ -1726,7 +1779,7 @@ async function runCustomCoreForm(
         const reviewerCandidates = harnessCandidates.filter(
           (c) => c.name !== brainOpt.name && (c.detected || !c.requiresAcpx || probe.acpxInstalled || c.name === reviewerName),
         );
-        if (reviewerCandidates.length === 0) {
+        if (mode === "context_only" || reviewerCandidates.length === 0) {
           reviewerOpt = undefined;
           skippedReviewer = true;
           stepIdx = 3;
@@ -1915,25 +1968,28 @@ async function runLarkAuthAndInitFlow(
     }
   }
 
-  // 自动初始化主人身份、Agent 看板与个人知识库
+  // 自动初始化主人身份与个人知识库
   const app = deps.createApp(cfg);
   try {
     const hasOwner = Boolean(app.cfg.owner.open_id);
-    const hasBoard = Boolean(app.store.get("board.tasklist")) && app.board.isInitialized();
-    const hasKb = !app.cfg.kb.enabled || app.cfg.kb.provider === "llm_wiki" || Boolean(app.store.get("kb.space"));
-    if (hasOwner && hasBoard && hasKb) {
+    const hasKb =
+      !app.cfg.context.enabled ||
+      !app.cfg.context.kb.enabled ||
+      app.cfg.context.kb.provider === "llm_wiki" ||
+      Boolean(app.store.get("kb.space"));
+    if (hasOwner && hasKb) {
       initialized = true;
-      tuiStep(io, "ok", "看板与知识库已就绪", `主人 ${app.cfg.owner.open_id} · 看板 ${app.store.get("board.tasklist")}`);
+      tuiStep(io, "ok", "主人身份与知识库已就绪", `主人 ${app.cfg.owner.open_id}`);
     } else if (!larkLoggedIn) {
-      tuiStep(io, "skip", "飞书尚未登录，暂跳过看板与知识库初始化", "完成登录后重跑 bin/pa setup 或 bin/pa init 即可");
+      tuiStep(io, "skip", "飞书尚未登录，暂跳过主人身份与知识库初始化", "完成登录后重跑 bin/pa setup 或 bin/pa init 即可");
     } else {
       let initLoop = true;
       while (initLoop) {
         assertNotCancelled(io);
         try {
-          await tuiWithSpinner(io, "正在初始化主人身份、Agent 看板与个人知识库…", async (sp) => {
+          await tuiWithSpinner(io, "正在初始化主人身份与个人知识库…", async (sp) => {
             await deps.initApp(app);
-            sp.succeed("看板与知识库初始化完成", `主人 ${app.cfg.owner.open_id} · 看板 ${app.store.get("board.tasklist")}`);
+            sp.succeed("主人身份与知识库初始化完成", `主人 ${app.cfg.owner.open_id}`);
           });
           initialized = true;
           initLoop = false;
@@ -1942,7 +1998,7 @@ async function runLarkAuthAndInitFlow(
           if (opts.yes) {
             initLoop = false;
           } else {
-            initLoop = await io.confirm("是否重试初始化看板与知识库？", false);
+            initLoop = await io.confirm("是否重试初始化主人身份与知识库？", false);
           }
         }
       }
@@ -1967,8 +2023,8 @@ async function runPersonalWebFlow(
   configChanged: boolean;
   gatewayStarted: boolean;
 }> {
-  if (!cfg.context.enabled) {
-    tuiStep(io, "skip", "个人 Web 实时通道已跳过", "当前未启用工作上下文（context.enabled=false）");
+  if (!cfg.delivery.enabled) {
+    tuiStep(io, "skip", "个人 Web 实时通道已跳过", "当前未启用任务交付域（delivery.enabled=false）");
     return { mode: "skipped", configChanged: false, gatewayStarted: false };
   }
 
@@ -1979,7 +2035,7 @@ async function runPersonalWebFlow(
 
   const app = deps.createApp(cfg);
   try {
-    const currentlyEnabled = cfg.context.personal_web.enabled;
+    const currentlyEnabled = cfg.delivery.gateway.enabled;
     let currentHealthy = false;
     if (currentlyEnabled) {
       try {
@@ -2115,12 +2171,12 @@ async function runPersonalWebFlow(
           let url: string | undefined;
           if (transport === "socket") {
             socket = await io.ask("网关 Socket 路径", {
-              defaultValue: cfg.context.personal_web.gateway_socket || "/run/feishu-gateway/gateway.sock",
+              defaultValue: cfg.delivery.gateway.gateway_socket || "/run/feishu-gateway/gateway.sock",
               validate: (v) => (v.trim() ? undefined : "Socket 路径不能为空"),
             });
           } else {
             url = await io.ask("网关回环 HTTP 地址", {
-              defaultValue: cfg.context.personal_web.gateway_url || "http://127.0.0.1:7879",
+              defaultValue: cfg.delivery.gateway.gateway_url || "http://127.0.0.1:7879",
               validate: validateLoopbackUrlInput,
             });
           }
@@ -2441,12 +2497,12 @@ async function finalizeBootAndOverview(
   } else {
     overviewLines.push("后台进程    未启动（修完问题后执行 bin/pa up 启动）");
   }
-  if (cfg.context.enabled && cfg.context.personal_web.enabled) {
-    const pwEndpoint = cfg.context.personal_web.gateway_socket || cfg.context.personal_web.gateway_url;
-    const pwModeText = cfg.context.personal_web.send_replies ? "含回复" : "只读";
+  if (cfg.delivery.enabled && cfg.delivery.gateway.enabled) {
+    const pwEndpoint = cfg.delivery.gateway.gateway_socket || cfg.delivery.gateway.gateway_url;
+    const pwModeText = cfg.delivery.gateway.send_replies ? "含回复" : "只读";
     overviewLines.push(`个人 Web    ${pwEndpoint}（${pwModeText}）`);
   } else if (state.gatewayStarted) {
-    overviewLines.push("个人 Web    本机 feishu-gateway 已启动，尚未接入 config.yaml（可运行 bin/pa context web-setup）");
+    overviewLines.push("个人 Web    本机 feishu-gateway 已启动，尚未接入 config.yaml（可运行 bin/pa delivery web-setup）");
   } else {
     overviewLines.push("个人 Web    未启用（随时运行 bin/pa setup 可开启）");
   }
@@ -2509,12 +2565,15 @@ async function collectExistingStatusSnapshot(
   let initialized = false;
   let personalWebHealthy = false;
   let personalWebDetail = "未启用";
-  const personalWebEnabled = Boolean(cfg.context.enabled && cfg.context.personal_web.enabled);
+  const personalWebEnabled = Boolean(cfg.delivery.enabled && cfg.delivery.gateway.enabled);
   try {
     const hasOwner = Boolean(app.cfg.owner.open_id);
-    const hasBoard = Boolean(app.store.get("board.tasklist")) && app.board.isInitialized();
-    const hasKb = !app.cfg.kb.enabled || app.cfg.kb.provider === "llm_wiki" || Boolean(app.store.get("kb.space"));
-    initialized = hasOwner && hasBoard && hasKb;
+    const hasKb =
+      !app.cfg.context.enabled ||
+      !app.cfg.context.kb.enabled ||
+      app.cfg.context.kb.provider === "llm_wiki" ||
+      Boolean(app.store.get("kb.space"));
+    initialized = hasOwner && hasKb;
 
     const [larkAuth, pwInspected] = await Promise.all([
       probe.larkInstalled ? checkLarkAuth(deps, cfg) : Promise.resolve(undefined),
@@ -2698,10 +2757,10 @@ export async function runPaSetup(opts: PaSetupOptions = {}): Promise<PaSetupResu
         const larkLine = !probe.larkInstalled
           ? "✕ 飞书开放平台  未安装 lark-cli"
           : snap.larkLoggedIn
-            ? `${snap.initialized ? "●" : "▲"} 飞书开放平台  ${snap.larkAuth?.detail ?? "已登录"} · ${snap.initialized ? "看板与知识库就绪" : "看板/知识库尚未初始化"}`
+            ? `${snap.initialized ? "●" : "▲"} 飞书开放平台  ${snap.larkAuth?.detail ?? "已登录"} · ${snap.initialized ? "已初始化" : "尚未初始化"}`
             : `✕ 飞书开放平台  未登录（${snap.larkAuth?.detail ?? "需授权"}）`;
-        const pwLine = !cfg.context.enabled
-          ? "○ 个人 Web 网关 未启用工作上下文"
+        const pwLine = !cfg.delivery.enabled
+          ? "○ 个人 Web 网关 未启用任务交付"
           : snap.personalWebEnabled
             ? `${snap.personalWebHealthy ? "●" : "▲"} 个人 Web 网关 ${snap.personalWebDetail}`
             : "○ 个人 Web 网关 未启用（可选增强）";
@@ -2754,6 +2813,7 @@ export async function runPaSetup(opts: PaSetupOptions = {}): Promise<PaSetupResu
               roles: cfg.roles,
               server: cfg.server,
               context: { enabled: cfg.context.enabled, understand: cfg.context.understand },
+              delivery: { enabled: cfg.delivery.enabled },
             });
             const diffs = formatSelectionDiffLines(nextSel, cfg);
             if (diffs.length) {
@@ -3326,4 +3386,62 @@ export async function runPaDown(opts: PaUpDownOptions = {}): Promise<PaDownResul
   }
 
   return { paStopped, paNotRunning, gatewayAction };
+}
+
+export interface PaConfigRepairOptions {
+  configPath?: string;
+  env?: NodeJS.ProcessEnv;
+  print?: (line: string) => void;
+}
+
+export interface PaConfigRepairResult {
+  configFile: string;
+  backupFile: string;
+  changed: boolean;
+  moved: string[];
+  removed: string[];
+  warnings: string[];
+}
+
+/**
+ * `pa setup repair`：非交互式一键保注释将 v1 / 半迁移 `config.yaml` 迁移到 `config_version: 2`。
+ * 迁移结果经 validateConfig + loadConfig 校验后原子落盘，并保留 `.bak` 原文件备份。
+ */
+export function runPaConfigRepair(opts: PaConfigRepairOptions = {}): PaConfigRepairResult {
+  const env = opts.env ?? process.env;
+  const print = opts.print ?? ((line: string) => console.log(line));
+  const cfgFile = path.resolve(expandHome(opts.configPath?.trim() || defaultConfigPath(env)));
+  if (!fs.existsSync(cfgFile)) {
+    throw new Error(`找不到配置文件 ${cfgFile}。请先运行 \`bin/pa setup\` 或复制 config.example.yaml`);
+  }
+  const rawText = fs.readFileSync(cfgFile, "utf8");
+  const migrated = migrateConfigYamlToV2(rawText);
+  const parsedObj: unknown = YAML.parse(migrated.yaml) ?? {};
+  const v = validateConfig(parsedObj);
+  if (!v.ok) {
+    throw new Error(
+      `迁移后的配置文件 ${cfgFile} 仍有校验错误，未修改原文件：\n` +
+        v.errors.map((e) => `  - ${e.path || "（根）"}：${e.message}`).join("\n"),
+    );
+  }
+
+  const backupFile = `${cfgFile}.bak`;
+  if (migrated.changed) {
+    writeConfigAtomic(cfgFile, migrated.yaml);
+    print(`✅ 已完成配置迁移到 config_version: 2（原文件已备份为 ${backupFile}）`);
+    for (const m of migrated.moved) print(`  • ${m}`);
+    for (const r of migrated.removed) print(`  - 移除废弃字段：${r}`);
+    for (const w of migrated.warnings) print(`  ⚠️  ${w}`);
+  } else {
+    print(`✅ 配置文件 ${cfgFile} 已是有效的 config_version: 2，无需迁移。`);
+  }
+
+  return {
+    configFile: cfgFile,
+    backupFile,
+    changed: migrated.changed,
+    moved: migrated.moved,
+    removed: migrated.removed,
+    warnings: migrated.warnings,
+  };
 }

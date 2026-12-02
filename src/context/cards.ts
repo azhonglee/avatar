@@ -1,6 +1,7 @@
-import type { CommandName, CtxConflictView, CtxDraftView, CtxItemDetail, CtxItemView, CtxMeeting, CtxToday, CtxUpdateView } from "../api/types.ts";
+import type { CommandName } from "../platform-types.ts";
+import type { CtxConflictView, CtxDraftView, CtxItemDetail, CtxItemView, CtxMeeting, CtxToday, CtxUpdateView } from "./types.ts";
 import { button, buttonRow, card, esc, form, grey, header, input, linkButton, md, noticeEl, type ActionValue, type Card } from "../cards/templates.ts";
-import { consoleLinkUrl } from "../server/index.ts";
+import { consoleLinkUrl } from "../server/url.ts";
 import { truncate } from "../util.ts";
 
 /**
@@ -29,7 +30,13 @@ export const KIND_LABEL: Record<string, string> = {
   waiting_on: "你在等别人",
 };
 
-const DRAFT_LABEL: Record<string, string> = { reply: "回复", followup: "跟进", meego_comment: "Meego 评论", weekly_report: "周报" };
+const DRAFT_LABEL: Record<string, string> = {
+  reply: "回复",
+  followup: "跟进",
+  meego_comment: "Meego 评论",
+  weekly_report: "周报",
+  kb_entry: "知识沉淀",
+};
 
 const isUrl = (s: string) => /^https?:\/\/[^\s()]+$/.test(s);
 const link = (text: string, url: string) => (isUrl(url) ? `[${esc(text)}](${url})` : esc(text));
@@ -196,22 +203,30 @@ export function itemCard(it: CtxItemDetail, ctx: CtxRenderCtx, draftable: boolea
 export function draftCard(d: CtxDraftView, ctx: CtxRenderCtx, itemTitle = ""): Card {
   const key = `ctx-draft:${d.id}`;
   const label = DRAFT_LABEL[d.kind] ?? "草稿";
+  const isKb = d.kind === "kb_entry";
   const status = (
     {
       proposed: { text: "待你确认", color: "orange" },
-      approved: { text: "发送中", color: "blue" },
-      sent: { text: "已发送", color: "green" },
-      failed: { text: "发送失败", color: "red" },
+      approved: { text: isKb ? "写入中" : "发送中", color: "blue" },
+      sent: { text: isKb ? "已写入" : "已发送", color: "green" },
+      failed: { text: isKb ? "写入失败" : "发送失败", color: "red" },
       discarded: { text: "已丢弃", color: "grey" },
     } as const
   )[d.status];
   const loc = isUrl(d.url) ? ` [打开](${d.url})` : d.url ? `（\`${esc(d.url).replace(/`/g, "")}\`）` : "";
-  const elements: El[] = [md(`**发到**　${esc(d.target_label)}${loc}${itemTitle ? `\n**事项**　${esc(truncate(itemTitle, 60))}` : ""}`)];
+  const elements: El[] = [md(`**${isKb ? "写入目标" : "发到"}**　${esc(d.target_label)}${loc}${itemTitle ? `\n**事项**　${esc(truncate(itemTitle, 60))}` : ""}`)];
   if (d.status === "proposed" || d.status === "failed") {
     if (d.error) elements.push(md(`⚠️ ${esc(truncate(d.error, 300))}`));
+    const submitLabel = isKb
+      ? d.status === "failed"
+        ? "重新写入知识库"
+        : "确认写入知识库"
+      : d.status === "failed"
+        ? "重新发送"
+        : `以我的身份发送${d.kind === "weekly_report" ? "（新建文档）" : ""}`;
     elements.push(
       form("f_draft", [input("content", { placeholder: "草稿内容", multiline: true, maxLength: 4000, value: d.content, label: "确认前可以直接修改" })], {
-        text: d.status === "failed" ? "重新发送" : `以我的身份发送${d.kind === "weekly_report" ? "（新建文档）" : ""}`,
+        text: submitLabel,
         name: "btn_draft_send",
         value: { cmd: "context.draft_approve", args: { id: d.id }, card: key },
         type: "primary_filled",

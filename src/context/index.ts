@@ -1,15 +1,26 @@
+import fs from "node:fs";
+import path from "node:path";
 import { Cron } from "croner";
 import { z } from "zod";
 import type { App } from "../app.ts";
-import type { CtxCycleReport, CtxDraftKind, CtxItemStatus, CtxItemView, CommandResult } from "../api/types.ts";
-import type { ContextSchedule } from "../config.ts";
-import { consoleBaseUrl, serverToken, signLoginTicket } from "../server/index.ts";
+import { ROOT, type ContextSchedule } from "../config.ts";
+import { consoleBaseUrl, serverToken, signLoginTicket } from "../server/url.ts";
 import { CommandError } from "../commands.ts";
 import { card as cardEffect, notify } from "../effects.ts";
 import type { Handler } from "../engine.ts";
+import { loadPrompt } from "../harness.ts";
 import type { Effect, NotifyKind } from "../ledger.ts";
 import { localMinutes, parseHHMM } from "../notify-prefs.ts";
-import { deepFind, errMsg, log, truncate } from "../util.ts";
+import type { CommandResult } from "../platform-types.ts";
+import type {
+  AccessContext,
+  ConvDenyRules,
+  DeliveryLifecycleEvent,
+  ProposeKbEntryRequest,
+  ProposeKbEntryResult,
+  RecordConvAliasRequest,
+} from "../sync.ts";
+import { deepFind, errMsg, log, realConvName, render, runProcess, truncate } from "../util.ts";
 import { draftCard, eveningCard, itemCard, KIND_LABEL, morningCard, type CtxRenderCtx } from "./cards.ts";
 import {
   BRAIN_GLOBAL_SCOPE,
@@ -19,21 +30,42 @@ import {
   matchProjectsByText,
   projectScope,
   resolveConvProject,
+  resolveConvProjects,
   runContextQuery,
   scopeForConv,
   SessionManager,
   type ContextQueryArgs,
   type ScopeTarget,
 } from "./brain.ts";
+import { runContextCli, runKbCli } from "./cli.ts";
 import { Connectors, relinkMeegoItems } from "./connectors.ts";
 import { defaultDraftKind, Drafter } from "./drafts.ts";
 import { FocusManager } from "./focus.ts";
+import { getContextKb, KnowledgeBase, setContextKb } from "./kb.ts";
 import { bestEffortSyncKnowledgeToLlmWiki, hasDueLlmWikiSync, syncContextKnowledgeToLlmWiki } from "./kb-sync.ts";
-import type { GatewayAnchor } from "../gateway/protocol.ts";
-import { legacyPersonalWebArtifacts, PersonalWebBridge } from "./personal-web.ts";
-import { ContextStore, norm, type ItemRow, type ProjectRow } from "./store.ts";
+import { ContextStore, norm, type ItemRow, type KnowledgeRow, type ProjectRow } from "./store.ts";
+import type {
+  CtxConflictView,
+  CtxConvFocusView,
+  CtxConvTier,
+  CtxCycleReport,
+  CtxDelegationRecord,
+  CtxDraftKind,
+  CtxDraftView,
+  CtxItemDetail,
+  CtxItemStatus,
+  CtxItemView,
+  CtxKnowledgeView,
+  CtxPersonView,
+  CtxProjectDetail,
+  CtxProjectSummary,
+  CtxSessionView,
+  CtxStatus,
+  CtxToday,
+  CtxUpdateView,
+} from "./types.ts";
 import { splitProject, Understander, UnderstandParseError, type SplitResult } from "./understand.ts";
-import { ContextViews, startOfDay } from "./views.ts";
+import { ContextViews, parseItemDelegations, startOfDay } from "./views.ts";
 
 /**
  * 工作上下文模块：
@@ -93,10 +125,9 @@ export class ContextService {
   understander: Understander;
   views: ContextViews;
   drafter: Drafter;
-  personalWeb: PersonalWebBridge;
   running = false;
 
-  constructor(app: App) {
+  constructor(app: App, kb?: KnowledgeBase) {
     this.app = app;
     this.store = new ContextStore(app.store.db);
     this.focus = new FocusManager(app, this.store);
@@ -104,30 +135,7 @@ export class ContextService {
     this.connectors = new Connectors(app, this.store, this.focus);
     this.understander = new Understander(app, this.store, this.sessions);
     this.views = new ContextViews(app, this.store, this.focus, this.sessions);
-    this.drafter = new Drafter(app, this.store);
-    this.personalWeb = new PersonalWebBridge(app, this.store, {
-      onAgentTrigger: (t) => {
-        if (
-          this.app.ledger.enqueue({
-            id: `chat:pw:${t.message_id}`,
-            kind: "chat",
-            ref: "personal_web.agent_trigger",
-            payload: t as unknown as Record<string, unknown>,
-          })
-        ) {
-          this.app.engine.kick();
-        }
-      },
-      onNeedsLogin: (reason) => {
-        const day = this.today();
-        this.app.ledger.emit(
-          "context:pw-needs-login",
-          [notify(`⚠️ 飞书个人 Web 独立网关不可用或登录已失效（${truncate(reason, 200)}）。请在网关侧运行 \`feishu-gateway login\` 或检查网关服务；期间工作上下文与知识库定时采集不受影响。`, "failure")],
-          `pw-needs-login-${day}`,
-        );
-        this.app.engine.kick();
-      },
-    });
+    this.drafter = new Drafter(app, this.store, kb);
   }
 
   private get cfg() {
@@ -269,12 +277,13 @@ export class ContextService {
       this.store.mergeConflicts();
       this.markNotImportant();
       this.syncDrafts();
+      this.reconcileDelegations();
       rep.nudged = this.nudge(created);
       this.autonomy(created);
       if (
         rep.knowledge > 0 ||
         rep.updates > 0 ||
-        (this.app.kb.isLlmWiki() && this.cfg.kb.llm_wiki.sync_context && hasDueLlmWikiSync(this.app.store, this.cfg.kb.llm_wiki.rescan_cooldown_min))
+        (getContextKb(this.app)?.isLlmWiki() && this.cfg.context.kb.llm_wiki.sync_context && hasDueLlmWikiSync(this.app.store, this.cfg.context.kb.llm_wiki.rescan_cooldown_min))
       ) {
         await bestEffortSyncKnowledgeToLlmWiki(this.app, this.store);
       }
@@ -290,12 +299,294 @@ export class ContextService {
     }
   }
 
-  /** 为个人 Web 触发的 Agent 按需经网关读取并格式化最近会话背景（纯内存读取，不落库 ctx_obs）。 */
-  async personalWebRecentContext(
-    opts: { conv: string; conv_name: string; exclude_obs_id?: string; anchor?: GatewayAnchor },
-    signal?: AbortSignal,
-  ): Promise<string> {
-    return this.personalWeb.readRecentContext(opts, signal);
+  /** lark-cli 通道记下的 oc_ 群 ID → 群名（依次查 spoken_groups、ctx_obs 最新真实名与静音表，超 7 天仍可匹配） */
+  private openGroupName(openChatId: string): string {
+    try {
+      const spoken = JSON.parse(this.app.store.get("ctx.spoken_groups") ?? "{}") as Record<string, { name?: string }>;
+      const fromSpoken = String(spoken[openChatId]?.name ?? "");
+      if (realConvName(fromSpoken)) return fromSpoken;
+    } catch {
+      // 忽略损坏 JSON，继续回查 ctx_obs
+    }
+    return this.store.latestRealConvName(openChatId);
+  }
+
+  /** 是否存在要靠会话名才能判定的排除或静音规则（pw_chat:<id> / 纯数字原生 ID 只按 ID 匹配，不算） */
+  private hasNameBasedExclusions(): boolean {
+    const idOnly = (r: string) => r.startsWith("pw_chat:") || /^\d+$/.test(r);
+    return (
+      this.cfg.context.groups_deny.some((d) => {
+        const r = d.trim();
+        if (!r || idOnly(r)) return false;
+        return r.startsWith("oc_") ? !!this.openGroupName(r) : true;
+      }) ||
+      this.store.mutedConvs().some((m) => {
+        if (m.conv.startsWith("pw_chat:")) return false;
+        return !!realConvName(m.name) || (m.conv.startsWith("oc_") && !!this.openGroupName(m.conv));
+      })
+    );
+  }
+
+  /**
+   * 工作上下文侧的 fail-closed 会话排除/静音判定（经 DomainSync 暴露给右域）：
+   *   - 展开原生 ID / pw_chat: / 已缓存的 oc_ 别名；
+   *   - 仅当 chatNameResolved !== false 或 convName 非空时才回查 ctx_pw_alias('chat_name')（防改名后旧缓存掩盖未解析实时名）；
+   *   - 当 chatNameResolved === false 且无实时名称，且存在按名称排除/静音规则时一律返回 true（fail-closed）。
+   */
+  isConvDenied(convIds: string[], convName: string, chatNameResolved: boolean): boolean {
+    const ids = new Set<string>();
+    const rawChatIds: string[] = [];
+    for (const raw of convIds) {
+      const cid = raw.trim();
+      if (!cid) continue;
+      ids.add(cid);
+      const native = cid.startsWith("pw_chat:") ? cid.slice("pw_chat:".length) : cid;
+      if (native) {
+        rawChatIds.push(native);
+        ids.add(native);
+        ids.add(`pw_chat:${native}`);
+        const open = this.store.pwAlias("chat", native);
+        if (open) ids.add(open);
+      }
+      for (const a of this.focus.aliasesOf(cid)) ids.add(a);
+    }
+
+    const candidateNames: string[] = [];
+    const pushName = (n: string) => {
+      const t = n.trim();
+      if (t && !candidateNames.includes(t)) candidateNames.push(t);
+    };
+    pushName(convName);
+    if (chatNameResolved || convName.trim()) {
+      for (const native of rawChatIds) {
+        pushName(this.store.pwAlias("chat_name", native));
+      }
+    }
+
+    const ruleMatches = (r: string, name: string): boolean => {
+      if (!r) return false;
+      if (ids.has(r)) return true;
+      if (!name) return false;
+      if (name.includes(r)) return true;
+      const normR = realConvName(r);
+      if (normR && realConvName(name) === normR) return true;
+      return r.startsWith("oc_") && this.openGroupName(r) === name;
+    };
+
+    const muted = this.store.mutedConvs();
+    const checkName = (name: string): boolean => {
+      if (this.cfg.context.groups_deny.some((d) => ruleMatches(d, name))) return true;
+      const normName = realConvName(name);
+      return muted.some(
+        (m) =>
+          ids.has(m.conv) ||
+          (!!name && m.conv.startsWith("oc_") && this.openGroupName(m.conv) === name) ||
+          (!!name && m.name === name) ||
+          (!!normName && realConvName(m.name) === normName),
+      );
+    };
+
+    if (checkName("")) return true;
+    for (const n of candidateNames) {
+      if (checkName(n)) return true;
+    }
+    if (!chatNameResolved && !convName.trim() && this.hasNameBasedExclusions()) {
+      return true;
+    }
+    return false;
+  }
+
+  /** 导出给网关发送前二次核验的排除/静音规则集合（仅读取本域配置与 ctx_mute_conv）。 */
+  convDenyRules(): ConvDenyRules {
+    const rules = new Set<string>();
+    const exactNames = new Set<string>();
+    const addOcName = (oc: string) => {
+      const name = this.openGroupName(oc);
+      if (name) exactNames.add(name);
+    };
+    for (const raw of this.cfg.context.groups_deny) {
+      const r = raw.trim();
+      if (!r) continue;
+      if (r.startsWith("oc_")) addOcName(r);
+      else rules.add(r);
+    }
+    for (const m of this.store.mutedConvs()) {
+      if (m.conv.startsWith("pw_chat:")) rules.add(m.conv);
+      if (m.conv.startsWith("oc_")) addOcName(m.conv);
+      const name = realConvName(m.name);
+      if (name) exactNames.add(name);
+    }
+    return { rules: [...rules], exactNames: [...exactNames] };
+  }
+
+  /** 响应 DomainSync.recordConvAlias：由工作上下文域排他写入 ctx_pw_alias。 */
+  recordConvAlias(req: RecordConvAliasRequest): void {
+    const normalized = realConvName(req.name);
+    if (!req.chatId.trim() || !normalized) return;
+    if (this.store.pwAlias("chat_name", req.chatId) === normalized) return;
+    this.store.setPwAlias("chat_name", req.chatId, normalized);
+  }
+
+  /** 响应 DomainSync.lookupConvAlias：供交付域只读查询工作上下文域维护的历史别名与 oc_ 群名。 */
+  lookupConvAlias(kind: "chat" | "chat_name" | "actor" | "open_group_name", id: string): string {
+    if (kind === "open_group_name") return this.openGroupName(id);
+    return this.store.pwAlias(kind, id);
+  }
+
+  /** 响应 DomainSync.clearConvAliases：由工作上下文域排他清理 ctx_pw_alias 及旧版缓存键。 */
+  clearConvAliases(): void {
+    this.store.db.exec("DELETE FROM ctx_pw_alias");
+    this.app.store.db.prepare("DELETE FROM kv WHERE k = ?").run("ctx.personal_web.spoken_groups");
+  }
+
+  /**
+   * 响应任务交付域推送的生命周期事件（或重启后 cycle() 主动对账结果）：
+   *   - 单调 rev 严格防乱序：仅当 incoming.rev > existing.rev 时更新对应委托记录；
+   *   - `ctx_item.meta.delegations[]` 数组追加保留历史重派记录（不再覆盖旧派单）；
+   *   - 终态派单 / 交付里程碑按确定性主键 `dlv:<dispatchId>:<milestone>` 幂等写入 `ctx_update`。
+   */
+  applyDeliveryLifecycle(ev: DeliveryLifecycleEvent): boolean {
+    if (!ev.dispatchId || !ev.sourceRef || ev.sourceRef.domain !== "context" || !ev.sourceRef.item_id) {
+      return false;
+    }
+    const it = this.store.item(ev.sourceRef.item_id);
+    if (!it) return false;
+
+    const delegations = parseItemDelegations(it.meta);
+    const idx = delegations.findIndex((d) => d.dispatch_id === ev.dispatchId);
+    if (idx >= 0 && ev.rev <= delegations[idx].rev) {
+      return false;
+    }
+
+    const nextRec: CtxDelegationRecord = {
+      dispatch_id: ev.dispatchId,
+      rev: ev.rev,
+      state: ev.state,
+      delivery: ev.delivery,
+      delivery_url: ev.deliveryUrl,
+      summary: ev.summary,
+      updated: ev.updated || Date.now(),
+    };
+    if (idx >= 0) delegations[idx] = nextRec;
+    else delegations.unshift(nextRec);
+    delegations.sort((a, b) => b.rev - a.rev || b.updated - a.updated);
+    const trimmed = delegations.slice(0, 20);
+    this.store.setItemField(it.id, {
+      meta: {
+        delegations: trimmed,
+        delegated: trimmed[0]?.dispatch_id ?? "",
+      },
+    });
+
+    const projectId = it.project_id || ev.sourceRef.project_id || "";
+    const title = truncate(it.title || ev.summary || ev.dispatchId, 80);
+    const when = ev.updated || Date.now();
+
+    const stateMilestone: Partial<Record<DeliveryLifecycleEvent["state"], string>> = {
+      accepted: `Agent 派单已通过验收：${title}`,
+      unverified: `Agent 派单已完成（未验证）：${title}`,
+      needs_human: `Agent 派单需要你介入：${title}`,
+      errored: `Agent 派单执行出错：${title}`,
+      cancelled: `Agent 派单已取消：${title}`,
+    };
+    const stateSummary = stateMilestone[ev.state];
+    if (stateSummary) {
+      this.store.addDedupUpdate(`dlv:${ev.dispatchId}:state:${ev.state}`, {
+        project_id: projectId,
+        time: when,
+        summary: stateSummary,
+      });
+    }
+
+    const deliveryMilestone: Partial<Record<DeliveryLifecycleEvent["delivery"], string>> = {
+      pr_open: `Agent 交付已创建 PR：${title}${ev.deliveryUrl ? ` (${ev.deliveryUrl})` : ""}`,
+      merged_local: `Agent 交付已快进合并到本地分支：${title}`,
+      discarded: `Agent 派单结果已放弃：${title}`,
+      failed: `Agent 交付执行失败：${title}`,
+    };
+    const delSummary = deliveryMilestone[ev.delivery];
+    if (delSummary) {
+      this.store.addDedupUpdate(`dlv:${ev.dispatchId}:delivery:${ev.delivery}`, {
+        project_id: projectId,
+        time: when,
+        summary: delSummary,
+      });
+    }
+
+    return true;
+  }
+
+  /** 在采集周期中对未完全收尾的委托向交付域主动对账（防进程重启或事件丢失导致状态滞后，受 rev 防乱序保护）。 */
+  reconcileDelegations(): number {
+    let updated = 0;
+    const settledStates = new Set(["errored", "cancelled"]);
+    // pr_open 可继续 discard、discarded 可在保留期内 restore，仅 merged_local 属于不可逆交付终态
+    const settledDeliveries = new Set(["merged_local"]);
+    for (const it of this.store.itemsWithDelegations()) {
+      for (const rec of parseItemDelegations(it.meta)) {
+        const isSettled = settledStates.has(rec.state) || settledDeliveries.has(rec.delivery);
+        if (isSettled) continue;
+        const latest = this.app.sync.deliveryStatusOf(rec.dispatch_id);
+        if (!latest || latest.rev <= rec.rev) continue;
+        const ev: DeliveryLifecycleEvent = latest.sourceRef
+          ? latest
+          : { ...latest, sourceRef: { domain: "context", item_id: it.id, ...(it.project_id ? { project_id: it.project_id } : {}) } };
+        if (this.applyDeliveryLifecycle(ev)) updated++;
+      }
+    }
+    return updated;
+  }
+
+  /**
+   * 响应 DomainSync.proposeKbEntry（防提示注入写回通道）：
+   *   - personal_web 路径硬拒绝；
+   *   - owner_dm 仅校验主人 open_id 放行；
+   *   - 绝不静默写入 ctx_knowledge，一律生成 `ctx_draft(kind="kb_entry")` 并记录来源 provenance，
+   *     同时推飞书卡片待主人显式确认后才落入知识库。
+   */
+  async proposeKbEntry(access: AccessContext, req: ProposeKbEntryRequest): Promise<ProposeKbEntryResult> {
+    if (access.channel === "personal_web") {
+      return { ok: false, code: "forbidden", message: "个人 Web 代答路径禁止写回知识库（防提示注入）" };
+    }
+    if (access.channel === "owner_dm" && (!this.cfg.owner.open_id || access.actorId !== this.cfg.owner.open_id)) {
+      return { ok: false, code: "forbidden", message: "仅主人本人可发起知识沉淀提案" };
+    }
+    const title = req.title.trim();
+    const content = req.content.trim();
+    if (!title || !content) {
+      return { ok: false, code: "invalid", message: "知识标题与内容不能为空" };
+    }
+    const proj = req.project_id ? this.store.findProject(req.project_id) : undefined;
+    const projectId = proj?.id ?? "";
+    const kbKind: KnowledgeRow["kind"] = req.kind ?? "conclusion";
+    const provSource = req.provenance.source === "dispatch" ? "派单" : "私聊";
+    const provText = `来源：${provSource} ${req.provenance.refId}${req.provenance.harness ? `（${req.provenance.harness}）` : ""}`;
+    const targetLabel = `${proj ? `${proj.name} · ` : ""}${truncate(title, 60)}（${provText}）`;
+
+    const existing = this.store.findProposedKbDraft(req.provenance.refId, title);
+    if (existing) {
+      this.store.setDraft(existing.id, { content, target_label: targetLabel });
+      this.renderDraft(existing.id);
+      return { ok: true, draftId: existing.id, message: "已更新待确认的知识沉淀草稿，请在飞书卡片或看板确认后写入知识库" };
+    }
+
+    const draft = this.store.addDraft({
+      item_id: "",
+      project_id: projectId,
+      kind: "kb_entry",
+      target: {
+        title,
+        kb_kind: kbKind,
+        project_id: projectId,
+        provenance_source: req.provenance.source,
+        provenance_ref: req.provenance.refId,
+        provenance_harness: req.provenance.harness ?? "",
+      },
+      target_label: targetLabel,
+      content,
+    });
+    this.renderDraft(draft.id);
+    return { ok: true, draftId: draft.id, message: "已生成知识沉淀草稿，请在飞书卡片或看板确认后写入知识库" };
   }
 
   private async ensureOwnerName(): Promise<void> {
@@ -331,7 +622,7 @@ export class ContextService {
 
   /** 实时提醒：新出现的、近期的、高优先级的请求 / 风险 / 快到期的承诺。每轮最多 3 条。 */
   nudge(created: ItemRow[], now = Date.now()): number {
-    if (!this.cfg.context.nudge) return 0;
+    if (!this.cfg.context.proactive.nudge) return 0;
     const picks = created
       .map((c) => this.store.item(c.id))
       .filter((it): it is ItemRow => !!it && it.status === "open" && !it.nudged_at && !it.meta.needs_review && !it.meta.legacy && !it.feedback && it.last_seen >= now - 6 * HOUR)
@@ -363,7 +654,7 @@ export class ContextService {
 
   /** L2：只影响你自己的低风险动作 */
   autonomy(created: ItemRow[]): void {
-    if (!this.cfg.context.autonomy.create_own_todo) return;
+    if (!this.cfg.context.proactive.autonomy.create_own_todo) return;
     for (const it of created) {
       const cur = this.store.item(it.id);
       if (!cur || cur.kind !== "my_commitment" || cur.status !== "open" || cur.meta.needs_review || cur.meta.own_task) continue;
@@ -508,15 +799,7 @@ export class ContextService {
 
   /** 常驻进程的定时任务 */
   start(): { stop(): void } {
-    const c = this.cfg.context;
-    const legacy = legacyPersonalWebArtifacts(this.cfg);
-    if (legacy.files.length || legacy.externalFiles.length || legacy.envKeys.length) {
-      log("warn", `发现旧版遗留的个人 Web 会话凭据，同一系统用户下的 worker 仍可能读到；请清理残留文件并移除 ${legacy.envKeys.join(" / ") || "旧凭据变量"}`, {
-        files: legacy.files,
-        external_files: legacy.externalFiles,
-        env: legacy.envKeys,
-      });
-    }
+    const p = this.cfg.context.proactive;
     const opts = { timezone: this.cfg.owner.timezone, protect: true };
     const slot = (cr: Cron) => (cr.currentRun() ?? new Date()).toISOString().slice(0, 16);
     const guard = (name: string, fn: (cr: Cron) => void) => (cr: Cron) => {
@@ -539,17 +822,15 @@ export class ContextService {
           }
         }),
       ),
-      new Cron(c.morning, opts, guard("晨间卡", () => this.sendDigest("morning"))),
-      new Cron(c.evening, opts, guard("收尾卡", () => this.sendDigest("evening"))),
-      new Cron(c.weekly, opts, guard("周报草稿", (cr) => void this.enqueue(`weekly:${slot(cr)}`, { task: "weekly", days: 7 }))),
+      new Cron(p.morning, opts, guard("晨间卡", () => this.sendDigest("morning"))),
+      new Cron(p.evening, opts, guard("收尾卡", () => this.sendDigest("evening"))),
+      new Cron(p.weekly, opts, guard("周报草稿", (cr) => void this.enqueue(`weekly:${slot(cr)}`, { task: "weekly", days: 7 }))),
     ];
     // 启动后先跑一轮（停机期间的消息）
     const t = setTimeout(() => this.enqueue(`cycle:start-${Date.now()}`, { task: "cycle" }), 5000);
-    const pw = this.personalWeb.start();
     return {
       stop: () => {
         clearTimeout(t);
-        pw.stop();
         crons.forEach((x) => x.stop());
       },
     };
@@ -638,20 +919,283 @@ export class ContextService {
     if (!it) return [];
     const a: string[] = it.status === "open" ? ["context.item_done", "context.item_snooze", "context.feedback"] : ["context.item_reopen"];
     if (it.status === "open" && this.draftable(it)) a.push("context.draft_create");
-    if (it.status === "open" && this.app.commands.has("dispatch.create")) a.push("context.item_delegate");
+    if (it.status === "open" && this.app.sync.deliveryCapabilities().enabled) a.push("context.item_delegate");
     return a;
   }
 }
 
+export interface ContextApi {
+  today(): CtxToday;
+  projects(o: { legacy?: boolean }): CtxProjectSummary[];
+  project(id: string): CtxProjectDetail | undefined;
+  items(f: { status?: string; kind?: string; project?: string; q?: string }): CtxItemView[];
+  item(id: string): CtxItemDetail | undefined;
+  knowledge(f: { q?: string; project?: string }): CtxKnowledgeView[];
+  updates(f: { days?: number; project?: string }): CtxUpdateView[];
+  people(): CtxPersonView[];
+  convs(f?: { tier?: CtxConvTier | "all" }): CtxConvFocusView[];
+  conflicts(status?: "open" | "resolved"): CtxConflictView[];
+  drafts(status?: string): CtxDraftView[];
+  sessions(): CtxSessionView[];
+  status(): CtxStatus;
+  query(args: ContextQueryArgs): { text: string; data: unknown };
+  brainContext(opts: { text: string; conv?: string; conv_name?: string; trustedOwner: boolean }): {
+    globalOverview: string;
+    projectContext: string;
+    matchedProjectName: string;
+    matchedProjectId: string;
+  };
+  runOnce(): Promise<CtxCycleReport>;
+  split(key: string): Promise<SplitResult>;
+  sendDigest(mode: "morning" | "evening"): void;
+  refresh(): void;
+  syncKb(project?: string): Promise<Awaited<ReturnType<typeof syncContextKnowledgeToLlmWiki>>>;
+  service: ContextService;
+}
+
+const CONTEXT_API_MAP = new WeakMap<App, ContextApi>();
+
+export function getContextApi(app: App): ContextApi | undefined {
+  return CONTEXT_API_MAP.get(app);
+}
+
+export { getContextKb };
+
 const id = z.string().min(1);
+const codeSpan = (s: string) => "`" + s + "`";
+
+function registerKbAndSharedInfra(app: App, kb: KnowledgeBase, getSvc: () => ContextService | undefined): void {
+  const { cfg, commands, effects, doctor, daemon, cli } = app;
+  setContextKb(app, kb);
+
+  daemon.addInit(async () => {
+    if (cfg.context.enabled && cfg.context.kb.enabled) await kb.init();
+  });
+
+  app.events.setLabel("drive.notice.comment_add_v1", "文档评论");
+  app.events.setLabel("minutes.minute.generated_v1", "会议妙记");
+  const attachEventLabels = () => {
+    app.ext.cards?.registerEventLabels({
+      "drive.notice.comment_add_v1": "文档评论",
+      "minutes.minute.generated_v1": "会议妙记",
+    });
+  };
+  attachEventLabels();
+  app.bus.on("cards.registered", attachEventLabels);
+
+  // 知识库写/同步命令归左域所有
+  commands.register({
+    name: "kb.write",
+    title: "写入文档到知识库（LLM Wiki 源文档或飞书个人知识库）",
+    schema: z.object({
+      title: z.string().trim().min(1, "请填写文档标题").max(200),
+      content: z.string().min(1, "请填写文档内容").max(200_000),
+      category: z.string().trim().min(1).max(80).optional(),
+      filename: z.string().trim().min(1).max(120).optional(),
+      project: z.string().trim().min(1).max(200).optional(),
+      rescan: z.boolean().default(true),
+    }),
+    target: (a) => a.title,
+    run: async (a) => {
+      const kbCfg = cfg.context.kb;
+      if (!kbCfg.enabled) throw new CommandError("unavailable", "知识库未启用（context.kb.enabled = false）");
+      const category = a.category ?? (kb.isLlmWiki() ? "notes" : (kbCfg.nodes[0] ?? "00 Inbox"));
+      const loc = await kb.createDoc(category, a.title, a.content, {
+        filename: a.filename,
+        project: a.project,
+        rescan: a.rescan,
+      });
+      const isUrl = /^https?:\/\//i.test(loc);
+      return {
+        ok: true,
+        message: kb.isLlmWiki() ? `已写入 LLM Wiki 源文件：${loc}` : `已写入知识库：${a.title}`,
+        target: loc,
+        ...(isUrl ? { url: loc } : {}),
+      };
+    },
+  });
+
+  commands.register({
+    name: "kb.sync",
+    title: "同步工作图谱知识到 LLM Wiki 并触发索引",
+    schema: z.object({ project: z.string().trim().min(1).max(200).optional() }),
+    target: (a) => a.project ?? cfg.context.kb.llm_wiki.project,
+    run: async (a) => {
+      const kbCfg = cfg.context.kb;
+      if (!kbCfg.enabled || kbCfg.provider !== "llm_wiki") {
+        throw new CommandError("unavailable", "当前知识库不是 llm_wiki（请在 config.yaml 设置 context.kb.provider: llm_wiki）");
+      }
+      const svc = getSvc();
+      if (!svc) throw new CommandError("unavailable", "工作上下文未启用，无法同步图谱知识");
+      const r = await syncContextKnowledgeToLlmWiki(app, svc.store, { project: a.project, forceRescan: true });
+      if (r.skipped) return { ok: true, message: r.reason ?? "已跳过同步", target: a.project ?? "" };
+      if (r.rescan_deferred) {
+        return {
+          ok: true,
+          message: `LLM Wiki「${r.project_name}」当前处于同步冷却窗口，已延后批量落盘与编织`,
+          target: r.project_name ?? "",
+        };
+      }
+      const rescanNote = r.rescanned ? "（已触发重新索引）" : "";
+      return {
+        ok: true,
+        message: `已同步到 LLM Wiki「${r.project_name}」：更新 ${r.written.length} 份、无变化 ${r.unchanged} 份${r.removed ? `、清理 ${r.removed} 份` : ""}${rescanNote}`,
+        target: r.project_name ?? "",
+      };
+    },
+  });
+
+  // 草稿外发副作用处理器通过 EffectRegistry 声明式注册（全部走 lark-cli --as user / bytedcli / kb，绝不经个人 Web 网关）
+  effects.register("im.reply", async (item, { lark }) => {
+    const e = item.payload;
+    await lark.run(["im", "+messages-reply", "--message-id", e.args.message_id, "--text", "-", "--idempotency-key", item.id.slice(0, 50)], {
+      as: "user",
+      input: e.args.text,
+    });
+  });
+
+  effects.register("im.send", async (item, { lark }) => {
+    const e = item.payload;
+    await lark.run(["im", "+messages-send", "--chat-id", e.args.chat_id, "--text", "-", "--idempotency-key", item.id.slice(0, 50)], {
+      as: "user",
+      input: e.args.text,
+    });
+  });
+
+  effects.register("meego.comment", async (item, { cfg: c }) => {
+    const e = item.payload;
+    const r = await runProcess(
+      c.bins.bytedcli,
+      ["meego", "comment", "create", "--project-key", e.args.project_key, "--work-item-id", e.args.work_item_id, "--content", e.args.content, "--json"],
+      { timeoutMs: 60_000 },
+    );
+    if (r.code !== 0) throw new Error(`Meego 评论失败：${(r.stderr || r.stdout).trim().slice(0, 300)}`);
+  });
+
+  effects.register("doc.create", async (item, { lark, store, hooks }) => {
+    const e = item.payload;
+    if (hooks.createDoc) {
+      const loc = await hooks.createDoc({ title: e.args.title, markdown: e.args.markdown, category: "weekly" });
+      if (loc) store.set(`effect.result.${item.id}`, loc);
+      return;
+    }
+    if (kb.isLlmWiki()) {
+      const loc = await kb.createDoc("weekly", e.args.title, e.args.markdown);
+      if (loc) store.set(`effect.result.${item.id}`, loc);
+      return;
+    }
+    const out = await lark.run(["docs", "+create", "--doc-format", "markdown", "--title", e.args.title, "--parent-position", "my_library", "--content", "-"], {
+      as: "user",
+      input: e.args.markdown,
+    });
+    const url = String(deepFind(out, "url") ?? "");
+    if (url) store.set(`effect.result.${item.id}`, url);
+  });
+
+  effects.register("task.create_own", async (item, { cfg: c, lark, store }) => {
+    const e = item.payload;
+    await store.once(`task.create_own.${e.args.item_id ?? item.id}`, async () => {
+      const args = ["task", "+create", "--summary", e.args.summary, "--description", e.args.description, "--assignee", c.owner.open_id];
+      if (e.args.due) args.push("--due", e.args.due);
+      const out = await lark.run(args, { as: "user" });
+      return String(deepFind(out, "guid") ?? "created");
+    });
+  });
+
+  // 体检项：个人知识库（个人 Web 网关检查已迁入 src/delivery/）
+  doctor.addProvider(() => [
+    {
+      id: "kb",
+      title: "个人知识库",
+      run: async () => {
+        if (!cfg.context.enabled) return { status: "skip", detail: "工作上下文未启用（context.enabled = false）", fix: "" };
+        const kbCfg = cfg.context.kb;
+        if (!kbCfg.enabled) return { status: "skip", detail: "知识库未启用（context.kb.enabled = false）", fix: "" };
+        if (kbCfg.provider === "llm_wiki") {
+          try {
+            const health = await kb.llmWiki.health();
+            if (!health.enabled) {
+              return { status: "warn", detail: `LLM Wiki 本地 API 未开启（${kbCfg.llm_wiki.url}）`, fix: "在 LLM Wiki 中打开 Settings → API Server 并启用本地 HTTP API" };
+            }
+            if (health.authRequired && !health.authConfigured) {
+              return { status: "warn", detail: "LLM Wiki 本地 API 尚未配置令牌", fix: "在 LLM Wiki 中打开 Settings → API Server → Generate new token" };
+            }
+            const projects = await kb.llmWiki.projects();
+            if (!projects.length) {
+              return {
+                status: "warn",
+                detail: `LLM Wiki 已连接（v${health.version || "未知"}，${kbCfg.llm_wiki.url}），但尚未打开任何知识库项目`,
+                fix: "请在 LLM Wiki 应用中新建或打开一个知识库项目后重试",
+              };
+            }
+            const proj = kb.llmWiki.selectProject(projects);
+            if (!proj.path || !fs.existsSync(proj.path)) {
+              return {
+                status: "warn",
+                detail: `LLM Wiki 项目「${proj.name}」路径不存在：${proj.path || "（空）"}`,
+                fix: "请确认 LLM Wiki 项目所在目录在本机存在且可访问",
+              };
+            }
+            try {
+              fs.accessSync(proj.path, fs.constants.W_OK);
+            } catch (e) {
+              return {
+                status: "warn",
+                detail: `LLM Wiki 项目「${proj.name}」路径不可写（${proj.path}）：${errMsg(e)}`,
+                fix: "请检查该知识库目录的文件系统写权限",
+              };
+            }
+            return { status: "ok", detail: `LLM Wiki「${proj.name}」（v${health.version || "未知"} · ${proj.path} · 同步目录 raw/sources/${kbCfg.llm_wiki.source_subdir}/）`, fix: "" };
+          } catch (e) {
+            return {
+              status: "warn",
+              detail: `LLM Wiki 暂不可用：${errMsg(e)}`,
+              fix: `请确认本机 LLM Wiki 正在运行并监听 ${codeSpan(kbCfg.llm_wiki.url)}，令牌文件位于 ${codeSpan(kbCfg.llm_wiki.token_file)}`,
+            };
+          }
+        }
+        const space = app.store.get("kb.space");
+        if (!space) return { status: "warn", detail: "知识空间尚未创建：会议纪要整理、知识库作业会失败", fix: `运行 ${codeSpan("bin/pa init")}` };
+        const missing = kbCfg.nodes.filter((n) => !app.store.get(`kb.node.${n}`));
+        if (missing.length) return { status: "warn", detail: `缺少节点：${missing.join("、")}`, fix: `运行 ${codeSpan("bin/pa init")} 补建` };
+        const root = app.store.get("kb.root");
+        return { status: "ok", detail: root ? `「${kbCfg.space_name}」（我的文档库 ${space} / 节点 ${root}）` : `「${kbCfg.space_name}」（${space}）`, fix: "" };
+      },
+    },
+  ]);
+
+  cli.register("kb", (args) => runKbCli(app, kb, args));
+}
 
 export function registerContext(app: App): ContextService | undefined {
-  if (!app.cfg.context.enabled) return undefined;
-  const svc = new ContextService(app);
-  const { commands, ledger, bus } = app;
-  app.effectHooks.pwReply = async (args) => {
-    await svc.personalWeb.sendVerifiedReply(args);
+  const kb = new KnowledgeBase(app.cfg, app.lark, app.store);
+  let svcRef: ContextService | undefined;
+  registerKbAndSharedInfra(app, kb, () => svcRef);
+
+  const kbCfg = app.cfg.context.kb;
+  const triggerMinutesJob = (ev: Record<string, unknown>) => {
+    const token = String(ev.minute_token ?? "");
+    const curKb = app.cfg.context.kb;
+    if (!curKb.enabled || !curKb.minutes_notes || !token) return;
+    const promptFile = curKb.provider === "llm_wiki" ? "kb-minutes-llm-wiki.md" : "kb-minutes.md";
+    const task = render(loadPrompt(promptFile), {
+      minute_token: token,
+      title: String(ev.title ?? ""),
+      pa_bin: path.join(ROOT, "bin", "pa"),
+    });
+    if (app.ledger.enqueue({ id: `job:kb-minutes:${token}`, kind: "job", ref: "kb-minutes", payload: { name: "kb-minutes", task, notify: false } })) {
+      app.engine.kick();
+    }
   };
+
+  if (!app.cfg.context.enabled) {
+    app.cli.register("context", (args) => runContextCli(app, undefined, args));
+    return undefined;
+  }
+
+  const svc = new ContextService(app, kb);
+  svcRef = svc;
+  const { commands, ledger, bus } = app;
   app.engine.register(svc.handler());
   bus.on("effect.settled", (e) => {
     if (e.ref.startsWith("ctx-draft:")) svc.syncDraft(e.ref.slice("ctx-draft:".length));
@@ -722,12 +1266,12 @@ export function registerContext(app: App): ContextService | undefined {
 
   commands.register({
     name: "context.item_delegate",
-    title: "把事项交给 Agent 执行（新建派单）",
+    title: "把事项交给 Agent 执行（经 DomainSync 幂等委托派单）",
     schema: z.object({ id, harness: z.string().optional(), repo: z.string().optional() }),
     target: (a) => a.id,
-    run: async (a, ctx) => {
+    run: async (a) => {
       const it = needItem(a.id);
-      if (!commands.has("dispatch.create")) throw new CommandError("unavailable", "派单功能未启用");
+      if (!app.sync.deliveryCapabilities().enabled) throw new CommandError("unavailable", "任务交付域未启用");
       const ev = svc.views.evidence("item", it.id, 5);
       const description = [
         it.next_step ? `目标：${it.next_step}` : "",
@@ -736,9 +1280,29 @@ export function registerContext(app: App): ContextService | undefined {
       ]
         .filter(Boolean)
         .join("\n\n");
-      const r = await commands.exec("dispatch.create", { summary: it.title.slice(0, 120), description, harness: a.harness, repo: a.repo }, ctx);
-      svc.store.setItemField(it.id, { meta: { delegated: r.target ?? "" } });
-      return { ...r, message: `已交给 Agent：${r.message}` };
+      const r = await app.sync.delegateItem({
+        summary: it.title.slice(0, 120),
+        description,
+        harness: a.harness,
+        repo: a.repo,
+        source_ref: { domain: "context", item_id: it.id, ...(it.project_id ? { project_id: it.project_id } : {}) },
+      });
+      if (!r.ok) {
+        throw new CommandError(r.code ?? "internal", r.message);
+      }
+      if (r.dispatchId) {
+        const snap = app.sync.deliveryStatusOf(r.dispatchId);
+        if (snap) {
+          svc.applyDeliveryLifecycle(
+            snap.sourceRef ? snap : { ...snap, sourceRef: { domain: "context", item_id: it.id, ...(it.project_id ? { project_id: it.project_id } : {}) } },
+          );
+        }
+      }
+      return {
+        ok: true,
+        message: r.reused ? `该事项已有进行中的派单（${r.dispatchId}），未重复创建` : `已交给 Agent：${r.message}`,
+        target: r.dispatchId ?? it.id,
+      };
     },
   });
 
@@ -896,7 +1460,7 @@ export function registerContext(app: App): ContextService | undefined {
 
   commands.register({
     name: "context.draft_approve",
-    title: "确认草稿并以你本人身份发送",
+    title: "确认草稿并以你本人身份发送或写入知识库",
     schema: z.object({ id, content: z.string().max(8000).optional() }),
     target: (a) => a.id,
     run: async (a) => {
@@ -904,6 +1468,30 @@ export function registerContext(app: App): ContextService | undefined {
       if (!d) throw new CommandError("not_found", "没有这份草稿");
       const content = a.content?.trim() || d.content;
       if (!content.trim()) throw new CommandError("invalid", "内容不能为空");
+      if (d.kind === "kb_entry") {
+        if (!svc.store.casDraft(d.id, ["proposed", "failed"], "approved", content)) {
+          throw new CommandError("conflict", d.status === "sent" ? "已经写入知识库" : d.status === "discarded" ? "草稿已丢弃" : "正在写入中");
+        }
+        try {
+          const validKinds = new Set<KnowledgeRow["kind"]>(["decision", "conclusion", "doc", "howto", "fact"]);
+          const rawKind = d.target.kb_kind as KnowledgeRow["kind"] | undefined;
+          const kbKind: KnowledgeRow["kind"] = rawKind && validKinds.has(rawKind) ? rawKind : "conclusion";
+          const row = svc.store.upsertKnowledge({
+            project_id: d.project_id || d.target.project_id || "",
+            kind: kbKind,
+            title: d.target.title || "未命名知识",
+            content,
+            confidence: 1,
+          });
+          svc.store.setDraft(d.id, { status: "sent", error: "", target: { ...d.target, knowledge_id: row.id } });
+          await bestEffortSyncKnowledgeToLlmWiki(app, svc.store);
+          svc.renderDraft(d.id, "✅ 已确认写入知识库");
+          return ok(`已写入知识库「${truncate(row.title, 50)}」`, row.id);
+        } catch (e) {
+          svc.store.setDraft(d.id, { status: "failed", error: errMsg(e) });
+          throw e;
+        }
+      }
       let effect: Effect;
       try {
         effect = svc.drafter.effectFor(d, content);
@@ -1116,17 +1704,68 @@ export function registerContext(app: App): ContextService | undefined {
     },
   });
 
-  // 卡片：操作后原地刷新
-  const cards = app.ext.cards;
-  if (cards?.register) {
+  // 卡片：操作后原地刷新 + 动态注册命令与事件中文展示名（支持测试后注册 cards 时自动重挂）
+  const attachContextCards = () => {
+    const cards = app.ext.cards;
+    if (!cards) return;
     cards.register("ctx-item", (itemId, notice) => svc.sendItem(itemId, notice), (itemId) => ({ id: itemId }));
     cards.register("ctx-draft", (draftId, notice) => svc.renderDraft(draftId, notice), (draftId) => ({ id: draftId }));
     cards.register("ctx-morning", (date, notice) => svc.renderMorning(date, notice));
     cards.register("ctx-evening", (date, notice) => svc.renderEvening(date, notice));
+    cards.registerCommandLabels({
+      "context.item_done": "完成",
+      "context.item_reopen": "重新打开",
+      "context.item_snooze": "稍后提醒",
+      "context.item_delegate": "交给 Agent",
+      "context.feedback": "反馈",
+      "context.conflict_resolve": "确认结论",
+      "context.draft_create": "起草",
+      "context.draft_approve": "确认发送",
+      "context.draft_discard": "丢弃草稿",
+      "context.project_mute": "静音项目",
+      "context.conv_mute": "静音会话",
+      "context.conv_focus": "调整会话关注",
+      "context.weekly_report": "起草周报",
+      "context.refresh": "刷新",
+      "context.project_split": "拆分子项目",
+    });
+    cards.registerEventLabels({
+      "drive.notice.comment_add_v1": "文档评论",
+      "minutes.minute.generated_v1": "会议妙记",
+    });
+  };
+  attachContextCards();
+  app.bus.on("cards.registered", attachContextCards);
+
+  // 开放平台事件：文档评论与会议妙记直写 ctx_obs，并 5s 去抖唤醒采集周期
+  let refreshTimer: NodeJS.Timeout | undefined;
+  const refreshSoon = () => {
+    clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(() => {
+      void svc.enqueue(`cycle:hint-${Math.floor(Date.now() / 60_000)}`, { task: "cycle" });
+    }, 5_000);
+    refreshTimer.unref();
+  };
+  const onDocComment = async (ev: Record<string, unknown>) => {
+    if (await svc.connectors.ingestCommentEvent(ev)) refreshSoon();
+  };
+  if (app.cfg.events.doc_comments) {
+    app.events.subscribe({ key: "drive.notice.comment_add_v1", as: "user" }, onDocComment);
+  } else {
+    app.events.onEvent("drive.notice.comment_add_v1", onDocComment);
+  }
+  const onMinutes = async (ev: Record<string, unknown>) => {
+    if (await svc.connectors.ingestMinutesEvent(ev)) refreshSoon();
+    triggerMinutesJob(ev);
+  };
+  if (app.cfg.events.minutes) {
+    app.events.subscribe({ key: "minutes.minute.generated_v1", as: "user" }, onMinutes);
+  } else {
+    app.events.onEvent("minutes.minute.generated_v1", onMinutes);
   }
 
-  app.ext.context = {
-    today: () => (svc.syncDrafts(), svc.views.today(svc.running, svc.personalWeb.status())),
+  const api: ContextApi = {
+    today: () => (svc.syncDrafts(), svc.views.today(svc.running)),
     projects: (o) => svc.views.projects(!!o.legacy),
     project: (pid) => svc.views.projectDetail(pid),
     items: (f) => svc.items(f),
@@ -1138,31 +1777,130 @@ export function registerContext(app: App): ContextService | undefined {
     conflicts: (status) => svc.store.conflicts(status).map((c) => svc.views.conflictView(c)),
     drafts: (status) => (svc.syncDrafts(), svc.store).drafts(status ? { status: status.split(",") as never } : {}).map((d) => svc.views.draftView(d)),
     sessions: () => svc.sessions.views(),
-    status: () => svc.views.status(svc.running, svc.personalWeb.status()),
-    syncKb: (project) => syncContextKnowledgeToLlmWiki(app, svc.store, { project, forceRescan: true }),
+    status: () => svc.views.status(svc.running),
     query: (args) => svc.query(args),
     brainContext: (opts) => svc.brainContext(opts),
-    runBrainSession: (opts) =>
+    runOnce: () => svc.runOnce(),
+    split: (key) => svc.splitNow(key),
+    sendDigest: (mode) => svc.sendDigest(mode),
+    refresh: () => void svc.enqueue(`cycle:hint-${Math.floor(Date.now() / 60_000)}`, { task: "cycle" }),
+    syncKb: (project) => syncContextKnowledgeToLlmWiki(app, svc.store, { project, forceRescan: true }),
+    service: svc,
+  };
+  CONTEXT_API_MAP.set(app, api);
+
+  // Web 看板 HTTP 路由（单向投影）
+  app.routes.register("GET", "context", ({ seg, url }) => {
+    const q = (k: string) => url.searchParams.get(k) ?? undefined;
+    const need = <T>(v: T | undefined, what: string): T => {
+      if (v === undefined) throw new CommandError("not_found", `${what}不存在`);
+      return v;
+    };
+    switch (seg[1]) {
+      case "today":
+        return { body: api.today() };
+      case "projects":
+        if (seg[2]) return { body: need(api.project(seg[2]), "项目") };
+        return { body: api.projects({ legacy: q("legacy") === "1" }) };
+      case "items":
+        if (seg[2]) return { body: need(api.item(seg[2]), "事项") };
+        return { body: api.items({ status: q("status"), kind: q("kind"), project: q("project"), q: q("q") }) };
+      case "knowledge":
+        return { body: api.knowledge({ q: q("q"), project: q("project") }) };
+      case "updates":
+        return { body: api.updates({ days: Number(q("days") ?? 7) || 7, project: q("project") }) };
+      case "people":
+        return { body: api.people() };
+      case "convs": {
+        const rawTier = q("tier");
+        const tier =
+          rawTier === "focus" || rawTier === "digest" || rawTier === "cold" || rawTier === "muted" || rawTier === "all"
+            ? (rawTier as CtxConvTier | "all")
+            : undefined;
+        return { body: api.convs({ tier }) };
+      }
+      case "conflicts":
+        return { body: api.conflicts((q("status") as "open" | "resolved" | undefined) ?? undefined) };
+      case "drafts":
+        return { body: api.drafts(q("status")) };
+      case "sessions":
+        return { body: api.sessions() };
+      case "status":
+        return { body: api.status() };
+      case "capabilities":
+        return { body: app.sync.deliveryCapabilities() };
+      default:
+        return undefined;
+    }
+  });
+
+  app.cli.register("context", (args) => runContextCli(app, api, args));
+  app.daemon.setFeature("context", () => true);
+  app.daemon.addService(() => {
+    const handle = svc.start();
+    return {
+      stop: () => {
+        clearTimeout(refreshTimer);
+        handle.stop();
+      },
+    };
+  });
+
+  // 注册唯一跨域同步提供者（传事实 AccessContext，由工作上下文自主验权与按跨项目隔离/同项目共享过滤）
+  const isTrustedAccess = (access: AccessContext): boolean =>
+    access.channel === "cli" ||
+    (access.channel === "owner_dm" && Boolean(app.cfg.owner.open_id) && access.actorId === app.cfg.owner.open_id);
+
+  // 订阅任务交付域的反向生命周期事件（仅由工作上下文自己写入 ctx_item.meta.delegations[] 与 ctx_update）
+  app.sync.onDeliveryLifecycle((ev) => {
+    svc.applyDeliveryLifecycle(ev);
+  });
+
+  app.sync.registerContextProvider({
+    kbSearch: (access, query, opts) =>
+      kb.searchForAccess(access, query, opts, (pwAccess) => {
+        const convKey = pwAccess.chatId.startsWith("pw_chat:") ? pwAccess.chatId : `pw_chat:${pwAccess.chatId}`;
+        const projects = resolveConvProjects(svc.store, svc.focus, convKey, pwAccess.chatName ?? "");
+        return new Set(projects.map((p) => p.id));
+      }),
+    brainSnapshot: (access, req) =>
+      svc.brainContext({
+        text: req.text,
+        conv: req.conv,
+        conv_name: req.convName,
+        trustedOwner: isTrustedAccess(access),
+      }),
+    runBrainSession: (access, opts) =>
       svc.sessions.run({
         scope: BRAIN_GLOBAL_SCOPE,
         title: BRAIN_GLOBAL_TITLE,
         harness: opts.harness,
-        stateless: opts.stateless,
+        stateless: opts.stateless || !isTrustedAccess(access),
         signal: opts.signal,
         invoke: opts.invoke,
         parse: opts.parse,
         sessionHashes: opts.sessionHashes,
         canFallback: opts.canFallback,
       }),
-    start: () => svc.start(),
-    refresh: () => void svc.enqueue(`cycle:hint-${Math.floor(Date.now() / 60_000)}`, { task: "cycle" }),
-    runOnce: () => svc.runOnce(),
-    split: (key) => svc.splitNow(key),
-    sendDigest: (mode) => svc.sendDigest(mode),
-    isPersonalWebChatDenied: (chatId, convName = "") => svc.personalWeb.isChatDeniedWithKnownName(chatId, convName),
-    personalWebRecentContext: (opts, signal) => svc.personalWebRecentContext(opts, signal),
-    personalWebReact: (args, signal) => svc.personalWeb.sendReaction(args, signal),
-    personalWebClearReact: (args, signal) => svc.personalWeb.deleteReaction(args, signal),
-  };
+    isConvDenied: (convIds, convName, chatNameResolved) => svc.isConvDenied(convIds, convName, chatNameResolved),
+    convDenyRules: () => svc.convDenyRules(),
+    proposeKbEntry: (access, req) => svc.proposeKbEntry(access, req),
+    recordConvAlias: (req) => svc.recordConvAlias(req),
+    lookupConvAlias: (kind, nativeId) => svc.lookupConvAlias(kind, nativeId),
+    clearConvAliases: () => svc.clearConvAliases(),
+    contextStatus: () => {
+      const st = api.status();
+      return { enabled: true, last_cycle: st.last_cycle, running: st.running };
+    },
+    syncKb: (project) => api.syncKb(project),
+    createKbDoc: (req) =>
+      kb.createDoc(req.category, req.title, req.markdown, {
+        filename: req.filename,
+        project: req.project,
+        rescan: req.rescan,
+      }),
+    refreshContext: () => api.refresh(),
+  });
+
   return svc;
 }

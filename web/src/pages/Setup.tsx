@@ -162,7 +162,7 @@ export function SetupPage() {
     <div className="page">
       <PageHeader
         title="初始化向导"
-        subtitle="核对飞书双向通信、完成首轮采集、查看 5 个事件配置与环境体检。"
+        subtitle="核对飞书双向通信、完成首轮采集、查看事件与回调配置及环境体检。"
         actions={
           meta.features.doctor ? (
             <button className="btn btn-primary" onClick={refetchAll} disabled={checking}>
@@ -286,7 +286,7 @@ export function SetupPage() {
                       onToggle={(e) => setEventsOpenOverride((e.currentTarget as HTMLDetailsElement).open)}
                     >
                       <summary className="small muted">
-                        如果私聊机器人或飞书卡片按钮无响应，请对照核查以下 5 项长连接订阅，并在开发者后台「版本管理与发布」中发布新版本。
+                        如果私聊机器人或飞书卡片按钮无响应，请对照核查以下 {s.events.length} 项长连接订阅，并在开发者后台「版本管理与发布」中发布新版本。
                       </summary>
                       <div className="setup-events-grid">
                         <EventGroup title="事件配置（使用长连接接收事件）" hint="应用 → 事件与回调 → 事件配置" items={eventsOnly} />

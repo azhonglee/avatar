@@ -2,19 +2,31 @@ import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import type { GatewayConfig } from "./config.ts";
 import {
+  CHAT_KIND_P2P,
+  ChatNotWritableError,
   FeishuWebClient,
   GatewayError,
+  isGroupChat,
   isUsableWebMessage,
+  LogoutError,
+  logoutWebSession,
+  MediaSizeUnknownError,
+  MediaValidationError,
   MessageNotFoundError,
+  MessageScopeMismatchError,
   SessionNeedsLoginError,
   UnusableOriginalMessageError,
+  USER_SENDER_TYPE,
   WebHttpError,
   WebLoginStore,
   type FeishuWebClientOptions,
   type ListenerState,
+  type VerifiedMediaResult,
   type VerifiedReplyResult,
+  type WebEndpoints,
   type WebLogin,
   type WebMessage,
+  type WebReactionChange,
 } from "./feishu-web/index.ts";
 import {
   CID_RE,
@@ -22,16 +34,27 @@ import {
   MAX_CLIENT_DENY_RULE_LEN,
   MAX_CLIENT_DENY_RULES,
   MAX_CONTEXT_LIMIT,
+  MAX_MEDIA_BYTES,
+  MAX_RECENT_MESSAGES_LIMIT,
   MAX_REPLY_TEXT_BYTES,
   REACTION_TYPE_RE,
+  SAFE_GATEWAY_ID_RE,
   type GatewayAnchor,
+  type GatewayChatDetails,
   type GatewayContextRequest,
   type GatewayContextResponse,
+  type GatewayDeliveryStatus,
   type GatewayEvent,
   type GatewayEventsResponse,
   type GatewayHealth,
+  type GatewayMediaDownloadResponse,
+  type GatewayMediaSendRequest,
+  type GatewayMediaSendResult,
   type GatewayMention,
   type GatewayMessagePayload,
+  type GatewayMessagesListRequest,
+  type GatewayMessagesListResponse,
+  type GatewayReactionEventPayload,
   type GatewayReactionRequest,
   type GatewayReactionResult,
   type GatewayReplyRequest,
@@ -91,8 +114,83 @@ function normalizeChatName(name: string): string {
   return name.trim().replace(/^私聊[：:]\s*/, "").trim();
 }
 
+function isValidGatewayId(id: string): boolean {
+  return !!id && id !== "." && id !== ".." && SAFE_GATEWAY_ID_RE.test(id);
+}
+
+interface SignedMessageCursor {
+  owner: string;
+  chat: string;
+  before: string;
+}
+
+function signMessageCursor(payload: SignedMessageCursor, secret: Buffer): string {
+  const raw = Buffer.from(JSON.stringify(payload), "utf8");
+  const sig = crypto.createHmac("sha256", secret).update(raw).digest("hex");
+  return `${raw.toString("base64url")}.${sig}`;
+}
+
+function verifyMessageCursor(rawCursor: string, expectedOwner: string, expectedChat: string, secret: Buffer): string | undefined {
+  if (!rawCursor || rawCursor.length > 512) return undefined;
+  const parts = rawCursor.split(".");
+  if (parts.length !== 2) return undefined;
+  const [encoded, sigHex] = parts;
+  if (!encoded || !sigHex || !/^[0-9a-f]{64}$/i.test(sigHex)) return undefined;
+  let data: Buffer;
+  try {
+    data = Buffer.from(encoded, "base64url");
+  } catch {
+    return undefined;
+  }
+  const actualSig = Buffer.from(sigHex, "hex");
+  const expectedSig = crypto.createHmac("sha256", secret).update(data).digest();
+  if (actualSig.length !== expectedSig.length || !crypto.timingSafeEqual(actualSig, expectedSig)) {
+    return undefined;
+  }
+  try {
+    const parsed = JSON.parse(data.toString("utf8")) as Partial<SignedMessageCursor>;
+    if (
+      parsed.owner !== expectedOwner ||
+      parsed.chat !== expectedChat ||
+      typeof parsed.before !== "string" ||
+      !isValidGatewayId(parsed.before)
+    ) {
+      return undefined;
+    }
+    return parsed.before;
+  } catch {
+    return undefined;
+  }
+}
+
 function hashReplyText(text: string): string {
   return crypto.createHash("sha256").update(text.replace(/\r\n/g, "\n").trim(), "utf8").digest("hex");
+}
+
+function hashMediaRequest(mediaKind: "image" | "file", name: string, dataSha256: string, replyTo: string): string {
+  return crypto
+    .createHash("sha256")
+    .update(`media-v1\0${mediaKind}\0${name}\0${dataSha256}\0${replyTo}`, "utf8")
+    .digest("hex");
+}
+
+function decodeStrictBase64(raw: string): Buffer {
+  const cleaned = raw.trim();
+  if (!cleaned || cleaned.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(cleaned)) {
+    throw new GatewayHttpError(400, "invalid_media", "data_base64 不是合法的 Base64 编码", true);
+  }
+  const maxEncodedLen = Math.ceil(MAX_MEDIA_BYTES / 3) * 4;
+  if (cleaned.length > maxEncodedLen) {
+    throw new GatewayHttpError(400, "media_too_large", `媒体体积超过上限（${MAX_MEDIA_BYTES} 字节）`, true);
+  }
+  const buf = Buffer.from(cleaned, "base64");
+  if (buf.length < 1 || buf.length > MAX_MEDIA_BYTES) {
+    throw new GatewayHttpError(400, "media_too_large", `媒体体积必须在 1..${MAX_MEDIA_BYTES} 字节之间`, true);
+  }
+  if (buf.toString("base64") !== cleaned) {
+    throw new GatewayHttpError(400, "invalid_media", "data_base64 含有非规范填充字符", true);
+  }
+  return buf;
 }
 
 function isCredentialDeniedError(err: unknown): boolean {
@@ -186,7 +284,167 @@ export function commitGatewayLogin(
     return { saved, switched: true, previousOwnerId, dbEpoch: db_epoch };
   }
   store.setKv(GATEWAY_BOUND_OWNER_KEY, saved.owner_id);
+  store.clearLogoutFence();
   return { saved, switched: false, previousOwnerId };
+}
+
+export interface GatewayLogoutReport {
+  ok: boolean;
+  mode: "official" | "local_only" | "noop";
+  state: "confirmed" | "unknown" | "failed" | "not_logged_in";
+  serverAccepted: boolean;
+  sessionRevoked: boolean;
+  alreadyRevoked?: boolean;
+  message: string;
+}
+
+/**
+ * 网关个人 Web 注销：
+ *   - 默认执行官方服务端注销（scope="current" + 独立旧凭据 401/403 核验），请求前先落持久化 logout_fence；
+ *   - 结果不明时保留 logout_fence (unknown) 阻止常驻网关恢复旧会话，且绝不自动重试；
+ *   - 指定 localOnly 时仅清除本地加密凭据与 fence（供离线/紧急降级使用）。
+ */
+export async function performGatewayLogout(
+  store: GatewayStore,
+  loginStore: WebLoginStore,
+  opts: {
+    localOnly?: boolean;
+    endpoints?: Partial<WebEndpoints>;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  } = {},
+): Promise<GatewayLogoutReport> {
+  if (opts.localOnly) {
+    loginStore.clear();
+    store.deleteKv("state");
+    store.clearLogoutFence();
+    return {
+      ok: true,
+      mode: "local_only",
+      state: "confirmed",
+      serverAccepted: false,
+      sessionRevoked: false,
+      message: `已清除本地加密凭据（${loginStore.file}）与注销护栏（未调用飞书服务端注销接口）。`,
+    };
+  }
+
+  const existingFence = store.getLogoutFence();
+  if (existingFence && (existingFence.state === "pending" || existingFence.state === "unknown")) {
+    return {
+      ok: false,
+      mode: "official",
+      state: "unknown",
+      serverAccepted: false,
+      sessionRevoked: false,
+      message:
+        "上次官方注销结果不明确，已阻止自动恢复旧会话且拒绝盲目重试；确认飞书端状态后可重新执行 `feishu-gateway login`，或用 `feishu-gateway logout --local-only` 仅清理本地记录。",
+    };
+  }
+
+  const inspected = loginStore.inspect();
+  if (inspected.status === "missing") {
+    store.deleteKv("state");
+    store.clearLogoutFence();
+    return {
+      ok: true,
+      mode: "noop",
+      state: "not_logged_in",
+      serverAccepted: false,
+      sessionRevoked: false,
+      message: "当前网关未保存个人 Web 登录凭据，无需注销。",
+    };
+  }
+  if (inspected.status !== "ok") {
+    throw new Error(
+      `本地加密凭据状态异常（${inspected.status}${inspected.keyError ? `：${inspected.keyError}` : ""}），无法执行服务端注销；请核对密钥，或使用 \`feishu-gateway logout --local-only\` 仅清除本地文件。`,
+    );
+  }
+
+  const login = inspected.login;
+  let logoutSent = false;
+
+  try {
+    const res = await logoutWebSession(login, {
+      endpoints: opts.endpoints,
+      signal: opts.signal,
+      timeoutMs: opts.timeoutMs,
+      onBeforeLogout: () => {
+        logoutSent = true;
+        store.setLogoutFence({
+          state: "pending",
+          owner_id: login.owner_id,
+          session_id: login.session_id ?? "",
+          updated_at: Date.now(),
+        });
+      },
+    });
+    if (!res.sessionRevoked) {
+      if (logoutSent) {
+        store.setLogoutFence({
+          state: "unknown",
+          owner_id: login.owner_id,
+          session_id: login.session_id ?? "",
+          updated_at: Date.now(),
+          reason: "服务端未确认旧会话已吊销",
+        });
+      }
+      return {
+        ok: false,
+        mode: "official",
+        state: logoutSent ? "unknown" : "failed",
+        serverAccepted: res.serverAccepted,
+        sessionRevoked: false,
+        message: "官方注销结果不明确（未确认旧会话吊销），已写入注销护栏阻止旧会话恢复，请勿盲目重试。",
+      };
+    }
+    store.setLogoutFence({
+      state: "confirmed",
+      owner_id: login.owner_id,
+      session_id: login.session_id ?? "",
+      updated_at: Date.now(),
+    });
+    loginStore.clear();
+    store.deleteKv("state");
+    return {
+      ok: true,
+      mode: "official",
+      state: "confirmed",
+      serverAccepted: res.serverAccepted,
+      sessionRevoked: true,
+      ...(res.alreadyRevoked ? { alreadyRevoked: true } : {}),
+      message: res.alreadyRevoked
+        ? `服务端会话此前已失效（401/403），已清除本地加密凭据（${loginStore.file}）。`
+        : `官方注销成功（scope=current，旧凭据独立探活已确认吊销），已清除本地加密凭据（${loginStore.file}）。`,
+    };
+  } catch (err) {
+    const serverAccepted = err instanceof LogoutError ? err.result.serverAccepted : false;
+    const reason = errMsg(err);
+    if (!logoutSent) {
+      return {
+        ok: false,
+        mode: "official",
+        state: "failed",
+        serverAccepted: false,
+        sessionRevoked: false,
+        message: `${reason}（尚未发出服务端注销请求，当前会话未被锁定，排查网络后可重试官方注销）`,
+      };
+    }
+    store.setLogoutFence({
+      state: "unknown",
+      owner_id: login.owner_id,
+      session_id: login.session_id ?? "",
+      updated_at: Date.now(),
+      reason,
+    });
+    return {
+      ok: false,
+      mode: "official",
+      state: "unknown",
+      serverAccepted,
+      sessionRevoked: false,
+      message: `${reason}（已写入注销护栏阻止网关恢复旧会话；如需仅清除本地文件请用 --local-only）`,
+    };
+  }
 }
 
 export class FeishuGatewayService {
@@ -267,10 +525,44 @@ export class FeishuGatewayService {
     return `${login.owner_id}:${login.session_id ?? ""}`;
   }
 
-  /** 返回当前仍与 bound_owner_id 一致的活跃长连接客户端（切号后 watchTimer 尚未触发前视为失效）。 */
+  /** 检查持久化 logout_fence：一旦存在 pending/unknown（或仍存在活跃客户端/残留凭据的 confirmed）护栏，一律阻断加载、续期或使用旧会话。 */
+  private activeLogoutFenceError(hasActiveSession?: unknown): string | undefined {
+    let fence: ReturnType<GatewayStore["getLogoutFence"]>;
+    try {
+      fence = this.store.getLogoutFence();
+    } catch {
+      return undefined;
+    }
+    if (!fence) return undefined;
+    if (fence.state === "pending" || fence.state === "unknown") {
+      const detail = fence.reason ? `（${fence.reason}）` : "";
+      return `上次官方注销结果不明确${detail}，已阻止自动恢复旧会话；请确认飞书端状态后重新执行 feishu-gateway login（或使用 feishu-gateway logout --local-only 清理）`;
+    }
+    if (fence.state === "confirmed" && hasActiveSession) {
+      return "检测到已确认注销的残留本地凭据或旧会话，已阻止继续使用；请重新执行 feishu-gateway login";
+    }
+    return undefined;
+  }
+
+  private logoutFenceStamp(): string {
+    try {
+      const fence = this.store.getLogoutFence();
+      return fence ? `${fence.state}:${fence.updated_at}` : "";
+    } catch {
+      return "";
+    }
+  }
+
+  private confirmSessionIfActive(updated: WebLogin): WebLogin | false {
+    if (this.activeLogoutFenceError(updated)) return false;
+    return this.loginStore.saveIfSessionMatches(updated) ?? false;
+  }
+
+  /** 返回当前仍与 bound_owner_id 一致且未命中 logout_fence 的活跃长连接客户端（切号/注销后 watchTimer 尚未触发前视为失效）。 */
   private getActiveClient(): FeishuWebClient | undefined {
     const client = this.client;
     if (!client) return undefined;
+    if (this.activeLogoutFenceError(true)) return undefined;
     const bound = (this.store.getKv(GATEWAY_BOUND_OWNER_KEY) ?? "").trim();
     if (bound && client.owner().id !== bound) return undefined;
     return client;
@@ -323,6 +615,9 @@ export class FeishuGatewayService {
       ...page,
       events: page.events.filter((ev) => {
         if (ev.kind === "delete") return true;
+        if (ev.kind === "reaction") {
+          return !this.isDeniedChat(ev.chat_id, ev.reaction.chatName || this.store.getChatName(ev.chat_id));
+        }
         return !this.isDeniedChat(ev.chat_id, ev.message.chatName || this.store.getChatName(ev.chat_id));
       }),
     };
@@ -330,7 +625,9 @@ export class FeishuGatewayService {
 
   status(): GatewayStatus {
     const inspected = this.loginStore.inspect();
-    const login = inspected.status === "ok" ? inspected.login : undefined;
+    const rawLogin = inspected.status === "ok" ? inspected.login : undefined;
+    const fenceErr = this.activeLogoutFenceError(rawLogin);
+    const login = fenceErr ? undefined : rawLogin;
     let stats = { min_seq: 0, latest_seq: 0, cached_events: 0 };
     let epoch = "";
     try {
@@ -342,7 +639,10 @@ export class FeishuGatewayService {
     let state = this.state.state;
     let lastError = this.state.last_error;
 
-    if (!login) {
+    if (fenceErr) {
+      state = "needs_login";
+      lastError = fenceErr;
+    } else if (!login) {
       if (inspected.status === "missing_key") {
         state = "needs_login";
         lastError = inspected.keyError
@@ -389,6 +689,10 @@ export class FeishuGatewayService {
 
   async verifyStatus(signal?: AbortSignal): Promise<GatewayStatus> {
     const inspected = this.loginStore.inspect();
+    const fenceErr = this.activeLogoutFenceError(inspected.status === "ok" ? inspected.login : undefined);
+    if (fenceErr) {
+      throw new GatewayHttpError(409, "logout_fence_active", fenceErr, true, this.status());
+    }
     if (inspected.status !== "ok") {
       const st = this.status();
       throw new GatewayHttpError(409, `credential_${inspected.status}`, st.last_error || "尚未完成个人 Web 扫码登录", true, st);
@@ -403,7 +707,7 @@ export class FeishuGatewayService {
         inspected.login,
         {
           ...this.opts.clientOptions,
-          onSessionConfirmed: (updated) => this.loginStore.saveIfSessionMatches(updated) ?? false,
+          onSessionConfirmed: (updated) => this.confirmSessionIfActive(updated),
         },
         signal,
       );
@@ -472,10 +776,21 @@ export class FeishuGatewayService {
 
     while (!signal.aborted) {
       const inspected = this.loginStore.inspect();
-      const login = inspected.status === "ok" ? inspected.login : undefined;
+      const rawLogin = inspected.status === "ok" ? inspected.login : undefined;
+      const fenceErr = this.activeLogoutFenceError(rawLogin);
+      const login = fenceErr ? undefined : rawLogin;
       const boundOwner = (this.store.getKv(GATEWAY_BOUND_OWNER_KEY) ?? "").trim();
       const curEpoch = this.store.dbEpoch();
-      const curKey = `${this.sessionKeyOf(login)}:${boundOwner}:${curEpoch}`;
+      const curFence = this.logoutFenceStamp();
+      const curKey = `${this.sessionKeyOf(login)}:${boundOwner}:${curEpoch}:${curFence}`;
+
+      if (fenceErr) {
+        if (this.state.state !== "needs_login" || this.state.last_error !== fenceErr) {
+          handleState("needs_login", fenceErr);
+        }
+        await waitAbortable(watchMs, signal);
+        continue;
+      }
 
       if (!login) {
         const msg =
@@ -531,7 +846,8 @@ export class FeishuGatewayService {
           const latest = this.loginStore.load();
           const latestBound = (this.store.getKv(GATEWAY_BOUND_OWNER_KEY) ?? "").trim();
           const latestEpoch = this.store.dbEpoch();
-          if (`${this.sessionKeyOf(latest)}:${latestBound}:${latestEpoch}` !== curKey) {
+          const latestFence = this.logoutFenceStamp();
+          if (`${this.sessionKeyOf(latest)}:${latestBound}:${latestEpoch}:${latestFence}` !== curKey) {
             sessionCtrl.abort();
           }
         } catch (err) {
@@ -546,7 +862,7 @@ export class FeishuGatewayService {
           login,
           {
             ...this.opts.clientOptions,
-            onSessionConfirmed: (updated) => this.loginStore.saveIfSessionMatches(updated) ?? false,
+            onSessionConfirmed: (updated) => this.confirmSessionIfActive(updated),
           },
           sessionCtrl.signal,
         );
@@ -562,6 +878,9 @@ export class FeishuGatewayService {
           signal: sessionCtrl.signal,
           onMessage: async (msg) => {
             await this.handleMessage(msg, client, sessionCtrl.signal);
+          },
+          onReaction: async (change, cbSignal) => {
+            await this.handleReactionPush(change, client, cbSignal);
           },
           shouldDeliverInvalid: (msg) => !!msg.id && this.store.hasKnownMessage(msg.id),
           onState: (next, detail) => {
@@ -619,17 +938,25 @@ export class FeishuGatewayService {
       return null;
     }
 
-    if (msg.unsupported || (!msg.text.trim() && msg.resources.length === 0)) {
-      if (!this.store.hasKnownMessage(msg.id)) return null;
-      const ev = currentOwner
-        ? this.store.appendDelete(msg.id, msg.conversationId, Date.now(), currentOwner)
-        : this.store.appendDelete(msg.id, msg.conversationId);
-      if (!ev) {
-        this.log("warn", "检测到网关已切换绑定账号，事务内放弃写入旧账号撤回事件", { msg_owner: currentOwner });
-        return null;
+    const isOwnerDmTakeover =
+      !!currentOwner &&
+      msg.actorId === currentOwner &&
+      msg.senderType === USER_SENDER_TYPE &&
+      msg.conversationKind === "dm";
+    const isEmptyOrUnsupported = msg.unsupported || (!msg.text.trim() && msg.resources.length === 0);
+    if (isEmptyOrUnsupported) {
+      if (this.store.hasKnownMessage(msg.id)) {
+        const ev = currentOwner
+          ? this.store.appendDelete(msg.id, msg.conversationId, Date.now(), currentOwner)
+          : this.store.appendDelete(msg.id, msg.conversationId);
+        if (!ev) {
+          this.log("warn", "检测到网关已切换绑定账号，事务内放弃写入旧账号撤回事件", { msg_owner: currentOwner });
+          return null;
+        }
+        this.emitter.emit("event", ev);
+        return ev;
       }
-      this.emitter.emit("event", ev);
-      return ev;
+      if (!isOwnerDmTakeover) return null;
     }
 
     if (this.isDeniedChat(msg.conversationId, "")) return null;
@@ -680,6 +1007,7 @@ export class FeishuGatewayService {
       resources: msg.resources,
       ownerId,
       ownerName,
+      ...(isEmptyOrUnsupported ? { unsupported: true } : {}),
     };
 
     const ev = ownerId
@@ -694,6 +1022,73 @@ export class FeishuGatewayService {
     if (now - this.lastMsgPersistedAt >= LAST_MSG_PERSIST_INTERVAL_MS) {
       this.lastMsgPersistedAt = now;
       this.persistState({ last_message_at: now }, false);
+    }
+    this.emitter.emit("event", ev);
+    return ev;
+  }
+
+  /**
+   * 处理飞书 CMD 27 本人表情回应推送（仅限本人操作）：
+   *   - 受网关 deny_chats 强制保护；若网关存在排除规则且无法查清会话名，fail-closed 丢弃；
+   *   - 落库 gw_events (kind='reaction') 并向 SSE 消费者广播。
+   */
+  async handleReactionPush(
+    change: WebReactionChange,
+    client?: FeishuWebClient,
+    signal?: AbortSignal,
+  ): Promise<GatewayEvent | null> {
+    if (!change.messageId || !change.conversationId || !change.emoji) return null;
+    if (signal?.aborted) return null;
+    if (this.activeLogoutFenceError(Boolean(client))) return null;
+
+    const currentOwner = client?.owner().id || this.state.owner_id || change.operatorId;
+    const boundOwner = (this.store.getKv(GATEWAY_BOUND_OWNER_KEY) ?? "").trim();
+    if (boundOwner && currentOwner && boundOwner !== currentOwner) {
+      this.log("warn", "检测到网关已切换绑定账号，丢弃旧账号残留表情推送", {
+        msg_owner: currentOwner,
+        bound_owner: boundOwner,
+      });
+      return null;
+    }
+    if (!currentOwner || change.operatorId !== currentOwner) return null;
+    if (this.isDeniedChat(change.conversationId, "")) return null;
+
+    let chatName = "";
+    if (client) {
+      try {
+        chatName = (await client.readChat(change.conversationId, { signal })).name.trim();
+      } catch (err) {
+        if (signal?.aborted || (err instanceof WebHttpError && err.code === "aborted")) {
+          return null;
+        }
+        if (this.hasDenyRules()) {
+          this.log("warn", "查询会话名称失败，无法核对表情推送排除规则（fail-closed 丢弃）", {
+            chat_id: change.conversationId,
+            err: errMsg(err),
+          });
+          return null;
+        }
+        chatName = this.store.getChatName(change.conversationId);
+      }
+      if (signal?.aborted || this.activeLogoutFenceError(true)) return null;
+      if (!chatName) chatName = this.store.getChatName(change.conversationId);
+    } else {
+      chatName = this.store.getChatName(change.conversationId);
+    }
+    if (this.isDeniedChat(change.conversationId, chatName)) return null;
+
+    const payload: GatewayReactionEventPayload = {
+      messageId: change.messageId,
+      conversationId: change.conversationId,
+      chatName,
+      emoji: change.emoji,
+      removed: change.removed,
+      operatorId: change.operatorId,
+    };
+    const ev = this.store.appendReaction(payload, Date.now(), currentOwner);
+    if (!ev) {
+      this.log("warn", "检测到网关已切换绑定账号，事务内放弃写入旧账号表情事件", { msg_owner: currentOwner });
+      return null;
     }
     this.emitter.emit("event", ev);
     return ev;
@@ -783,6 +1178,177 @@ export class FeishuGatewayService {
     };
   }
 
+  /** 只读查询单个会话详情（CMD 64）：严格受 deny_chats 保护，返回可写判定、成员数、角色与自聊判定。 */
+  async getChatDetails(chatIdRaw: string, signal?: AbortSignal): Promise<GatewayChatDetails> {
+    const chatId = chatIdRaw.trim();
+    if (!isValidGatewayId(chatId)) {
+      throw new GatewayHttpError(400, "invalid_request", "无效的 chat_id", true);
+    }
+    if (this.isDeniedChat(chatId, "")) {
+      throw new GatewayHttpError(403, "chat_denied", `会话 ${chatId} 已被网关排除`, true);
+    }
+    const client = this.getActiveClient();
+    if (!client) {
+      throw new GatewayHttpError(503, "offline", "网关当前未连接飞书个人 Web 长连接", false);
+    }
+    const owner = client.owner();
+    let meta: Awaited<ReturnType<FeishuWebClient["readChat"]>>;
+    try {
+      meta = await client.readChat(chatId, { signal, force: true });
+    } catch (err) {
+      if (isCredentialDeniedError(err)) {
+        throw new GatewayHttpError(503, "needs_login", errMsg(err), true);
+      }
+      throw new GatewayHttpError(502, "chat_lookup_failed", `查询会话详情失败：${errMsg(err)}`, false);
+    }
+    const boundNow = (this.store.getKv(GATEWAY_BOUND_OWNER_KEY) ?? "").trim();
+    if (boundNow && boundNow !== owner.id) {
+      throw new GatewayHttpError(409, "account_mismatch", "网关已切换绑定账号，拒绝返回旧账号会话信息", true);
+    }
+    const chatName = meta.name.trim();
+    if (this.isDeniedChat(chatId, chatName)) {
+      throw new GatewayHttpError(403, "chat_denied", `会话「${chatName || chatId}」已被网关排除`, true);
+    }
+    if (chatName) {
+      this.store.upsertChat(chatId, chatName, meta.kind === CHAT_KIND_P2P ? "dm" : isGroupChat(meta.kind) ? "group" : "", owner.id);
+    }
+    return {
+      id: meta.id || chatId,
+      name: chatName,
+      kind: meta.kind,
+      conversation_kind: meta.kind === CHAT_KIND_P2P ? "dm" : isGroupChat(meta.kind) ? "group" : "",
+      mode: meta.mode,
+      role: meta.role,
+      owner_id: meta.ownerId,
+      member_count: meta.memberCount,
+      last_message_id: meta.lastMessageId,
+      last_visible_message_id: meta.lastVisibleMessageId,
+      writable: meta.writable,
+      self_chat: meta.isSelfChat,
+    };
+  }
+
+  /**
+   * 无锚点拉取已知会话最新消息分页（每页 1..20 条，不透明游标经 HMAC 绑定 owner + chat_id + before）。
+   * 受网关 deny_chats 强制约束；不修改跨端已读状态。
+   */
+  async listChatMessages(
+    req: GatewayMessagesListRequest,
+    cursorSecret: Buffer,
+    signal?: AbortSignal,
+  ): Promise<GatewayMessagesListResponse> {
+    if (!req || typeof req !== "object") {
+      throw new GatewayHttpError(400, "invalid_request", "请求体必须是 JSON 对象", true);
+    }
+    const chatId = typeof req.chat_id === "string" ? req.chat_id.trim() : "";
+    if (!isValidGatewayId(chatId)) {
+      throw new GatewayHttpError(400, "invalid_request", "缺少有效的 chat_id", true);
+    }
+    let limit = MAX_RECENT_MESSAGES_LIMIT;
+    if (req.limit !== undefined) {
+      if (typeof req.limit !== "number" || !Number.isInteger(req.limit) || req.limit < 1 || req.limit > MAX_RECENT_MESSAGES_LIMIT) {
+        throw new GatewayHttpError(400, "invalid_request", `limit 必须是 1..${MAX_RECENT_MESSAGES_LIMIT} 之间的整数`, true);
+      }
+      limit = req.limit;
+    }
+    if (req.cursor !== undefined && typeof req.cursor !== "string") {
+      throw new GatewayHttpError(400, "invalid_request", "cursor 必须是字符串", true);
+    }
+    if (this.isDeniedChat(chatId, "")) {
+      throw new GatewayHttpError(403, "chat_denied", `会话 ${chatId} 已被网关排除`, true);
+    }
+    const client = this.getActiveClient();
+    if (!client) {
+      throw new GatewayHttpError(503, "offline", "网关当前未连接飞书个人 Web 长连接", false);
+    }
+    const owner = client.owner();
+    let beforeId = "";
+    if (req.cursor && req.cursor.trim()) {
+      const verified = verifyMessageCursor(req.cursor.trim(), owner.id, chatId, cursorSecret);
+      if (!verified) {
+        throw new GatewayHttpError(400, "invalid_cursor", "分页游标无效或与当前账号/会话不匹配", true);
+      }
+      beforeId = verified;
+    }
+
+    let meta: Awaited<ReturnType<FeishuWebClient["readChat"]>>;
+    try {
+      meta = await client.readChat(chatId, { signal, force: true });
+    } catch (err) {
+      if (isCredentialDeniedError(err)) {
+        throw new GatewayHttpError(503, "needs_login", errMsg(err), true);
+      }
+      throw new GatewayHttpError(502, "chat_lookup_failed", `查询会话名称失败，无法核对排除规则：${errMsg(err)}`, false);
+    }
+    const boundBefore = (this.store.getKv(GATEWAY_BOUND_OWNER_KEY) ?? "").trim();
+    if (boundBefore && boundBefore !== owner.id) {
+      throw new GatewayHttpError(409, "account_mismatch", "网关已切换绑定账号，拒绝返回旧账号消息", true);
+    }
+    const chatName = meta.name.trim();
+    if (this.isDeniedChat(chatId, chatName)) {
+      throw new GatewayHttpError(403, "chat_denied", `会话「${chatName || chatId}」已被网关排除`, true);
+    }
+    if (chatName) {
+      this.store.upsertChat(chatId, chatName, meta.kind === CHAT_KIND_P2P ? "dm" : isGroupChat(meta.kind) ? "group" : "", owner.id);
+    }
+
+    let page: Awaited<ReturnType<FeishuWebClient["readRecentMessages"]>>;
+    try {
+      page = await client.readRecentMessages(chatId, { beforeId: beforeId || undefined, limit, chat: meta, signal });
+    } catch (err) {
+      if (isCredentialDeniedError(err)) {
+        throw new GatewayHttpError(503, "needs_login", errMsg(err), true);
+      }
+      throw new GatewayHttpError(502, "history_unavailable", `拉取会话消息列表失败：${errMsg(err)}`, false);
+    }
+
+    const boundAfter = (this.store.getKv(GATEWAY_BOUND_OWNER_KEY) ?? "").trim();
+    if (boundAfter && boundAfter !== owner.id) {
+      throw new GatewayHttpError(409, "account_mismatch", "网关已切换绑定账号，拒绝返回旧账号消息", true);
+    }
+
+    const messages: GatewayMessagePayload[] = [];
+    for (const m of page.messages) {
+      if (this.isDeniedChat(m.conversationId, chatName)) continue;
+      const normalized = trimMessageWithMentions(m.text, m.mentions);
+      messages.push({
+        id: m.id,
+        conversationId: m.conversationId,
+        conversationKind: m.conversationKind,
+        chatName,
+        chatNameResolved: true,
+        actorId: m.actorId,
+        senderType: m.senderType,
+        text: normalized.text,
+        rootId: m.rootId,
+        parentId: m.parentId,
+        threadId: m.threadId,
+        position: m.position,
+        createdAtMs: m.createdAtMs || Date.now(),
+        mentions: normalized.mentions,
+        resources: m.resources,
+        ownerId: owner.id,
+        ownerName: owner.name,
+      });
+    }
+
+    const nextCursor = page.beforeId
+      ? signMessageCursor({ owner: owner.id, chat: chatId, before: page.beforeId }, cursorSecret)
+      : "";
+
+    return {
+      chat_id: chatId,
+      chat_name: chatName,
+      owner_id: owner.id,
+      owner_name: owner.name,
+      messages,
+      coverage: page.coverage,
+      truncated: page.truncated,
+      next_cursor: nextCursor,
+      snapshot: false,
+    };
+  }
+
   private validateClientDenyRules(req: { client_deny?: unknown; client_deny_exact?: unknown }): {
     clientDeny: string[];
     clientDenyExact: string[];
@@ -837,9 +1403,17 @@ export class FeishuGatewayService {
   }
 
   private async ensureWriteClient(expectedOwner: string, actionLabel: string, signal?: AbortSignal): Promise<FeishuWebClient> {
+    const preFenceErr = this.activeLogoutFenceError();
+    if (preFenceErr) {
+      throw new GatewayHttpError(503, "needs_login", preFenceErr, true);
+    }
     let client = this.getActiveClient();
     if (!client) {
       const inspected = this.loginStore.inspect();
+      const fenceErr = this.activeLogoutFenceError(inspected.status === "ok" ? inspected.login : undefined);
+      if (fenceErr) {
+        throw new GatewayHttpError(503, "needs_login", fenceErr, true);
+      }
       if (inspected.status !== "ok") {
         const msg =
           inspected.status === "missing_key"
@@ -869,7 +1443,7 @@ export class FeishuGatewayService {
           inspected.login,
           {
             ...this.opts.clientOptions,
-            onSessionConfirmed: (updated) => this.loginStore.saveIfSessionMatches(updated) ?? false,
+            onSessionConfirmed: (updated) => this.confirmSessionIfActive(updated),
           },
           signal,
         );
@@ -988,6 +1562,7 @@ export class FeishuGatewayService {
             cid: req.cid,
             text: req.text,
             threaded: prev.threaded,
+            allowRawTextFallback: true,
           });
           this.store.saveDelivery({
             ...prev,
@@ -1017,7 +1592,11 @@ export class FeishuGatewayService {
             cid: req.cid,
           },
           {
-            onBeforeSend: ({ chat, rootId, parentId, threaded }) => {
+            onPolicyCheck: ({ chat }) => {
+              const fenceNow = this.activeLogoutFenceError(true);
+              if (fenceNow) {
+                throw new GatewayHttpError(503, "needs_login", fenceNow, true);
+              }
               const boundNow = (this.store.getKv(GATEWAY_BOUND_OWNER_KEY) ?? "").trim();
               if (boundNow && boundNow !== client.owner().id) {
                 throw new GatewayHttpError(409, "account_mismatch", `网关绑定账号已切换为 ${boundNow}，拒绝使用旧账号 ${client.owner().id} 发送回复`, true);
@@ -1029,6 +1608,16 @@ export class FeishuGatewayService {
               ) {
                 throw new GatewayHttpError(403, "chat_denied", `目标会话「${chat.name || req.chat_id}」已被网关排除，拒绝发送个人 Web 回复`, true);
               }
+              if (chat.name.trim()) {
+                this.store.upsertChat(
+                  req.chat_id,
+                  chat.name.trim(),
+                  chat.kind === CHAT_KIND_P2P ? "dm" : isGroupChat(chat.kind) ? "group" : "",
+                  client.owner().id,
+                );
+              }
+            },
+            onBeforeSend: ({ rootId, parentId, threaded }) => {
               this.store.saveDelivery({
                 cid: req.cid,
                 status: "sending",
@@ -1076,6 +1665,9 @@ export class FeishuGatewayService {
             `个人 Web 发送结果不明确（对方可能已经收到），为避免重复发送已停止自动重试；请先在飞书核实（原错误：${errMsg(err)}）`,
             true,
           );
+        }
+        if (!entered && err instanceof ChatNotWritableError) {
+          throw new GatewayHttpError(403, "chat_not_writable", errMsg(err), true);
         }
         if (!entered && (err instanceof UnusableOriginalMessageError || err instanceof MessageNotFoundError)) {
           throw new GatewayHttpError(422, "unusable_original", errMsg(err), true);
@@ -1159,6 +1751,10 @@ export class FeishuGatewayService {
     const client = await this.ensureWriteClient(expectedOwner, actionLabel, signal);
     const hooks = {
       onBeforeSend: ({ chat }: { chat: { name: string } }) => {
+        const fenceNow = this.activeLogoutFenceError(true);
+        if (fenceNow) {
+          throw new GatewayHttpError(503, "needs_login", fenceNow, true);
+        }
         const boundNow = (this.store.getKv(GATEWAY_BOUND_OWNER_KEY) ?? "").trim();
         if (boundNow && boundNow !== client.owner().id) {
           throw new GatewayHttpError(
@@ -1188,6 +1784,9 @@ export class FeishuGatewayService {
         : await client.deleteVerifiedReaction({ chatId, messageId, reactionType, signal }, hooks);
     } catch (err) {
       if (err instanceof GatewayHttpError) throw err;
+      if (err instanceof ChatNotWritableError) {
+        throw new GatewayHttpError(403, "chat_not_writable", errMsg(err), true);
+      }
       if (err instanceof UnusableOriginalMessageError || err instanceof MessageNotFoundError) {
         throw new GatewayHttpError(422, "unusable_original", errMsg(err), true);
       }
@@ -1196,5 +1795,406 @@ export class FeishuGatewayService {
       }
       throw new GatewayHttpError(502, "reaction_failed", errMsg(err), false);
     }
+  }
+
+  /**
+   * 受控个人 Web 发送图片/文件（仅允许经独立 reply_token 调用）：
+   *   - 强制校验 allow_reply、expected_owner_id、deny_chats 与 cid 幂等状态机；
+   *   - 先上传到原生资源服务并立即回读核验字节一致，再发送 CMD 5 消息并独立回读确认。
+   */
+  async sendMedia(req: GatewayMediaSendRequest, signal?: AbortSignal): Promise<GatewayMediaSendResult> {
+    if (!req || typeof req !== "object") {
+      throw new GatewayHttpError(400, "invalid_request", "请求体必须是 JSON 对象", true);
+    }
+    const chatId = typeof req.chat_id === "string" ? req.chat_id.trim() : "";
+    if (!isValidGatewayId(chatId)) {
+      throw new GatewayHttpError(400, "invalid_request", "缺少有效的 chat_id", true);
+    }
+    const mediaKind = req.media_kind;
+    if (mediaKind !== "image" && mediaKind !== "file") {
+      throw new GatewayHttpError(400, "invalid_media", "media_kind 仅支持 image 或 file", true);
+    }
+    const name = typeof req.name === "string" ? req.name : "";
+    if (!name) {
+      throw new GatewayHttpError(400, "invalid_media", "缺少有效的媒体文件名 name", true);
+    }
+    if (typeof req.data_base64 !== "string") {
+      throw new GatewayHttpError(400, "invalid_media", "缺少有效的 data_base64", true);
+    }
+    const data = decodeStrictBase64(req.data_base64);
+    const replyTo = req.reply_to !== undefined ? (typeof req.reply_to === "string" ? req.reply_to.trim() : null) : "";
+    if (replyTo === null || (replyTo !== "" && !isValidGatewayId(replyTo))) {
+      throw new GatewayHttpError(400, "invalid_request", "reply_to 格式无效", true);
+    }
+    if (req.root_id !== undefined && typeof req.root_id !== "string") {
+      throw new GatewayHttpError(400, "invalid_request", "root_id 必须是字符串", true);
+    }
+    const rootId = req.root_id?.trim() ?? "";
+    if (rootId && !replyTo) {
+      throw new GatewayHttpError(400, "invalid_request", "未指定 reply_to 时不能单独指定 root_id", true);
+    }
+    if (typeof req.cid !== "string" || !CID_RE.test(req.cid)) {
+      throw new GatewayHttpError(400, "invalid_cid", "cid 格式无效（需 8-128 位字母/数字/._:-）", true);
+    }
+    if (req.expected_owner_id !== undefined && typeof req.expected_owner_id !== "string") {
+      throw new GatewayHttpError(400, "invalid_request", "expected_owner_id 必须是字符串", true);
+    }
+    const { clientDeny, clientDenyExact } = this.validateClientDenyRules(req);
+
+    const expectedOwner = req.expected_owner_id?.trim() ?? "";
+    const dataSha256 = crypto.createHash("sha256").update(data).digest("hex");
+    const mediaHash = hashMediaRequest(mediaKind, name, dataSha256, replyTo);
+
+    if (this.inFlightCids.has(req.cid)) {
+      throw new GatewayHttpError(409, "delivery_in_flight", `幂等键 ${req.cid} 正在处理中，请稍后重试`, false);
+    }
+    this.inFlightCids.add(req.cid);
+
+    try {
+      this.assertExpectedOwnerEarly(expectedOwner, "发送媒体");
+
+      const prev = this.store.getDelivery(req.cid);
+      if (prev) {
+        if (prev.chat_id !== chatId || prev.text_hash !== mediaHash || prev.parent_id !== replyTo) {
+          throw new GatewayHttpError(409, "cid_mismatch", `幂等键 ${req.cid} 已被其他会话、目标消息或内容占用，拒绝复发`, true);
+        }
+        if (prev.status === "verified") {
+          return {
+            messageId: prev.reply_id,
+            rootId: prev.root_id,
+            parentId: prev.parent_id,
+            threadId: prev.thread_id,
+            resourceKey: prev.resource_key ?? "",
+            mediaKind,
+            size: data.length,
+            sha256: dataSha256,
+            verified: true,
+          };
+        }
+        if (prev.status === "sending") {
+          throw new GatewayHttpError(
+            409,
+            "ambiguous_delivery",
+            "上次个人 Web 媒体发送结果不明确（对方可能已经收到），为避免重复发送已停止自动重试；请先在飞书核实",
+            true,
+          );
+        }
+      }
+
+      const readbackOnly = prev?.status === "created" && !!prev.reply_id;
+      if (!readbackOnly && !this.cfg.allow_reply) {
+        throw new GatewayHttpError(403, "reply_disabled", "网关未开启回复权限（需在 gateway.yaml 中设置 allow_reply: true）", true);
+      }
+      if (!readbackOnly && (this.isDeniedChat(chatId, "") || this.matchesRules(clientDeny, chatId, ""))) {
+        throw new GatewayHttpError(403, "chat_denied", `目标会话 ${chatId} 已被网关排除，拒绝发送个人 Web 媒体`, true);
+      }
+
+      const client = await this.ensureWriteClient(expectedOwner, "发送媒体", signal);
+
+      if (readbackOnly && prev) {
+        if (!prev.resource_key) {
+          throw new GatewayHttpError(409, "ambiguous_delivery", "缺少已上传媒体资源键，无法完成回读核验，请先在飞书核实", true);
+        }
+        try {
+          const res = await client.verifyMediaReadback({
+            messageId: prev.reply_id,
+            chatId: prev.chat_id,
+            rootId: prev.root_id,
+            parentId: prev.parent_id,
+            cid: req.cid,
+            expectedKind: mediaKind,
+            expectedKey: prev.resource_key,
+            threaded: prev.threaded,
+            size: data.length,
+            sha256: dataSha256,
+            signal,
+          });
+          this.store.saveDelivery({
+            ...prev,
+            status: "verified",
+            thread_id: res.threadId,
+            updated_at: Date.now(),
+          });
+          return res;
+        } catch (err) {
+          if (isCredentialDeniedError(err)) {
+            throw new GatewayHttpError(503, "needs_login", errMsg(err), true);
+          }
+          throw new GatewayHttpError(502, "readback_failed", errMsg(err), false);
+        }
+      }
+
+      let entered = false;
+      let created = false;
+      let res: VerifiedMediaResult;
+      try {
+        res = await client.sendVerifiedMedia(
+          {
+            chatId,
+            mediaKind,
+            name,
+            data,
+            ...(replyTo ? { replyTo } : {}),
+            ...(rootId ? { rootId } : {}),
+            cid: req.cid,
+            signal,
+          },
+          {
+            onPolicyCheck: ({ chat }) => {
+              const fenceNow = this.activeLogoutFenceError(true);
+              if (fenceNow) {
+                throw new GatewayHttpError(503, "needs_login", fenceNow, true);
+              }
+              const boundNow = (this.store.getKv(GATEWAY_BOUND_OWNER_KEY) ?? "").trim();
+              if (boundNow && boundNow !== client.owner().id) {
+                throw new GatewayHttpError(
+                  409,
+                  "account_mismatch",
+                  `网关绑定账号已切换为 ${boundNow}，拒绝使用旧账号 ${client.owner().id} 发送媒体`,
+                  true,
+                );
+              }
+              if (
+                this.isDeniedChat(chatId, chat.name) ||
+                this.matchesRules(clientDeny, chatId, chat.name) ||
+                this.matchesExactNameRules(clientDenyExact, chat.name)
+              ) {
+                throw new GatewayHttpError(403, "chat_denied", `目标会话「${chat.name || chatId}」已被网关排除，拒绝发送个人 Web 媒体`, true);
+              }
+              if (chat.name.trim()) {
+                this.store.upsertChat(
+                  chatId,
+                  chat.name.trim(),
+                  chat.kind === CHAT_KIND_P2P ? "dm" : isGroupChat(chat.kind) ? "group" : "",
+                  client.owner().id,
+                );
+              }
+            },
+            onBeforeSend: ({ rootId: actualRoot, parentId: actualParent, threaded, resourceKey }) => {
+              // 上传与回读下载耗时较长，正式发出 CMD 5 前二次核验注销护栏与账号绑定（防 TOCTOU）
+              const fenceNow = this.activeLogoutFenceError(true);
+              if (fenceNow) {
+                throw new GatewayHttpError(503, "needs_login", fenceNow, true);
+              }
+              const boundNow = (this.store.getKv(GATEWAY_BOUND_OWNER_KEY) ?? "").trim();
+              if (boundNow && boundNow !== client.owner().id) {
+                throw new GatewayHttpError(
+                  409,
+                  "account_mismatch",
+                  `网关绑定账号已切换为 ${boundNow}，拒绝使用旧账号 ${client.owner().id} 发送媒体`,
+                  true,
+                );
+              }
+              this.store.saveDelivery({
+                cid: req.cid,
+                status: "sending",
+                reply_id: "",
+                chat_id: chatId,
+                root_id: actualRoot,
+                parent_id: actualParent,
+                threaded,
+                thread_id: "",
+                text_hash: mediaHash,
+                resource_key: resourceKey,
+                updated_at: Date.now(),
+              });
+              entered = true;
+            },
+            onCreated: ({ messageId, rootId: actualRoot, parentId: actualParent, threaded, resourceKey }) => {
+              created = true;
+              this.store.saveDelivery({
+                cid: req.cid,
+                status: "created",
+                reply_id: messageId,
+                chat_id: chatId,
+                root_id: actualRoot,
+                parent_id: actualParent,
+                threaded,
+                thread_id: "",
+                text_hash: mediaHash,
+                resource_key: resourceKey,
+                updated_at: Date.now(),
+              });
+            },
+          },
+        );
+      } catch (err) {
+        if (err instanceof GatewayHttpError) throw err;
+        if (entered && !created) {
+          if (isDefinitiveNonCreationError(err)) {
+            this.store.deleteDelivery(req.cid);
+            if (isCredentialDeniedError(err)) {
+              throw new GatewayHttpError(503, "needs_login", errMsg(err), true);
+            }
+            throw new GatewayHttpError(502, "upstream_rejected", errMsg(err), false);
+          }
+          throw new GatewayHttpError(
+            409,
+            "ambiguous_delivery",
+            `个人 Web 媒体发送结果不明确（对方可能已经收到），为避免重复发送已停止自动重试；请先在飞书核实（原错误：${errMsg(err)}）`,
+            true,
+          );
+        }
+        if (!entered && err instanceof MediaValidationError) {
+          throw new GatewayHttpError(400, "invalid_media", errMsg(err), true);
+        }
+        if (!entered && err instanceof ChatNotWritableError) {
+          throw new GatewayHttpError(403, "chat_not_writable", errMsg(err), true);
+        }
+        if (!entered && (err instanceof UnusableOriginalMessageError || err instanceof MessageNotFoundError)) {
+          throw new GatewayHttpError(422, "unusable_original", errMsg(err), true);
+        }
+        if (isCredentialDeniedError(err)) {
+          throw new GatewayHttpError(503, "needs_login", errMsg(err), true);
+        }
+        throw new GatewayHttpError(502, "media_send_failed", errMsg(err), false);
+      }
+
+      this.store.saveDelivery({
+        cid: req.cid,
+        status: "verified",
+        reply_id: res.messageId,
+        chat_id: chatId,
+        root_id: res.rootId,
+        parent_id: res.parentId,
+        threaded: res.threadId !== "",
+        thread_id: res.threadId,
+        text_hash: mediaHash,
+        resource_key: res.resourceKey,
+        updated_at: Date.now(),
+      });
+      return res;
+    } finally {
+      this.inFlightCids.delete(req.cid);
+    }
+  }
+
+  /**
+   * 受控个人 Web 媒体原图/原文件下载（仅 read_token）：
+   *   - 严格受网关 deny_chats 保护（含实时 readChat 会话名校验）；
+   *   - 核验消息归属当前账号与目标 chat_id，强制要求资源声明大小在 (0, 8 MiB] 内，返回原字节 Base64 与 SHA-256。
+   */
+  async downloadMedia(chatIdRaw: string, messageIdRaw: string, signal?: AbortSignal): Promise<GatewayMediaDownloadResponse> {
+    const chatId = chatIdRaw.trim();
+    const messageId = messageIdRaw.trim();
+    if (!isValidGatewayId(chatId) || !isValidGatewayId(messageId)) {
+      throw new GatewayHttpError(400, "invalid_request", "无效的 chat_id 或 message_id", true);
+    }
+    if (this.isDeniedChat(chatId, "")) {
+      throw new GatewayHttpError(403, "chat_denied", `会话 ${chatId} 已被网关排除`, true);
+    }
+    const client = this.getActiveClient();
+    if (!client) {
+      throw new GatewayHttpError(503, "offline", "网关当前未连接飞书个人 Web 长连接", false);
+    }
+    const owner = client.owner();
+    let meta: Awaited<ReturnType<FeishuWebClient["readChat"]>>;
+    try {
+      meta = await client.readChat(chatId, { signal, force: true });
+    } catch (err) {
+      if (isCredentialDeniedError(err)) {
+        throw new GatewayHttpError(503, "needs_login", errMsg(err), true);
+      }
+      throw new GatewayHttpError(502, "chat_lookup_failed", `查询会话名称失败，无法核对排除规则：${errMsg(err)}`, false);
+    }
+    const boundBefore = (this.store.getKv(GATEWAY_BOUND_OWNER_KEY) ?? "").trim();
+    if (boundBefore && boundBefore !== owner.id) {
+      throw new GatewayHttpError(409, "account_mismatch", "网关已切换绑定账号，拒绝下载旧账号媒体", true);
+    }
+    const chatName = meta.name.trim();
+    if (this.isDeniedChat(chatId, chatName)) {
+      throw new GatewayHttpError(403, "chat_denied", `会话「${chatName || chatId}」已被网关排除`, true);
+    }
+
+    try {
+      const downloaded = await client.downloadVerifiedMedia(chatId, messageId, signal);
+      const boundAfter = (this.store.getKv(GATEWAY_BOUND_OWNER_KEY) ?? "").trim();
+      if (boundAfter && boundAfter !== owner.id) {
+        throw new GatewayHttpError(409, "account_mismatch", "网关已切换绑定账号，拒绝返回旧账号媒体", true);
+      }
+      return {
+        chat_id: chatId,
+        message_id: messageId,
+        kind: downloaded.kind,
+        name: downloaded.name,
+        mime: downloaded.mime,
+        size: downloaded.size,
+        sha256: downloaded.sha256,
+        quality: "original",
+        data_base64: downloaded.data.toString("base64"),
+      };
+    } catch (err) {
+      if (err instanceof GatewayHttpError) throw err;
+      if (err instanceof MessageNotFoundError) {
+        throw new GatewayHttpError(404, "message_not_found", errMsg(err), true);
+      }
+      if (err instanceof MessageScopeMismatchError) {
+        throw new GatewayHttpError(403, "message_scope_mismatch", errMsg(err), true);
+      }
+      if (err instanceof MediaSizeUnknownError) {
+        throw new GatewayHttpError(409, "media_size_unknown", errMsg(err), true);
+      }
+      if (isCredentialDeniedError(err)) {
+        throw new GatewayHttpError(503, "needs_login", errMsg(err), true);
+      }
+      throw new GatewayHttpError(502, "media_download_failed", errMsg(err), false);
+    }
+  }
+
+  /** 只读查询单个发送幂等记录（脱敏返回，不含原文，受 deny_chats 保护且元数据缺失时 fail-closed）。 */
+  async getDeliveryStatus(cidRaw: string, signal?: AbortSignal): Promise<GatewayDeliveryStatus> {
+    const cid = cidRaw.trim();
+    if (!CID_RE.test(cid)) {
+      throw new GatewayHttpError(400, "invalid_cid", "cid 格式无效（需 8-128 位字母/数字/._:-）", true);
+    }
+    const rec = this.store.getDelivery(cid);
+    if (!rec) {
+      throw new GatewayHttpError(404, "delivery_not_found", `未找到幂等键 ${cid} 对应的投递记录`, true);
+    }
+    if (this.isDeniedChat(rec.chat_id, "")) {
+      throw new GatewayHttpError(403, "chat_denied", "投递记录所属会话已被网关排除", true);
+    }
+    if (this.hasDenyRules()) {
+      let chatName = this.store.getChatName(rec.chat_id);
+      if (chatName && this.isDeniedChat(rec.chat_id, chatName)) {
+        throw new GatewayHttpError(403, "chat_denied", "投递记录所属会话已被网关排除", true);
+      }
+      if (!chatName) {
+        const client = this.getActiveClient();
+        if (!client) {
+          throw new GatewayHttpError(503, "chat_lookup_failed", "网关当前离线且缺少会话名缓存，无法核对排除规则，拒绝返回投递记录", false);
+        }
+        try {
+          const meta = await client.readChat(rec.chat_id, { signal });
+          chatName = meta.name.trim();
+          if (chatName) {
+            this.store.upsertChat(
+              rec.chat_id,
+              chatName,
+              meta.kind === CHAT_KIND_P2P ? "dm" : isGroupChat(meta.kind) ? "group" : "",
+              client.owner().id,
+            );
+          }
+        } catch (err) {
+          throw new GatewayHttpError(503, "chat_lookup_failed", `查询会话名称失败，无法核对排除规则：${errMsg(err)}`, false);
+        }
+        if (this.isDeniedChat(rec.chat_id, chatName)) {
+          throw new GatewayHttpError(403, "chat_denied", "投递记录所属会话已被网关排除", true);
+        }
+      }
+    }
+    return {
+      cid: rec.cid,
+      status: rec.status,
+      reply_id: rec.reply_id,
+      chat_id: rec.chat_id,
+      root_id: rec.root_id,
+      parent_id: rec.parent_id,
+      threaded: rec.threaded,
+      thread_id: rec.thread_id,
+      text_hash: rec.text_hash,
+      ...(rec.resource_key ? { resource_key: rec.resource_key } : {}),
+      updated_at: rec.updated_at,
+    };
   }
 }

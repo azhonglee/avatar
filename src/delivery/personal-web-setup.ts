@@ -4,7 +4,7 @@ import path from "node:path";
 import YAML from "yaml";
 import { z } from "zod";
 import type { App } from "../app.ts";
-import { ConfigSchema, ROOT, validatePersonalWebConfig } from "../config.ts";
+import { ConfigSchema, ROOT, validateGatewayConfig } from "../config.ts";
 import { FeishuGatewayClient } from "../gateway/client.ts";
 import { GatewayConfigSchema } from "../gateway/config.ts";
 import { GatewayHttpError, isLoopbackHostname, type GatewayStatus } from "../gateway/protocol.ts";
@@ -87,7 +87,6 @@ function assertNonEmptyOption(value: string | undefined, flag: string): string |
 
 /**
  * 纯只读解析 `gateway.yaml`（复用 `GatewayConfigSchema`，绝不创建目录或修改磁盘）。
- * 与 `src/gateway/config.ts` 保持相同的校验语义（含 `FEISHU_GW_CONFIG` 必填、`expandHome`、socket/TCP 互斥及回环检查）。
  */
 function readGatewayYamlReadOnly(explicitPath: string | undefined, env: NodeJS.ProcessEnv): ParsedGatewayYaml {
   const fromEnv = env.FEISHU_GW_CONFIG?.trim();
@@ -234,8 +233,7 @@ function writeAtomicTextWithMode(targetFile: string, content: string, mode: numb
   const dir = path.dirname(targetFile);
   const rand = crypto.randomBytes(6).toString("hex");
   const tmp = path.join(dir, `.${path.basename(targetFile)}.${process.pid}.${Date.now()}.${rand}.tmp`);
-  const createFlags =
-    fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0);
+  const createFlags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0);
   let fd: number | undefined;
   try {
     fd = fs.openSync(tmp, createFlags, mode);
@@ -278,10 +276,7 @@ function isDaemonRunning(app: App): boolean {
 }
 
 /**
- * 显式接入或更新个人 Web 独立网关配置：
- *   1. 推断/校验网关地址、只读令牌（默认绝不搬运 reply_token，仅 --with-reply 时显式同步）；
- *   2. 预校验 YAML schema 与在线网关鉴权/协议/账号绑定（401/403、404/非网关响应、账号冲突时 fail-fast，不覆盖任何文件）；
- *   3. 原子写入 `0600` 的 `<data_dir>/gateway.env` 并保注释原子更新 `config.yaml`（同步保持 `.bak` 权限）。
+ * 显式接入或更新个人 Web 独立网关配置（写入 `delivery.gateway.*` 与 `0600` `<data_dir>/gateway.env`）。
  */
 export async function runPersonalWebSetup(app: App, opts: PersonalWebSetupOptions = {}): Promise<PersonalWebSetupResult> {
   const env = opts.env ?? process.env;
@@ -320,14 +315,12 @@ export async function runPersonalWebSetup(app: App, opts: PersonalWebSetupOption
     throw new Error(`找不到 Avatar 配置文件 ${cfgFile || "（未指定）"}`);
   }
 
-  const curPw = app.cfg.context.personal_web;
-  const curReadEnv = curPw.read_token_env.trim();
-  const curReplyEnv = curPw.reply_token_env.trim();
+  const curGw = app.cfg.delivery.gateway;
+  const curReadEnv = curGw.read_token_env.trim();
+  const curReplyEnv = curGw.reply_token_env.trim();
   const readEnvName = curReadEnv || "FEISHU_GW_READ_TOKEN";
   const replyEnvName = curReplyEnv || "FEISHU_GW_REPLY_TOKEN";
 
-  // 当用户显式传入 --socket / --url 且未同时传入 --gateway-config 时，视为指向外部/指定端点，
-  // 不读取本机默认 gateway.yaml / ~/.feishu-gateway/tokens.json（防止跨用户部署误读旧文件或向非网关服务外泄默认令牌）。
   const explicitEndpointOnly = Boolean((optSocket || optUrl) && !optGatewayConfig);
   const gwYaml = explicitEndpointOnly ? undefined : readGatewayYamlReadOnly(optGatewayConfig, env);
 
@@ -341,15 +334,15 @@ export async function runPersonalWebSetup(app: App, opts: PersonalWebSetupOption
   } else if (optGatewayConfig && gwYaml) {
     targetSocket = gwYaml.socket;
     targetUrl = gwYaml.url;
-  } else if (curPw.gateway_socket.trim() || curPw.gateway_url.trim()) {
-    targetSocket = curPw.gateway_socket.trim();
-    targetUrl = curPw.gateway_url.trim();
+  } else if (curGw.gateway_socket.trim() || curGw.gateway_url.trim()) {
+    targetSocket = curGw.gateway_socket.trim();
+    targetUrl = curGw.gateway_url.trim();
   } else if (gwYaml) {
     targetSocket = gwYaml.socket;
     targetUrl = gwYaml.url;
   }
 
-  const targetSendReplies = opts.withReply ? true : opts.noReply ? false : curPw.send_replies;
+  const targetSendReplies = opts.withReply ? true : opts.noReply ? false : curGw.send_replies;
 
   // 2) 检查现有 gateway.env 与令牌来源
   const existingEnvFile = readGatewayEnvFile(app.cfg.dataDir);
@@ -360,13 +353,11 @@ export async function runPersonalWebSetup(app: App, opts: PersonalWebSetupOption
     warnings.push(`原有 ${GATEWAY_ENV_FILENAME} 状态异常（${existingEnvFile.error}），本次将重新原子生成 0600 凭据文件`);
   }
 
-  // 解析已有环境变量 / systemd 凭据 / gateway.env（即使用户原配置中 read_token_env 为空，也按目标变量名解析）
   const existingResolved = resolveGatewayClientConfig(
-    { ...curPw, read_token_env: readEnvName, reply_token_env: replyEnvName },
+    { ...curGw, read_token_env: readEnvName, reply_token_env: replyEnvName },
     env,
     { dataDir: app.cfg.dataDir },
   );
-  // 仅当目标端点与 gwYaml 一致（或显式传入 --gateway-config）时，才从 gwYaml.dataDir 读取 tokens.json 与参考 allow_reply
   const gwSocketAbs = gwYaml?.socket ? path.resolve(expandHome(gwYaml.socket)) : "";
   const targetSocketAbs = targetSocket ? path.resolve(expandHome(targetSocket)) : "";
   const useGwYamlTokens = Boolean(
@@ -430,7 +421,6 @@ export async function runPersonalWebSetup(app: App, opts: PersonalWebSetupOption
       throw new Error("回复令牌包含非法控制字符");
     }
   } else if (targetSendReplies && hadReplyInEnvFile) {
-    // 已启用 send_replies 且仅同步/轮换只读令牌：保留 gateway.env 中原有回复令牌
     replyToken = existingEnvFile.values[replyEnvName].trim();
     replyTokenOrigin = "env_file";
   }
@@ -447,17 +437,16 @@ export async function runPersonalWebSetup(app: App, opts: PersonalWebSetupOption
   }
   let docMutated = false;
   const setIfNeeded = (key: string, val: unknown, onlyWhenPresentOrNonEmpty = false): void => {
-    const curVal = doc.getIn(["context", "personal_web", key]);
+    const curVal = doc.getIn(["delivery", "gateway", key]);
     if (onlyWhenPresentOrNonEmpty && curVal === undefined && (val === "" || val === false)) return;
     if (curVal !== val) {
-      doc.setIn(["context", "personal_web", key], val);
+      doc.setIn(["delivery", "gateway", key], val);
       docMutated = true;
     }
   };
   setIfNeeded("enabled", true);
   setIfNeeded("gateway_socket", targetSocket, true);
   setIfNeeded("gateway_url", targetUrl, true);
-  // 若 config.yaml 曾显式将 read_token_env / reply_token_env 置空，补写回实际写入 gateway.env 的键名，防止运行时读不到
   if (!curReadEnv) setIfNeeded("read_token_env", readEnvName);
   if (replyToken && !curReplyEnv) setIfNeeded("reply_token_env", replyEnvName);
   if (opts.withReply || opts.noReply) {
@@ -470,7 +459,7 @@ export async function runPersonalWebSetup(app: App, opts: PersonalWebSetupOption
   if (!parsedNext.success) {
     throw new Error(`更新后的配置文件校验失败：\n${z.prettifyError(parsedNext.error)}`);
   }
-  const pwIssues = validatePersonalWebConfig(parsedNext.data.context.personal_web);
+  const pwIssues = validateGatewayConfig(parsedNext.data.delivery.gateway);
   if (pwIssues.length) {
     throw new Error(`个人 Web 网关配置校验失败：\n${pwIssues.map((i) => `- ${i.path}: ${i.message}`).join("\n")}`);
   }
@@ -478,7 +467,7 @@ export async function runPersonalWebSetup(app: App, opts: PersonalWebSetupOption
   const resolvedSocketPath = targetSocket ? path.resolve(expandHome(targetSocket)) : undefined;
   const endpointLabel = resolvedSocketPath ? `unix://${resolvedSocketPath}` : targetUrl;
 
-  // 4) 预探测运行中的网关：401/403 鉴权失败、非网关 HTTP 响应（404/invalid_response）或账号冲突时 fail-fast，不覆盖磁盘文件
+  // 4) 预探测运行中的网关
   let reachable = false;
   let verifiedOnline = false;
   let gatewayStatus: GatewayStatus | undefined;
@@ -509,12 +498,11 @@ export async function runPersonalWebSetup(app: App, opts: PersonalWebSetupOption
         throw new Error(`网关账号绑定冲突：${e.message}（已中止，未修改配置文件）`);
       }
       warnings.push(
-        `当前无法连接到网关 ${endpointLabel}（${errMsg(e)}）；配置与凭据已保存，启动 \`bin/feishu-gateway run\` 后请运行 \`bin/pa context web-status --verify\` 验证`,
+        `当前无法连接到网关 ${endpointLabel}（${errMsg(e)}）；配置与凭据已保存，启动 \`bin/feishu-gateway run\` 后请运行 \`bin/pa delivery web-status --verify\` 验证`,
       );
     }
 
     if (st) {
-      // 在 try/catch 外执行工作区账号绑定校验，冲突时直接 fail-fast
       if (st.owner_id) {
         verifyGatewayOwnerForWorkspace(app, st.owner_id);
       }
@@ -557,12 +545,11 @@ export async function runPersonalWebSetup(app: App, opts: PersonalWebSetupOption
     }
   }
 
-  // 离线或 --no-verify 场景下，如果目标端点对应本地 gateway.yaml 且 allow_reply=false，仍给出明确提醒
   if (!reachable && targetSendReplies && useGwYamlTokens && gwYaml?.exists && !gwYaml.allowReply) {
     warnings.push(`已开启 send_replies，但 ${gwYaml.file} 中 allow_reply 为 false；如需实际发消息，请将其设为 true 并重启网关`);
   }
 
-  // 5) 写盘前预检 config.yaml / .bak 可写性，防止 gateway.env 已写入而 config.yaml 拒写导致半写状态
+  // 5) 写盘前预检
   const updatedText = docMutated ? doc.toString() : rawConfigText;
   const configChanged = docMutated && updatedText !== rawConfigText;
   if (configChanged) {
@@ -570,7 +557,6 @@ export async function runPersonalWebSetup(app: App, opts: PersonalWebSetupOption
     assertWritableRegularOrAbsent(`${cfgFile}.bak`);
   }
 
-  // 原子写入 0600 凭据文件与保注释更新 config.yaml
   const envEntries: Record<string, string> = { [readEnvName]: readToken };
   if (replyToken) envEntries[replyEnvName] = replyToken;
   const envFile = writeGatewayEnvFile(app.cfg.dataDir, envEntries);
@@ -579,20 +565,19 @@ export async function runPersonalWebSetup(app: App, opts: PersonalWebSetupOption
   if (configChanged) {
     writeConfigAtomicKeepMode(cfgFile, rawConfigText, updatedText);
   }
-  app.cfg.context.personal_web = parsedNext.data.context.personal_web;
+  app.cfg.delivery.gateway = parsedNext.data.delivery.gateway;
 
-  // 运行时配置与环境变量优先级提醒
-  if (!parsedNext.data.context.enabled) {
-    warnings.push("config.yaml 中 context.enabled 为 false，常驻进程不会启动个人 Web 通道；如需生效请将 context.enabled 设为 true");
+  if (!parsedNext.data.delivery.enabled) {
+    warnings.push("config.yaml 中 delivery.enabled 为 false，常驻进程不会启动个人 Web 通道；如需生效请将 delivery.enabled 设为 true");
   }
   if (targetSendReplies && !replyToken && !existingResolved.replyToken) {
     warnings.push(
-      `config.yaml 中 send_replies 为 true，但未找到回复令牌（${replyEnvName}）；请运行 \`bin/pa context web-setup --with-reply\` 同步，或运行 \`bin/pa context web-setup --no-reply\` 关闭回复`,
+      `config.yaml 中 send_replies 为 true，但未找到回复令牌（${replyEnvName}）；请运行 \`bin/pa delivery web-setup --with-reply\` 同步，或运行 \`bin/pa delivery web-setup --no-reply\` 关闭回复`,
     );
   }
-  if (!targetSendReplies && parsedNext.data.context.personal_web.agent_trigger) {
+  if (!targetSendReplies && parsedNext.data.delivery.gateway.agent_trigger) {
     warnings.push(
-      "config.yaml 中 agent_trigger 为 true，但 send_replies 已关闭，个人会话触发 Agent 后无法经网关发回原会话；如需恢复请运行 `bin/pa context web-setup --with-reply`",
+      "config.yaml 中 agent_trigger 为 true，但 send_replies 已关闭，个人会话触发 Agent 后无法经网关发回原会话；如需恢复请运行 `bin/pa delivery web-setup --with-reply`",
     );
   }
   const envReadOverride = env[readEnvName]?.trim();

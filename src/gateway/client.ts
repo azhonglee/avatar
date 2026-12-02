@@ -2,13 +2,21 @@ import http from "node:http";
 import {
   GatewayHttpError,
   validateLoopbackGatewayUrl,
+  type GatewayChatDetails,
   type GatewayContextRequest,
   type GatewayContextResponse,
+  type GatewayDeliveryStatus,
   type GatewayErrorBody,
   type GatewayEvent,
   type GatewayEventsResponse,
   type GatewayGapEvent,
   type GatewayHealth,
+  type GatewayMediaDownloadResponse,
+  type GatewayMediaSendRequest,
+  type GatewayMediaSendResponse,
+  type GatewayMediaSendResult,
+  type GatewayMessagesListRequest,
+  type GatewayMessagesListResponse,
   type GatewayReactionRequest,
   type GatewayReactionResponse,
   type GatewayReactionResult,
@@ -47,9 +55,12 @@ export interface StreamEventsOptions {
 
 const DEFAULT_READ_TIMEOUT_MS = 15_000;
 const DEFAULT_REPLY_TIMEOUT_MS = 45_000;
+const DEFAULT_MEDIA_SEND_TIMEOUT_MS = 90_000;
+const DEFAULT_MEDIA_DOWNLOAD_TIMEOUT_MS = 45_000;
 const DEFAULT_REACTION_TIMEOUT_MS = 10_000;
 const DEFAULT_SSE_IDLE_MS = 45_000;
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
+const MAX_MEDIA_RESPONSE_BYTES = 16 * 1024 * 1024;
 
 export class FeishuGatewayClient {
   private readonly socketPath?: string;
@@ -119,10 +130,11 @@ export class FeishuGatewayClient {
     reqPath: string,
     scope: "read" | "reply",
     body?: unknown,
-    opts: { signal?: AbortSignal; timeoutMs?: number } = {},
+    opts: { signal?: AbortSignal; timeoutMs?: number; maxResponseBytes?: number } = {},
   ): Promise<T> {
     const payload = body !== undefined ? Buffer.from(JSON.stringify(body), "utf8") : undefined;
     const timeoutMs = opts.timeoutMs ?? this.defaultTimeoutMs;
+    const maxResponseBytes = opts.maxResponseBytes ?? MAX_RESPONSE_BYTES;
 
     return new Promise<T>((resolve, reject) => {
       if (opts.signal?.aborted) return reject(new Error("aborted"));
@@ -157,7 +169,7 @@ export class FeishuGatewayClient {
         let total = 0;
         res.on("data", (c: Buffer) => {
           total += c.length;
-          if (total > MAX_RESPONSE_BYTES) {
+          if (total > maxResponseBytes) {
             req.destroy();
             done(() => reject(new GatewayHttpError(502, "response_too_large", "网关响应体超过上限", false)));
             return;
@@ -234,6 +246,20 @@ export class FeishuGatewayClient {
     return this.requestJson<GatewayContextResponse>("POST", "/v1/context", "read", req, { signal, timeoutMs: 25_000 });
   }
 
+  getChat(chatId: string, signal?: AbortSignal): Promise<GatewayChatDetails> {
+    return this.requestJson<GatewayChatDetails>("GET", `/v1/chats/${encodeURIComponent(chatId)}`, "read", undefined, {
+      signal,
+      timeoutMs: 15_000,
+    });
+  }
+
+  listChatMessages(req: GatewayMessagesListRequest, signal?: AbortSignal): Promise<GatewayMessagesListResponse> {
+    return this.requestJson<GatewayMessagesListResponse>("POST", "/v1/messages/list", "read", req, {
+      signal,
+      timeoutMs: 25_000,
+    });
+  }
+
   async sendReply(req: GatewayReplyRequest, signal?: AbortSignal): Promise<GatewayReplyResult> {
     const res = await this.requestJson<GatewayReplyResponse>("POST", "/v1/replies", "reply", req, {
       signal,
@@ -256,6 +282,34 @@ export class FeishuGatewayClient {
       timeoutMs: DEFAULT_REACTION_TIMEOUT_MS,
     });
     return res.result;
+  }
+
+  async sendMedia(req: GatewayMediaSendRequest, signal?: AbortSignal): Promise<GatewayMediaSendResult> {
+    const res = await this.requestJson<GatewayMediaSendResponse>("POST", "/v1/media/send", "reply", req, {
+      signal,
+      timeoutMs: DEFAULT_MEDIA_SEND_TIMEOUT_MS,
+    });
+    return res.result;
+  }
+
+  downloadMedia(chatId: string, messageId: string, signal?: AbortSignal): Promise<GatewayMediaDownloadResponse> {
+    return this.requestJson<GatewayMediaDownloadResponse>(
+      "GET",
+      `/v1/media/${encodeURIComponent(chatId)}/${encodeURIComponent(messageId)}`,
+      "read",
+      undefined,
+      {
+        signal,
+        timeoutMs: DEFAULT_MEDIA_DOWNLOAD_TIMEOUT_MS,
+        maxResponseBytes: MAX_MEDIA_RESPONSE_BYTES,
+      },
+    );
+  }
+
+  getDelivery(cid: string, signal?: AbortSignal): Promise<GatewayDeliveryStatus> {
+    return this.requestJson<GatewayDeliveryStatus>("GET", `/v1/deliveries/${encodeURIComponent(cid)}`, "read", undefined, {
+      signal,
+    });
   }
 
   /**

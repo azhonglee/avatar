@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import YAML from "yaml";
-import { createApp } from "../src/app.ts";
+import { createApp } from "../src/modules.ts";
 import { loadConfig } from "../src/config.ts";
 import { FeishuGatewayClient } from "../src/gateway/client.ts";
 import { loadGatewayConfig } from "../src/gateway/config.ts";
@@ -38,7 +38,8 @@ import { GatewayHttpError, MAX_REPLY_TEXT_BYTES } from "../src/gateway/protocol.
 import { startGatewayServer } from "../src/gateway/server.ts";
 import { commitGatewayLogin, FeishuGatewayService } from "../src/gateway/service.ts";
 import { GatewayStore } from "../src/gateway/store.ts";
-import { ACK_REACTION_EMOJI, BotHandler } from "../src/workflows/agent.ts";
+import { ACK_REACTION_EMOJI, BotHandler, type PersonalWebReactArgs } from "../src/delivery/bot.ts";
+import { getDeliveryBot, getDeliveryDispatcher, getPersonalWebBridge } from "../src/delivery/index.ts";
 
 function makeTmp(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -85,7 +86,9 @@ function buildMessageBytes(opts: {
 }
 
 function buildChatBytes(chatId: string, name: string, kind = CHAT_KIND_GROUP, mode = CHAT_MODE_TOPIC): Buffer {
-  return new ProtoWriter().str(1, chatId).uint(2, kind).str(4, name).uint(39, mode).finish();
+  const w = new ProtoWriter().str(1, chatId).uint(2, kind).str(4, name).uint(39, mode);
+  if (kind !== CHAT_KIND_P2P) w.uint(20, 1);
+  return w.finish();
 }
 
 function mapEntry(key: string, val: Buffer): Buffer {
@@ -684,10 +687,11 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
     fs.writeFileSync(
       cfgPath,
       YAML.stringify({
+        config_version: 2,
         data_dir: dir,
         owner: { open_id: "ou_owner" },
         cards: { enabled: false },
-        engine: { event_attempts: 2, effect_attempts: 2, retry_base_ms: 10, retry_max_ms: 10 },
+        engine: { event_attempts: 2, effect_attempts: 2, retry_base_ms: 120, retry_max_ms: 120 },
         bins: { lark: path.resolve("test/stubs/lark-cli"), acpx: path.resolve("test/stubs/acpx") },
         harnesses: { brain: { type: "doubao-cli", cmd: script } },
         roles: { brain: "brain" },
@@ -726,11 +730,12 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
 
     try {
       // 1) Built-in command (/help): react -> reply -> unreact with exact reaction_id
-      await app.bot.onMessage(
+      await getDeliveryBot(app)!.onMessage(
         { sender_id: "ou_owner", chat_type: "p2p", message_id: "om_help_1", content: "/help" },
         { signal: new AbortController().signal, attempt: 1 },
       );
       await waitFor(() => deleted.length >= 1);
+      await getDeliveryBot(app)!.drainPendingAcks(2_000);
       assert.deepEqual(events.slice(0, 3), [`react:om_help_1:${ACK_REACTION_EMOJI}`, "reply:reply-om_help_1", "unreact:om_help_1:rx_1"]);
       assert.deepEqual(reacted[0], { messageId: "om_help_1", emoji: "OnIt", as: "bot", reactionId: "rx_1" });
       assert.deepEqual(deleted[0], { messageId: "om_help_1", reactionId: "rx_1", as: "bot" });
@@ -738,11 +743,12 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       assert.match(sent[0].markdown, /可用指令/);
 
       // 2) Free-form superagent question: react -> reply -> unreact
-      await app.bot.onMessage(
+      await getDeliveryBot(app)!.onMessage(
         { sender_id: "ou_owner", chat_type: "p2p", message_id: "om_ask_1", content: "今天安排如何？" },
         { signal: new AbortController().signal, attempt: 1 },
       );
       await waitFor(() => deleted.length >= 2);
+      await getDeliveryBot(app)!.drainPendingAcks(2_000);
       assert.deepEqual(events.slice(3, 6), [`react:om_ask_1:${ACK_REACTION_EMOJI}`, "reply:reply-om_ask_1", "unreact:om_ask_1:rx_2"]);
       assert.equal(app.store.get("bot.ack.om_ask_1"), "done");
       assert.equal(sent[1].markdown, "这是自由问答的回复。");
@@ -750,7 +756,7 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       // 3) Retry with cached reply does NOT duplicate reaction or deletion
       const beforeDup = reacted.length;
       const beforeDelDup = deleted.length;
-      await app.bot.onMessage(
+      await getDeliveryBot(app)!.onMessage(
         { sender_id: "ou_owner", chat_type: "p2p", message_id: "om_ask_1", content: "今天安排如何？" },
         { signal: new AbortController().signal, attempt: 2 },
       );
@@ -759,11 +765,11 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       assert.equal(deleted.length, beforeDelDup);
 
       // 4) Non-owner / non-p2p message does NOT react or delete
-      await app.bot.onMessage(
+      await getDeliveryBot(app)!.onMessage(
         { sender_id: "ou_stranger", chat_type: "p2p", message_id: "om_stranger", content: "/status" },
         { signal: new AbortController().signal, attempt: 1 },
       );
-      await app.bot.onMessage(
+      await getDeliveryBot(app)!.onMessage(
         { sender_id: "ou_owner", chat_type: "group", message_id: "om_grp", content: "/status" },
         { signal: new AbortController().signal, attempt: 1 },
       );
@@ -771,7 +777,7 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       assert.equal(deleted.length, beforeDelDup);
 
       // 5) Interrupted retry (attempt > 1, never reacted) does NOT react or delete
-      await app.bot.onMessage(
+      await getDeliveryBot(app)!.onMessage(
         { sender_id: "ou_owner", chat_type: "p2p", message_id: "om_interrupted", content: "未完成的问题" },
         { signal: new AbortController().signal, attempt: 2 },
       );
@@ -781,7 +787,7 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
 
       // 6) addReaction failure is best-effort: never blocks answering and does NOT call deleteReaction
       failReaction = true;
-      await app.bot.onMessage(
+      await getDeliveryBot(app)!.onMessage(
         { sender_id: "ou_owner", chat_type: "p2p", message_id: "om_degraded", content: "/status" },
         { signal: new AbortController().signal, attempt: 1 },
       );
@@ -802,7 +808,7 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
         return undefined;
       };
       await assert.rejects(() =>
-        app.bot.onMessage(
+        getDeliveryBot(app)!.onMessage(
           { sender_id: "ou_owner", chat_type: "p2p", message_id: "om_abort_rx", content: "/help" },
           { signal: abortCtrl.signal, attempt: 1 },
         ),
@@ -817,7 +823,7 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       app.lark.addReaction = async () => slowDone;
       const sentBeforeSlow = sent.length;
       const delBeforeSlow = deleted.length;
-      await app.bot.onMessage(
+      await getDeliveryBot(app)!.onMessage(
         { sender_id: "ou_owner", chat_type: "p2p", message_id: "om_slow_rx", content: "/help" },
         { signal: new AbortController().signal, attempt: 1 },
       );
@@ -827,6 +833,7 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       assert.equal(deleted.length, delBeforeSlow, "addReaction 未落定前绝不能抢先调用 deleteReaction");
       releaseSlow("rx_slow_1");
       await waitFor(() => deleted.some((d) => d.messageId === "om_slow_rx"));
+      await getDeliveryBot(app)!.drainPendingAcks(2_000);
       assert.deepEqual(deleted.at(-1), { messageId: "om_slow_rx", reactionId: "rx_slow_1", as: "bot" });
       assert.equal(app.store.get("bot.ack.om_slow_rx"), "done");
       app.lark.addReaction = origAdd;
@@ -837,7 +844,7 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       failNotifyOnce = true;
       await assert.rejects(
         () =>
-          app.bot.onMessage(
+          getDeliveryBot(app)!.onMessage(
             { sender_id: "ou_owner", chat_type: "p2p", message_id: "om_retry_notify", content: "/help" },
             { signal: new AbortController().signal, attempt: 1 },
           ),
@@ -848,12 +855,13 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       assert.ok(savedRetryRid && savedRetryRid.startsWith("rx_"), "临时发信失败时应保留已持久化的 reaction_id 等待重试");
       assert.equal(deleted.length, delBeforeRetry, "临时发信失败不应过早撤回 OnIt");
 
-      const restartedBot = new BotHandler(app.cfg, app.lark, app.store, app.ledger, app.board, app.capture, app.dispatcher);
+      const restartedBot = new BotHandler(app.cfg, app.lark, app.store, app.ledger, getDeliveryDispatcher(app)!);
       await restartedBot.onMessage(
         { sender_id: "ou_owner", chat_type: "p2p", message_id: "om_retry_notify", content: "/help" },
         { signal: new AbortController().signal, attempt: 2 },
       );
       await waitFor(() => deleted.some((d) => d.messageId === "om_retry_notify"));
+      await restartedBot.drainPendingAcks(2_000);
       assert.equal(reacted.length, reactBeforeRetry + 1, "重试不得重复贴表情");
       assert.deepEqual(deleted.at(-1), { messageId: "om_retry_notify", reactionId: savedRetryRid, as: "bot" });
       assert.equal(app.store.get("bot.ack.om_retry_notify"), "done");
@@ -866,28 +874,29 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
         throw new Error("aborted while sending");
       };
       await assert.rejects(() =>
-        app.bot.onMessage(
+        getDeliveryBot(app)!.onMessage(
           { sender_id: "ou_owner", chat_type: "p2p", message_id: "om_mid_abort", content: "/help" },
           { signal: midAbortCtrl.signal, attempt: 1 },
         ),
       );
       app.lark.notifyOwner = origNotify;
       await waitFor(() => deleted.some((d) => d.messageId === "om_mid_abort"));
+      await getDeliveryBot(app)!.drainPendingAcks(2_000);
       assert.equal(app.store.get("bot.ack.om_mid_abort"), "done");
 
       // 11) Transient deleteReaction failure degrades gracefully, preserves reaction_id (no premature "done"), and recovers on subsequent retry
       failDeleteReaction = true;
-      await app.bot.onMessage(
+      await getDeliveryBot(app)!.onMessage(
         { sender_id: "ou_owner", chat_type: "p2p", message_id: "om_del_fail", content: "/help" },
         { signal: new AbortController().signal, attempt: 1 },
       );
       await waitFor(() => events.some((e) => e.startsWith("unreact:om_del_fail:")));
-      await app.bot.drainPendingAcks(2_000);
+      await getDeliveryBot(app)!.drainPendingAcks(2_000);
       failDeleteReaction = false;
       assert.equal(sent.at(-1)?.idem, "reply-om_del_fail");
       const preservedRid = app.store.get("bot.ack.om_del_fail");
       assert.ok(preservedRid && preservedRid.startsWith("rx_"), "撤回临时失败不得过早烧毁为 done，以便重启/重试补清");
-      await app.bot.clearBotAck("om_del_fail");
+      await getDeliveryBot(app)!.clearBotAck("om_del_fail");
       assert.equal(app.store.get("bot.ack.om_del_fail"), "done");
       assert.deepEqual(deleted.at(-1), { messageId: "om_del_fail", reactionId: preservedRid, as: "bot" });
 
@@ -902,10 +911,10 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
         await dedupDelGate;
         await origDelete(mid, rid, opts);
       };
-      const c1 = app.bot.clearBotAck("om_dedup");
-      const c2 = app.bot.clearBotAck("om_dedup");
+      const c1 = getDeliveryBot(app)!.clearBotAck("om_dedup");
+      const c2 = getDeliveryBot(app)!.clearBotAck("om_dedup");
       let drained = false;
-      const drainP = app.bot.drainPendingAcks(2_000).then(() => {
+      const drainP = getDeliveryBot(app)!.drainPendingAcks(2_000).then(() => {
         drained = true;
       });
       await new Promise((r) => setTimeout(r, 30));
@@ -931,11 +940,12 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       await app.engine.drain(["chat"]);
       assert.equal(app.ledger.get("chat:bot:om_exhaust")?.state, "pending");
       assert.equal(deleted.some((d) => d.messageId === "om_exhaust"), false, "第 1 次失败未耗尽前保留 OnIt");
-      await new Promise((r) => setTimeout(r, 25));
+      await new Promise((r) => setTimeout(r, 160));
       await app.engine.drain(["chat"]);
       app.lark.notifyOwner = origNotifyForExhaust;
       assert.equal(app.ledger.get("chat:bot:om_exhaust")?.state, "dead");
       await waitFor(() => deleted.some((d) => d.messageId === "om_exhaust"));
+      await getDeliveryBot(app)!.drainPendingAcks(2_000);
       assert.equal(app.store.get("bot.ack.om_exhaust"), "done");
     } finally {
       app.store.db.close();
@@ -992,11 +1002,11 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
     fs.writeFileSync(
       appCfgPath,
       YAML.stringify({
+        config_version: 2,
         data_dir: path.join(dir, "pa-data"),
         owner: { open_id: "ou_owner" },
         cards: { enabled: false },
-        kb: { enabled: false },
-        engine: { event_attempts: 2, effect_attempts: 2, retry_base_ms: 10, retry_max_ms: 10 },
+        engine: { event_attempts: 2, effect_attempts: 2, retry_base_ms: 120, retry_max_ms: 120 },
         bins: { lark: path.resolve("test/stubs/lark-cli"), acpx: path.resolve("test/stubs/acpx") },
         harnesses: {
           brain: { type: "doubao-cli", cmd: script },
@@ -1007,7 +1017,11 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
           enabled: true,
           understand: false,
           groups_deny: ["敏感群"],
-          personal_web: {
+          kb: { enabled: false },
+        },
+        delivery: {
+          enabled: true,
+          gateway: {
             enabled: true,
             gateway_socket: sockPath,
             read_token_env: "TEST_ACK_GW_READ_TOKEN",
@@ -1058,6 +1072,7 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
 
       // 表情与回答并行（不阻塞），回复发出后由 effectHandler 异步撤回 OnIt
       await waitFor(() => mock.deletedReactions.length >= 1);
+      await getDeliveryBot(app)!.drainPendingAcks(2_000);
       const harnessTimes1 = fs.readFileSync(calledFile, "utf8").trim().split("\n").map(Number);
       assert.equal(harnessTimes1.length, 1);
       assert.equal(mock.reactions.length, 1);
@@ -1106,6 +1121,7 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       await app.engine.drain(["chat", "effect"]);
 
       await waitFor(() => mock.deletedReactions.length >= 2);
+      await getDeliveryBot(app)!.drainPendingAcks(2_000);
       const harnessTimes2 = fs.readFileSync(calledFile, "utf8").trim().split("\n").map(Number);
       assert.equal(harnessTimes2.length, 2);
       assert.equal(mock.reactions.length, 2);
@@ -1138,23 +1154,25 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
         actor_name: "Owner",
         is_me: true,
       };
-      const countedReact: NonNullable<typeof app.ext.context>["personalWebReact"] = async (args, signal) => {
+      const pwBridge = getPersonalWebBridge(app)!;
+      const countedReact = async (args: PersonalWebReactArgs, signal?: AbortSignal) => {
         reactCalls++;
-        return app.ext.context?.personalWebReact?.(args, signal);
+        return pwBridge.sendReaction(args, signal);
       };
-      const countedClearReact: NonNullable<typeof app.ext.context>["personalWebClearReact"] = async (args, signal) => {
+      const countedClearReact = async (args: PersonalWebReactArgs, signal?: AbortSignal) => {
         clearReactCalls++;
-        await app.ext.context?.personalWebClearReact?.(args, signal);
+        await pwBridge.deleteReaction(args, signal);
       };
       const hooks = {
-        isChatDenied: app.ext.context?.isPersonalWebChatDenied,
-        loadRecentContext: app.ext.context?.personalWebRecentContext,
+        isChatDenied: (chatId: string, convName?: string) => pwBridge.isChatDeniedWithKnownName(chatId, convName),
+        loadRecentContext: (opts: { conv: string; conv_name: string; exclude_obs_id?: string; anchor?: Parameters<typeof pwBridge.readRecentContext>[0]["anchor"] }, signal?: AbortSignal) =>
+          pwBridge.readRecentContext(opts, signal),
         react: countedReact,
         clearReact: countedClearReact,
       };
       // 3a) disabled builtin cmd, stale, attempt > 1 (never reacted), non-me, denied chat, empty prompt
-      await app.bot.onPersonalWebTrigger({ ...baseEv, message_id: "msg-cmd", prompt: "/status" }, { signal: new AbortController().signal, attempt: 1 }, hooks);
-      await app.bot.onPersonalWebTrigger(
+      await getDeliveryBot(app)!.onPersonalWebTrigger({ ...baseEv, message_id: "msg-cmd", prompt: "/status" }, { signal: new AbortController().signal, attempt: 1 }, hooks);
+      await getDeliveryBot(app)!.onPersonalWebTrigger(
         {
           ...baseEv,
           message_id: "msg-stale",
@@ -1163,23 +1181,23 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
         { signal: new AbortController().signal, attempt: 1 },
         hooks,
       );
-      await app.bot.onPersonalWebTrigger({ ...baseEv, message_id: "msg-retry" }, { signal: new AbortController().signal, attempt: 2 }, hooks);
-      await app.bot.onPersonalWebTrigger({ ...baseEv, message_id: "msg-other", is_me: false }, { signal: new AbortController().signal, attempt: 1 }, hooks);
-      await app.bot.onPersonalWebTrigger({ ...baseEv, message_id: "msg-denied", conv_name: "敏感群" }, { signal: new AbortController().signal, attempt: 1 }, hooks);
-      await app.bot.onPersonalWebTrigger({ ...baseEv, message_id: "msg-blank", prompt: "   " }, { signal: new AbortController().signal, attempt: 1 }, hooks);
+      await getDeliveryBot(app)!.onPersonalWebTrigger({ ...baseEv, message_id: "msg-retry" }, { signal: new AbortController().signal, attempt: 2 }, hooks);
+      await getDeliveryBot(app)!.onPersonalWebTrigger({ ...baseEv, message_id: "msg-other", is_me: false }, { signal: new AbortController().signal, attempt: 1 }, hooks);
+      await getDeliveryBot(app)!.onPersonalWebTrigger({ ...baseEv, message_id: "msg-denied", conv_name: "敏感群" }, { signal: new AbortController().signal, attempt: 1 }, hooks);
+      await getDeliveryBot(app)!.onPersonalWebTrigger({ ...baseEv, message_id: "msg-blank", prompt: "   " }, { signal: new AbortController().signal, attempt: 1 }, hooks);
 
       // 3b) agent_trigger: false and send_replies: false
-      app.cfg.context.personal_web.agent_trigger = false;
-      await app.bot.onPersonalWebTrigger({ ...baseEv, message_id: "msg-off" }, { signal: new AbortController().signal, attempt: 1 }, hooks);
-      app.cfg.context.personal_web.agent_trigger = true;
+      app.cfg.delivery.gateway.agent_trigger = false;
+      await getDeliveryBot(app)!.onPersonalWebTrigger({ ...baseEv, message_id: "msg-off" }, { signal: new AbortController().signal, attempt: 1 }, hooks);
+      app.cfg.delivery.gateway.agent_trigger = true;
 
-      app.cfg.context.personal_web.send_replies = false;
-      await app.bot.onPersonalWebTrigger({ ...baseEv, message_id: "msg-no-reply" }, { signal: new AbortController().signal, attempt: 1 }, hooks);
-      app.cfg.context.personal_web.send_replies = true;
+      app.cfg.delivery.gateway.send_replies = false;
+      await getDeliveryBot(app)!.onPersonalWebTrigger({ ...baseEv, message_id: "msg-no-reply" }, { signal: new AbortController().signal, attempt: 1 }, hooks);
+      app.cfg.delivery.gateway.send_replies = true;
 
       // 3c) Forbidden zero-tool harness (codex-exec) rejects BEFORE react and notifies owner only
       app.cfg.roles.brain = "codexForbidden";
-      const badHarnessFx = await app.bot.onPersonalWebTrigger(
+      const badHarnessFx = await getDeliveryBot(app)!.onPersonalWebTrigger(
         { ...baseEv, message_id: "msg-bad-harness" },
         { signal: new AbortController().signal, attempt: 1 },
         hooks,
@@ -1201,7 +1219,7 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       let lateReactCalls = 0;
       let lateClearCalls = 0;
       let reactCallsAtContextLoad = -1;
-      const lateDeniedFx = await app.bot.onPersonalWebTrigger(
+      const lateDeniedFx = await getDeliveryBot(app)!.onPersonalWebTrigger(
         { ...baseEv, message_id: "msg-late-denied" },
         { signal: new AbortController().signal, attempt: 1 },
         {
@@ -1224,12 +1242,13 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       assert.equal(reactCallsAtContextLoad, 1, "确认表情必须在加载会话背景前发起");
       assert.equal(lateReactCalls, 1);
       await waitFor(() => lateClearCalls === 1);
+      await getDeliveryBot(app)!.drainPendingAcks(2_000);
       assert.equal(app.store.get("pw.agent.ack.msg-late-denied"), "done");
 
       // 4) Upstream reaction failure (status=500 -> 502) degrades gracefully, still replies, and does NOT attempt delete
       mock.setReactionFailStatus(500);
       let degradedReact: Promise<boolean | void> | undefined;
-      const degradedFx = await app.bot.onPersonalWebTrigger(
+      const degradedFx = await getDeliveryBot(app)!.onPersonalWebTrigger(
         {
           ...baseEv,
           conv: "pw_chat:chat-dm",
@@ -1253,11 +1272,11 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       assert.equal(degradedFx.length, 1);
       assert.equal(degradedFx[0].op, "pw.reply");
       await waitFor(() => app.store.get("pw.agent.ack.msg-dm-degraded") === "failed");
-      await app.bot.clearPersonalWebAck({ chatId: "chat-dm", messageId: "msg-dm-degraded" }, countedClearReact);
+      await getDeliveryBot(app)!.clearPersonalWebAck({ chatId: "chat-dm", messageId: "msg-dm-degraded" }, countedClearReact);
       assert.equal(clearReactCalls, 0, "贴表情失败时不得发起多余的撤回请求");
 
       // 5) Legacy gateway returning 404 not_found on POST or DELETE degrades gracefully
-      const legacy404Fx = await app.bot.onPersonalWebTrigger(
+      const legacy404Fx = await getDeliveryBot(app)!.onPersonalWebTrigger(
         { ...baseEv, message_id: "msg-legacy-404" },
         { signal: new AbortController().signal, attempt: 1 },
         {
@@ -1271,7 +1290,7 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       assert.equal(legacy404Fx[0].op, "pw.reply");
 
       app.store.set("pw.agent.ack.msg-legacy-del-404", "added");
-      await app.bot.clearPersonalWebAck({ chatId: "chat-alpha", messageId: "msg-legacy-del-404" }, async () => {
+      await getDeliveryBot(app)!.clearPersonalWebAck({ chatId: "chat-alpha", messageId: "msg-legacy-del-404" }, async () => {
         throw new GatewayHttpError(404, "not_found", "未知接口：DELETE /v1/reactions", true);
       });
       assert.equal(app.store.get("pw.agent.ack.msg-legacy-del-404"), "done");
@@ -1281,7 +1300,7 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       const pwAbortCtrl = new AbortController();
       let abortClearCalls = 0;
       await assert.rejects(() =>
-        app.bot.onPersonalWebTrigger(
+        getDeliveryBot(app)!.onPersonalWebTrigger(
           { ...baseEv, message_id: "msg-pw-abort" },
           { signal: pwAbortCtrl.signal, attempt: 1 },
           {
@@ -1306,7 +1325,7 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       let releasePwSlow!: () => void;
       const pwSlowDone = new Promise<void>((r) => (releasePwSlow = r));
       const raceEvents: string[] = [];
-      const slowFx = await app.bot.onPersonalWebTrigger(
+      const slowFx = await getDeliveryBot(app)!.onPersonalWebTrigger(
         { ...baseEv, message_id: "msg-pw-slow-race" },
         { signal: new AbortController().signal, attempt: 1 },
         {
@@ -1321,7 +1340,7 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       );
       assert.equal(slowFx.length, 1);
       assert.equal(slowFx[0].op, "pw.reply", "表情请求未完成时也必须正常产出回复");
-      const raceClearPromise = app.bot.clearPersonalWebAck({ chatId: "chat-alpha", messageId: "msg-pw-slow-race" }, async () => {
+      const raceClearPromise = getDeliveryBot(app)!.clearPersonalWebAck({ chatId: "chat-alpha", messageId: "msg-pw-slow-race" }, async () => {
         raceEvents.push("clear:done");
       });
       await new Promise((r) => setTimeout(r, 30));
@@ -1336,7 +1355,7 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       fs.writeFileSync(failScript, "#!/usr/bin/env node\nprocess.stderr.write('model error');\nprocess.exit(1);\n", { mode: 0o755 });
       const origCmd = app.cfg.harnesses.brain.cmd;
       app.cfg.harnesses.brain.cmd = failScript;
-      const failFx = await app.bot.onPersonalWebTrigger(
+      const failFx = await getDeliveryBot(app)!.onPersonalWebTrigger(
         { ...baseEv, message_id: "msg-pw-fail", root_id: "msg-pw-fail" },
         { signal: new AbortController().signal, attempt: 1 },
         hooks,
@@ -1345,12 +1364,13 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       assert.equal(failFx.length, 1);
       assert.equal(failFx[0].op, "notify");
       await waitFor(() => mock.deletedReactions.some((r) => r.messageId === "msg-pw-fail"));
+      await getDeliveryBot(app)!.drainPendingAcks(2_000);
       assert.equal(app.store.get("pw.agent.ack.msg-pw-fail"), "done");
 
       // 9) Crash recovery (attempt > 1 with persisted "added") clears OnIt without re-adding
       const reactsBeforeCrash = mock.reactions.length;
       app.store.set("pw.agent.ack.msg-pw-crash", "added");
-      const crashFx = await app.bot.onPersonalWebTrigger(
+      const crashFx = await getDeliveryBot(app)!.onPersonalWebTrigger(
         { ...baseEv, message_id: "msg-pw-crash", root_id: "msg-pw-crash" },
         { signal: new AbortController().signal, attempt: 2 },
         hooks,
@@ -1358,6 +1378,7 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       assert.equal(crashFx.length, 1);
       assert.equal(crashFx[0].op, "notify");
       await waitFor(() => mock.deletedReactions.some((r) => r.messageId === "msg-pw-crash"));
+      await getDeliveryBot(app)!.drainPendingAcks(2_000);
       assert.equal(mock.reactions.length, reactsBeforeCrash, "中断恢复不得重新贴 OnIt");
       assert.equal(app.store.get("pw.agent.ack.msg-pw-crash"), "done");
 
@@ -1379,6 +1400,7 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       await app.engine.drain(["effect"]);
       assert.equal(app.ledger.get("eff:pw-perm")?.state, "dead");
       await waitFor(() => mock.deletedReactions.some((r) => r.messageId === "msg-pw-perm"));
+      await getDeliveryBot(app)!.drainPendingAcks(2_000);
       assert.equal(app.store.get("pw.agent.ack.msg-pw-perm"), "done");
 
       // 11) Upstream DELETE /v1/reactions failure (500 -> 502, transient) degrades gracefully, never fails pw.reply, preserves "added" for recovery
@@ -1412,18 +1434,19 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       mock.setDeleteReactionFailStatus(0);
       assert.equal(app.ledger.get("eff:pw-del-fail")?.state, "done");
       assert.equal(app.store.get("pw.agent.ack.msg-dm-degraded"), "added", "瞬时 502 删除失败不得提前写 done，保留状态供补清");
-      await app.bot.clearPersonalWebAck({ chatId: "chat-dm", messageId: "msg-dm-degraded" }, hooks.clearReact);
+      await getDeliveryBot(app)!.clearPersonalWebAck({ chatId: "chat-dm", messageId: "msg-dm-degraded" }, hooks.clearReact);
       assert.equal(app.store.get("pw.agent.ack.msg-dm-degraded"), "done");
       assert.ok(mock.deletedReactions.some((r) => r.messageId === "msg-dm-degraded"));
 
       // 12) Orphan "pending" from crash mid-POST /v1/reactions is still cleaned up on recovery
       app.store.set("pw.agent.ack.msg-pw-pending", "pending");
-      await app.bot.onPersonalWebTrigger(
+      await getDeliveryBot(app)!.onPersonalWebTrigger(
         { ...baseEv, message_id: "msg-pw-pending", root_id: "msg-pw-pending" },
         { signal: new AbortController().signal, attempt: 2 },
         hooks,
       );
       await waitFor(() => mock.deletedReactions.some((r) => r.messageId === "msg-pw-pending"));
+      await getDeliveryBot(app)!.drainPendingAcks(2_000);
       assert.equal(app.store.get("pw.agent.ack.msg-pw-pending"), "done");
 
       // 13) Confirmed work-context draft pw.reply (no pw.agent.ack.<mid>) NEVER calls DELETE /v1/reactions
@@ -1443,21 +1466,21 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
         },
       });
       await app.engine.drain(["effect"]);
-      await app.bot.drainPendingAcks(2_000);
+      await getDeliveryBot(app)!.drainPendingAcks(2_000);
       assert.equal(app.ledger.get("eff:pw-draft")?.state, "done");
       assert.equal(mock.deletedReactions.length, delBeforeDraft, "普通草稿 pw.reply 不得误删原消息表情");
 
-      // 14) PersonalWebBridge.deleteReaction enforces local fail-closed gates (send_replies=false / context.enabled=false / groups_deny)
+      // 14) PersonalWebBridge.deleteReaction enforces local fail-closed gates (send_replies=false / delivery.enabled=false / groups_deny)
       const delBeforeLocalGates = mock.deletedReactions.length;
-      app.cfg.context.personal_web.send_replies = false;
-      await app.ext.context?.personalWebClearReact?.({ chat_id: "chat-alpha", message_id: "msg-100", reaction_type: "OnIt", conv_name: "架构评审群" });
-      app.cfg.context.personal_web.send_replies = true;
+      app.cfg.delivery.gateway.send_replies = false;
+      await pwBridge.deleteReaction({ chat_id: "chat-alpha", message_id: "msg-100", reaction_type: "OnIt", conv_name: "架构评审群" });
+      app.cfg.delivery.gateway.send_replies = true;
 
-      app.cfg.context.enabled = false;
-      await app.ext.context?.personalWebClearReact?.({ chat_id: "chat-alpha", message_id: "msg-100", reaction_type: "OnIt", conv_name: "架构评审群" });
-      app.cfg.context.enabled = true;
+      app.cfg.delivery.enabled = false;
+      await pwBridge.deleteReaction({ chat_id: "chat-alpha", message_id: "msg-100", reaction_type: "OnIt", conv_name: "架构评审群" });
+      app.cfg.delivery.enabled = true;
 
-      await app.ext.context?.personalWebClearReact?.({ chat_id: "chat-alpha", message_id: "msg-denied", reaction_type: "OnIt", conv_name: "敏感群" });
+      await pwBridge.deleteReaction({ chat_id: "chat-alpha", message_id: "msg-denied", reaction_type: "OnIt", conv_name: "敏感群" });
       assert.equal(mock.deletedReactions.length, delBeforeLocalGates, "本地门禁关闭或命中排除名单时绝不能向网关发 DELETE /v1/reactions");
 
       // 15) Concurrent clearPersonalWebAck deduplicates to a single call, and drainPendingAcks waits for it
@@ -1465,15 +1488,15 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       let releasePwDedup!: () => void;
       const pwDedupGate = new Promise<void>((r) => (releasePwDedup = r));
       let pwDedupCalls = 0;
-      const gatedClear: NonNullable<typeof app.ext.context>["personalWebClearReact"] = async (args, sig) => {
+      const gatedClear = async (args: PersonalWebReactArgs, sig?: AbortSignal) => {
         pwDedupCalls++;
         await pwDedupGate;
-        await app.ext.context?.personalWebClearReact?.(args, sig);
+        await pwBridge.deleteReaction(args, sig);
       };
-      const pc1 = app.bot.clearPersonalWebAck({ chatId: "chat-alpha", messageId: "msg-pw-dedup" }, gatedClear);
-      const pc2 = app.bot.clearPersonalWebAck({ chatId: "chat-alpha", messageId: "msg-pw-dedup" }, gatedClear);
+      const pc1 = getDeliveryBot(app)!.clearPersonalWebAck({ chatId: "chat-alpha", messageId: "msg-pw-dedup" }, gatedClear);
+      const pc2 = getDeliveryBot(app)!.clearPersonalWebAck({ chatId: "chat-alpha", messageId: "msg-pw-dedup" }, gatedClear);
       let pwDrained = false;
-      const pwDrainP = app.bot.drainPendingAcks(2_000).then(() => {
+      const pwDrainP = getDeliveryBot(app)!.drainPendingAcks(2_000).then(() => {
         pwDrained = true;
       });
       await new Promise((r) => setTimeout(r, 30));
@@ -1506,24 +1529,26 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       await app.engine.drain(["effect"]);
       assert.equal(app.ledger.get("eff:pw-exhaust")?.state, "pending");
       assert.equal(mock.deletedReactions.some((r) => r.messageId === "msg-pw-exhaust"), false, "第 1 次失败未耗尽前保留 OnIt");
-      await new Promise((r) => setTimeout(r, 25));
+      await new Promise((r) => setTimeout(r, 160));
       await app.engine.drain(["effect"]);
       app.effectHooks.pwReply = origPwReply;
       assert.equal(app.ledger.get("eff:pw-exhaust")?.state, "dead");
       await waitFor(() => mock.deletedReactions.some((r) => r.messageId === "msg-pw-exhaust"));
+      await getDeliveryBot(app)!.drainPendingAcks(2_000);
       assert.equal(app.store.get("pw.agent.ack.msg-pw-exhaust"), "done");
 
       // 17) Restart recovery when agent_trigger was turned off (send_replies still on) symmetrically clears persisted OnIt
       app.store.set("pw.agent.ack.msg-pw-off-recover", "added");
-      app.cfg.context.personal_web.agent_trigger = false;
-      const offRecFx = await app.bot.onPersonalWebTrigger(
+      app.cfg.delivery.gateway.agent_trigger = false;
+      const offRecFx = await getDeliveryBot(app)!.onPersonalWebTrigger(
         { ...baseEv, message_id: "msg-pw-off-recover", root_id: "msg-pw-off-recover" },
         { signal: new AbortController().signal, attempt: 2 },
         hooks,
       );
-      app.cfg.context.personal_web.agent_trigger = true;
+      app.cfg.delivery.gateway.agent_trigger = true;
       assert.deepEqual(offRecFx, []);
       await waitFor(() => mock.deletedReactions.some((r) => r.messageId === "msg-pw-off-recover"));
+      await getDeliveryBot(app)!.drainPendingAcks(2_000);
       assert.equal(app.store.get("pw.agent.ack.msg-pw-off-recover"), "done");
     } finally {
       app.store.db.close();

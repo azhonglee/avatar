@@ -5,8 +5,8 @@ import { Cron } from "croner";
 import YAML, { isMap, type Document } from "yaml";
 import { z } from "zod";
 import type { App } from "./app.ts";
-import type { SettingsUpdateResult, SettingsView } from "./api/types.ts";
-import { ConfigSchema, validateContextScheduleConfig, validateKbConfig, validatePersonalWebConfig } from "./config.ts";
+import type { SettingsUpdateResult, SettingsView } from "./platform-types.ts";
+import { CONFIG_VERSION, ConfigSchema, detectLegacyConfigKeys, validateContextScheduleConfig, validateGatewayConfig, validateKbConfig } from "./config.ts";
 import { parseHHMM } from "./notify-prefs.ts";
 import { errMsg, log } from "./util.ts";
 
@@ -24,36 +24,52 @@ import { errMsg, log } from "./util.ts";
 
 export const MASK = "******";
 
-const HOT = new Set(["notify", "budget", "acceptance", "capture", "dispatch", "delivery", "cards", "lark_web", "applink_host", "context", "kb"]);
+const HOT = new Set(["notify", "budget", "delivery", "cards", "lark_web", "applink_host", "context"]);
 /** 热加载分组里仍需重启的字段（引擎并发上限、定时任务、模块开关、常驻长连接开关、知识库后端切换在启动时确定） */
 const COLD_PATHS = new Set([
-  "dispatch.max_parallel",
+  "delivery.enabled",
+  "delivery.dispatch.max_parallel",
+  "delivery.gateway.enabled",
+  "delivery.gateway.gateway_socket",
+  "delivery.gateway.gateway_url",
+  "delivery.gateway.read_token_env",
+  "delivery.gateway.reply_token_env",
   "context.enabled",
-  "context.morning",
-  "context.evening",
-  "context.weekly",
-  "context.personal_web.enabled",
-  "context.personal_web.gateway_socket",
-  "context.personal_web.gateway_url",
-  "context.personal_web.read_token_env",
-  "context.personal_web.reply_token_env",
-  "kb.enabled",
-  "kb.provider",
-  "kb.llm_wiki.url",
-  "kb.llm_wiki.token_env",
-  "kb.llm_wiki.token_file",
+  "context.proactive.morning",
+  "context.proactive.evening",
+  "context.proactive.weekly",
+  "context.kb.enabled",
+  "context.kb.provider",
+  "context.kb.llm_wiki.url",
+  "context.kb.llm_wiki.token_env",
+  "context.kb.llm_wiki.token_file",
 ]);
-const FORBIDDEN = ["data_dir", "bins"];
-/** 禁止通过控制台 API 修改的嵌套敏感路径（防止 SSRF、任意文件读取或环境变量外泄，仅允许手工编辑 config.yaml） */
-const FORBIDDEN_NESTED: string[][] = [
-  ["context", "personal_web", "gateway_socket"],
-  ["context", "personal_web", "gateway_url"],
-  ["context", "personal_web", "read_token_env"],
-  ["context", "personal_web", "reply_token_env"],
-  ["kb", "llm_wiki", "url"],
-  ["kb", "llm_wiki", "token_env"],
-  ["kb", "llm_wiki", "token_file"],
+export const FORBIDDEN = ["config_version", "data_dir", "bins"] as const;
+/**
+ * 禁止通过控制台 API 修改的嵌套敏感/高危写权限路径（仅允许本机编辑 config.yaml 或运行 CLI 命令）：
+ *   - 防止 SSRF、任意文件读取或环境变量外泄（gateway/llm_wiki/providers）；
+ *   - 防止控制台会话泄露导致远程放开群内自动代答或授予任意本地仓库写权限（send_replies / agent_trigger / repos）。
+ */
+export const FORBIDDEN_NESTED: readonly (readonly string[])[] = [
+  ["delivery", "gateway", "gateway_socket"],
+  ["delivery", "gateway", "gateway_url"],
+  ["delivery", "gateway", "read_token_env"],
+  ["delivery", "gateway", "reply_token_env"],
+  ["delivery", "gateway", "send_replies"],
+  ["delivery", "gateway", "agent_trigger"],
+  ["delivery", "dispatch", "repos"],
+  ["delivery", "providers"],
+  ["context", "kb", "llm_wiki", "url"],
+  ["context", "kb", "llm_wiki", "token_env"],
+  ["context", "kb", "llm_wiki", "token_file"],
 ];
+
+/** 判断某配置路径是否受 FORBIDDEN / FORBIDDEN_NESTED 保护（用于安全清单单测守卫）。 */
+export function isForbiddenConfigPath(segs: readonly string[]): boolean {
+  if (!segs.length) return false;
+  if ((FORBIDDEN as readonly string[]).includes(segs[0])) return true;
+  return FORBIDDEN_NESTED.some((prefix) => prefix.length <= segs.length && prefix.every((k, i) => segs[i] === k));
+}
 
 type Obj = Record<string, unknown>;
 type Issue = { path: string; message: string };
@@ -111,9 +127,13 @@ export function crossCheck(cfg: z.infer<typeof ConfigSchema>): Issue[] {
   const hasHarness = (n: string) => Object.hasOwn(cfg.harnesses, n);
   const refs: [string, string][] = [
     ["roles.brain", cfg.roles.brain],
-    ["roles.reviewer", cfg.roles.reviewer],
-    ["dispatch.default_harness", cfg.dispatch.default_harness],
-    ["context.harness", cfg.context.harness],
+    ...(cfg.delivery.enabled
+      ? ([
+          ["roles.reviewer", cfg.roles.reviewer],
+          ["delivery.dispatch.default_harness", cfg.delivery.dispatch.default_harness],
+        ] as [string, string][])
+      : []),
+    ...(cfg.context.enabled ? ([["context.harness", cfg.context.harness]] as [string, string][]) : []),
     ...Object.entries(cfg.jobs).map(([n, j]) => [`jobs.${n}.harness`, j.harness ?? ""] as [string, string]),
   ];
   for (const [p, name] of refs) if (name && !hasHarness(name)) issues.push({ path: p, message: `引用了未定义的 harness：${name}` });
@@ -123,9 +143,9 @@ export function crossCheck(cfg: z.infer<typeof ConfigSchema>): Issue[] {
   const hasProvider = (n: string) => Object.hasOwn(cfg.delivery.providers, n);
   if (cfg.delivery.default_provider && !hasProvider(cfg.delivery.default_provider))
     issues.push({ path: "delivery.default_provider", message: `引用了未定义的交付平台：${cfg.delivery.default_provider}` });
-  for (const [alias, r] of Object.entries(cfg.dispatch.repos)) {
+  for (const [alias, r] of Object.entries(cfg.delivery.dispatch.repos)) {
     if (typeof r !== "string" && r.provider && !hasProvider(r.provider))
-      issues.push({ path: `dispatch.repos.${alias}.provider`, message: `引用了未定义的交付平台：${r.provider}` });
+      issues.push({ path: `delivery.dispatch.repos.${alias}.provider`, message: `引用了未定义的交付平台：${r.provider}` });
   }
   const qs = cfg.notify.quiet_start.trim();
   const qe = cfg.notify.quiet_end.trim();
@@ -138,9 +158,8 @@ export function crossCheck(cfg: z.infer<typeof ConfigSchema>): Issue[] {
     issues.push({ path: "owner.timezone", message: `无效的时区：${cfg.owner.timezone}（例如 Asia/Shanghai）` });
   }
   const crons: [string, string][] = [
-    ...Object.entries(cfg.schedules).map(([k, v]) => [`schedules.${k}`, v] as [string, string]),
     ...Object.entries(cfg.jobs).map(([n, j]) => [`jobs.${n}.cron`, j.cron] as [string, string]),
-    ...(["morning", "evening", "weekly"] as const).map((k) => [`context.${k}`, cfg.context[k]] as [string, string]),
+    ...(["morning", "evening", "weekly"] as const).map((k) => [`context.proactive.${k}`, cfg.context.proactive[k]] as [string, string]),
   ];
   for (const [p, expr] of crons) {
     try {
@@ -156,16 +175,29 @@ export function crossCheck(cfg: z.infer<typeof ConfigSchema>): Issue[] {
       issues.push({ path: `context.bot_allow.${i}`, message: `无效的正则：${p}` });
     }
   });
-  if (cfg.capture.auto_inbox_confidence < cfg.capture.min_confidence)
-    issues.push({ path: "capture.auto_inbox_confidence", message: "直接进 Inbox 的置信度不能低于进“待确认”的置信度" });
   issues.push(...validateContextScheduleConfig(cfg.context.schedule));
-  issues.push(...validatePersonalWebConfig(cfg.context.personal_web));
-  issues.push(...validateKbConfig(cfg.kb));
+  issues.push(...validateGatewayConfig(cfg.delivery.gateway));
+  issues.push(...validateKbConfig(cfg.context.kb));
   return issues;
 }
 
 /** 校验一份完整配置（未带默认值的原始对象）。 */
 export function validateConfig(raw: unknown): { ok: true; data: z.infer<typeof ConfigSchema> } | { ok: false; errors: Issue[] } {
+  if (isObj(raw)) {
+    const legacy = detectLegacyConfigKeys(raw);
+    if (raw.config_version !== CONFIG_VERSION || legacy.length > 0) {
+      const legacyHint = legacy.length ? `（检测到旧版字段：${legacy.join("、")}）` : "";
+      return {
+        ok: false,
+        errors: [
+          {
+            path: "config_version",
+            message: `配置需要迁移到 config_version: ${CONFIG_VERSION}${legacyHint}，请运行 \`bin/pa setup repair\``,
+          },
+        ],
+      };
+    }
+  }
   const parsed = ConfigSchema.safeParse(raw ?? {}, { error: z.locales.zhCN().localeError });
   if (!parsed.success) return { ok: false, errors: parsed.error.issues.map((i) => ({ path: fmtPath(i.path), message: i.message })) };
   const errors = crossCheck(parsed.data);
@@ -182,7 +214,7 @@ function leaves(patch: Obj, prefix: string[] = []): { path: string[]; value: unk
   return out;
 }
 
-function getIn(o: unknown, p: string[]): unknown {
+function getIn(o: unknown, p: readonly string[]): unknown {
   let cur = o;
   for (const k of p) {
     if (!isObj(cur) || !Object.hasOwn(cur, k)) return undefined;
@@ -191,7 +223,7 @@ function getIn(o: unknown, p: string[]): unknown {
   return cur;
 }
 
-function deleteIn(o: Obj, p: string[]): void {
+function deleteIn(o: Obj, p: readonly string[]): void {
   if (!p.length) return;
   let cur: unknown = o;
   for (let i = 0; i < p.length - 1; i++) {
@@ -405,13 +437,13 @@ export class SettingsService {
     const after = (trial.toJS() ?? {}) as Obj;
     const forbidden = FORBIDDEN.filter((k) => {
       if (!Object.hasOwn(patch, k)) return false;
-      const sch = ConfigSchema.shape[k as "data_dir" | "bins"];
+      const sch = ConfigSchema.shape[k];
       const a = sch.safeParse(before[k]);
       const b = sch.safeParse(after[k]);
       return !b.success || JSON.stringify(a.data) !== JSON.stringify(b.data);
     });
     if (forbidden.length) return fail(forbidden.map((k) => ({ path: k, message: `出于安全考虑，${k} 不能在控制台修改，请直接编辑 ${this.file}` })));
-    const leafSchemaOf = (segs: string[]): z.ZodType => {
+    const leafSchemaOf = (segs: readonly string[]): z.ZodType => {
       let node: unknown = ConfigSchema;
       for (const seg of segs) {
         while (node && typeof (node as { unwrap?: () => unknown }).unwrap === "function") {

@@ -1,5 +1,5 @@
 import type { App } from "../app.ts";
-import type { CtxConvTier, CtxItemStatus, CtxItemView, CtxSessionView } from "../api/types.ts";
+import type { CtxConvTier, CtxItemStatus, CtxItemView, CtxSessionView } from "./types.ts";
 import { deleteDoubaoSession, isDoubaoResumed, renameDoubaoSession, type HarnessResult } from "../harness.ts";
 import { errMsg, log, truncate, truncateLine } from "../util.ts";
 import type { FocusManager } from "./focus.ts";
@@ -91,17 +91,34 @@ function projectMatchEntries(store: ContextStore): { root: ProjectRow; key: stri
   return out;
 }
 
-/**
- * 基于工作图谱证据边（跨 oc_ / pw_chat: 别名）与会话真实名，推导某个会话归属的顶层项目。
- * 若证据跨多个顶层项目且无明显主归属，或尚无归属信号，返回 undefined（路由到全局作用域）。
- */
-export function resolveConvProject(
+/** 聚合某个会话跨 oc_ / pw_chat: 别名的等价 ID 集合与证据权重打分（供单项目路由与多项目可见范围共用）。 */
+function collectConvProjectSignals(
   store: ContextStore,
   focus: FocusManager,
   conv: string,
   convName = "",
-): ProjectRow | undefined {
-  const aliases = focus.aliasesOf(conv);
+): { aliases: string[]; scores: Map<string, { project: ProjectRow; score: number }>; nameCandidates: string[] } {
+  const aliasSet = new Set<string>();
+  const addAlias = (cid: string) => {
+    const clean = cid.trim();
+    if (!clean) return;
+    for (const a of focus.aliasesOf(clean)) aliasSet.add(a);
+    aliasSet.add(clean);
+  };
+  addAlias(conv);
+  if (conv && !conv.includes(":") && !conv.startsWith("oc_")) {
+    addAlias(`pw_chat:${conv}`);
+    const open = store.pwAlias("chat", conv);
+    if (open) addAlias(open);
+  } else if (conv.startsWith("pw_chat:")) {
+    const raw = conv.slice("pw_chat:".length);
+    if (raw) {
+      aliasSet.add(raw);
+      const open = store.pwAlias("chat", raw);
+      if (open) addAlias(open);
+    }
+  }
+  const aliases = [...aliasSet];
   const scores = new Map<string, { project: ProjectRow; score: number }>();
   const addScore = (projectId: string, weight: number) => {
     const root = rootProjectOf(store, projectId);
@@ -151,25 +168,19 @@ export function resolveConvProject(
       .all(...aliases, since) as { id: string; project_id: string }[];
     for (const r of updRows) addScore(r.project_id, 1);
 
-    const aliasSet = new Set(aliases);
     for (const c of store.conflicts("open")) {
       if (!c.project_id) continue;
-      if (c.claims.some((cl) => {
-        const o = cl.obs_id ? store.obs(cl.obs_id) : undefined;
-        return !!o && aliasSet.has(o.conv);
-      })) {
+      if (
+        c.claims.some((cl) => {
+          const o = cl.obs_id ? store.obs(cl.obs_id) : undefined;
+          return !!o && aliasSet.has(o.conv);
+        })
+      ) {
         addScore(c.project_id, 3);
       }
     }
   }
 
-  if (scores.size) {
-    const ranked = [...scores.values()].sort((a, b) => b.score - a.score);
-    if (ranked.length === 1 || ranked[0].score >= ranked[1].score * 2) return ranked[0].project;
-    return undefined;
-  }
-
-  // 冷启动兜底：会话真实名称（含跨通道 oc_ / pw_chat: 别名与个人 Web 群名缓存）明确包含且仅命中 1 个活跃顶层项目
   const nameCandidates: string[] = [];
   const pushName = (s?: string) => {
     const clean = realConvName(s ?? "");
@@ -179,7 +190,58 @@ export function resolveConvProject(
   for (const a of aliases) {
     pushName(store.latestRealConvName(a));
     if (a.startsWith("pw_chat:")) pushName(store.pwAlias("chat_name", a.slice("pw_chat:".length)));
+    else if (/^\d+$/.test(a)) pushName(store.pwAlias("chat_name", a));
   }
+
+  return { aliases, scores, nameCandidates };
+}
+
+/**
+ * 解析会话关联的全部活跃顶层项目集合 `P(chat)`（用于对外会话知识库可见范围：跨项目隔离、同项目群共享）。
+ * 为防偶发提及导致跨项目串库，项目进入 `P(chat)` 须满足以下条件之一：
+ *   1. 该会话（含等价 oc_ / pw_chat: 别名）下关联该项目的证据总权重 ≥ 2（至少 1 条未关事项/冲突/知识，或 ≥ 2 条近期动态）；
+ *   2. 该会话真实名称显式命中该项目名或别名。
+ */
+export function resolveConvProjects(
+  store: ContextStore,
+  focus: FocusManager,
+  conv: string,
+  convName = "",
+): ProjectRow[] {
+  const { scores, nameCandidates } = collectConvProjectSignals(store, focus, conv, convName);
+  const qualified = new Map<string, { project: ProjectRow; score: number }>();
+
+  for (const [pid, entry] of scores) {
+    if (entry.score >= 2) qualified.set(pid, { ...entry });
+  }
+  for (const name of nameCandidates) {
+    for (const root of matchProjectsByText(store, name)) {
+      const cur = qualified.get(root.id);
+      if (cur) cur.score += 10;
+      else qualified.set(root.id, { project: root, score: 10 });
+    }
+  }
+  return [...qualified.values()].sort((a, b) => b.score - a.score).map((x) => x.project);
+}
+
+/**
+ * 基于工作图谱证据边（跨 oc_ / pw_chat: 别名）与会话真实名，推导某个会话归属的顶层项目。
+ * 若证据跨多个顶层项目且无明显主归属，或尚无归属信号，返回 undefined（路由到全局作用域）。
+ */
+export function resolveConvProject(
+  store: ContextStore,
+  focus: FocusManager,
+  conv: string,
+  convName = "",
+): ProjectRow | undefined {
+  const { scores, nameCandidates } = collectConvProjectSignals(store, focus, conv, convName);
+
+  if (scores.size) {
+    const ranked = [...scores.values()].sort((a, b) => b.score - a.score);
+    if (ranked.length === 1 || ranked[0].score >= ranked[1].score * 2) return ranked[0].project;
+    return undefined;
+  }
+
   for (const name of nameCandidates) {
     const matched = matchUniqueProjectByText(store, name);
     if (matched) return matched;

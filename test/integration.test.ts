@@ -9,9 +9,13 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { createApp, initApp, type App } from "../src/app.ts";
-import type { CandidateList, CommandResult, DiffView, DispatchDetail, DoctorReport, Meta, SettingsUpdateResult, SettingsView, UsageSummary } from "../src/api/types.ts";
+import { initApp, type App } from "../src/app.ts";
+import { createApp } from "../src/modules.ts";
+import type { CommandResult, DoctorReport, Meta, SettingsUpdateResult, SettingsView, UsageSummary } from "../src/api/types.ts";
 import { loadConfig } from "../src/config.ts";
+import { buildDispatchCardView } from "../src/delivery/cards.ts";
+import { formatDeliveryDiff } from "../src/delivery/cli.ts";
+import type { DispatchPayload } from "../src/delivery/dispatch.ts";
 import { serverToken, startServer, type ConsoleServer } from "../src/server/index.ts";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -35,6 +39,7 @@ before(async () => {
   fs.writeFileSync(
     cfgFile,
     `# 保留注释测试
+config_version: 2
 data_dir: ${path.join(tmp, "data")}
 bins:
   lark: ${path.join(ROOT, "test/stubs/lark-cli")}
@@ -53,11 +58,13 @@ harnesses:
 roles:
   brain: claude
   reviewer: codex
-dispatch:
-  default_harness: claude
-  repos:
-    demo:
-      path: ${repoDir}
+delivery:
+  enabled: true
+  dispatch:
+    default_harness: claude
+    repos:
+      demo:
+        path: ${repoDir}
 budget:
   daily_usd: 10
   pricing:
@@ -89,17 +96,17 @@ const cmd = (name: string, args: unknown) =>
   api(`/api/commands/${name}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ args }) });
 const stubState = () => JSON.parse(fs.readFileSync(STUB_STATE, "utf8")) as { tasks: Record<string, { section: string; comments: string[] }>; messages: { msg_type?: string; card?: unknown; markdown?: string }[] };
 
-test("集成：元信息展示全部 7 个模块已启用，体检返回结构化报告", async () => {
+test("集成：元信息展示全部 6 个模块已启用，体检返回结构化报告", async () => {
   const m = (await (await api("/api/meta")).json()) as Meta;
-  assert.deepEqual(m.features, { cards: true, delivery: true, usage: true, settings: true, doctor: true, candidates: true, context: true });
+  assert.deepEqual(m.features, { cards: true, delivery: true, usage: true, settings: true, doctor: true, context: true });
   assert.equal(m.repos[0].alias, "demo");
   const cmds = (await (await api("/api/commands")).json()) as string[];
-  for (const name of ["dispatch.create", "dispatch.rework", "delivery.create_pr", "delivery.merge_local", "candidate.confirm", "candidate.reject", "work.retry"]) {
+  for (const name of ["dispatch.create", "dispatch.rework", "delivery.create_pr", "delivery.merge_local", "work.retry"]) {
     assert.ok(cmds.includes(name), `缺少命令 ${name}`);
   }
   const doc = (await (await api("/api/doctor")).json()) as DoctorReport;
   assert.ok(doc.checks.length >= 10);
-  assert.equal(doc.checks.find((c) => c.id === "board")?.status, "ok");
+  assert.equal(doc.checks.find((c) => c.id === "owner")?.status, "ok");
 });
 
 test("集成：设置脱敏读取、热加载预算并保留 YAML 注释、拒绝修改受保护字段", async () => {
@@ -127,32 +134,11 @@ test("集成：设置脱敏读取、热加载预算并保留 YAML 注释、拒�
   assert.equal(bad.status, 400);
 });
 
-test("集成：候选任务 → 发出交互卡片 → 经 API 确认 → 移到 Inbox 并更新准确率与卡片", async () => {
-  const taskGuid = await app.board.createTask({ summary: "评审 Q4 预算", description: "来源：群聊@我", section: "pending" });
-  app.store.addSignal({ id: "msg:int_1", source: "群聊@我", text: "@主人 请评审 Q4 预算", link: "https://feishu.cn/x" });
-  app.store.setVerdict("msg:int_1", "task(0.82)", taskGuid);
-  app.bus.emit("candidate.created", { signalId: "msg:int_1", taskGuid, summary: "评审 Q4 预算", section: "pending" });
-  // 建卡是异步的（先读任务信息）：等卡片进入 outbox，而不是固定睡一段时间（负载高时会不稳定）
-  for (let i = 0; i < 100 && !app.ledger.list({ kinds: ["effect"], ref: "card:candidate:msg:int_1", limit: 1 }).length; i++) await new Promise((r) => setTimeout(r, 20));
-  await app.engine.drain(["effect"]);
-  assert.ok(stubState().messages.some((m) => m.msg_type === "interactive" && JSON.stringify(m.card).includes("评审 Q4 预算")));
-
-  const res = (await (await cmd("candidate.confirm", { signal_id: "msg:int_1" })).json()) as CommandResult;
-  assert.equal(res.ok, true);
-  await app.engine.drain(["effect"]);
-  assert.equal(stubState().tasks[taskGuid].section, "sec_Inbox");
-
-  const list = (await (await api("/api/candidates?days=7")).json()) as CandidateList;
-  assert.equal(list.stats.confirmed, 1);
-  assert.equal(list.stats.precision, 1);
-  assert.equal(list.items.find((x) => x.signal_id === "msg:int_1")?.feedback, "confirmed");
-});
-
-test("集成：派单 diff 浏览 + 本地快进合并交付 + 用量与热更新预算联动", async () => {
-  const taskGuid = await app.board.createTask({ summary: "[codex] 更新 app.txt", description: "repo: demo", section: "review" });
+test("集成：派单 diff 浏览 + 本地快进合并交付 + 用量与热更新预算联动（无看板）", async () => {
+  const taskGuid = "local:demo_app";
   const base = execFileSync("git", ["-C", repoDir, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
-  const wt = path.join(app.cfg.dataDir, "worktrees", taskGuid.slice(0, 8));
-  const branch = `pa/${taskGuid.slice(0, 8)}`;
+  const wt = path.join(app.cfg.dataDir, "worktrees", "demo_app");
+  const branch = "pa/demo_app";
   execFileSync("git", ["-C", repoDir, "worktree", "add", "-b", branch, wt]);
   fs.writeFileSync(path.join(wt, "app.txt"), "v2 from agent\n");
   execFileSync("git", ["-C", wt, "add", "-A"]);
@@ -189,21 +175,28 @@ test("集成：派单 diff 浏览 + 本地快进合并交付 + 用量与热更�
   app.ledger.endStep(stepId, "ok", "done");
   app.ledger.setStepUsage(stepId, { tokens_in: 10_000, tokens_out: 2_000, cost_usd: 0.06 });
 
-  const detail = (await (await api(`/api/dispatches/${encodeURIComponent(dispatchId)}`)).json()) as DispatchDetail;
-  assert.ok(detail.actions.includes("delivery.merge_local"));
-  assert.equal(detail.cost_usd, 0.06);
+  // Web 控制台已彻底移除派单只读 API，任务交付在飞书卡片与 CLI 闭环
+  assert.equal((await api(`/api/dispatches/${encodeURIComponent(dispatchId)}`)).status, 404);
+  assert.equal((await api(`/api/dispatches/${encodeURIComponent(dispatchId)}/diff`)).status, 404);
+  assert.equal((await api("/api/overview")).status, 404);
 
-  const diff = (await (await api(`/api/dispatches/${encodeURIComponent(dispatchId)}/diff`)).json()) as DiffView;
-  assert.match(diff.patch, /\+v2 from agent/);
+  const wBefore = app.ledger.get<DispatchPayload>(dispatchId)!;
+  const viewBefore = buildDispatchCardView(app, wBefore);
+  assert.ok(viewBefore.actions.includes("delivery.merge_local"));
+  assert.ok(viewBefore.actions.includes("dispatch.send_patch"));
+  assert.equal(viewBefore.costUsd, 0.06);
+
+  const diffText = await formatDeliveryDiff(app, dispatchId);
+  assert.match(diffText, /\+v2 from agent/);
 
   const merged = (await (await cmd("delivery.merge_local", { id: dispatchId })).json()) as CommandResult;
   assert.equal(merged.ok, true);
   await app.engine.drain(["delivery", "effect"]);
   assert.equal(fs.readFileSync(path.join(repoDir, "app.txt"), "utf8"), "v2 from agent\n", "主仓库已快进合并");
 
-  const afterDetail = (await (await api(`/api/dispatches/${encodeURIComponent(dispatchId)}`)).json()) as DispatchDetail;
-  assert.equal(afterDetail.delivery, "merged_local");
-  assert.ok(!afterDetail.actions.includes("delivery.merge_local"), "合并后不再显示合并按钮");
+  const viewAfter = buildDispatchCardView(app, app.ledger.get<DispatchPayload>(dispatchId)!);
+  assert.equal(viewAfter.delivery, "merged_local");
+  assert.ok(!viewAfter.actions.includes("delivery.merge_local"), "合并后不再显示合并按钮");
 
   const usage = (await (await api("/api/usage?days=7")).json()) as UsageSummary;
   assert.equal(usage.metered, true);

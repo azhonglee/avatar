@@ -252,3 +252,112 @@ export function spawnDaemonProbeSync(
     encoding: "utf8",
   });
 }
+
+const LLM_WIKI_LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+const LLM_WIKI_SAFE_SEGMENT_RE = /^[A-Za-z0-9\u4e00-\u9fff._-]+$/;
+
+/** 校验 LLM Wiki API URL 必须为回环根地址（防止 SSRF 与令牌泄露到远端）。 */
+export function validateLlmWikiUrl(raw: string): URL {
+  let u: URL;
+  try {
+    u = new URL(raw.trim());
+  } catch {
+    throw new Error(`无效的 LLM Wiki 地址：${raw}`);
+  }
+  if (u.protocol !== "http:" && u.protocol !== "https:") {
+    throw new Error(`LLM Wiki 地址仅允许 http:// 或 https://：${raw}`);
+  }
+  if (u.username || u.password) {
+    throw new Error("LLM Wiki 地址不得内嵌用户名或密码");
+  }
+  if (u.pathname && u.pathname !== "/") {
+    throw new Error(`LLM Wiki 地址不应包含路径前缀：${raw}`);
+  }
+  if (u.search || u.hash) {
+    throw new Error("LLM Wiki 地址不得包含查询参数或锚点");
+  }
+  const host = u.hostname.toLowerCase();
+  if (!LLM_WIKI_LOOPBACK_HOSTS.has(host)) {
+    throw new Error(`LLM Wiki 地址仅允许本机回环地址（127.0.0.1 / localhost / [::1]），当前为：${u.hostname}`);
+  }
+  return u;
+}
+
+/** 校验 source_subdir 为安全的相对路径（不含绝对路径、..、反斜杠或隐藏段）。 */
+export function validateLlmWikiSourceSubdir(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, "");
+  if (!trimmed) throw new Error("kb.llm_wiki.source_subdir 不能为空");
+  if (trimmed.length > 80) throw new Error("kb.llm_wiki.source_subdir 过长（最多 80 字符）");
+  if (trimmed.startsWith("/") || trimmed.includes("\\") || /[\x00-\x1f\x7f]/.test(trimmed)) {
+    throw new Error(`无效的 source_subdir：${raw}`);
+  }
+  const segs = trimmed.split("/");
+  for (const s of segs) {
+    if (!s || s === "." || s === ".." || s.startsWith(".") || !LLM_WIKI_SAFE_SEGMENT_RE.test(s)) {
+      throw new Error(`source_subdir 含有不安全路径段「${s}」`);
+    }
+  }
+  return segs.join("/");
+}
+
+/** 解析 "HH:MM"（也接受 "H:MM"），返回当天第几分钟；格式不对返回 undefined。 */
+export function parseHHMM(s: string): number | undefined {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(s.trim());
+  if (!m) return undefined;
+  const h = Number(m[1]);
+  const mi = Number(m[2]);
+  if (h > 23 || mi > 59) return undefined;
+  return h * 60 + mi;
+}
+
+export const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/** 校验个人 Web 网关 TCP 地址仅允许回环 http://（与 src/gateway/protocol.ts 规则一致，避免 config.ts 依赖 gateway/）。 */
+export function validateLoopbackGatewayUrl(raw: string): URL {
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    throw new Error(`无效的网关地址：${raw}`);
+  }
+  if (u.protocol !== "http:") {
+    throw new Error(`网关 HTTP 地址仅支持 http:// 回环地址，收到协议：${u.protocol}`);
+  }
+  const h = u.hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (h !== "127.0.0.1" && h !== "localhost" && h !== "::1" && h !== "0:0:0:0:0:0:0:1") {
+    throw new Error(`出于安全边界限制，网关 TCP 地址仅允许回环地址（127.0.0.1 / localhost / [::1]），拒绝：${u.hostname}`);
+  }
+  if (u.username || u.password) {
+    throw new Error("网关地址不允许内嵌用户名或密码，请使用独立的令牌环境变量");
+  }
+  if (u.pathname && u.pathname !== "/") {
+    throw new Error(`网关地址不应包含路径后缀：${u.pathname}`);
+  }
+  if (u.search || u.hash) {
+    throw new Error("网关地址不应包含查询参数或片段");
+  }
+  return u;
+}
+
+/** 个人 Web 拿不到姓名时 actor_name 是原生数字 ID，不能用来比对 */
+export function isRealActorName(s: string): boolean {
+  return !!s && !/^\d+$/.test(s);
+}
+
+/** 剥离「私聊：」前缀并过滤占位名（“群聊(…)”/“私聊：数字”/“群聊”/“私聊”），返回可比对的真实会话/对端名 */
+export function realConvName(s: string): string {
+  const t = s.trim();
+  if (!t) return "";
+  if (t.startsWith("私聊：")) {
+    const rest = t.slice("私聊：".length).trim();
+    if (!rest || rest === "私聊" || rest === "本人" || !isRealActorName(rest)) return "";
+    return rest;
+  }
+  if (/^(群聊|私聊)($|\()/.test(t)) return "";
+  return t;
+}
+
+/** 占位会话名（个人 Web 未查到名称时的“群聊(…)”/“私聊：数字”，或 lark-cli 缺 chat_name 时的“群聊”/“私聊”）不能证明是同一会话 */
+export function isRealConvName(s: string): boolean {
+  return !!realConvName(s);
+}

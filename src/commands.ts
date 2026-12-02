@@ -1,7 +1,7 @@
 import { z } from "zod";
-import type { ApiError, CommandArgs, CommandName, CommandResult } from "./api/types.ts";
 import type { Bus } from "./bus.ts";
 import type { Ledger } from "./ledger.ts";
+import type { ApiError, CommandName, CommandResult } from "./platform-types.ts";
 import { errMsg, log } from "./util.ts";
 
 /**
@@ -25,18 +25,18 @@ export class CommandError extends Error {
   }
 }
 
-export interface CommandDef<N extends CommandName = CommandName> {
-  name: N;
+export interface CommandDef<A = unknown> {
+  name: CommandName;
   /** 一句话说明（控制台提示、/help 用） */
   title: string;
-  schema: z.ZodType<CommandArgs[N]>;
+  schema: z.ZodType<A>;
   /** 审计里的目标对象（如派单 id） */
-  target: (args: CommandArgs[N]) => string;
-  run: (args: CommandArgs[N], ctx: CommandCtx) => Promise<CommandResult>;
+  target: (args: A) => string;
+  run: (args: A, ctx: CommandCtx) => Promise<CommandResult>;
 }
 
 export class Commands {
-  private defs = new Map<string, CommandDef>();
+  private defs = new Map<string, CommandDef<unknown>>();
   ledger: Ledger;
   bus?: Bus;
   /** 命令写入账本后调用，让引擎尽快领取 */
@@ -47,8 +47,8 @@ export class Commands {
     this.bus = bus;
   }
 
-  register<N extends CommandName>(def: CommandDef<N>): void {
-    this.defs.set(def.name, def as unknown as CommandDef);
+  register<A>(def: CommandDef<A>): void {
+    this.defs.set(def.name, def as unknown as CommandDef<unknown>);
   }
 
   has(name: string): boolean {
@@ -76,15 +76,15 @@ export class Commands {
     return { name: def.name, title: def.title, schema };
   }
 
-  async exec<N extends CommandName>(name: N | string, rawArgs: unknown, ctx: CommandCtx): Promise<CommandResult> {
+  async exec(name: CommandName | string, rawArgs: unknown, ctx: CommandCtx): Promise<CommandResult> {
     const def = this.defs.get(name);
     if (!def) throw new CommandError("not_found", `未知的命令：${name}（该功能可能未启用）`);
     const parsed = def.schema.safeParse(rawArgs ?? {});
     if (!parsed.success) throw new CommandError("invalid", `参数有误：${z.prettifyError(parsed.error)}`);
     const args = parsed.data;
-    const target = def.target(args as never);
+    const target = def.target(args);
     try {
-      const r = await def.run(args as never, ctx);
+      const r = await def.run(args, ctx);
       this.ledger.audit({ source: ctx.source, actor: ctx.actor, command: name, target: r.target ?? target, args, ok: r.ok, message: r.message });
       this.bus?.emit("command.executed", { name, source: ctx.source, ok: r.ok, target: r.target ?? target });
       this.kick();
@@ -99,7 +99,8 @@ export class Commands {
   }
 }
 
-/** 常用参数 schema */
+/** 常用参数片段（各模块复用）。 */
 export const S = {
-  id: z.object({ id: z.string().min(1) }),
+  id: z.object({ id: z.string().min(1, "缺少 id") }),
+  empty: z.object({}).default({}),
 };

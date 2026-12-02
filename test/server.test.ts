@@ -9,8 +9,9 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { createApp, type App } from "../src/app.ts";
-import type { CommandResult, DispatchDetail, DispatchSummary, Meta, Overview } from "../src/api/types.ts";
+import type { App } from "../src/app.ts";
+import { createApp } from "../src/modules.ts";
+import type { CommandResult, Health, Meta } from "../src/api/types.ts";
 import { loadConfig } from "../src/config.ts";
 import {
   consoleBaseUrl,
@@ -37,6 +38,7 @@ before(async () => {
   fs.writeFileSync(
     file,
     JSON.stringify({
+      config_version: 2,
       data_dir: path.join(tmp, "data"),
       bins: { lark: path.join(ROOT, "test/stubs/lark-cli"), acpx: path.join(ROOT, "test/stubs/acpx") },
       harnesses: { claude: { agent: "claude" }, codex: { agent: "codex" } },
@@ -183,42 +185,31 @@ test("重新派单：返工带意见、换执行者；同一卡片已有进行�
   assert.equal(next.payload.harness_override, "codex", "返工沿用原执行者");
   assert.equal(next.payload.redispatch_of, first);
   const fx = app.ledger.effectsOf(res.target!).map((e) => e.payload.op);
-  assert.deepEqual(fx, ["task.comment", "task.move"], "评论和移回派单列与入队同一事务");
+  assert.deepEqual(fx, [], "无看板后重新派单不产生 task.comment / task.move 副作用");
   // 已有进行中的派单：再操作旧的一次被拒绝
   assert.equal((await cmd("dispatch.switch_harness", { id: first, harness: "claude" })).status, 409);
   // 换执行者需要合法的执行者名
   assert.equal((await cmd("dispatch.switch_harness", { id: first, harness: "nope" })).status, 400);
 });
 
-test("只读查询：列表、详情（含可执行操作）、概览；跨卡片只取最新一次", async () => {
+test("已下线的 Web 派单与候选接口一律返回 404；健康页仅呈现平台级队列（event/effect/job）", async () => {
   const id = seedDispatch("g_view", "accepted", true, { branch: "pa/g_view", report: "做完了" });
-  const list = (await (await api("/api/dispatches?filter=review")).json()) as DispatchSummary[];
-  const row = list.find((d) => d.id === id)!;
-  assert.equal(row.summary, "任务 g_view", "去掉执行者前缀");
-  assert.equal(row.repo, "demo");
-  const detail = (await (await api(`/api/dispatches/${encodeURIComponent(id)}`)).json()) as DispatchDetail;
-  assert.equal(detail.report, "做完了");
-  assert.ok(detail.actions.includes("dispatch.rework"));
-  assert.ok(!detail.actions.includes("dispatch.cancel"), "已结束的派单不能取消");
-  assert.equal((await api("/api/dispatches/nope")).status, 404);
-  const ov = (await (await api("/api/overview")).json()) as Overview;
-  assert.ok(ov.attention.to_review.some((d) => d.id === id));
-  assert.equal(ov.health.ok, false, "常驻进程没有心跳");
-});
+  assert.equal((await api("/api/overview")).status, 404);
+  assert.equal((await api("/api/dispatches")).status, 404);
+  assert.equal((await api(`/api/dispatches/${encodeURIComponent(id)}`)).status, 404);
+  assert.equal((await api(`/api/dispatches/${encodeURIComponent(id)}/diff`)).status, 404);
+  assert.equal((await api("/api/candidates")).status, 404);
 
-test("日志读取：只允许数据目录下的文件；分段读取", async () => {
-  const id = seedDispatch("g_log", "executing", false);
   const inside = path.join(app.cfg.dataDir, "runs", "x.log");
   fs.mkdirSync(path.dirname(inside), { recursive: true });
   fs.writeFileSync(inside, "line1\nline2\n");
-  const ok = app.ledger.startStep({ work_id: id, name: "worker#1", log: inside });
-  const chunk = await (await api(`/api/steps/${ok}/log?offset=6`)).json();
-  assert.equal(chunk.text, "line2\n");
-  assert.equal(chunk.eof, true);
-  assert.equal(chunk.running, true);
-  const outside = app.ledger.startStep({ work_id: id, name: "worker#1", log: "/etc/passwd" });
-  const denied = await (await api(`/api/steps/${outside}/log`)).json();
-  assert.equal(denied.text, "", "数据目录之外的文件不可读");
+  const stepId = app.ledger.startStep({ work_id: id, name: "worker#1", log: inside });
+  assert.equal((await api(`/api/steps/${stepId}/log?offset=0`)).status, 404);
+
+  // 健康接口只呈现 event / effect / job，不混入 dispatch / delivery
+  const h = (await (await api("/api/health")).json()) as Health;
+  assert.equal(h.daemon.last_heartbeat, null, "常驻进程没有心跳");
+  assert.ok(h.failed.every((f) => ["event", "effect", "job"].includes(f.kind)));
 });
 
 test("SSE：账本变化实时推送", async () => {
@@ -306,6 +297,7 @@ test("默认监听 0.0.0.0 返回局域网地址；显式 127.0.0.1 返回回环
   fs.writeFileSync(
     loopCfg,
     JSON.stringify({
+      config_version: 2,
       data_dir: path.join(tmp, "data"),
       bins: { lark: path.join(ROOT, "test/stubs/lark-cli"), acpx: path.join(ROOT, "test/stubs/acpx") },
       harnesses: { claude: { agent: "claude" } },

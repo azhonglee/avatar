@@ -7,8 +7,17 @@ import {
   type WebEndpoints,
 } from "./auth.ts";
 import { RecordingCookieJar, type WebLogin } from "./cookies.ts";
-import { fetchWithJar, WEB_USER_AGENT, WebHttpError } from "./http.ts";
-import { MAX_WIRE_BYTES, parseProto, ProtoWriter, WIRE_BYTES } from "./proto.ts";
+import { fetchWithJar, publicOnlyLookup, WEB_USER_AGENT, WebHttpError } from "./http.ts";
+import { MAX_WIRE_BYTES, parseProto, ProtoWriter, WIRE_BYTES, WIRE_VARINT } from "./proto.ts";
+import {
+  downloadNativeResource,
+  inspectImageMetadata,
+  MAX_MEDIA_BYTES,
+  MediaSizeUnknownError,
+  MediaValidationError,
+  uploadNativeResource,
+  validateUploadMedia,
+} from "./resource.ts";
 import {
   ACCESS_KEY_SALT,
   CHAT_KIND_P2P,
@@ -18,11 +27,13 @@ import {
   CMD_HISTORY,
   CMD_PUSH_PACKET,
   CMD_PUT_REACTION,
+  CMD_REACTION_PUSH,
   CMD_READ_MESSAGE,
   CMD_SEND_MESSAGE,
   decodeChatRecord,
   decodeFrame,
   decodeMessage,
+  decodeReactionPush,
   encodeAckFrame,
   encodeDeleteReactionPayload,
   encodeFrame,
@@ -30,6 +41,8 @@ import {
   encodePacket,
   encodePutReactionPayload,
   encodeReplyPacket,
+  encodeResourceReplyPacket,
+  formatReplyRichText,
   GatewayError,
   isGroupChat,
   replyInThread,
@@ -41,6 +54,8 @@ import {
   type ChatMeta,
   type RichSegment,
   type WebMessage,
+  type WebReactionChange,
+  type WebResource,
 } from "./wire.ts";
 import { BinaryWebSocket } from "./ws.ts";
 
@@ -61,6 +76,8 @@ const DEFAULT_DENIAL_RETRY_MS = 30_000;
 const DEFAULT_HEALTHY_AFTER_MS = 60_000;
 const DEFAULT_CHAT_CACHE_TTL_MS = 10 * 60_000;
 const MAX_HISTORY_WINDOWS = 4;
+const REACTION_HANDLER_TIMEOUT_MS = 10_000;
+const MAX_REACTION_QUEUE = 64;
 
 export type ListenerState =
   | "idle"
@@ -94,6 +111,30 @@ export class UnusableOriginalMessageError extends Error {
     super(message);
     this.name = "UnusableOriginalMessageError";
   }
+}
+
+export class ChatNotWritableError extends Error {
+  readonly chatId: string;
+  constructor(chatId: string, message = `目标个人会话 ${chatId} 当前不可写（可能已解散、禁言或非群成员）`) {
+    super(message);
+    this.name = "ChatNotWritableError";
+    this.chatId = chatId;
+  }
+}
+
+export class MessageScopeMismatchError extends Error {
+  constructor(message = "目标媒体消息与会话或账号归属不匹配") {
+    super(message);
+    this.name = "MessageScopeMismatchError";
+  }
+}
+
+export interface RecentMessagesPage {
+  chatId: string;
+  messages: WebMessage[];
+  coverage: "recent_messages" | "partial" | "empty_chat";
+  truncated: boolean;
+  beforeId: string;
 }
 
 export interface FeishuWebClientOptions {
@@ -144,6 +185,38 @@ export interface VerifiedReactionInput {
 
 export interface VerifiedReactionResult {
   count: number;
+}
+
+export interface VerifiedMediaInput {
+  chatId: string;
+  mediaKind: "image" | "file";
+  name: string;
+  data: Buffer;
+  replyTo?: string;
+  rootId?: string;
+  cid: string;
+  signal?: AbortSignal;
+}
+
+export interface VerifiedMediaResult {
+  messageId: string;
+  rootId: string;
+  parentId: string;
+  threadId: string;
+  resourceKey: string;
+  mediaKind: "image" | "file";
+  size: number;
+  sha256: string;
+  verified: boolean;
+}
+
+export interface DownloadedMediaResult {
+  data: Buffer;
+  size: number;
+  sha256: string;
+  kind: "image" | "file";
+  name: string;
+  mime: string;
 }
 
 function randomRequestId(): string {
@@ -219,7 +292,7 @@ class SessionRetryPolicy {
       }
       return { state: "reverifying", waitMs: this.denialRetryMs, giveUp: false };
     }
-    this.denials = 0;
+    // 瞬态网络/传输故障不能证明会话仍有效，不得清零 denials；只有真正连接并健康存活后由 markHealthy() 重置。
     const waitMs = this.delayMs;
     this.delayMs = Math.min(this.delayMs * 2, this.ceilingMs);
     return { state: "reconnecting", waitMs, giveUp: false };
@@ -496,7 +569,7 @@ export class FeishuWebClient {
     throw new MessageNotFoundError(id);
   }
 
-  /** Read conversation name, kind, and topic mode (command 64), with TTL caching. */
+  /** Read conversation metadata, role, writable flag, and latest message IDs (command 64), with TTL caching. */
   async readChat(chatId: string, opts: { signal?: AbortSignal; force?: boolean } = {}): Promise<ChatMeta> {
     const now = Date.now();
     if (!opts.force) {
@@ -509,12 +582,120 @@ export class FeishuWebClient {
     for (const entry of fields.allBytes(1)) {
       const pair = parseProto(entry, MAX_WIRE_BYTES);
       if (pair.str(1) === chatId) {
-        const meta = decodeChatRecord(pair.bytes(2), chatId);
+        const meta = decodeChatRecord(pair.bytes(2), chatId, this.ownerId);
         this.chatCache.set(chatId, { meta, expiresAt: now + this.opts.chatCacheTtlMs });
         return meta;
       }
     }
     throw new Error(`无法读取个人会话信息：${chatId}`);
+  }
+
+  /** Protocol-verified check whether chatId is the owner's P2P self-chat (kind=1, ownerId=owner, memberCount=1). */
+  async isSelfChat(chatId: string, signal?: AbortSignal): Promise<boolean> {
+    const meta = await this.readChat(chatId, { signal, force: true });
+    return meta.isSelfChat;
+  }
+
+  /**
+   * Read latest bounded messages from a known conversation without needing a prior push anchor (CMD 64 + 8 + 43).
+   * Returns messages ordered newest-first; when `beforeId` is omitted, includes the latest visible message.
+   */
+  async readRecentMessages(
+    chatId: string,
+    opts: { beforeId?: string; limit?: number; chat?: ChatMeta; signal?: AbortSignal } = {},
+  ): Promise<RecentMessagesPage> {
+    const limit = Math.floor(opts.limit ?? 20);
+    if (!Number.isFinite(limit) || limit < 1 || limit > 20) {
+      throw new Error("limit 必须在 1..20 之间");
+    }
+    const beforeId = opts.beforeId?.trim() ?? "";
+    let anchorId = beforeId;
+    if (!anchorId) {
+      const chat = opts.chat ?? (await this.readChat(chatId, { signal: opts.signal, force: true }));
+      anchorId = chat.lastVisibleMessageId || chat.lastMessageId;
+    }
+    if (!anchorId) {
+      return { chatId, messages: [], coverage: "empty_chat", truncated: false, beforeId: "" };
+    }
+    const anchor = await this.readMessage(anchorId, opts.signal);
+    if (anchor.id !== anchorId || anchor.conversationId !== chatId || anchor.ownerId !== this.ownerId) {
+      throw new GatewayError("最新消息锚点与目标会话不匹配");
+    }
+    if (!anchor.positionKnown) {
+      throw new GatewayError("锚点消息缺少有效的会话位置（position）");
+    }
+
+    const messages: WebMessage[] = [];
+    const seen = new Set<string>([anchor.id]);
+    let remaining = limit;
+    const isVisibleContent = (m: WebMessage): boolean =>
+      !m.unsupported && (m.text.trim().length > 0 || m.resources.length > 0);
+    if (!beforeId && isVisibleContent(anchor)) {
+      messages.push(anchor);
+      remaining--;
+    }
+
+    const candidates: WebMessage[] = [];
+    const candidateIds = new Set<string>([anchor.id]);
+    let coverage: RecentMessagesPage["coverage"] = "recent_messages";
+    let scannedDownTo = anchor.position;
+    if (remaining > 0 && anchor.position > 0) {
+      let pos = anchor.position;
+      const maxPages = 10;
+      for (let page = 0; page < maxPages && pos > 0 && candidates.length < remaining; page++) {
+        const next = Math.max(0, pos - remaining);
+        const payload = encodeHistoryWindowPayload(chatId, pos, next);
+        const raw = await this.gateway(CMD_HISTORY, payload, { signal: opts.signal, allowEmptyPayload: true });
+        const resp = parseProto(raw, MAX_WIRE_BYTES);
+        for (const entry of resp.allBytes(1)) {
+          try {
+            const pair = parseProto(entry, MAX_WIRE_BYTES);
+            const m = decodeMessage(pair.bytes(2), this.ownerId);
+            if (
+              m.id &&
+              !candidateIds.has(m.id) &&
+              m.conversationId === chatId &&
+              m.createdAtMs > 0 &&
+              (!anchor.createdAtMs || m.createdAtMs <= anchor.createdAtMs) &&
+              m.position < anchor.position &&
+              isVisibleContent(m)
+            ) {
+              candidateIds.add(m.id);
+              candidates.push(m);
+            }
+          } catch {
+            // Skip single undecodable historical entry
+          }
+        }
+        pos = next;
+      }
+      scannedDownTo = pos;
+      if (pos > 0 && candidates.length < remaining) {
+        coverage = "partial";
+      }
+    }
+
+    candidates.sort((a, b) => b.position - a.position || b.createdAtMs - a.createdAtMs);
+    const hadOverflow = candidates.length > remaining;
+    let oldest: WebMessage = anchor;
+    for (const m of candidates) {
+      if (seen.has(m.id) || messages.length >= limit) continue;
+      seen.add(m.id);
+      messages.push(m);
+      oldest = m;
+    }
+
+    let nextBeforeId = "";
+    let truncated = false;
+    const hasMoreEarlier = scannedDownTo > 0 || hadOverflow;
+    if (messages.length > 0 && oldest.positionKnown && oldest.position > 0 && hasMoreEarlier) {
+      nextBeforeId = oldest.id;
+      truncated = true;
+    }
+    if (messages.length === 0 && coverage === "partial") {
+      throw new GatewayError("历史消息窗口扫描不完整且未读取到有效消息");
+    }
+    return { chatId, messages, coverage, truncated, beforeId: nextBeforeId };
   }
 
   /** Read bounded conversation history strictly before an anchor message (command 43 / 8). */
@@ -528,12 +709,12 @@ export class FeishuWebClient {
       if (id && id !== anchor.id) preservedIds.add(id);
     }
 
-    const matches = (m: WebMessage): boolean => {
+    const matches = (m: WebMessage, maxPos = anchor.position): boolean => {
       if (!m.id || m.id === anchor.id || m.conversationId !== anchor.conversationId) return false;
       if (!m.createdAtMs || (anchor.createdAtMs && m.createdAtMs > anchor.createdAtMs)) return false;
       if (!m.text.trim() && m.resources.length === 0) return false;
       if (preservedIds.has(m.id)) return true;
-      return m.position < anchor.position;
+      return m.position < maxPos;
     };
 
     const readWindow = async (startPos: number, maxCount: number): Promise<WebMessage[]> => {
@@ -548,7 +729,7 @@ export class FeishuWebClient {
           try {
             const pair = parseProto(entry, MAX_WIRE_BYTES);
             const m = decodeMessage(pair.bytes(2), this.ownerId);
-            if (matches(m)) collected.push(m);
+            if (matches(m, startPos)) collected.push(m);
           } catch {
             // One undecodable historical entry must not abort remaining context
           }
@@ -559,20 +740,28 @@ export class FeishuWebClient {
     };
 
     const msgs: WebMessage[] = [];
+    let fallbackWindowPos = anchor.position;
     for (const id of preservedIds) {
       try {
         const m = await this.readMessage(id, opts.signal);
-        if (matches(m)) msgs.push(m);
+        if (matches(m)) {
+          msgs.push(m);
+          // 群话题回复有时没有主群 position（<= 0）：可借用根/引用消息的群内位置 + 1 作为群窗口游标兜底
+          if (anchor.position <= 0 && m.position > 0 && m.position + 1 > fallbackWindowPos) {
+            fallbackWindowPos = m.position + 1;
+          }
+        }
       } catch {
         // fall back to window scan
       }
     }
     // 话题（thread）锚点只取 root / parent（会话级窗口是主会话里与话题无关的消息），窗口扫描仅用于补齐没读到的引用消息；
-    // 普通引用回复与非回复消息才追加近期会话窗口
+    // 普通引用回复与非回复消息才追加近期会话窗口（若锚点本身无群内 position 则借用根消息位置兜底）
     const missing = [...preservedIds].filter((id) => !msgs.some((m) => m.id === id));
-    if (anchor.position > 0 && (!anchor.threadId || missing.length > 0)) {
+    const windowPos = anchor.position > 0 ? anchor.position : fallbackWindowPos;
+    if (windowPos > 0 && (!anchor.threadId || missing.length > 0)) {
       try {
-        const win = await readWindow(anchor.position, limit);
+        const win = await readWindow(windowPos, limit);
         msgs.push(...(anchor.threadId ? win.filter((m) => missing.includes(m.id)) : win));
       } catch (err) {
         if (opts.signal?.aborted || msgs.length === 0) throw err;
@@ -628,11 +817,16 @@ export class FeishuWebClient {
     cid: string;
     text: string;
     threaded: boolean;
+    /** 仅用于网关升级期间对旧版已发出（纯文本）回复的 readbackOnly 兼容核验 */
+    allowRawTextFallback?: boolean;
     signal?: AbortSignal;
   }): Promise<VerifiedReplyResult> {
     const normalizeText = (s: string) => s.replace(/\r\n/g, "\n").trim();
-    const expectedText = normalizeText(params.text);
+    const expectedFormatted = normalizeText(formatReplyRichText(params.text).plainText);
+    const expectedRaw = normalizeText(params.text);
     const readback = await this.readMessage(params.replyId, params.signal);
+    const actualText = normalizeText(readback.text);
+    const textMatches = actualText === expectedFormatted || (Boolean(params.allowRawTextFallback) && actualText === expectedRaw);
     const verified =
       readback.id === params.replyId &&
       readback.senderType === USER_SENDER_TYPE &&
@@ -642,7 +836,7 @@ export class FeishuWebClient {
       readback.parentId === params.parentId &&
       readback.cid === params.cid &&
       (!params.threaded || (!!readback.threadId && !readback.sendToChat)) &&
-      normalizeText(readback.text) === expectedText;
+      textMatches;
     if (!verified) {
       throw new Error("个人 Web 回复回读校验未通过（消息身份、父消息或正文不一致）");
     }
@@ -665,6 +859,7 @@ export class FeishuWebClient {
   async sendVerifiedReply(
     input: VerifiedReplyInput,
     hooks?: {
+      onPolicyCheck?: (meta: { original: WebMessage; chat: ChatMeta }) => Promise<void> | void;
       onBeforeSend?: (meta: { rootId: string; parentId: string; threaded: boolean; original: WebMessage; chat: ChatMeta }) => Promise<void> | void;
       onCreated?: (meta: { replyId: string; rootId: string; parentId: string; threaded: boolean }) => void;
     },
@@ -695,15 +890,20 @@ export class FeishuWebClient {
     }
 
     const chat = await this.readChat(input.chatId, { signal: input.signal, force: true });
+    await hooks?.onPolicyCheck?.({ original, chat });
     const group = isGroupChat(chat.kind);
     if (!group && chat.kind !== CHAT_KIND_P2P) {
       throw new Error(`不支持的个人会话类型：${chat.kind}`);
     }
+    if (!chat.writable) {
+      throw new ChatNotWritableError(input.chatId);
+    }
     const inThread = replyInThread(chat.kind, chat.mode);
     const threaded = group || inThread;
+    const formatted = formatReplyRichText(text);
 
     await hooks?.onBeforeSend?.({ rootId: actualRoot, parentId: actualParent, threaded, original, chat });
-    const created = await this.sendReply(input.chatId, actualRoot, input.cid, [{ text }], inThread, input.signal, actualParent, {
+    const created = await this.sendReply(input.chatId, actualRoot, input.cid, formatted.segments, inThread, input.signal, actualParent, {
       deferCookiePersist: true,
     });
     hooks?.onCreated?.({ replyId: created.id, rootId: actualRoot, parentId: actualParent, threaded });
@@ -740,6 +940,7 @@ export class FeishuWebClient {
   private async verifyReactionTarget(
     input: VerifiedReactionInput,
     actionLabel: string,
+    requireWritable: boolean,
     hooks?: {
       onBeforeSend?: (meta: { original: WebMessage; chat: ChatMeta }) => Promise<void> | void;
     },
@@ -756,12 +957,15 @@ export class FeishuWebClient {
     }
 
     const chat = await this.readChat(input.chatId, { signal: input.signal, force: true });
+    await hooks?.onBeforeSend?.({ original, chat });
     const group = isGroupChat(chat.kind);
     if (!group && chat.kind !== CHAT_KIND_P2P) {
       throw new Error(`不支持的个人会话类型：${chat.kind}`);
     }
+    if (requireWritable && !chat.writable) {
+      throw new ChatNotWritableError(input.chatId);
+    }
 
-    await hooks?.onBeforeSend?.({ original, chat });
     return reactionType;
   }
 
@@ -777,7 +981,7 @@ export class FeishuWebClient {
       onBeforeSend?: (meta: { original: WebMessage; chat: ChatMeta }) => Promise<void> | void;
     },
   ): Promise<VerifiedReactionResult> {
-    const reactionType = await this.verifyReactionTarget(input, "添加表情回应", hooks);
+    const reactionType = await this.verifyReactionTarget(input, "添加表情回应", true, hooks);
     return this.putReaction(input.messageId, reactionType, input.signal);
   }
 
@@ -791,8 +995,234 @@ export class FeishuWebClient {
       onBeforeSend?: (meta: { original: WebMessage; chat: ChatMeta }) => Promise<void> | void;
     },
   ): Promise<VerifiedReactionResult> {
-    const reactionType = await this.verifyReactionTarget(input, "撤回表情回应", hooks);
+    const reactionType = await this.verifyReactionTarget(input, "撤回表情回应", false, hooks);
     return this.deleteReaction(input.messageId, reactionType, input.signal);
+  }
+
+  // ───────── Native Media Upload / Send / Download ─────────
+
+  /** Send an uploaded native image/file resource once with a deterministic CID (command 5). */
+  async sendResourceMessage(
+    chatId: string,
+    rootId: string,
+    cid: string,
+    resource: Pick<WebResource, "key" | "name" | "mime" | "size"> & { kind: "image" | "file" },
+    inThread: boolean,
+    signal?: AbortSignal,
+    parentId = rootId,
+    opts?: { deferCookiePersist?: boolean },
+  ): Promise<WebMessage> {
+    if (!resource.key || (resource.kind !== "image" && resource.kind !== "file")) {
+      throw new MediaValidationError("无效的原生媒体资源（缺少 key 或类型不支持）");
+    }
+    const packet = encodeResourceReplyPacket(chatId, rootId, cid, resource, inThread, parentId);
+    const data = await this.gateway(CMD_SEND_MESSAGE, undefined, {
+      cid,
+      packet,
+      signal,
+      deferCookiePersist: opts?.deferCookiePersist,
+    });
+    const resp = parseProto(data, MAX_WIRE_BYTES);
+    const created = decodeMessage(resp.bytes(1), this.ownerId);
+    if (!created.id) {
+      throw new Error("个人 Web 媒体消息未返回消息 ID");
+    }
+    return created;
+  }
+
+  /** Independent readback verification for a sent image/file message. */
+  async verifyMediaReadback(params: {
+    messageId: string;
+    chatId: string;
+    rootId: string;
+    parentId: string;
+    cid: string;
+    expectedKind: "image" | "file";
+    expectedKey: string;
+    threaded: boolean;
+    size: number;
+    sha256: string;
+    signal?: AbortSignal;
+  }): Promise<VerifiedMediaResult> {
+    const readback = await this.readMessage(params.messageId, params.signal);
+    const hasExpectedResource = readback.resources.some(
+      (r) => r.kind === params.expectedKind && r.key === params.expectedKey,
+    );
+    const rootOk = params.rootId ? readback.rootId === params.rootId : true;
+    const parentOk = params.parentId ? readback.parentId === params.parentId : readback.parentId === "";
+    const verified =
+      readback.id === params.messageId &&
+      readback.senderType === USER_SENDER_TYPE &&
+      readback.actorId === this.ownerId &&
+      readback.conversationId === params.chatId &&
+      rootOk &&
+      parentOk &&
+      readback.cid === params.cid &&
+      (!params.threaded || (!!readback.threadId && !readback.sendToChat)) &&
+      hasExpectedResource;
+    if (!verified) {
+      throw new Error("个人 Web 媒体消息回读校验未通过（消息身份、父消息或资源键不一致）");
+    }
+    return {
+      messageId: readback.id,
+      rootId: readback.rootId || params.rootId,
+      parentId: readback.parentId || params.parentId,
+      threadId: readback.threadId,
+      resourceKey: params.expectedKey,
+      mediaKind: params.expectedKind,
+      size: params.size,
+      sha256: params.sha256,
+      verified: true,
+    };
+  }
+
+  /**
+   * Verified personal media upload + send:
+   *   1. Validates bytes/filename/image dimensions locally.
+   *   2. Optionally verifies replyTo message, then reads live chat metadata (`force: true`), invokes policy hook, and enforces writability.
+   *   3. Uploads bytes via `/uni_api/upload/*` and immediately downloads back to verify byte-for-byte integrity BEFORE marking send-in-flight.
+   *   4. Calls `onBeforeSend`, sends ONCE via command 5 with fixed CID, calls `onCreated`, flushes rotated cookies, and runs independent readback verification.
+   */
+  async sendVerifiedMedia(
+    input: VerifiedMediaInput,
+    hooks?: {
+      onPolicyCheck?: (meta: { chat: ChatMeta; original?: WebMessage }) => Promise<void> | void;
+      onBeforeSend?: (meta: {
+        rootId: string;
+        parentId: string;
+        threaded: boolean;
+        chat: ChatMeta;
+        original?: WebMessage;
+        resourceKey: string;
+      }) => Promise<void> | void;
+      onCreated?: (meta: {
+        messageId: string;
+        rootId: string;
+        parentId: string;
+        threaded: boolean;
+        resourceKey: string;
+      }) => void;
+    },
+  ): Promise<VerifiedMediaResult> {
+    const validated = validateUploadMedia({ kind: input.mediaKind, name: input.name, data: input.data });
+    const sha256 = crypto.createHash("sha256").update(input.data).digest("hex");
+
+    let original: WebMessage | undefined;
+    let actualRoot = "";
+    let actualParent = "";
+    const replyTo = input.replyTo?.trim() ?? "";
+    const requestedRoot = input.rootId?.trim() ?? "";
+    if (replyTo) {
+      original = await this.readMessage(replyTo, input.signal);
+      if (original.conversationId !== input.chatId) {
+        throw new Error("原消息所属会话与目标不一致，拒绝发送媒体");
+      }
+      if (!isUsableWebMessage(original)) {
+        throw new UnusableOriginalMessageError("实时回读原消息已不可用（可能已被撤回或转为不支持类型），已中止发送媒体");
+      }
+      actualRoot = original.rootId || original.id;
+      actualParent = original.id;
+      if (requestedRoot && requestedRoot !== actualRoot) {
+        throw new Error("原消息根话题与请求记录不一致，拒绝发送媒体");
+      }
+    } else if (requestedRoot) {
+      throw new MediaValidationError("未指定 reply_to 时不能单独指定 root_id");
+    }
+
+    const chat = await this.readChat(input.chatId, { signal: input.signal, force: true });
+    await hooks?.onPolicyCheck?.({ chat, original });
+    const group = isGroupChat(chat.kind);
+    if (!group && chat.kind !== CHAT_KIND_P2P) {
+      throw new Error(`不支持的个人会话类型：${chat.kind}`);
+    }
+    if (!chat.writable) {
+      throw new ChatNotWritableError(input.chatId);
+    }
+
+    const inThread = !!actualRoot && replyInThread(chat.kind, chat.mode);
+    const threaded = !!actualRoot && (group || inThread);
+
+    const uploaded = await uploadNativeResource(this.jar, this.endpoints, validated, input.data, { signal: input.signal });
+    const downloaded = await downloadNativeResource(this.jar, this.endpoints, uploaded, { signal: input.signal });
+    if (!downloaded.equals(input.data)) {
+      throw new WebHttpError("http_error", "原生媒体上传后回读内容与本地不一致，已中止发送");
+    }
+
+    await hooks?.onBeforeSend?.({
+      rootId: actualRoot,
+      parentId: actualParent,
+      threaded,
+      chat,
+      original,
+      resourceKey: uploaded.key,
+    });
+    const created = await this.sendResourceMessage(
+      input.chatId,
+      actualRoot,
+      input.cid,
+      uploaded,
+      inThread,
+      input.signal,
+      actualParent,
+      { deferCookiePersist: true },
+    );
+    hooks?.onCreated?.({
+      messageId: created.id,
+      rootId: actualRoot,
+      parentId: actualParent,
+      threaded,
+      resourceKey: uploaded.key,
+    });
+    this.flushPendingCookies();
+
+    return this.verifyMediaReadback({
+      messageId: created.id,
+      chatId: input.chatId,
+      rootId: actualRoot,
+      parentId: actualParent,
+      cid: input.cid,
+      expectedKind: input.mediaKind,
+      expectedKey: uploaded.key,
+      threaded,
+      size: input.data.length,
+      sha256,
+      signal: input.signal,
+    });
+  }
+
+  /**
+   * Verified native media download:
+   *   Reads the target message first to confirm owner & chat scope and declared byte bound (<= 8 MiB),
+   *   then downloads original bytes from fixed protocol endpoint and returns verified SHA-256.
+   */
+  async downloadVerifiedMedia(chatId: string, messageId: string, signal?: AbortSignal): Promise<DownloadedMediaResult> {
+    const msg = await this.readMessage(messageId, signal);
+    if (msg.id !== messageId || msg.conversationId !== chatId || msg.ownerId !== this.ownerId) {
+      throw new MessageScopeMismatchError();
+    }
+    const res = msg.resources.find((r) => r.kind === "image" || r.kind === "file");
+    if (!res || !res.key || !Number.isSafeInteger(res.size) || res.size <= 0 || res.size > MAX_MEDIA_BYTES) {
+      throw new MediaSizeUnknownError();
+    }
+    const data = await downloadNativeResource(this.jar, this.endpoints, res, { signal });
+    this.flushVerifiedCookiesBestEffort();
+    const sha256 = crypto.createHash("sha256").update(data).digest("hex");
+    let mime = res.mime;
+    if (!mime && res.kind === "image") {
+      try {
+        mime = inspectImageMetadata(data).mime;
+      } catch {
+        mime = "";
+      }
+    }
+    return {
+      data,
+      size: data.length,
+      sha256,
+      kind: res.kind,
+      name: res.name,
+      mime,
+    };
   }
 
   // ───────── Frontier WSS Push Listener ─────────
@@ -877,6 +1307,7 @@ export class FeishuWebClient {
   async listen(params: {
     signal: AbortSignal;
     onMessage: (msg: WebMessage) => Promise<void> | void;
+    onReaction?: (change: WebReactionChange, signal: AbortSignal) => Promise<void> | void;
     shouldDeliverInvalid?: (msg: WebMessage) => boolean;
     onState?: (state: ListenerState, detail?: string) => void;
     onWarn?: (message: string) => void;
@@ -904,7 +1335,14 @@ export class FeishuWebClient {
       };
 
       try {
-        await this.listenOnce(params.signal, params.onMessage, observeState, params.onWarn, params.shouldDeliverInvalid);
+        await this.listenOnce(
+          params.signal,
+          params.onMessage,
+          observeState,
+          params.onWarn,
+          params.shouldDeliverInvalid,
+          params.onReaction,
+        );
         if (params.signal.aborted) break;
       } catch (err) {
         if (params.signal.aborted || isAborted(err)) break;
@@ -933,6 +1371,7 @@ export class FeishuWebClient {
     onState: (state: ListenerState, detail?: string) => void,
     onWarn?: (message: string) => void,
     shouldDeliverInvalid?: (msg: WebMessage) => boolean,
+    onReaction?: (change: WebReactionChange, signal: AbortSignal) => Promise<void> | void,
   ): Promise<void> {
     await this.verifyOwner(outerSignal);
     if (!this.notifySessionConfirmed()) {
@@ -946,6 +1385,7 @@ export class FeishuWebClient {
         Origin: this.endpoints.messengerOrigin,
       },
       maxQueueBytes: this.maxQueueBytes,
+      ...(!this.endpoints.allowInsecureHttp ? { lookup: publicOnlyLookup } : {}),
       signal: outerSignal,
     });
 
@@ -1000,6 +1440,39 @@ export class FeishuWebClient {
 
     let publicationBlocked = false;
     let malformedReported = false;
+    const reactionQueue: WebReactionChange[] = [];
+    let drainingReactions = false;
+    const drainReactionQueue = () => {
+      if (drainingReactions || !onReaction) return;
+      drainingReactions = true;
+      void (async () => {
+        try {
+          while (reactionQueue.length > 0 && !loopCtrl.signal.aborted) {
+            const current = reactionQueue.shift()!;
+            const cbCtrl = new AbortController();
+            const onLoopAbort = () => cbCtrl.abort();
+            const timer = setTimeout(() => cbCtrl.abort(), REACTION_HANDLER_TIMEOUT_MS);
+            timer.unref?.();
+            loopCtrl.signal.addEventListener("abort", onLoopAbort, { once: true });
+            try {
+              await onReaction(current, cbCtrl.signal);
+            } catch (err) {
+              if (!loopCtrl.signal.aborted) {
+                onWarn?.(`处理个人表情推送失败：${err instanceof Error ? err.message : String(err)}`);
+              }
+            } finally {
+              clearTimeout(timer);
+              loopCtrl.signal.removeEventListener("abort", onLoopAbort);
+            }
+          }
+        } finally {
+          drainingReactions = false;
+          if (reactionQueue.length > 0 && !loopCtrl.signal.aborted) {
+            drainReactionQueue();
+          }
+        }
+      })();
+    };
 
     try {
       onState("listening");
@@ -1039,6 +1512,21 @@ export class FeishuWebClient {
           if (publicationBlocked) {
             publicationBlocked = false;
             onState("listening");
+          }
+        } else if (packet.uint(3) === CMD_REACTION_PUSH && onReaction) {
+          let change: WebReactionChange | undefined;
+          try {
+            change = decodeReactionPush(packet, this.ownerId);
+          } catch (err) {
+            onWarn?.(`跳过无法解码的个人表情推送：${err instanceof Error ? err.message : String(err)}`);
+          }
+          if (change) {
+            if (reactionQueue.length >= MAX_REACTION_QUEUE) {
+              onWarn?.(`个人表情推送队列已满（${MAX_REACTION_QUEUE}），丢弃过载表情事件`);
+            } else {
+              reactionQueue.push(change);
+              drainReactionQueue();
+            }
           }
         }
 
@@ -1082,13 +1570,58 @@ export class FeishuWebClient {
       let msg: WebMessage;
       try {
         const pair = parseProto(entry, MAX_WIRE_BYTES);
-        msg = decodeMessage(pair.bytes(2), this.ownerId);
+        const rawMsg = pair.bytes(2);
+        try {
+          msg = decodeMessage(rawMsg, this.ownerId);
+        } catch (decodeErr) {
+          // 本人私聊发送的不支持/无法解码消息（如语音、视频、贴纸）仍保留为接管控制信号
+          const fallbackFields = parseProto(rawMsg, MAX_WIRE_BYTES);
+          const id = fallbackFields.str(1);
+          const actorId = fallbackFields.str(3);
+          const conversationId = fallbackFields.str(10);
+          if (
+            !id ||
+            !conversationId ||
+            actorId !== this.ownerId ||
+            fallbackFields.uint(7) !== USER_SENDER_TYPE ||
+            fallbackFields.uint(46) !== CHAT_KIND_P2P
+          ) {
+            throw decodeErr;
+          }
+          msg = {
+            id,
+            ownerId: this.ownerId,
+            actorId,
+            conversationId,
+            conversationKind: "dm",
+            rootId: fallbackFields.str(8),
+            parentId: fallbackFields.str(9),
+            threadId: fallbackFields.str(20),
+            cid: fallbackFields.str(12),
+            kind: fallbackFields.uint(2),
+            senderType: USER_SENDER_TYPE,
+            messageType: `native_${fallbackFields.uint(2)}`,
+            createdAtMs: fallbackFields.uint(4) * 1000,
+            position: fallbackFields.int32(13),
+            positionKnown: fallbackFields.lastField(13)?.type === WIRE_VARINT,
+            threadPosition: fallbackFields.int32(28),
+            threadPositionKnown: fallbackFields.lastField(28)?.type === WIRE_VARINT,
+            sendToChat: fallbackFields.uint(21) !== 0,
+            text: "",
+            mentions: [],
+            resources: [],
+            unsupported: true,
+            partial: false,
+          };
+        }
       } catch (err) {
         onWarn?.(`跳过无法解码的个人消息：${err instanceof Error ? err.message : String(err)}`);
         continue;
       }
+      const isOwnerDmTakeover =
+        msg.actorId === this.ownerId && msg.senderType === USER_SENDER_TYPE && msg.conversationKind === "dm";
       if (msg.unsupported || (!msg.text.trim() && msg.resources.length === 0)) {
-        if (!shouldDeliverInvalid?.(msg)) continue;
+        if (!isOwnerDmTakeover && !shouldDeliverInvalid?.(msg)) continue;
       }
       try {
         await onMessage(msg);

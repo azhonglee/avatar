@@ -178,7 +178,6 @@ export class Connectors {
     await step("im", s.im, () => this.pullIm());
     await step("minutes", s.minutes, () => this.pullMinutes());
     await step("calendar", s.calendar, () => this.pullCalendar());
-    await step("docs", s.docs, async () => this.pullComments());
     return out;
   }
 
@@ -211,12 +210,12 @@ export class Connectors {
       const latest = Math.max(0, ...items.map((x) => Math.max(parseTime(x.schedule?.end_time), parseTime(x.schedule?.start_time))));
       const legacy = latest > 0 ? latest < legacyCut : items.length > 30;
       const spaceProject = this.store.upsertProject(
-        { id: hashId("sys_meego", space), name: `Meego · ${space}`, description: `Meego 空间「${space}」里分配给你的节点待办`, status: legacy ? "legacy" : "active", muted: legacy && this.cfg.context.autonomy.mute_legacy },
+        { id: hashId("sys_meego", space), name: `Meego · ${space}`, description: `Meego 空间「${space}」里分配给你的节点待办`, status: legacy ? "legacy" : "active", muted: legacy && this.cfg.context.proactive.autonomy.mute_legacy },
         latest || now,
       );
       // 每次按最新快照重新判断（你手动静音 / 恢复过的不再自动改）
       if (!spaceProject.pinned) {
-        if (legacy && this.cfg.context.autonomy.mute_legacy) this.store.setProject(spaceProject.id, { status: "legacy", muted: true });
+        if (legacy && this.cfg.context.proactive.autonomy.mute_legacy) this.store.setProject(spaceProject.id, { status: "legacy", muted: true });
         else if (!legacy && spaceProject.status === "legacy") this.store.setProject(spaceProject.id, { status: "active", muted: false });
       }
       for (const x of items) {
@@ -282,7 +281,7 @@ export class Connectors {
     const now = Date.now();
     const legacyCut = now - this.cfg.context.legacy_days * DAY;
     const active = this.store.upsertProject({ id: "sys_tasks", name: "飞书任务", description: "分配给你的飞书任务" });
-    const legacy = this.store.upsertProject({ id: "sys_tasks_legacy", name: "飞书任务（历史）", description: "很久以前创建、长期未处理的飞书任务", status: "legacy", muted: this.cfg.context.autonomy.mute_legacy });
+    const legacy = this.store.upsertProject({ id: "sys_tasks_legacy", name: "飞书任务（历史）", description: "很久以前创建、长期未处理的飞书任务", status: "legacy", muted: this.cfg.context.proactive.autonomy.mute_legacy });
     const seen = new Set<string>();
     for (const t of tasks) {
       const key = `task:${t.guid}`;
@@ -514,34 +513,71 @@ export class Connectors {
     return { count: n };
   }
 
-  // ───────── 文档评论 @我：事件已落在 signals 表（capture.onComment），这里转成观测 ─────────
+  // ───────── 实时事件直写观测：文档评论 @我 & 会议妙记（不再经 signals 表中转） ─────────
 
-  pullComments(): { count: number } {
-    const since = Number(this.kv("cursor.comments") ?? 0);
-    const rows = this.store.db
-      .prepare("SELECT id, text, link, at FROM signals WHERE id LIKE 'comment:%' AND at > ? ORDER BY at LIMIT 200")
-      .all(since) as { id: string; text: string; link: string; at: number }[];
-    if (!rows.length) return { count: 0 };
-    const obs: Obs[] = rows.map((r) => ({
-      id: `doc:${r.id}`,
-      source: "doc",
-      kind: "doc_comment",
-      conv: `doc:${r.link}`,
-      conv_name: `文档评论：${r.link.split("/").slice(-2).join("/")}`,
-      actor_id: "",
-      actor_name: "文档评论@我",
-      is_me: false,
-      time: r.at,
-      text: textOf(r.text).slice(0, 2000),
-      url: r.link,
-      meta: {},
-    }));
-    let n = 0;
-    this.store.tx(() => {
-      n = this.store.addObs(obs);
-      this.setKv("cursor.comments", String(Math.max(...rows.map((r) => r.at))));
-    });
-    return { count: n };
+  async ingestCommentEvent(ev: Record<string, unknown>): Promise<boolean> {
+    if (!this.cfg.context.sources.docs) return false;
+    if (!ev.is_mentioned || ev.from_open_id === this.cfg.owner.open_id) return false;
+    const commentId = String(ev.comment_id ?? "").trim();
+    const fileToken = String(ev.file_token ?? "").trim();
+    const fileType = String(ev.file_type ?? "").trim();
+    if (!commentId || !fileToken || !fileType) return false;
+    const id = `doc:comment:${commentId}:${ev.reply_id ?? ""}`;
+    if (this.store.obs(id)) return false;
+    const data = await this.lark(["drive", "+batch-query-comments", "--token", fileToken, "--type", fileType, "--comment-ids", commentId], 60_000);
+    const link = `${this.cfg.lark_web}/${fileType}/${fileToken}`;
+    const text = `文档 ${fileType}/${fileToken} 的评论：${textOf(data).slice(0, 2000)}`;
+    const now = Date.now();
+    const added = this.store.addObs([
+      {
+        id,
+        source: "doc",
+        kind: "doc_comment",
+        conv: `doc:${link}`,
+        conv_name: `文档评论：${fileType}/${fileToken}`,
+        actor_id: String(ev.from_open_id ?? ""),
+        actor_name: "文档评论@我",
+        is_me: false,
+        time: now,
+        text,
+        url: link,
+        meta: { file_token: fileToken, file_type: fileType, comment_id: commentId },
+      },
+    ]);
+    if (added > 0) this.setKv("source.docs", JSON.stringify({ at: now, source: "docs", count: added, error: "" }));
+    return added > 0;
+  }
+
+  async ingestMinutesEvent(ev: Record<string, unknown>): Promise<boolean> {
+    if (!this.cfg.context.sources.minutes) return false;
+    const token = String(ev.minute_token ?? "").trim();
+    if (!token) return false;
+    const id = `minutes:${token}`;
+    if (this.store.obs(id)) return false;
+    const d = await this.lark(["minutes", "+detail", "--minute-tokens", token, "--summary", "--todo"], 60_000);
+    const details = arr(d, "minutes").length ? arr(d, "minutes") : [d];
+    const m = (details.find((x) => String(x?.minute_token ?? "") === token) ?? details[0] ?? {}) as Raw;
+    const a = m.artifacts ?? {};
+    const todos = (Array.isArray(a.todos) ? a.todos : []).map((t: Raw) => `- ${textOf(t.content ?? t)}${t.is_done ? "（已完成）" : ""}`).join("\n");
+    const title = String(m.title ?? ev.title ?? token);
+    const now = Date.now();
+    const added = this.store.addObs([
+      {
+        id,
+        source: "minutes",
+        kind: "minutes",
+        conv: id,
+        conv_name: `会议：${title}`,
+        actor_id: "",
+        actor_name: "智能纪要",
+        is_me: false,
+        time: now,
+        text: `会议「${title}」\n摘要：${textOf(a.summary ?? "").slice(0, 3000)}\n待办：\n${todos || "（无）"}`,
+        url: `${this.cfg.lark_web}/minutes/${token}`,
+        meta: {},
+      },
+    ]);
+    return added > 0;
   }
 
   // ───────── 日历：今天和接下来两天的会议（只用于展示） ─────────

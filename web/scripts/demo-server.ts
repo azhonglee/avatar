@@ -11,11 +11,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createApp, VERSION, type App } from "../../src/app.ts";
+import { VERSION, type App } from "../../src/app.ts";
+import { createApp } from "../../src/modules.ts";
 import { loadConfig } from "../../src/config.ts";
 import type { Effect } from "../../src/ledger.ts";
 import { serverToken, startServer } from "../../src/server/index.ts";
-import type { CheckResult, DispatchPayload } from "../../src/workflows/dispatch.ts";
+import type { CheckResult, DispatchPayload } from "../../src/delivery/dispatch.ts";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pa-demo-"));
@@ -190,7 +191,7 @@ function seedAll(app: App, demoRepo: string, baseSha: string): void {
     costUsd: 0.038,
     agoMs: 95_000,
   });
-  seedEffect(app, "fx:demo-exec-1", execId, { op: "task.move", args: { guid: "task_exec", section: "Agent进行中" } }, "done");
+  seedEffect(app, "fx:demo-exec-1", execId, { op: "notify", args: { markdown: "执行中：正在修改事件去抖逻辑", kind: "progress" } }, "done");
 
   // 2. accepted（待验收，带真实 git diff、验收轮次、日志、副作用、审计）
   const accId = "dispatch:task_acc:demo2";
@@ -265,8 +266,7 @@ function seedAll(app: App, demoRepo: string, baseSha: string): void {
     costUsd: 0.052,
     agoMs: 19 * 60_000,
   });
-  seedEffect(app, "fx:demo-acc-1", accId, { op: "task.comment", args: { guid: "task_acc", content: "已完成限流实现并通过校验与审查，待验收。" } }, "done");
-  seedEffect(app, "fx:demo-acc-2", accId, { op: "task.move", args: { guid: "task_acc", section: "待验收" } }, "done");
+  seedEffect(app, "fx:demo-acc-1", accId, { op: "notify", args: { markdown: "已完成限流实现并通过校验与审查，待验收。", kind: "result" } }, "done");
   app.ledger.audit({ source: "web", actor: "owner", command: "dispatch.create", target: accId, args: { summary: "给登录接口加上按 IP 限流", repo: "avatar" }, ok: true, message: "已创建派单" });
 
   // 3. needs_human（需介入，两轮验收失败）
@@ -359,7 +359,7 @@ function seedAll(app: App, demoRepo: string, baseSha: string): void {
     costUsd: 0.044,
     agoMs: 78 * 60_000,
   });
-  seedEffect(app, "fx:demo-nh-1", nhId, { op: "task.move", args: { guid: "task_nh", section: "需人工介入" } }, "done");
+  seedEffect(app, "fx:demo-nh-1", nhId, { op: "notify", args: { markdown: "需人工介入：head_pipeline 为 null 时的兜底策略需确认", kind: "result" } }, "done");
   app.ledger.audit({ source: "card", actor: "owner", command: "dispatch.rework", target: nhId, args: { id: nhId, feedback: "请不要跳过对空 pipeline 列表的校验" }, ok: true, message: "已带着你的意见重新派单" });
 
   // 4. errored（执行出错）
@@ -404,7 +404,7 @@ function seedAll(app: App, demoRepo: string, baseSha: string): void {
     app,
     "fx:demo-err-1",
     errId,
-    { op: "task.comment", args: { guid: "task_err", content: "执行出错：ECONNRESET" } },
+    { op: "notify", args: { markdown: "执行出错：ECONNRESET", kind: "failure" } },
     "dead",
     "lark-cli failed (code 1): feishu API rate limit exceeded after 10 attempts",
   );
@@ -440,6 +440,7 @@ fs.writeFileSync(
   configFile,
   JSON.stringify(
     {
+      config_version: 2,
       data_dir: path.join(tmp, "data"),
       bins: {
         lark: path.join(ROOT, "test/stubs/lark-cli"),
@@ -451,11 +452,14 @@ fs.writeFileSync(
         codex: { agent: "codex", model: "o4-mini" },
       },
       roles: { brain: "claude", reviewer: "claude" },
-      dispatch: {
-        default_harness: "codex",
-        max_parallel: 2,
-        repos: {
-          avatar: { path: demoRepo, verify: "npm test", target_branch: "main" },
+      delivery: {
+        enabled: true,
+        dispatch: {
+          default_harness: "codex",
+          max_parallel: 2,
+          repos: {
+            avatar: { path: demoRepo, verify: "npm test", target_branch: "main" },
+          },
         },
       },
       budget: { daily_usd: 5, per_task_usd: 1.5 },

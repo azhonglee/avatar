@@ -13,7 +13,7 @@ const meta: Meta = {
   roles: { brain: "claude", reviewer: "codex", default_harness: "codex" },
   repos: [],
   providers: [],
-  features: { cards: true, delivery: true, usage: true, settings: true, doctor: false, candidates: true, context: true },
+  features: { cards: true, delivery: true, usage: true, settings: true, doctor: false, context: true },
   lark_web: "https://feishu.cn",
 };
 
@@ -136,13 +136,16 @@ function renderAt(path: string) {
 afterEach(() => vi.restoreAllMocks());
 
 describe("工作上下文", () => {
-  it("启用后首页是「今天」，派单类页面收进「更多」", async () => {
+  it("启用后首页是「今天」，平台运维页收进「平台运维」且不再包含派单页", async () => {
     mockApi();
     renderAt("/");
     expect(await screen.findByRole("heading", { name: /今天 · 11 月 25 日/ })).toBeTruthy();
     const nav = screen.getByRole("navigation", { name: "主导航" });
-    for (const n of ["今天", "项目", "事项", "知识", "动态", "人", "草稿", "派单概览", "派单"]) expect(within(nav).getByRole("link", { name: new RegExp(`^.?\\s*${n}$`) })).toBeTruthy();
-    expect(within(nav).getByText("更多")).toBeTruthy();
+    for (const n of ["今天", "项目", "事项", "知识", "动态", "人", "草稿", "作业", "健康"]) {
+      expect(within(nav).getByRole("link", { name: new RegExp(`^.?\\s*${n}$`) })).toBeTruthy();
+    }
+    expect(within(nav).queryByRole("link", { name: /派单/ })).toBeNull();
+    expect(within(nav).getByText("平台运维")).toBeTruthy();
     expect(screen.getByText(/1 件别人在等你，1 件你答应过，1 处说法不一致/)).toBeTruthy();
     expect(screen.getByText("Ark 周会")).toBeTruthy();
     expect(screen.getAllByText("上线时间从周五改到下周一").length).toBeGreaterThan(0);

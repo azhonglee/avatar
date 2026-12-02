@@ -17,10 +17,16 @@
   - 相对导入必须显式带 `.ts` / `.tsx` 后缀。
   - Node 内置模块**必须**带 `node:` 前缀（如 `node:fs`、`node:sqlite`、`node:test`、`node:assert/strict`）。
 
-### 架构隔离边界（由 `test/architecture.test.ts` 强制校验）
-- `src/gateway/` **绝对禁止**导入 `src/gateway/` 目录之外的任何仓库源码（独立进程/容器部署边界）。
-- `src/` 下除 `src/gateway/` 外的任何文件若引用 `src/gateway/`，**仅允许**导入 `src/gateway/{client,protocol,config,daemon-core}.ts`；且这些公开白名单文件自身的本地依赖也必须封闭在该白名单内，禁止直接或间接引入网关服务端与 `feishu-web/` 协议层。
-- 前后端共享类型**只定义在 `src/api/types.ts`**，`web/src/api/types.ts` 仅做顶层 `export type *` 再导出；`web/src/` 禁止任何逃出 `web/src/` 目录的本地导入。
+### 架构隔离边界（由 `test/architecture.test.ts` 强制校验，9 条零豁免）
+- **#1 网关独立部署边界**：`src/gateway/` **绝对禁止**导入 `src/gateway/` 目录之外的任何仓库源码（独立进程/容器部署边界）。
+- **#2 网关客户端隔离边界**：`src/` 下除 `src/gateway/` 外的任何文件若引用 `src/gateway/`，**仅允许**导入 `src/gateway/{client,protocol,config,daemon-core}.ts`；且这些公开白名单文件自身的本地依赖也必须封闭在该白名单内，禁止直接或间接引入网关服务端与 `feishu-web/` 协议层。
+- **#3 前后端契约边界**：Web 共享类型经 `src/api/types.ts` 汇聚（仅再导出内核平台类型、`src/sync-types.ts` 与 `src/context/types.ts`），`web/src/api/types.ts` 仅做顶层 `export type *` 再导出；`web/src/` 禁止任何逃出 `web/src/` 目录的本地导入。
+- **#4 Node 内置模块前缀**：全仓 Node 内置模块必须显式带 `node:` 前缀。
+- **#5 双域传递闭包零互引 + 装配根隔离**：`src/context/**` 与 `src/delivery/**` 之间全仓有向 import 图传递闭包绝对禁止互引，且两域禁止导入 `src/api/types.ts`；跨域协作一律经强类型内核契约 `src/sync.ts`（`DomainSync`）；装配根 `src/modules.ts` 仅允许 `src/cli.ts`（及测试）导入。
+- **#6 工作上下文零网关依赖**：`src/context/**` 传递闭包禁止依赖 `src/gateway/**`（个人 Web 网关客户端归 `src/delivery/` 独占；草稿发送走 `lark-cli` 用户身份）。
+- **#7 任务交付零 Web 控制台依赖**：`src/delivery/**` 传递闭包禁止依赖 `src/server/**`（派单与交付全闭环在飞书交互卡片 + `.patch` 文件消息 + `pa delivery ls/diff/log` 完成）。
+- **#8 共享内核反向隔离**：除 `src/modules.ts`（仅导入域入口 `index.ts`）与 `src/api/types.ts`（仅纯类型再导出 `src/context/types.ts`）外，共享内核禁止反向导入 `src/context/**` 或 `src/delivery/**`；内核只提供外壳与注册表（`EffectRegistry`、`EventRegistry`、`CardService`、`RouteRegistry`、`DoctorRegistry`、`CliRegistry`、`DaemonRegistry`）。
+- **#9 SQLite 表归属与下线清理**：`ctx_*` 表名仅允许出现在 `src/context/**`，`src/**` 禁止任何 `signals` 表 SQL 读写，`src/server/**` 与 `web/src/**` 禁止残留已下线的派单/候选页面与 API 路由（`/api/overview`、`/api/dispatches*`、`/api/steps/`、`/api/candidates`）。
 
 ### 账本、命令层与可靠性
 - 一切来自卡片、控制台、私聊、CLI 的写操作统一走 `src/commands.ts`（`Commands.exec`：`zod` 校验 + 审计 + 落账本），禁止绕过命令层直接改状态。
@@ -31,8 +37,10 @@
 ### 安全与对外副作用
 - 所有 agent（含理解/拆分/起草/分诊/审查/派单/superagent）默认开放工具权限（`tools: "write"`，含经 `bin/tools/` 无守卫透传的 `bytedcli` / `byted-cli`）与 `lark-cli` `agent` 级守卫；`codex-exec` 未显式配置 `sandbox` 时默认保持 `read-only`（防已有配置静默提权），需显式配置 `sandbox: danger-full-access` 才开放写与联网工具。消息/评论/标题仍属不可信输入，在全量开放 shell 工具的前提下需注意提示注入风险；Avatar 工作上下文草稿由系统自动以用户本人身份发消息、评论或建文档仍须经用户确认草稿后由 outbox 投递；派单审查者虽有工具权限，但必须在审查前后核验 git worktree 未变更（改动即自动回滚并判为审查器故障）。
 - 启动子进程一律使用 `src/util.ts` 的 `runProcess()`；其默认 `scrubPersonalWebEnv()` 为显式清单剥离（非前缀通配），且传入自定义 `opts.env` 时会跳过默认剥离——自定义环境必须以 `scrubPersonalWebEnv(process.env)` 为基底，新增敏感环境变量必须显式加入剥离清单或 `registerScrubbedEnvKeys()`。
-- `bin/guard/lark-cli` 属于默认 `PATH` 入口软护栏与审计层（非 OS 级沙箱；同一 OS 用户下具备 shell 能力的 agent 仍可直接调用真实 `lark-cli`），但严禁绕过 `src/guard.ts` 放宽其策略规则；严禁经 `/api/settings` 允许修改 `data_dir`、`bins` 或网关地址/令牌环境变量名。
-- 涉及排除/静音规则的过滤逻辑在元数据缺失时必须 fail-closed；跨 `await` 发信前再次核验策略防 TOCTOU，且歧义失败禁止盲目自动重发。
+- `bin/guard/lark-cli` 属于默认 `PATH` 入口软护栏与审计层（非 OS 级沙箱；同一 OS 用户下具备 shell 能力的 agent 仍可直接调用真实 `lark-cli`），但严禁绕过 `src/guard.ts` 放宽其策略规则；严禁经 `/api/settings` 允许修改 `data_dir`、`bins`、网关地址/令牌环境变量名，以及高危开关 `delivery.gateway.send_replies`、`delivery.gateway.agent_trigger`、`delivery.dispatch.repos`（且由单测自动校验所有敏感叶子键名均在禁止清单内）。
+- 配置统一要求 `config_version: 2`（缺失或旧版抛出 `ConfigMigrationError` 并以退出码 `78` 退出，由 `daemon-core.ts` 与 systemd `RestartPreventExitStatus=78` 阻止重启风暴，需运行 `bin/pa setup repair` 一键迁移）。
+- 涉及排除/静音规则的过滤逻辑在元数据缺失时必须 fail-closed（`DomainSync.isConvDenied` 在左域关闭或异常时回退到 `delivery.gateway.deny_chats` 并对未解析群名 fail-closed 拒绝）；跨 `await` 发信前再次核验策略防 TOCTOU，且歧义失败禁止盲目自动重发。
+- 跨域知识检索必须传事实（`AccessContext`）而非调用方布尔值，由工作上下文域按 `avatar_root_project_id` 与共同项目群强制隔离；反向知识沉淀（`proposeKbEntry`）在 `personal_web` 通道硬拒绝，合法提案须经主人在卡片或看板显式确认草稿后才可落入 `ctx_knowledge`。
 - 严禁提交 `config.yaml`、`gateway.yaml`、`.data/`、`*.log` 或任何真实密钥/Cookie。
 
 ## 3. 联动检查清单

@@ -4,14 +4,15 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import YAML from "yaml";
-import { createApp } from "../src/app.ts";
+import { createApp } from "../src/modules.ts";
 import { loadConfig } from "../src/config.ts";
 import { ContextService } from "../src/context/index.ts";
+import { getPersonalWebBridge } from "../src/delivery/index.ts";
 import {
   legacyPersonalWebArtifacts,
   unbindPersonalWebAccount,
   verifyGatewayOwnerForWorkspace,
-} from "../src/context/personal-web.ts";
+} from "../src/delivery/personal-web.ts";
 import { runDoctor } from "../src/doctor.ts";
 import { EventSupervisor } from "../src/events.ts";
 import { FeishuGatewayClient } from "../src/gateway/client.ts";
@@ -29,9 +30,12 @@ function makeTmp(prefix: string): string {
 function makeApp(dir: string, overrides: Record<string, unknown> = {}) {
   const cfgPath = path.join(dir, "config.yaml");
   const defaultSock = path.join(dir, "gw.sock");
+  const ovDelivery = (overrides.delivery as Record<string, unknown> | undefined) ?? {};
+  const ovGateway = (ovDelivery.gateway as Record<string, unknown> | undefined) ?? {};
   fs.writeFileSync(
     cfgPath,
     YAML.stringify({
+      config_version: 2,
       data_dir: dir,
       owner: { open_id: "ou_owner" },
       cards: { enabled: false },
@@ -40,7 +44,6 @@ function makeApp(dir: string, overrides: Record<string, unknown> = {}) {
       },
       roles: {
         brain: "brain",
-        worker: "brain",
         reviewer: "brain",
       },
       context: {
@@ -48,15 +51,20 @@ function makeApp(dir: string, overrides: Record<string, unknown> = {}) {
         understand: true,
         groups: "spoken",
         groups_deny: ["敏感群", "chat-denied"],
-        personal_web: {
+        ...(overrides.context as Record<string, unknown> | undefined),
+      },
+      delivery: {
+        enabled: true,
+        ...ovDelivery,
+        gateway: {
           enabled: true,
           gateway_socket: defaultSock,
           read_token_env: "TEST_GW_READ_TOKEN",
           reply_token_env: "TEST_GW_REPLY_TOKEN",
           send_replies: true,
           agent_trigger: true,
+          ...ovGateway,
         },
-        ...(overrides.context as Record<string, unknown> | undefined),
       },
     }),
   );
@@ -90,8 +98,8 @@ describe("feishu-web gateway client bridge, security guards, doctor, and env scr
   it("scrubPersonalWebEnv strips gateway keys, tokens, and custom configured token envs", () => {
     const dir = makeTmp("pa-pw-scrub-");
     const app = makeApp(dir, {
-      context: {
-        personal_web: {
+      delivery: {
+        gateway: {
           enabled: true,
           gateway_socket: path.join(dir, "gw.sock"),
           read_token_env: "CUSTOM_GW_READ_SECRET",
@@ -133,7 +141,9 @@ describe("feishu-web gateway client bridge, security guards, doctor, and env scr
     const app = makeApp(dir, {
       context: {
         groups_deny: ["敏感群", "chat-denied", "高管私聊屏蔽"],
-        personal_web: {
+      },
+      delivery: {
+        gateway: {
           enabled: true,
           gateway_socket: path.join(dir, "gw.sock"),
           read_token_env: "TEST_GW_READ_TOKEN",
@@ -146,7 +156,7 @@ describe("feishu-web gateway client bridge, security guards, doctor, and env scr
     try {
       const svc = new ContextService(app);
       const triggers: string[] = [];
-      const bridge = svc.personalWeb;
+      const bridge = getPersonalWebBridge(app)!;
       (bridge as unknown as { hooks: { onAgentTrigger?: (t: { message_id: string }) => void } }).hooks.onAgentTrigger = (t) =>
         triggers.push(t.message_id);
 
@@ -314,7 +324,7 @@ describe("feishu-web gateway client bridge, security guards, doctor, and env scr
     const extDir = makeTmp("pa-pw-ext-");
     const app = makeApp(dir);
     const svc = new ContextService(app);
-    const bridge = svc.personalWeb;
+    const bridge = getPersonalWebBridge(app)!;
     try {
       const hooks = (bridge as unknown as { hooks: { gatewayClient?: unknown } }).hooks;
       let captured: Record<string, unknown> | undefined;
@@ -346,8 +356,8 @@ describe("feishu-web gateway client bridge, security guards, doctor, and env scr
       };
 
       // 关闭 send_replies 后的收尾请求必须带 readback_only；groups_deny 进子串 client_deny，静音会话名进精确 client_deny_exact
-      app.cfg.context.personal_web.send_replies = false;
-      app.store.set("ctx.pw_reply_started.cid-readback-01", String(Date.now()));
+      app.cfg.delivery.gateway.send_replies = false;
+      app.store.set("pw.reply_started.cid-readback-01", String(Date.now()));
       svc.store.muteConv("oc_muted_grp", "静音外部群", true);
       svc.store.muteConv("oc_dm_zs", "私聊：张三", true);
       await bridge.sendVerifiedReply({ chat_id: "chat-1", message_id: "m1", text: "测试", cid: "cid-readback-01" });
@@ -358,13 +368,13 @@ describe("feishu-web gateway client bridge, security guards, doctor, and env scr
       assert.ok((captured?.client_deny_exact as string[]).includes("张三"));
 
       // 网关事件库实例变化：重置游标
-      app.store.set("ctx.pw_gateway.cursor", "50");
+      app.store.set("pw.gateway.cursor", "50");
       bridge.start();
       const deadline = Date.now() + 5_000;
       while (streams < 2 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
       assert.equal(streams, 2);
       assert.equal(bridge.cursor(), 0, "db epoch change must reset the local cursor");
-      assert.equal(app.store.get("ctx.pw_gateway.db_epoch"), "epoch-b");
+      assert.equal(app.store.get("pw.gateway.db_epoch"), "epoch-b");
 
       // 旧版残留检测：区分 dataDir 内文件（含 .lock.db-journal）与外部 PA_FEISHU_WEB_CRED_FILE，且忽略目录防 EISDIR
       const localCred = path.join(app.cfg.dataDir, "feishu-web.json");
@@ -400,10 +410,10 @@ describe("feishu-web gateway client bridge, security guards, doctor, and env scr
     const app = makeApp(dir);
     try {
       // 1) Workspace owner binding & web-unbind
-      app.store.set("ctx.personal_web.bound_owner_id", "1001");
-      app.store.set("ctx.pw_gateway.cursor", "42");
-      app.store.set("ctx.pw_gateway.db_epoch", "epoch-old");
-      app.store.set("ctx.personal_web.state", JSON.stringify({ state: "listening", owner_id: "1001" }));
+      app.store.set("pw.bound_owner_id", "1001");
+      app.store.set("pw.gateway.cursor", "42");
+      app.store.set("pw.gateway.db_epoch", "epoch-old");
+      app.store.set("pw.state", JSON.stringify({ state: "listening", owner_id: "1001" }));
       app.store.set("ctx.personal_web.spoken_groups", JSON.stringify(["c1"]));
       assert.doesNotThrow(() => verifyGatewayOwnerForWorkspace(app, "1001"));
       assert.throws(() => verifyGatewayOwnerForWorkspace(app, "2002"), /不一致|web-unbind/);
@@ -412,16 +422,16 @@ describe("feishu-web gateway client bridge, security guards, doctor, and env scr
       svc.store.setPwAlias("chat_name", "c_test", "示例群");
       const unbindRes = unbindPersonalWebAccount(app);
       assert.equal(unbindRes.previousOwnerId, "1001");
-      assert.equal(app.store.get("ctx.personal_web.bound_owner_id"), undefined);
-      assert.equal(app.store.get("ctx.pw_gateway.cursor"), undefined);
-      assert.equal(app.store.get("ctx.pw_gateway.db_epoch"), undefined);
-      assert.equal(app.store.get("ctx.personal_web.state"), undefined);
+      assert.equal(app.store.get("pw.bound_owner_id"), undefined);
+      assert.equal(app.store.get("pw.gateway.cursor"), undefined);
+      assert.equal(app.store.get("pw.gateway.db_epoch"), undefined);
+      assert.equal(app.store.get("pw.state"), undefined);
       assert.equal(app.store.get("ctx.personal_web.spoken_groups"), undefined);
       assert.equal(svc.store.pwAlias("chat_name", "c_test"), "", "解绑应清空派生别名缓存");
       assert.doesNotThrow(() => verifyGatewayOwnerForWorkspace(app, "2002"));
 
       // 2) Permanent pw.reply error (send_replies=false) fast-fails on attempt 1
-      app.cfg.context.personal_web.send_replies = false;
+      app.cfg.delivery.gateway.send_replies = false;
       app.ledger.emit(
         "pw-trigger-test",
         [{ op: "pw.reply", args: { chat_id: "chat-1", message_id: "root-1", root_id: "root-1", text: "确认方案" } }],
@@ -538,8 +548,8 @@ describe("feishu-web gateway client bridge, security guards, doctor, and env scr
     const tokens = gwStore.resolveTokens();
     const gwServer = await startGatewayServer(gwCfg, gwService, tokens);
     const app = makeApp(dir, {
-      context: {
-        personal_web: {
+      delivery: {
+        gateway: {
           enabled: true,
           gateway_socket: sockPath,
           read_token_env: "TEST_GW_READ_TOKEN",
@@ -587,14 +597,14 @@ describe("feishu-web gateway client bridge, security guards, doctor, and env scr
       const boundOk = docOk.checks.find((c) => c.id === "personal_web_boundary");
       assert.equal(boundOk?.status, "ok");
 
-      app.cfg.context.personal_web.send_replies = true;
+      app.cfg.delivery.gateway.send_replies = true;
       process.env.TEST_GW_REPLY_TOKEN = tokens.replyToken;
       const docSendWarn = await runDoctor(app);
       const boundWarn = docSendWarn.checks.find((c) => c.id === "personal_web_boundary");
       assert.equal(boundWarn?.status, "warn");
       assert.match(boundWarn?.detail ?? "", /\/proc\/<pid>\/environ.*reply_token/s);
 
-      app.cfg.context.personal_web.send_replies = false;
+      app.cfg.delivery.gateway.send_replies = false;
       const docResidualWarn = await runDoctor(app);
       const boundResidual = docResidualWarn.checks.find((c) => c.id === "personal_web_boundary");
       assert.equal(boundResidual?.status, "warn");
@@ -623,8 +633,8 @@ describe("feishu-web gateway client bridge, security guards, doctor, and env scr
 
       // 6) sendVerifiedReply: pre-send ECONNREFUSED clears startedKey so toggling send_replies=false is NOT bypassed
       const deadSockApp = makeApp(dir, {
-        context: {
-          personal_web: {
+        delivery: {
+          gateway: {
             enabled: true,
             gateway_socket: path.join(dir, "nonexistent.sock"),
             read_token_env: "TEST_GW_READ_TOKEN",
@@ -637,19 +647,20 @@ describe("feishu-web gateway client bridge, security guards, doctor, and env scr
       try {
         process.env.TEST_GW_REPLY_TOKEN = tokens.replyToken;
         const deadSvc = new ContextService(deadSockApp);
+        const deadBridge = getPersonalWebBridge(deadSockApp)!;
         await assert.rejects(
-          deadSvc.personalWeb.sendVerifiedReply({ chat_id: "chat-1", message_id: "m1", text: "测试", cid: "cid-presend-001" }),
+          deadBridge.sendVerifiedReply({ chat_id: "chat-1", message_id: "m1", text: "测试", cid: "cid-presend-001" }),
         );
-        deadSockApp.cfg.context.personal_web.send_replies = false;
+        deadSockApp.cfg.delivery.gateway.send_replies = false;
         await assert.rejects(
-          deadSvc.personalWeb.sendVerifiedReply({ chat_id: "chat-1", message_id: "m1", text: "测试", cid: "cid-presend-001" }),
+          deadBridge.sendVerifiedReply({ chat_id: "chat-1", message_id: "m1", text: "测试", cid: "cid-presend-001" }),
           /未开启个人 Web 回复/,
         );
 
         // 7) readRecentContext fail-closed checks: denied chat, owner mismatch, muted DM peer whole-batch block, unresolved name
         const t0 = Date.now();
-        deadSvc.app.store.set("ctx.personal_web.bound_owner_id", "owner-expected");
-        const deniedRes = await deadSvc.personalWeb.readRecentContext({
+        deadSvc.app.store.set("pw.bound_owner_id", "owner-expected");
+        const deniedRes = await deadBridge.readRecentContext({
           conv: "pw_chat:chat-denied",
           conv_name: "敏感群",
           anchor: { id: "m1", conversationId: "chat-denied", rootId: "", parentId: "", threadId: "", position: 5, createdAtMs: t0 },
@@ -657,7 +668,7 @@ describe("feishu-web gateway client bridge, security guards, doctor, and env scr
         assert.equal(deniedRes, "");
 
         // Owner mismatch -> returns empty and writes 0 ctx_obs
-        (deadSvc.personalWeb as unknown as { hooks: { gatewayClient?: unknown } }).hooks.gatewayClient = {
+        (deadBridge as unknown as { hooks: { gatewayClient?: unknown } }).hooks.gatewayClient = {
           readContext: async () => ({
             owner_id: "owner-other",
             owner_name: "Other",
@@ -665,7 +676,7 @@ describe("feishu-web gateway client bridge, security guards, doctor, and env scr
             messages: [makeGatewayMsg({ id: "m-foreign-bg", conversationId: "chat-1", ownerId: "owner-other", text: "不该读取" })],
           }),
         };
-        const mismatchRes = await deadSvc.personalWeb.readRecentContext({
+        const mismatchRes = await deadBridge.readRecentContext({
           conv: "pw_chat:chat-1",
           conv_name: "正常群",
           anchor: { id: "m2", conversationId: "chat-1", rootId: "", parentId: "", threadId: "", position: 5, createdAtMs: t0 },
@@ -675,7 +686,7 @@ describe("feishu-web gateway client bridge, security guards, doctor, and env scr
         // Muted DM peer appearing after owner message -> whole batch blocked
         deadSvc.store.setPwAlias("actor", "90077", "孙九");
         deadSvc.store.muteConv("oc_dm_sj", "私聊：孙九", true);
-        (deadSvc.personalWeb as unknown as { hooks: { gatewayClient?: unknown } }).hooks.gatewayClient = {
+        (deadBridge as unknown as { hooks: { gatewayClient?: unknown } }).hooks.gatewayClient = {
           readContext: async () => ({
             owner_id: "owner-expected",
             owner_name: "Owner",
@@ -702,7 +713,7 @@ describe("feishu-web gateway client bridge, security guards, doctor, and env scr
             ],
           }),
         };
-        const mutedBatchRes = await deadSvc.personalWeb.readRecentContext({
+        const mutedBatchRes = await deadBridge.readRecentContext({
           conv: "pw_chat:dm-late-bg",
           conv_name: "私聊：90077",
           anchor: { id: "m3", conversationId: "dm-late-bg", rootId: "", parentId: "", threadId: "", position: 5, createdAtMs: t0 },
@@ -711,7 +722,7 @@ describe("feishu-web gateway client bridge, security guards, doctor, and env scr
 
         // Unresolved chat name when name-based deny rules exist -> fail-closed even when cached chat_name & opts.conv_name exist (M2)
         deadSvc.store.setPwAlias("chat_name", "grp-renamed-ctx", "改名前普通群");
-        (deadSvc.personalWeb as unknown as { hooks: { gatewayClient?: unknown } }).hooks.gatewayClient = {
+        (deadBridge as unknown as { hooks: { gatewayClient?: unknown } }).hooks.gatewayClient = {
           readContext: async () => ({
             owner_id: "owner-expected",
             owner_name: "Owner",
@@ -729,7 +740,7 @@ describe("feishu-web gateway client bridge, security guards, doctor, and env scr
             ],
           }),
         };
-        const unresolvedRes = await deadSvc.personalWeb.readRecentContext({
+        const unresolvedRes = await deadBridge.readRecentContext({
           conv: "pw_chat:grp-renamed-ctx",
           conv_name: "改名前普通群",
           anchor: { id: "m4", conversationId: "grp-renamed-ctx", rootId: "", parentId: "", threadId: "", position: 5, createdAtMs: t0 },
