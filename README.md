@@ -134,7 +134,7 @@ test/                 离线测试（含 9 条零豁免 AST 架构边界测试�
 
 - **9 条架构隔离硬红线（零豁免）**：由 `test/architecture.test.ts` 通过 TypeScript AST 传递闭包自动守护，保证 `src/gateway/` 独立部署、`src/context/` 与 `src/delivery/` 零互引、左域零网关依赖、右域零 Web 控制台依赖、共享内核零反向依赖，以及 `ctx_*` 表仅限 `src/context/**` 读写。详见 [docs/开发规范.md](docs/开发规范.md)。
 - **能重启就能续跑**：所有工作和飞书写操作均记在本地 SQLite 账本，租约过期或持有者进程已死即被接管并从 git 检查点继续。详见 [docs/可靠性设计.md](docs/可靠性设计.md)。
-- **完成 = 达标**：派单是否进「待验收」由验收关卡决定（确定性校验 + 结构化审查），未通过/无校验/审查器故障进「需人工介入」。
+- **完成 = 达标**：派单能否通过验收（`accepted`）由验收关卡决定（确定性校验 + 结构化审查），未通过/无校验/审查器故障落 `needs_human`（需人工介入）。
 - **草稿确认与知识沉淀防注入**：工作上下文草稿与来自派单/私聊的知识沉淀提案（`proposeKbEntry`）均须经主人在卡片或看板显式确认后才发出或落库；`personal_web` 通道硬禁止调用知识沉淀，且群聊 `@自己` 检索严格按 `avatar_root_project_id` 执行跨项目隔离与共同项目群共享。
 - **工具权限与飞书守卫软护栏**：agent 默认在 `PATH` 下经 `bin/guard/lark-cli` 的 `agent` 级守卫调用 `lark-cli`（审计记入 `<data_dir>/logs/guard.log`），`codex-exec` 未显式配置 `sandbox: danger-full-access` 时默认保持 `read-only`；交叉审查者会在审查前后核验 git worktree 未变更。**注意**：`bin/guard/lark-cli` 是默认入口软护栏而非 OS 级沙箱，需要强隔离请使用独立 OS 用户或容器。
 - **控制台鉴权与配置安全**：访问需令牌（HttpOnly Cookie 或 Bearer），写请求校验同源与 JSON；`src/settings.ts` 禁止经 API 修改 `data_dir`、`bins`、网关地址/令牌变量名及高危开关（`delivery.gateway.send_replies`、`delivery.gateway.agent_trigger`、`delivery.dispatch.repos`），并由自动化单测巡检全部敏感叶子键名。

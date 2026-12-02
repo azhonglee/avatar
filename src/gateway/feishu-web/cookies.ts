@@ -687,10 +687,10 @@ export class WebLoginStore {
 
   /**
    * 仅当磁盘凭据仍存在且属于同一会话（同 owner_id 与 session_id）时才持久化轮换后的 Cookie，
-   * 防止 `pa context web-logout` 或重新登录后被运行中的常驻进程回写旧凭据。
+   * 防止 `feishu-gateway logout` 或重新登录后被运行中的常驻进程回写旧凭据。
    */
   saveIfSessionMatches(login: WebLogin): WebLogin | null {
-    // 与 save() / clear() 共用文件锁：检查与写回之间不能插入 web-login 或 web-logout
+    // 与 save() / clear() 共用文件锁：检查与写回之间不能插入 login 或 logout
     return this.withLock(() => {
       const current = this.load();
       if (!current) return null;

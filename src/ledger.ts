@@ -7,10 +7,13 @@ import { isAlive } from "./util.ts";
 /**
  * 账本：所有“要做的事”的唯一事实来源（docs/可靠性设计.md）。
  *
- * 一张 work 表承载四类工作，共用同一套领取 / 租约 / 重试 / 终态机制：
- *   event    —— inbox：外部输入（飞书事件）原样落库后才算“收到”
- *   effect   —— outbox：对飞书的写操作意图，与状态迁移在同一事务里提交，由发布器幂等投递
- *   dispatch —— 派单状态机（queued → executing → verifying → 终态）
+ * 一张 work 表承载七类工作，共用同一套领取 / 租约 / 重试 / 终态机制：
+ *   event    —— inbox：开放平台飞书事件原样落库后才算“收到”
+ *   chat     —— 机器人私聊与个人 Web `@自己` 对话（与 event 隔离，自由对话至多一次）
+ *   effect   —— outbox：对外写操作意图，与状态迁移在同一事务里提交，按 ref 顺序幂等投递
+ *   dispatch —— 编码派单状态机（queued → executing → verifying → 终态）
+ *   delivery —— 派单交付动作（create_pr / merge_local / discard / restore / cleanup）
+ *   context  —— 工作上下文后台任务（采集理解 / 起草 / 拆分子项目 / 周报）
  *   job      —— agent 作业（至多一次：中断后不重跑，而是报告）
  *
  * 领取用租约（lease_owner + lease_until）表示归属，持有者靠心跳续约；进程崩溃后租约过期或
@@ -24,7 +27,7 @@ export interface WorkItem<P = Record<string, unknown>> {
   seq: number;
   id: string;
   kind: WorkKind;
-  /** 关联对象：dispatch 是任务 guid，event 是 EventKey，effect 是所属 work id */
+  /** 关联对象：dispatch 是 local:<id> / ctx:<item_id>，delivery 是派单 id，event/chat 是事件键，context 是任务类型，job 是作业名，effect 是所属 work id */
   ref: string;
   state: string;
   terminal: boolean;
@@ -176,7 +179,7 @@ export class Ledger {
         updated INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS work_runnable ON work (kind, terminal, next_at);
       CREATE INDEX IF NOT EXISTS work_ref ON work (kind, ref);
-      -- 不变量：同一张卡片同时至多一项未终结的派单（命令行和常驻进程同时对账也不会重复派单）
+      -- 不变量：同一 ref 同时至多一项未终结的派单（防并发命令/委托重复派单）
       CREATE UNIQUE INDEX IF NOT EXISTS work_one_active_dispatch ON work (ref) WHERE kind = 'dispatch' AND terminal = 0 AND ref != '';
       CREATE TABLE IF NOT EXISTS steps (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -267,7 +270,7 @@ export class Ledger {
 
   /**
    * 领取一项可运行的工作：未终结、到了重试时间、没有有效租约。原子地写入租约并把 attempts +1。
-   * effect 额外要求同一 ref 下更早的 effect 已经落定，保证同一任务的“评论→移动”按顺序投递。
+   * effect 额外要求同一 ref 下更早的 effect 已经落定，保证同一父工作的多条副作用按顺序投递。
    */
   claim<P = Record<string, unknown>>(kind: WorkKind, leaseMs: number): WorkItem<P> | undefined {
     const now = Date.now();
@@ -377,7 +380,7 @@ export class Ledger {
     });
   }
 
-  /** 请求取消（用户把卡片拖走等）。执行者在步骤边界或心跳时看到后自行收尾。 */
+  /** 请求取消（如卡片按钮或命令触发 `dispatch.cancel`）。执行者在步骤边界或心跳时看到后自行收尾。 */
   requestCancel(id: string): boolean {
     const n = this.db.prepare("UPDATE work SET cancel = 1, next_at = 0, updated = ? WHERE id = ? AND terminal = 0").run(Date.now(), id).changes;
     if (n) this.changed(id);
@@ -459,7 +462,7 @@ export class Ledger {
     return r ? toItem<P>(r) : undefined;
   }
 
-  /** 某项工作还有多少副作用没投递（对账时据此判断看板是否“还没跟上”）。 */
+  /** 某项工作还有多少副作用尚未投递落定。 */
   pendingEffects(parent: string): number {
     return (this.db.prepare("SELECT COUNT(*) AS n FROM work WHERE kind = 'effect' AND ref = ? AND terminal = 0").get(parent) as { n: number }).n;
   }
@@ -514,7 +517,7 @@ export class Ledger {
     return this.db.prepare("SELECT * FROM steps WHERE id = ?").get(id) as unknown as Step | undefined;
   }
 
-  /** 一项工作（含同一张卡片的所有派单）累计花费。 */
+  /** 一组工作（如同一 ref 下的历次派单）累计花费。 */
   costOf(workIds: string[]): number {
     if (!workIds.length) return 0;
     const r = this.db

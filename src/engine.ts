@@ -25,7 +25,7 @@ export interface Handler<P = Record<string, unknown>> {
    * 至多一次的工作（agent 作业、自由对话）设为 false：重启后按“中断”处理，不悄悄重跑。
    */
   refundOnStop?: boolean;
-  /** 重试耗尽：给出终态和需要投递的副作用（通知、评论、移卡片）。 */
+  /** 重试耗尽：给出终态和需要投递的副作用（通知、卡片更新等）。 */
   onExhausted(item: WorkItem<P>, lastError: string): { patch: Patch<P>; effects?: Effect[] };
 }
 

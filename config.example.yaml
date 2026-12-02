@@ -160,7 +160,7 @@ delivery:
     max_parallel: 2
     timeout_sec: 3600
     fix_rounds: 1             # 校验不通过时返工几轮
-    max_attempts: 2           # 同一阶段最多尝试几次（含进程崩溃中断），超过后进“需人工介入”
+    max_attempts: 2           # 同一阶段最多尝试几次（含进程崩溃中断），超过后落“执行出错（errored）”
     repos: {}                 # 任务描述里写 “repo: 别名” 即在该仓库的独立 worktree 里执行（仅本机编辑 config.yaml 修改）
     # repos:
     #   web: ~/code/web
@@ -170,7 +170,7 @@ delivery:
     #     provider: github          # 交付平台名（见下方 delivery.providers）
     #     target_branch: main       # PR / 本地合并的目标分支（缺省用仓库默认分支）
   acceptance:                 # 验收关卡：派单“完成”由它定义，而不是由执行者的退出码定义
-    on_unverified: needs_human  # 没有任何校验（无 reviewer、无 verify）时：needs_human 进“需人工介入”；review 标为未验证进“待验收”
+    on_unverified: needs_human  # 没有任何校验（无 reviewer、无 verify）时：needs_human 落“需人工介入”；review 标为“未验证（unverified）”可交付
     review_retries: 1           # reviewer 故障（超时/无输出/结论无法解析）重试次数；仍失败进“需人工介入”，不算打回
   default_provider: ""        # 默认平台名；仅配了一个平台时自动选用
   draft_pr: false             # 创建 PR/MR 时默认是否草稿态

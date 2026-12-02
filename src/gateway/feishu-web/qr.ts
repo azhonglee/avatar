@@ -2,7 +2,7 @@ import QRCode from "qrcode";
 
 /**
  * QR code renderer backed by the `qrcode` library (ISO/IEC 18004, Versions 1..40, ECC Level M).
- * Used by `pa context web-login` to render scannable QR codes in UTF-8 terminals and optional SVG files.
+ * Used by `feishu-gateway login` to render scannable QR codes in UTF-8 terminals and optional SVG files.
  */
 
 export interface QrMatrix {

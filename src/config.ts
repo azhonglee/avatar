@@ -127,7 +127,7 @@ const DispatchSchema = z.object({
   max_parallel: z.number().int().min(1).default(2),
   timeout_sec: z.number().int().min(60).default(3600),
   fix_rounds: z.number().int().min(0).default(1),
-  /** 同一阶段最多尝试几次（含进程崩溃中断）；超过后落到“需人工介入” */
+  /** 同一阶段最多尝试几次（含进程崩溃中断）；超过后落到 `errored` */
   max_attempts: z.number().int().min(1).default(2),
   /**
    * 仓库别名 → 本地路径，或 { path, verify }；任务描述里写 `repo: 别名` 即在该仓库的 git worktree 中执行。
@@ -152,7 +152,7 @@ const DispatchSchema = z.object({
 });
 
 const AcceptanceSchema = z.object({
-  /** 没有任何校验（无 reviewer、无 verify 命令）时：needs_human 进“需人工介入”；review 标为未验证后进“待验收” */
+  /** 没有任何校验（无 reviewer、无 verify 命令）时：needs_human 落 `needs_human`；review 标为 `unverified` 可进入交付 */
   on_unverified: z.enum(["needs_human", "review"]).default("needs_human"),
   /** reviewer 故障（超时、无输出、结论无法解析）时重试几次；仍失败则需人工介入，不算打回 */
   review_retries: z.number().int().min(0).default(1),
