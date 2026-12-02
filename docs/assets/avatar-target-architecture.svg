@@ -1,0 +1,110 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 840" width="1000" height="840" role="img" aria-labelledby="title desc">
+  <title id="title">Avatar 系统架构图</title>
+  <desc id="desc">Avatar 薄共享内核、工作上下文左域、任务交付右域、DomainSync 跨域契约、Web 看板与独立 feishu-gateway 进程的分层架构图</desc>
+  <defs>
+    <style>
+      .font {
+        font-family: "Noto Sans CJK SC", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      }
+      .title-dark { font-size: 18px; font-weight: 600; fill: #232320; }
+      .title-stone { font-size: 18px; font-weight: 600; fill: #3a3832; }
+      .sub-stone { font-size: 14.5px; font-weight: 400; fill: #6b685f; }
+      .title-green { font-size: 18.5px; font-weight: 600; fill: #145640; }
+      .sub-green { font-size: 15px; font-weight: 400; fill: #217256; }
+      .title-orange { font-size: 18.5px; font-weight: 600; fill: #853517; }
+      .sub-orange { font-size: 15px; font-weight: 400; fill: #a64b28; }
+      .arrow {
+        fill: none;
+        stroke: #8c887d;
+        stroke-width: 1.7;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+      }
+    </style>
+  </defs>
+
+  <!-- 画布白底（兼容亮/暗色 Markdown 主题） -->
+  <rect x="0" y="0" width="1000" height="840" rx="16" fill="#ffffff" />
+
+  <!-- 第 1 层：外部入口 -->
+  <rect x="28" y="28" width="944" height="64" rx="12" fill="#ffffff" stroke="#d8d6cf" stroke-width="1.3" />
+  <text x="500" y="66" text-anchor="middle" class="font title-dark">入口：飞书卡片回调 · Web 控制台 · 机器人私聊 · CLI</text>
+
+  <!-- 箭头：入口 -> Commands.exec -->
+  <path class="arrow" d="M 500 92 V 131 M 494.5 124.5 L 500 131.5 L 505.5 124.5" />
+
+  <!-- 第 2 层：统一命令层 -->
+  <rect x="280" y="134" width="440" height="64" rx="12" fill="#ffffff" stroke="#d8d6cf" stroke-width="1.3" />
+  <text x="500" y="172" text-anchor="middle" class="font title-dark">Commands.exec（校验 · 审计）</text>
+
+  <!-- 箭头：Commands.exec -> 薄共享内核 -->
+  <path class="arrow" d="M 500 198 V 237 M 494.5 230.5 L 500 237.5 L 505.5 230.5" />
+
+  <!-- 第 3 层：薄共享内核 -->
+  <rect x="28" y="240" width="944" height="204" rx="20" fill="#f1efe8" stroke="#c8c4b8" stroke-width="1.4" />
+  <text x="58" y="283" text-anchor="start" class="font title-stone">薄共享内核 src/*（零反向依赖业务域）</text>
+
+  <!-- 内核四子卡 -->
+  <g>
+    <rect x="58" y="310" width="206" height="106" rx="14" fill="#ffffff" stroke="#d8d6cf" stroke-width="1.2" />
+    <text x="161" y="355" text-anchor="middle" class="font title-dark">账本 · 引擎</text>
+    <text x="161" y="387" text-anchor="middle" class="font sub-stone">租约 + fencing</text>
+
+    <rect x="284" y="310" width="206" height="106" rx="14" fill="#ffffff" stroke="#d8d6cf" stroke-width="1.2" />
+    <text x="387" y="355" text-anchor="middle" class="font title-dark">Outbox</text>
+    <text x="387" y="387" text-anchor="middle" class="font sub-stone">同 ref 保序投递</text>
+
+    <rect x="510" y="310" width="206" height="106" rx="14" fill="#ffffff" stroke="#d8d6cf" stroke-width="1.2" />
+    <text x="613" y="355" text-anchor="middle" class="font title-dark">注册表</text>
+    <text x="613" y="387" text-anchor="middle" class="font sub-stone">7 类插件挂载点</text>
+
+    <rect x="736" y="310" width="206" height="106" rx="14" fill="#ffffff" stroke="#d8d6cf" stroke-width="1.2" />
+    <text x="839" y="355" text-anchor="middle" class="font title-dark">Harness</text>
+    <text x="839" y="387" text-anchor="middle" class="font sub-stone">acpx · codex · doubao</text>
+  </g>
+
+  <!-- 箭头：内核 -> 左右双域 -->
+  <path class="arrow" d="M 202 444 V 487 M 196.5 480.5 L 202 487.5 L 207.5 480.5" />
+  <path class="arrow" d="M 798 444 V 487 M 792.5 480.5 L 798 487.5 L 803.5 480.5" />
+
+  <!-- 第 4 层：左域 · 工作上下文 -->
+  <rect x="28" y="490" width="348" height="176" rx="16" fill="#e3f3ec" stroke="#53a488" stroke-width="1.5" />
+  <text x="202" y="534" text-anchor="middle" class="font title-green">工作上下文 src/context</text>
+  <text x="202" y="571" text-anchor="middle" class="font sub-green">lark-cli 定时采集 6 类来源</text>
+  <text x="202" y="601" text-anchor="middle" class="font sub-green">理解 → 工作图谱 ctx_*</text>
+  <text x="202" y="631" text-anchor="middle" class="font sub-green">主动卡片 · 草稿 · 知识库</text>
+
+  <!-- 双向箭头：左域 <-> DomainSync -->
+  <path class="arrow" d="M 380 578 H 412 M 386.5 572.5 L 379.5 578 L 386.5 583.5 M 405.5 572.5 L 412.5 578 L 405.5 583.5" />
+
+  <!-- 中间：唯一跨域契约 DomainSync -->
+  <rect x="416" y="528" width="168" height="100" rx="14" fill="#f1efe8" stroke="#bab6aa" stroke-width="1.4" />
+  <text x="500" y="571" text-anchor="middle" class="font title-stone">DomainSync</text>
+  <text x="500" y="601" text-anchor="middle" class="font sub-stone">src/sync.ts</text>
+
+  <!-- 双向箭头：DomainSync <-> 右域 -->
+  <path class="arrow" d="M 588 578 H 620 M 594.5 572.5 L 587.5 578 L 594.5 583.5 M 613.5 572.5 L 620.5 578 L 613.5 583.5" />
+
+  <!-- 第 4 层：右域 · 任务交付 -->
+  <rect x="624" y="490" width="348" height="176" rx="16" fill="#faede6" stroke="#cf7850" stroke-width="1.5" />
+  <text x="798" y="534" text-anchor="middle" class="font title-orange">任务交付 src/delivery</text>
+  <text x="798" y="571" text-anchor="middle" class="font sub-orange">私聊 /do · @自己 代答</text>
+  <text x="798" y="601" text-anchor="middle" class="font sub-orange">worktree 执行 → 校验 → 审查</text>
+  <text x="798" y="631" text-anchor="middle" class="font sub-orange">≤20KB 卡片 · .patch · PR</text>
+
+  <!-- 箭头：左域 -> Web 看板（单向只读投影） -->
+  <path class="arrow" d="M 202 666 V 713 M 196.5 706.5 L 202 713.5 L 207.5 706.5" />
+
+  <!-- 双向箭头：右域 <-> 独立网关（SSE 读事件 + pw.reply 写回） -->
+  <path class="arrow" d="M 798 670 V 712 M 792.5 676.5 L 798 669.5 L 803.5 676.5 M 792.5 705.5 L 798 712.5 L 803.5 705.5" />
+
+  <!-- 第 5 层左：Web 看板 -->
+  <rect x="28" y="716" width="348" height="96" rx="14" fill="#e3f3ec" stroke="#53a488" stroke-width="1.5" />
+  <text x="202" y="757" text-anchor="middle" class="font title-green">Web 看板 web/</text>
+  <text x="202" y="789" text-anchor="middle" class="font sub-green">React 19 · 只读投影 + 运维</text>
+
+  <!-- 第 5 层右：独立常驻网关（虚线物理隔离边界） -->
+  <rect x="624" y="716" width="348" height="96" rx="14" fill="#faede6" stroke="#cf7850" stroke-width="1.5" stroke-dasharray="7 5" />
+  <text x="798" y="757" text-anchor="middle" class="font title-orange">feishu-gateway（独立进程）</text>
+  <text x="798" y="789" text-anchor="middle" class="font sub-orange">Unix socket · 读写双令牌</text>
+</svg>
