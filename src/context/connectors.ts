@@ -88,6 +88,25 @@ function arr(o: any, key: string): any[] {
   return [];
 }
 
+function findOtherArrayPath(obj: Record<string, unknown>, listKey: string, maxDepth = 8): string | undefined {
+  const seen = new Set<unknown>();
+  const walk = (cur: Record<string, unknown>, prefix: string, depth: number): string | undefined => {
+    if (depth > maxDepth || seen.has(cur)) return undefined;
+    seen.add(cur);
+    for (const [k, v] of Object.entries(cur)) {
+      if (depth === 0 && k === listKey) continue;
+      const p = prefix ? `${prefix}.${k}` : k;
+      if (Array.isArray(v)) return p;
+      if (v && typeof v === "object") {
+        const hit = walk(v as Record<string, unknown>, p, depth + 1);
+        if (hit) return hit;
+      }
+    }
+    return undefined;
+  };
+  return walk(obj, "", 0);
+}
+
 export class Connectors {
   app: App;
   store: ContextStore;
@@ -115,17 +134,25 @@ export class Connectors {
   /**
    * 显式单页翻页调用（不依赖 CLI --page-all / --page-limit 截断）：
    *   - 响应必须是非空纯对象（兼容可能多包一层 data 的信封），把列表 / message_ids / has_more / page_token 对齐到同一容器；
-   *   - has_more === true 时必须继续用 page_token 翻页；
-   *   - 非对象响应、无效 has_more、缺失或重复 page_token、仅返回 message_ids（详情拉取失败）或超出保护页数上限时一律抛错，绝不静默丢页并推进游标。
+   *   - 严格按 listKey 提取数组，不走模糊递归 arr()；当 listKey 缺失时递归检查是否藏有其他数组字段，防止字段改名或包裹层错位被静默当作空列表；
+   *   - has_more === true 时必须继续用 page_token 翻页；has_more 缺失但携带非空 page_token / next_page_token（或 requireHasMore 时）一律 fail-closed 抛错；
+   *   - 非对象响应、truncated === true、无效 has_more、非法/缺失列表容器、缺失或重复 page_token、仅返回 message_ids（详情拉取失败）或超出保护页数上限时一律抛错，绝不静默丢页并推进游标或误关快照事项。
    */
-  private async paginateLark(args: string[], listKey: string, timeoutMs = 180_000, maxPages = 200): Promise<Raw[]> {
+  private async paginateLark(
+    args: string[],
+    listKey: string,
+    timeoutMs = 180_000,
+    maxPages = 200,
+    opts?: { requireHasMore?: boolean },
+  ): Promise<Raw[]> {
     const out: Raw[] = [];
     const seenTokens = new Set<string>();
+    const cmdLabel = args.slice(0, 2).join(" ");
     let token: string | undefined;
     for (let page = 0; page < maxPages; page++) {
       const raw = await this.lark(token ? [...args, "--page-token", token] : args, timeoutMs);
       if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-        throw new Error(`分页接口返回非对象结果（${args.slice(0, 2).join(" ")}）`);
+        throw new Error(`分页接口返回非对象结果（${cmdLabel}）`);
       }
       const box =
         listKey in raw || "has_more" in raw || "message_ids" in raw
@@ -136,19 +163,48 @@ export class Connectors {
       if (listKey === "messages" && "message_ids" in box) {
         throw new Error("消息查询仅返回 ID，消息详情获取失败");
       }
-      if (box.has_more !== undefined && typeof box.has_more !== "boolean") {
-        throw new Error(`分页返回无效的 has_more 字段（${args.slice(0, 2).join(" ")}）`);
+      if ((raw as Raw).truncated === true || box.truncated === true) {
+        throw new Error(`分页结果被截断（${cmdLabel}）`);
       }
-      out.push(...arr(box, listKey));
+      if (box.has_more !== undefined && typeof box.has_more !== "boolean") {
+        throw new Error(`分页返回无效的 has_more 字段（${cmdLabel}）`);
+      }
+      if (opts?.requireHasMore && typeof box.has_more !== "boolean") {
+        throw new Error(`分页返回缺少 has_more 布尔字段（${cmdLabel}）`);
+      }
+      const hasList = listKey in box;
+      const listVal = box[listKey];
+      if (hasList && listVal !== null && listVal !== undefined && !Array.isArray(listVal)) {
+        throw new Error(`分页返回无效的 ${listKey} 字段（${cmdLabel}）`);
+      }
+      if (Array.isArray(listVal)) {
+        out.push(...listVal);
+      } else {
+        // 兼容 Go omitempty 省略空切片（仅有明确的 boolean has_more 且嵌套对象中不含其他疑似改名/错位的数组字段）
+        const otherArrayPath = findOtherArrayPath(box, listKey);
+        if (typeof box.has_more !== "boolean" || otherArrayPath) {
+          const hint = otherArrayPath ? `（检测到未知列表字段 ${otherArrayPath}）` : "";
+          throw new Error(`分页返回缺少 ${listKey} 字段${hint}（${cmdLabel}）`);
+        }
+      }
+      const rawNext =
+        typeof box.page_token === "string"
+          ? box.page_token.trim()
+          : typeof box.next_page_token === "string"
+            ? box.next_page_token.trim()
+            : "";
+      if (box.has_more === undefined && rawNext) {
+        throw new Error(`分页返回携带 page_token 但缺少 has_more 字段（${cmdLabel}）`);
+      }
       if (box.has_more !== true) return out;
       const next = typeof box.page_token === "string" ? box.page_token.trim() : "";
       if (!next || seenTokens.has(next)) {
-        throw new Error(`分页返回缺失或重复的 page_token（${args.slice(0, 2).join(" ")}）`);
+        throw new Error(`分页返回缺失或重复的 page_token（${cmdLabel}）`);
       }
       seenTokens.add(next);
       token = next;
     }
-    throw new Error(`分页超过 ${maxPages} 页上限仍未结束（${args.slice(0, 2).join(" ")}），暂不推进游标`);
+    throw new Error(`分页超过 ${maxPages} 页上限仍未结束（${cmdLabel}），放弃本次更新`);
   }
 
   private async meego(args: string[]): Promise<any> {
@@ -276,41 +332,59 @@ export class Connectors {
   // ───────── 飞书任务 → 事项 ─────────
 
   async pullTasks(): Promise<{ count: number }> {
-    const data = await this.lark(["task", "+get-my-tasks", "--complete=false", "--page-all"]);
-    const tasks = arr(data, "items");
+    // 显式单页翻页（--page-limit 1 避免 CLI 默认 20 页或 --page-all 40 页静默截断），
+    // 要求每页明确携带 boolean has_more，完整翻完且结构校验通过才进入事务更新与自动关单（fail-closed）
+    const tasks = await this.paginateLark(
+      ["task", "+get-my-tasks", "--complete=false", "--page-limit", "1"],
+      "items",
+      180_000,
+      200,
+      { requireHasMore: true },
+    );
+    for (const t of tasks) {
+      if (!t || typeof t !== "object" || Array.isArray(t) || typeof t.guid !== "string" || !t.guid.trim()) {
+        throw new Error("飞书任务返回结构异常（缺少有效 guid），放弃本次同步与自动关单");
+      }
+    }
     const now = Date.now();
     const legacyCut = now - this.cfg.context.legacy_days * DAY;
-    const active = this.store.upsertProject({ id: "sys_tasks", name: "飞书任务", description: "分配给你的飞书任务" });
-    const legacy = this.store.upsertProject({ id: "sys_tasks_legacy", name: "飞书任务（历史）", description: "很久以前创建、长期未处理的飞书任务", status: "legacy", muted: this.cfg.context.proactive.autonomy.mute_legacy });
     const seen = new Set<string>();
-    for (const t of tasks) {
-      const key = `task:${t.guid}`;
-      seen.add(key);
-      const created = parseTime(t.created_at);
-      const due = parseTime(t.due_at) || null;
-      const isLegacy = created > 0 && created < legacyCut && (!due || due < now - 30 * DAY);
-      const oid = `task:${t.guid}`;
-      this.store.addObs([{ id: oid, source: "task", kind: "task", conv: oid, conv_name: String(t.summary ?? ""), actor_id: "", actor_name: "飞书任务", is_me: false, time: created || now, text: String(t.summary ?? ""), url: String(t.url ?? ""), meta: {} }]);
-      this.store.markProcessed([oid]);
-      const linked = this.store.findProject(key);
-      const { item } = this.store.upsertItem({
-        strong_key: key,
-        title: String(t.summary ?? "(无标题任务)"),
-        kind: "todo",
-        source: "task",
-        project_id: linked?.id ?? (isLegacy ? legacy.id : active.id),
-        due,
-        priority: due && due < now + 2 * DAY && !isLegacy ? "high" : "medium",
-        confidence: 1,
-        status: "open",
-        meta: { url: t.url, legacy: isLegacy },
-      });
-      this.store.addEvidence("item", item.id, oid, `飞书任务：${t.summary}`, created || now);
-    }
-    for (const it of this.store.items({ status: ["open", "snoozed"], source: "task" })) {
-      if (it.strong_key.startsWith("task:") && !seen.has(it.strong_key)) this.store.upsertItem({ ...it, status: "done", close_reason: "飞书任务已完成" });
-    }
-    return { count: tasks.length };
+    const obs: Obs[] = [];
+    this.store.tx(() => {
+      const active = this.store.upsertProject({ id: "sys_tasks", name: "飞书任务", description: "分配给你的飞书任务" });
+      const legacy = this.store.upsertProject({ id: "sys_tasks_legacy", name: "飞书任务（历史）", description: "很久以前创建、长期未处理的飞书任务", status: "legacy", muted: this.cfg.context.proactive.autonomy.mute_legacy });
+      for (const t of tasks) {
+        const guid = String(t.guid).trim();
+        const key = `task:${guid}`;
+        seen.add(key);
+        const created = parseTime(t.created_at);
+        const due = parseTime(t.due_at) || null;
+        const isLegacy = created > 0 && created < legacyCut && (!due || due < now - 30 * DAY);
+        const oid = `task:${guid}`;
+        const title = String(t.summary ?? "(无标题任务)");
+        obs.push({ id: oid, source: "task", kind: "task", conv: oid, conv_name: String(t.summary ?? ""), actor_id: "", actor_name: "飞书任务", is_me: false, time: created || now, text: String(t.summary ?? ""), url: String(t.url ?? ""), meta: {} });
+        const linked = this.store.findProject(key);
+        const { item } = this.store.upsertItem({
+          strong_key: key,
+          title,
+          kind: "todo",
+          source: "task",
+          project_id: linked?.id ?? (isLegacy ? legacy.id : active.id),
+          due,
+          priority: due && due < now + 2 * DAY && !isLegacy ? "high" : "medium",
+          confidence: 1,
+          status: "open",
+          meta: { url: t.url, legacy: isLegacy },
+        });
+        this.store.addEvidence("item", item.id, oid, `飞书任务：${title}`, created || now);
+      }
+      this.store.addObs(obs);
+      this.store.markProcessed(obs.map((o) => o.id));
+      for (const it of this.store.items({ status: ["open", "snoozed"], source: "task" })) {
+        if (it.strong_key.startsWith("task:") && !seen.has(it.strong_key)) this.store.upsertItem({ ...it, status: "done", close_reason: "飞书任务已完成" });
+      }
+    });
+    return { count: seen.size };
   }
 
   // ───────── 飞书消息 → 观测 ─────────

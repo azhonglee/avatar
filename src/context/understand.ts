@@ -489,8 +489,8 @@ export class Understander {
         this.store.addConflict({ project_id: project?.id ?? "", topic: c.topic, claims, ref: c.ref || undefined });
         res.conflicts++;
       }
+      this.store.markProcessed(fresh);
     });
-    this.store.markProcessed(fresh);
     // 把 Meego 待办挂到具体项目
     return res;
   }

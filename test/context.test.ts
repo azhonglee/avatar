@@ -1354,3 +1354,354 @@ test("智能群关注（smart）：按未关事项/项目/大群参与度动态�
     fs.rmSync(isoDir, { recursive: true, force: true });
   }
 });
+
+test("飞书任务采集：显式分页完整快照才关单，截断或响应结构异常时 fail-closed 不误关", async () => {
+  const isoDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-ctx-tasks-"));
+  const fxDir = path.join(isoDir, "fx");
+  fs.mkdirSync(fxDir, { recursive: true });
+  const prevCtxDir = process.env.CTX_DIR;
+  let localApp: App | undefined;
+  try {
+    process.env.CTX_DIR = fxDir;
+    const writeIsoFx = (name: string, val: unknown) => fs.writeFileSync(path.join(fxDir, name), JSON.stringify(val));
+    const cfgFile = path.join(isoDir, "config.yaml");
+    fs.writeFileSync(
+      cfgFile,
+      JSON.stringify({
+        config_version: 2,
+        data_dir: path.join(isoDir, "data"),
+        bins: { lark: path.join(STUBS, "ctx-lark"), acpx: path.join(STUBS, "acpx"), bytedcli: path.join(STUBS, "ctx-bytedcli") },
+        harnesses: { cx: { type: "codex-exec", cmd: path.join(STUBS, "ctx-codex"), sandbox: "danger-full-access" } },
+        roles: { brain: "cx" },
+        owner: { open_id: "ou_owner" },
+        server: { enabled: false },
+        context: { harness: "cx" },
+      }),
+    );
+    localApp = createApp(loadConfig(cfgFile));
+    const s = new ContextService(localApp);
+    const now = Date.now();
+    const taskRow = (guid: string, summary: string) => ({
+      guid,
+      summary,
+      created_at: iso(now - DAY),
+      due_at: "0",
+      url: `https://applink.feishu.cn/t/${guid}`,
+    });
+
+    // 1) 首轮完整两页快照：必须不传 --page-all，按 --page-limit 1 与 --page-token 翻完两页
+    writeIsoFx("lark.json", {
+      tasks: {
+        pages: {
+          "": { items: [taskRow("t_p1", "第一页任务"), taskRow("t_will_done", "稍后完成的任务")], has_more: true, page_token: "tk_2" },
+          tk_2: { items: [taskRow("t_p2", "第二页任务")], has_more: false },
+        },
+      },
+    });
+    const r1 = await s.connectors.pullTasks();
+    assert.equal(r1.count, 3, "两页共 3 条任务应全部采集");
+    const taskCalls = fs
+      .readFileSync(path.join(fxDir, "calls.log"), "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as { role: string; argv: string[] })
+      .filter((c) => c.role === "lark" && c.argv[0] === "task" && c.argv[1] === "+get-my-tasks");
+    assert.equal(taskCalls.length, 2, "两页应显式调用 2 次");
+    assert.ok(taskCalls.every((c) => !c.argv.includes("--page-all")), "不得使用可能静默截断的 --page-all");
+    assert.ok(taskCalls.every((c) => c.argv.includes("--page-limit") && c.argv[c.argv.indexOf("--page-limit") + 1] === "1"), "应显式传 --page-limit 1");
+    assert.ok(taskCalls[1].argv.includes("--page-token") && taskCalls[1].argv[taskCalls[1].argv.indexOf("--page-token") + 1] === "tk_2");
+
+    const openTaskKeys = () => s.store.items({ status: ["open", "snoozed"], source: "task" }).map((it) => it.strong_key).sort();
+    assert.deepEqual(openTaskKeys(), ["task:t_p1", "task:t_p2", "task:t_will_done"]);
+
+    // 2) 各类残缺/截断/结构漂移响应：全部抛错，绝不得误关已有未完成任务
+    const badPayloads: [string, unknown, RegExp][] = [
+      [
+        "has_more=true 缺失 page_token",
+        { pages: { "": { items: [taskRow("t_p1", "第一页任务")], has_more: true } } },
+        /缺失或重复的 page_token/,
+      ],
+      [
+        "重复 page_token 死循环",
+        {
+          pages: {
+            "": { items: [taskRow("t_p1", "第一页任务")], has_more: true, page_token: "dup_tk" },
+            dup_tk: { items: [taskRow("t_p2", "第二页任务")], has_more: true, page_token: "dup_tk" },
+          },
+        },
+        /缺失或重复的 page_token/,
+      ],
+      [
+        "truncated=true 被截断",
+        { pages: { "": { items: [taskRow("t_p1", "第一页任务")], has_more: false, truncated: true } } },
+        /截断/,
+      ],
+      [
+        "返回结构改名（tasks 替代 items）",
+        { pages: { "": { tasks: [taskRow("t_p1", "第一页任务")], has_more: false } } },
+        /缺少 items 字段/,
+      ],
+      [
+        "嵌套对象藏匿改名数组（result.tasks）",
+        { pages: { "": { has_more: false, result: { tasks: [taskRow("t_p1", "第一页任务")] } } } },
+        /检测到未知列表字段 result\.tasks/,
+      ],
+      [
+        "外层 has_more=false 导致未解包内层 data.items",
+        { pages: { "": { has_more: false, data: { items: [taskRow("t_p1", "第一页任务")], truncated: true } } } },
+        /检测到未知列表字段 data\.items/,
+      ],
+      [
+        "缺失 has_more 且携带 page_token",
+        { pages: { "": { items: [taskRow("t_p1", "第一页任务")], page_token: "tk_2" } } },
+        /缺少 has_more/,
+      ],
+      [
+        "pullTasks 缺失 has_more 布尔字段",
+        { pages: { "": { items: [taskRow("t_p1", "第一页任务")] } } },
+        /缺少 has_more/,
+      ],
+      [
+        "返回空对象 {}",
+        { pages: { "": {} } },
+        /缺少 has_more|缺少 items 字段/,
+      ],
+      [
+        "items 字段类型错误",
+        { pages: { "": { items: "not-an-array", has_more: false } } },
+        /无效的 items 字段/,
+      ],
+      [
+        "非 JSON 文本输出",
+        { raw_stdout: "unexpected plain text\n" },
+        /非对象结果/,
+      ],
+      [
+        "条目缺少有效 guid 字段",
+        { pages: { "": { items: [{ task_id: "t_renamed", summary: "字段改名" }], has_more: false } } },
+        /缺少有效 guid/,
+      ],
+      [
+        "条目为数组而非对象",
+        { pages: { "": { items: [["bad"]], has_more: false } } },
+        /缺少有效 guid/,
+      ],
+    ];
+    for (const [label, tasksFx, expectedErr] of badPayloads) {
+      writeIsoFx("lark.json", { tasks: tasksFx });
+      await assert.rejects(s.connectors.pullTasks(), expectedErr, `${label} 必须 fail-closed 抛错`);
+      assert.deepEqual(openTaskKeys(), ["task:t_p1", "task:t_p2", "task:t_will_done"], `${label} 不得误关任何未完成任务`);
+      assert.equal(s.store.obs("task:undefined"), undefined, `${label} 不得写入 task:undefined 脏观测`);
+    }
+
+    // 2b) 通用 paginateLark（非 requireHasMore）：IM 缺失 has_more 但带 page_token 也必须 fail-closed 抛错
+    const imCurBefore = localApp.store.get("ctx.cursor.im");
+    writeIsoFx("lark.json", {
+      at_me: { pages: { "": { messages: [{ message_id: "om_no_hm", chat_id: "oc_x", content: "@我", create_time: iso(now) }], page_token: "tk_orphan" } } },
+      p2p: [],
+      mine: [],
+      chats: {},
+    });
+    await assert.rejects(s.connectors.pullIm(), /携带 page_token 但缺少 has_more/);
+    assert.equal(localApp.store.get("ctx.cursor.im"), imCurBefore, "缺失 has_more 但带 page_token 时不得推进游标");
+
+    // 3) 完整新快照（含跨页重复 guid 去重 + 外层 truncated=false 正常解包 data）：仅关闭 t_will_done
+    writeIsoFx("lark.json", {
+      tasks: {
+        pages: {
+          "": { truncated: false, data: { items: [taskRow("t_p1", "第一页任务")], has_more: true, page_token: "tk_2" } },
+          tk_2: { items: [taskRow("t_p1", "第一页任务"), taskRow("t_p2", "第二页任务")], has_more: false },
+        },
+      },
+    });
+    const r3 = await s.connectors.pullTasks();
+    assert.equal(r3.count, 2, "跨页重复 guid 应去重计 2 条");
+    assert.deepEqual(openTaskKeys(), ["task:t_p1", "task:t_p2"]);
+    const closed = s.store.items({ status: ["done"], source: "task" }).find((it) => it.strong_key === "task:t_will_done");
+    assert.ok(closed, "完整快照中消失的旧任务应自动关闭");
+    assert.equal(closed.close_reason, "飞书任务已完成");
+
+    // 3b) 事务原子性（真正验证先前写入回滚）：addObs 失败时，先前 upsertItem 新增的任务和标题更新必须一起回滚
+    writeIsoFx("lark.json", {
+      tasks: {
+        pages: {
+          "": { data: { items: [taskRow("t_p1", "被改过的新标题"), taskRow("t_rollback_new", "应被回滚的新任务")], has_more: false } },
+        },
+      },
+    });
+    const origAddObs = s.store.addObs.bind(s.store);
+    s.store.addObs = () => {
+      throw new Error("simulated sqlite error in pullTasks addObs");
+    };
+    try {
+      await assert.rejects(s.connectors.pullTasks(), /simulated sqlite error in pullTasks addObs/);
+      assert.deepEqual(openTaskKeys(), ["task:t_p1", "task:t_p2"], "回滚后不得新增 t_rollback_new 也不得关闭 t_p2");
+      assert.equal(s.store.items({ status: ["open"], source: "task" }).find((i) => i.strong_key === "task:t_p1")?.title, "第一页任务", "t_p1 标题修改必须随事务回滚");
+      assert.equal(s.store.obs("task:t_rollback_new"), undefined, "新观测不得残留");
+    } finally {
+      s.store.addObs = origAddObs;
+    }
+
+    // 3c) 关单阶段抛错：先前写入的新任务、观测与已处理标记也必须整事务回滚
+    const origUpsertItem = s.store.upsertItem.bind(s.store);
+    s.store.upsertItem = (input, at) => {
+      if (input.status === "done") throw new Error("simulated sqlite error during auto-close");
+      return origUpsertItem(input, at);
+    };
+    try {
+      await assert.rejects(s.connectors.pullTasks(), /simulated sqlite error during auto-close/);
+      assert.deepEqual(openTaskKeys(), ["task:t_p1", "task:t_p2"], "关单阶段失败时新任务与关单必须整事务回滚");
+      assert.equal(s.store.items({ status: ["open"], source: "task" }).find((i) => i.strong_key === "task:t_p1")?.title, "第一页任务");
+      assert.equal(s.store.obs("task:t_rollback_new"), undefined, "关单失败回滚后新观测不得残留");
+    } finally {
+      s.store.upsertItem = origUpsertItem;
+    }
+
+    // 4) 合法空快照（items: []、items: null 或 Go omitempty 省略空 items 且 has_more: false）：全部完成时正确关闭剩余任务
+    writeIsoFx("lark.json", {
+      tasks: { pages: { "": { items: [], has_more: false } } },
+    });
+    const r4 = await s.connectors.pullTasks();
+    assert.equal(r4.count, 0);
+    assert.deepEqual(openTaskKeys(), [], "items: [] 空快照应关闭剩余已完成任务");
+
+    // 恢复一条再验证 Go nil 切片 `{ items: null, has_more: false }` 合法关闭
+    writeIsoFx("lark.json", {
+      tasks: { pages: { "": { data: { items: [taskRow("t_nil", "验证 nil 切片")], has_more: false } } } },
+    });
+    assert.equal((await s.connectors.pullTasks()).count, 1);
+    writeIsoFx("lark.json", {
+      tasks: { pages: { "": { items: null, has_more: false } } },
+    });
+    assert.equal((await s.connectors.pullTasks()).count, 0);
+    assert.deepEqual(openTaskKeys(), [], "items: null + has_more: false 空快照应正常关闭");
+
+    // 再验证 Go omitempty 省略 items `{ has_more: false }` 合法关闭
+    writeIsoFx("lark.json", {
+      tasks: { pages: { "": { data: { items: [taskRow("t_last", "最后一个任务")], has_more: false } } } },
+    });
+    assert.equal((await s.connectors.pullTasks()).count, 1);
+    assert.deepEqual(openTaskKeys(), ["task:t_last"]);
+    writeIsoFx("lark.json", {
+      tasks: { pages: { "": { has_more: false } } },
+    });
+    assert.equal((await s.connectors.pullTasks()).count, 0);
+    assert.deepEqual(openTaskKeys(), [], "Go omitempty 空快照（has_more=false 且无未知列表字段）应正常关闭");
+  } finally {
+    localApp?.store.db.close();
+    if (prevCtxDir === undefined) delete process.env.CTX_DIR;
+    else process.env.CTX_DIR = prevCtxDir;
+    fs.rmSync(isoDir, { recursive: true, force: true });
+  }
+});
+
+test("Understander.apply 原子性：图谱写入与 markProcessed 在同一事务中提交或一起回滚", () => {
+  const isoDir = fs.mkdtempSync(path.join(os.tmpdir(), "pa-ctx-apply-tx-"));
+  let localApp: App | undefined;
+  try {
+    const cfgFile = path.join(isoDir, "config.yaml");
+    fs.writeFileSync(
+      cfgFile,
+      JSON.stringify({
+        config_version: 2,
+        data_dir: path.join(isoDir, "data"),
+        bins: { lark: path.join(STUBS, "ctx-lark"), acpx: path.join(STUBS, "acpx"), bytedcli: path.join(STUBS, "ctx-bytedcli") },
+        harnesses: { cx: { type: "codex-exec", cmd: path.join(STUBS, "ctx-codex"), sandbox: "danger-full-access" } },
+        roles: { brain: "cx" },
+        owner: { open_id: "ou_owner" },
+        server: { enabled: false },
+        context: { harness: "cx" },
+      }),
+    );
+    localApp = createApp(loadConfig(cfgFile));
+    const s = new ContextService(localApp);
+    const now = Date.now();
+    const obs = {
+      id: "im:tx_atom_1",
+      source: "im" as const,
+      kind: "group",
+      conv: "oc_tx_atom",
+      conv_name: "事务测试群",
+      actor_id: "ou_a",
+      actor_name: "同事A",
+      is_me: false,
+      time: now - 1000,
+      text: "请今天确认一下接口方案",
+      url: "",
+      meta: {},
+    };
+    const obs2 = {
+      id: "im:tx_atom_2",
+      source: "im" as const,
+      kind: "group",
+      conv: "oc_tx_atom",
+      conv_name: "事务测试群",
+      actor_id: "ou_b",
+      actor_name: "同事B",
+      is_me: false,
+      time: now - 500,
+      text: "接口方案推迟到明天确认",
+      url: "",
+      meta: {},
+    };
+    s.store.addObs([obs, obs2]);
+    const out = {
+      projects: [{ ref: "", name: "事务测试项目", parent: "", aliases: [], refs: [], description: "测试", my_role: "", stage: "", health: "ok" as const, status: "active" as const }],
+      items: [{
+        ref: "",
+        title: "确认事务接口方案",
+        kind: "ask_me" as const,
+        project: "事务测试项目",
+        status: "open" as const,
+        priority: "high" as const,
+        due: "",
+        counterpart: "同事A",
+        next_step: "今天答复",
+        confidence: 0.9,
+        close_reason: "",
+        evidence: [{ obs_id: obs.id, quote: obs.text }],
+      }],
+      knowledge: [{ project: "事务测试项目", kind: "decision" as const, title: "采用单事务落库", content: "必须原子提交", confidence: 0.9, evidence: [{ obs_id: obs.id, quote: obs.text }] }],
+      updates: [{ project: "事务测试项目", time: new Date(now).toISOString(), summary: "发起接口确认", evidence: [{ obs_id: obs.id, quote: obs.text }] }],
+      people: [{ name: "同事A", open_id: "ou_a", relation: "研发", projects: ["事务测试项目"] }],
+      conflicts: [{
+        ref: "",
+        project: "事务测试项目",
+        topic: "接口方案确认时间",
+        claims: [
+          { claim: "今天确认", obs_id: obs.id, quote: obs.text },
+          { claim: "推迟到明天", obs_id: obs2.id, quote: obs2.text },
+        ],
+      }],
+    };
+
+    const origMark = s.store.markProcessed.bind(s.store);
+    s.store.markProcessed = () => {
+      throw new Error("simulated crash before markProcessed");
+    };
+    try {
+      assert.throws(() => s.understander.apply(out, [obs, obs2], [obs.id, obs2.id]), /simulated crash before markProcessed/);
+    } finally {
+      s.store.markProcessed = origMark;
+    }
+
+    assert.equal(s.store.findProject("事务测试项目"), undefined, "markProcessed 失败时项目写入必须随事务回滚");
+    assert.equal(s.store.items({ status: ["open", "done", "snoozed", "dismissed"] }).length, 0, "事项写入必须随事务回滚");
+    assert.equal(s.store.knowledge({}).length, 0, "知识写入必须随事务回滚");
+    assert.equal(s.store.updates({}).length, 0, "动态写入必须随事务回滚");
+    assert.equal(s.store.people().length, 0, "联系人写入必须随事务回滚");
+    assert.equal(s.store.conflicts().length, 0, "冲突写入必须随事务回滚");
+    assert.equal(s.store.pendingCount(), 2, "观测仍应保持未处理状态");
+
+    // 恢复后重新 apply：图谱与 markProcessed 一起落库
+    s.understander.apply(out, [obs, obs2], [obs.id, obs2.id]);
+    assert.ok(s.store.findProject("事务测试项目"), "恢复后项目应正常落库");
+    assert.equal(s.store.items({ status: ["open"] }).length, 1, "恢复后事项应正常落库");
+    assert.equal(s.store.people().length, 1, "恢复后联系人应正常落库");
+    assert.equal(s.store.conflicts("open").length, 1, "恢复后冲突应正常落库");
+    assert.equal(s.store.pendingCount(), 0, "恢复后观测应同步标为已处理");
+  } finally {
+    localApp?.store.db.close();
+    fs.rmSync(isoDir, { recursive: true, force: true });
+  }
+});

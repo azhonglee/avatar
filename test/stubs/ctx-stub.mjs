@@ -67,7 +67,7 @@ if (role === "lark") {
     case "im +chat-messages-list":
       ok(paged((fx.chats ?? {})[flag("--chat-id")], "messages"));
     case "task +get-my-tasks":
-      ok({ items: fx.tasks ?? [] });
+      ok(paged(fx.tasks, "items", { has_more: false }));
     case "minutes +search":
       ok(paged(fx.minutes, "items", { has_more: false }));
     case "minutes +detail":
