@@ -5,7 +5,7 @@ import type { Config } from "./config.ts";
 import { card as cardEffect, notify } from "./effects.ts";
 import type { Extensions } from "./ext.ts";
 import { enqueueJob, resolveJobPrompt } from "./jobs.ts";
-import type { Ledger } from "./ledger.ts";
+import { isDraftManagedEffect, type Ledger } from "./ledger.ts";
 import type { Store } from "./store.ts";
 
 export interface CoreDeps {
@@ -29,6 +29,7 @@ export function registerCoreCommands(commands: Commands, d: CoreDeps): void {
       if (!w) throw new CommandError("not_found", `没有这项工作：${a.id}`);
       if (w.kind === "dispatch") throw new CommandError("invalid", "派单请用“重试”或“返工”");
       if (w.kind === "delivery") throw new CommandError("invalid", "交付失败请在派单卡片重新操作（创建 PR / 合并 / 放弃）");
+      if (isDraftManagedEffect(w)) throw new CommandError("invalid", "草稿发送失败请在草稿卡片或看板重新编辑发送");
       if (!ledger.revive(a.id)) throw new CommandError("conflict", "只有失败落定的工作可以重试");
       return { ok: true, message: "已重新排队", target: a.id };
     },

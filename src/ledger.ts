@@ -95,6 +95,14 @@ export interface Step {
   ended: number | null;
 }
 
+/** 是否为草稿系统托管的对外写入 effect（由草稿卡片与草稿状态机负责重试/丢弃，不得经通用 failure 卡片或 work.retry 绕过）。 */
+export function isDraftManagedEffect(w: WorkItem): boolean {
+  if (w.kind !== "effect") return false;
+  const e = w.payload as unknown as Partial<Effect>;
+  const args = e.args as Record<string, unknown> | undefined;
+  return (typeof args?.draft_id === "string" && args.draft_id.trim().length > 0) || w.ref.startsWith("ctx-draft:");
+}
+
 export class LeaseLost extends Error {
   constructor(id: string) {
     super(`已失去 ${id} 的租约（可能被其他进程接管），放弃本次写入`);

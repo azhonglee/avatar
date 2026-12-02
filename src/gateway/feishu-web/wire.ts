@@ -1508,10 +1508,9 @@ export function decodeChatRecord(data: Uint8Array, fallbackId = "", currentOwner
     f.uint(CHAT_IS_DISSOLVED_FIELD) === 0 &&
     f.uint(CHAT_IS_DELETED_FIELD) === 0 &&
     !allowPostDenied;
-  // Role IGNORE (0) 可能在群主本人的 Chat 记录中省略成员角色，仅当 ownerId === currentOwnerId 且 role === 0 时视为群主成员，
-  // 绝不把未知 role=0 当成员，也不覆盖显式 visitor/follower (role>=2) 或 allowPost=false。
-  const isOwnerMember = !!currentOwnerId && ownerId === currentOwnerId && role === 0;
-  const member = kind === CHAT_KIND_P2P || role === 1 || isOwnerMember;
+  // 飞书 CMD 64 对普通群成员与群主均常省略 role 字段（返回 0 / IGNORE），仅显式访客/仅关注话题（role >= 2）非群成员；
+  // 配合上方 active（status === 0、未解散、未删除且未显式 allow_post = 0）共同门控可写性。
+  const member = kind === CHAT_KIND_P2P || role === 0 || role === 1;
   const supportedKind = kind === CHAT_KIND_P2P || isGroupChat(kind);
   const writable = supportedKind && active && member;
   const isSelfChat =

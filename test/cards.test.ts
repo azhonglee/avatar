@@ -416,6 +416,59 @@ test("失败告警：事件重试耗尽 → 告警卡片；卡片和私信自身
     assert.equal(!!lastCard(app, `failure:${fid}`), op === "im.send", op);
     assert.equal(failureWorthy(app.ledger.get(fid)!), op === "im.send");
   }
+  // 真实 ledger.transition 终结 effect（派发 effect.settled 而非 work.changed）：pw.reply 落 dead 必须发告警卡并在重试成功后更新同一张卡片
+  const pwDeadId = "fx:pw-reply-settled-dead";
+  app.ledger.enqueue({
+    id: pwDeadId,
+    kind: "effect",
+    ref: "chat:pw:m_settled_1",
+    payload: { op: "pw.reply", args: { chat_id: "7701", message_id: "m_settled_1", text: "测试个人回复" } },
+  });
+  app.ledger.db.prepare("UPDATE work SET lease_owner = ?, lease_until = ? WHERE id = ?").run(app.ledger.owner, Date.now() + 60_000, pwDeadId);
+  app.ledger.transition(app.ledger.get(pwDeadId)!, { state: "dead", terminal: true, error: "gateway rejected 403" });
+  const pwAlert = lastCard(app, `failure:${pwDeadId}`);
+  assert.ok(pwAlert, "pw.reply 经 effect.settled 落 dead 时必须发出失败告警卡片");
+  assert.equal(pwAlert.kind, "failure");
+  assert.match(text(pwAlert.card), /经个人 Web 回复/);
+  assert.match(text(pwAlert.card), /gateway rejected 403/);
+
+  // 重试该 pw.reply：先冲刷 revive 触发的刷新并验证「已重新排队」，再推进 done 并验证由 effect.settled 触发刷新为「已恢复」
+  assert.equal(app.ledger.revive(pwDeadId), true);
+  await svc.flush();
+  const countAfterRevive = cardFx(app, `failure:${pwDeadId}`).length;
+  assert.match(text(lastCard(app, `failure:${pwDeadId}`)!.card), /已重新排队/);
+  advance(app, pwDeadId, { state: "done", terminal: true });
+  await svc.flush();
+  const pwUpdated = lastCard(app, `failure:${pwDeadId}`);
+  assert.ok(pwUpdated);
+  assert.equal(cardFx(app, `failure:${pwDeadId}`).length, countAfterRevive + 1, "effect.settled 落定 done 后必须单独触发一次卡片刷新");
+  assert.match(text(pwUpdated.card), /已恢复/);
+
+  // 草稿托管 effect 落 dead：不发重复 failure 卡片（归草稿卡片独立承接），且 work.retry 拒绝绕过草稿状态机重试
+  const draftFxId = "fx:ctx-draft-drf_1-1000";
+  app.ledger.enqueue({
+    id: draftFxId,
+    kind: "effect",
+    ref: "ctx-draft:drf_1",
+    payload: { op: "im.send", args: { chat_id: "oc_1", text: "草稿正文", draft_id: "drf_1" } },
+  });
+  advance(app, draftFxId, { state: "dead", terminal: true });
+  assert.equal(failureWorthy(app.ledger.get(draftFxId)!), false, "草稿托管 effect 不得重复发通用失败告警卡片");
+  assert.equal(lastCard(app, `failure:${draftFxId}`), undefined);
+  await assert.rejects(
+    () => app.commands.exec("work.retry", { id: draftFxId }, { source: "card", actor: "owner" }),
+    /草稿发送失败/,
+  );
+
+  // 经真实 effect.settled 落 dead 的 card.upsert / notify 仍绝不循环告警
+  for (const op of ["card.upsert", "notify"] as const) {
+    const loopId = `fx:settled-no-loop-${op}`;
+    const payload: Effect = op === "card.upsert" ? { op, args: { key: "k", card: {} } } : { op, args: { markdown: "m" } };
+    app.ledger.enqueue({ id: loopId, kind: "effect", ref: "p", payload });
+    advance(app, loopId, { state: "dead", terminal: true });
+    assert.equal(lastCard(app, `failure:${loopId}`), undefined, `${op} 经 effect.settled 落 dead 绝不能循环告警`);
+  }
+
   // 派单出错不发失败卡（派单卡片本身会显示）
   const did = seedDispatch(app, "g_err", "executing");
   advance(app, did, { state: "errored", terminal: true, outcome: "errored", reason: "errored" });

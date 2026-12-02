@@ -893,7 +893,7 @@ describe("feishu-web protobuf & wire codec", () => {
       .finish();
     assert.equal(decodeChatRecord(peerDmRaw, "1002", "7001").isSelfChat, false);
 
-    // 3) Group writable rules: member(role=1), owner(role=0 & ownerId===owner), visitor(role=2), allowPost=0, dissolved/deleted
+    // 3) Group writable rules: member(role=1), owner/member with omitted role(role=0), visitor(role=2), thread_follower(role=3), allowPost=0, dissolved/deleted
     const memberGroup = decodeChatRecord(
       new ProtoWriter().str(1, "g1").uint(2, CHAT_KIND_GROUP).uint(CHAT_ROLE_FIELD, 1).finish(),
       "g1",
@@ -908,12 +908,13 @@ describe("feishu-web protobuf & wire codec", () => {
     );
     assert.equal(ownerIgnoreRoleGroup.writable, true);
 
+    // 真实飞书 CMD 64 对非群主的普通成员群同样常返回 role=0（IGNORE/省略），不得误判为不可写
     const nonOwnerIgnoreRole = decodeChatRecord(
       new ProtoWriter().str(1, "g3").uint(2, CHAT_KIND_GROUP).str(CHAT_OWNER_ID_FIELD, "8888").uint(CHAT_ROLE_FIELD, 0).finish(),
       "g3",
       "7001",
     );
-    assert.equal(nonOwnerIgnoreRole.writable, false);
+    assert.equal(nonOwnerIgnoreRole.writable, true);
 
     const visitorGroup = decodeChatRecord(
       new ProtoWriter().str(1, "g4").uint(2, CHAT_KIND_GROUP).str(CHAT_OWNER_ID_FIELD, "7001").uint(CHAT_ROLE_FIELD, 2).finish(),
@@ -921,6 +922,13 @@ describe("feishu-web protobuf & wire codec", () => {
       "7001",
     );
     assert.equal(visitorGroup.writable, false);
+
+    const threadFollowerGroup = decodeChatRecord(
+      new ProtoWriter().str(1, "g4b").uint(2, CHAT_KIND_GROUP).str(CHAT_OWNER_ID_FIELD, "8888").uint(CHAT_ROLE_FIELD, 3).finish(),
+      "g4b",
+      "7001",
+    );
+    assert.equal(threadFollowerGroup.writable, false);
 
     const mutedOwnerGroup = decodeChatRecord(
       new ProtoWriter()

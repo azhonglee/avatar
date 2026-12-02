@@ -2,7 +2,7 @@ import type { App } from "../app.ts";
 import type { BusEvents } from "../bus.ts";
 import { card as cardEffect, notify } from "../effects.ts";
 import type { FailureCardDescriptor } from "../ext.ts";
-import type { Effect, NotifyKind, WorkItem } from "../ledger.ts";
+import { isDraftManagedEffect, type Effect, type NotifyKind, type WorkItem } from "../ledger.ts";
 import type { CommandName } from "../platform-types.ts";
 import { consoleBaseUrl, serverToken, signLoginTicket } from "../server/url.ts";
 import { errMsg, log, truncate } from "../util.ts";
@@ -77,6 +77,12 @@ export class CardService {
   register(): void {
     const { app } = this;
     this.offs.push(app.bus.on("work.changed", (e) => this.onWork(e)));
+    // effect 终结由 ledger.transitionWith 经 effect.settled 派发（不发 work.changed），需一并订阅才能为 pw.reply/file.send 等永久失败发告警卡并在重试成功后刷新
+    this.offs.push(
+      app.bus.on("effect.settled", (e) =>
+        this.onMaybeFailure({ id: e.id, kind: "effect", ref: e.ref, state: e.state, terminal: true }),
+      ),
+    );
     if (app.cfg.events.card_actions) {
       app.events.addSubscription({ key: "card.action.trigger", as: "bot" });
     }
@@ -367,10 +373,11 @@ export class CardService {
   }
 }
 
-/** 哪些失败值得发告警卡片：卡片和私信本身的投递失败不发（否则会循环告警）。 */
+/** 哪些失败值得发告警卡片：卡片和私信本身的投递失败不发（防循环告警）；草稿托管 effect 由草稿卡片独立承接也不重复发。 */
 export function failureWorthy(w: WorkItem): boolean {
   if (w.kind === "effect") {
     if (w.reason === "unregistered") return false;
+    if (isDraftManagedEffect(w)) return false;
     const op = (w.payload as unknown as Effect).op;
     return op !== "card.upsert" && op !== "notify";
   }
