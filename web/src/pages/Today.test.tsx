@@ -269,4 +269,46 @@ describe("工作上下文", () => {
     await user.click(screen.getByRole("button", { name: "全部重置" }));
     await waitFor(() => expect(posts).toContainEqual({ name: "context.session_reset", args: {} }));
   });
+
+  it("renders single-session mode item with kind label and reset command", async () => {
+    const posts: { name: string; args: unknown }[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const ok = (v: unknown) => new Response(JSON.stringify(v), { status: 200 });
+      if (init?.method === "POST") {
+        posts.push({ name: url.split("/").pop()!, args: JSON.parse(String(init.body)).args });
+        return ok({ ok: true, message: "已重置", target: "" });
+      }
+      if (url === "/api/meta") return ok(meta);
+      if (url === "/api/context/today") {
+        const t = today();
+        t.status.session_mode = "single";
+        t.status.sessions = [
+          {
+            scope: "single",
+            kind: "single",
+            project_id: "",
+            title: "Avatar · 工作上下文",
+            harness: "doubao",
+            session_id: "s_single_1",
+            turns: 7,
+            max_turns: 60,
+            created: Date.now() - 3600_000,
+            updated: Date.now() - 60_000,
+            expires_at: Date.now() + 23 * 3600_000,
+          },
+        ];
+        return ok(t);
+      }
+      return ok({});
+    });
+    const user = userEvent.setup();
+    renderAt("/");
+    const titleEl = await screen.findByText("Avatar · 工作上下文");
+    expect(titleEl.getAttribute("title")).toContain("单会话");
+    expect(screen.getByText(/7\/60 轮/)).toBeTruthy();
+
+    await user.click(screen.getByRole("button", { name: "重置" }));
+    await waitFor(() => expect(posts).toContainEqual({ name: "context.session_reset", args: { scope: "single" } }));
+  });
 });

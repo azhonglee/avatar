@@ -197,7 +197,6 @@ export class ContextService {
       if (this.cfg.context.understand) {
         // 每轮最多理解 max_convs_per_cycle 个会话批次；按图谱关注分级（直接信号 / focus 优先，digest 到点再批处理，cold 跳过）
         let budget = this.cfg.context.max_convs_per_cycle;
-        const par = this.cfg.context.understand_parallel;
         const failedInCycle = new Set<string>();
         while (budget > 0 && !signal?.aborted) {
           const plan = this.focus.planPending(Date.now(), true);
@@ -212,6 +211,9 @@ export class ContextService {
             else byScope.set(target.scope, { target, convs: [c] });
           }
           const rolling = this.sessions.isRollingEnabled(this.cfg.context.harness || this.cfg.roles.brain);
+          // single 模式下所有作用域串行共用 1 把全局锁：每轮只派发 1 批，避免多个理解批次占满 FIFO 队列阻塞主人私聊，
+          // 且每批落库后下一批立即基于最新图谱重新规划归属与选择窗口
+          const par = rolling && this.cfg.context.session.mode === "single" ? 1 : this.cfg.context.understand_parallel;
           const groups: { target: ScopeTarget; convs: typeof candidates }[] = [];
           let pickBudget = budget;
           if (rolling) {
@@ -236,10 +238,13 @@ export class ContextService {
           const results = await Promise.allSettled(groups.map((g) => this.understander.runBatch(workId, g.convs, signal, g.target)));
           if (signal?.aborted) throw new Error("aborted");
           let progress = 0;
+          let skippable = false;
+          let envError = false;
           results.forEach((res, gi) => {
             if (res.status === "fulfilled") {
               const r = res.value;
               progress += r.fresh;
+              if (r.convs.length > 0) skippable = true;
               budget -= Math.max(1, r.convs.length);
               rep.convs += r.convs.length;
               rep.created += r.created.length;
@@ -260,6 +265,7 @@ export class ContextService {
             log("warn", "理解批次失败", { err: reason, scope: groups[gi].target.scope, convs: failedConvs.map((c) => c.conv_name) });
             // 只在模型输出无法解析时按会话累计失败并在第 3 次跳过；spawn ENOENT / 超时 / 无输出等环境故障保留待处理，修复后继续跑
             if (res.reason instanceof UnderstandParseError) {
+              skippable = true;
               for (const c of failedConvs) {
                 const n = Number(kv.get(`ctx.fail.${c.conv}`) ?? 0) + 1;
                 kv.set(`ctx.fail.${c.conv}`, String(n));
@@ -268,9 +274,13 @@ export class ContextService {
                   log("warn", "会话理解连续失败，已跳过", { conv: c.conv_name, skipped, err: reason });
                 }
               }
+            } else {
+              envError = true;
             }
           });
-          if (!progress) break; // 本轮全部失败或没有进展：等下一轮
+          // 本轮无实质进展时：若遇到环境/上游故障或未消费任何会话，立即停本轮；
+          // 单会话解析失败（已进 failedInCycle）或空新鲜观测（已 skipConv）继续处理本轮其余健康会话，避免 single 模式 par=1 队头饿死
+          if (!progress && (envError || !skippable)) break;
         }
       }
       relinkMeegoItems(this.store);

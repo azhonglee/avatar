@@ -225,7 +225,7 @@ export interface CtxConvFocusView {
 
 export interface CtxSessionView {
   scope: string;
-  kind: "brain" | "project" | "global";
+  kind: "single" | "brain" | "project" | "global";
   project_id: string;
   title: string;
   harness: string;
@@ -246,7 +246,7 @@ export interface CtxStatus {
   deferred_convs?: number;
   totals: { projects: number; open_items: number; knowledge: number; people: number };
   understand_enabled: boolean;
-  session_mode?: "project" | "ephemeral";
+  session_mode?: "single" | "project" | "ephemeral";
   sessions?: CtxSessionView[];
   personal_web?: CtxPersonalWebStatus;
 }

@@ -132,8 +132,18 @@ export interface DraftRow {
   updated: number;
 }
 
+/** 单会话模式下逻辑作用域（brain:global / global / project:<rootId>）在共享会话中的预热状态 */
+export interface SessionScopeRow {
+  scope: string;
+  /** 预热时的共享云端会话 ID；与当前共享会话不一致即视为未预热（轮转后自动失效） */
+  session_id: string;
+  updated: number;
+  overview_hash: string;
+  project_hash: string;
+}
+
 export interface SessionRow {
-  /** 会话作用域：brain:global | project:<rootId> | global */
+  /** 会话作用域：single | brain:global | project:<rootId> | global */
   scope: string;
   /** 豆包侧边栏展示名，如 "Avatar · 全局大脑" / "Avatar · 方舟 Managed Agents" */
   title: string;
@@ -266,6 +276,10 @@ export class ContextStore {
       CREATE TABLE IF NOT EXISTS ctx_session (
         scope TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', harness TEXT NOT NULL DEFAULT '',
         session_id TEXT NOT NULL, turns INTEGER NOT NULL DEFAULT 1, created INTEGER NOT NULL, updated INTEGER NOT NULL,
+        overview_hash TEXT NOT NULL DEFAULT '', project_hash TEXT NOT NULL DEFAULT '');
+      -- 单会话模式：各逻辑作用域在共享云端会话中的预热状态（session_id 与当前共享会话一致才算已预热）
+      CREATE TABLE IF NOT EXISTS ctx_session_scope (
+        scope TEXT PRIMARY KEY, session_id TEXT NOT NULL, updated INTEGER NOT NULL,
         overview_hash TEXT NOT NULL DEFAULT '', project_hash TEXT NOT NULL DEFAULT '');
     `);
     // 迁移：子项目
@@ -1074,6 +1088,43 @@ export class ContextStore {
 
   deleteSession(scope: string): boolean {
     return Number(this.db.prepare("DELETE FROM ctx_session WHERE scope = ?").run(scope).changes) > 0;
+  }
+
+  /** 单会话模式：某逻辑作用域在共享云端会话中的预热记录 */
+  sessionScope(scope: string): SessionScopeRow | undefined {
+    const r = this.db.prepare("SELECT * FROM ctx_session_scope WHERE scope = ?").get(scope) as Row | undefined;
+    if (!r) return undefined;
+    return {
+      scope: String(r.scope),
+      session_id: String(r.session_id),
+      updated: Number(r.updated ?? 0),
+      overview_hash: String(r.overview_hash ?? ""),
+      project_hash: String(r.project_hash ?? ""),
+    };
+  }
+
+  upsertSessionScope(s: SessionScopeRow): void {
+    this.db
+      .prepare(
+        `INSERT INTO ctx_session_scope (scope, session_id, updated, overview_hash, project_hash) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(scope) DO UPDATE SET session_id = excluded.session_id, updated = excluded.updated,
+           overview_hash = excluded.overview_hash, project_hash = excluded.project_hash`,
+      )
+      .run(s.scope, s.session_id, s.updated, s.overview_hash, s.project_hash);
+  }
+
+  /** 删除单个逻辑作用域的预热记录；不传 scope 时清空全部 */
+  deleteSessionScope(scope?: string): number {
+    const r =
+      scope !== undefined
+        ? this.db.prepare("DELETE FROM ctx_session_scope WHERE scope = ?").run(scope)
+        : this.db.prepare("DELETE FROM ctx_session_scope").run();
+    return Number(r.changes);
+  }
+
+  /** 共享会话续接派生出新云端会话时，把预热记录整体迁移到新会话 */
+  rebindSessionScopes(oldSessionId: string, newSessionId: string): number {
+    return Number(this.db.prepare("UPDATE ctx_session_scope SET session_id = ? WHERE session_id = ?").run(newSessionId, oldSessionId).changes);
   }
 
   totals(): { projects: number; open_items: number; knowledge: number; people: number } {

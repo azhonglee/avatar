@@ -288,8 +288,14 @@ const Schema = z.object({
       /** 理解层项目级滚动会话（仅当理解 harness 为 doubao-cli 时生效） */
       session: z
         .object({
-          /** project = 按顶层项目复用滚动长会话（跨群连贯记忆，定时/按轮数轮转）；ephemeral = 每次新建并在结束后清理 */
-          mode: z.enum(["project", "ephemeral"]).default("project"),
+          /**
+           * project = 全局大脑 + 全局图谱 + 每个顶层项目各复用 1 个滚动长会话（跨群连贯记忆，定时/按轮数轮转）；
+           * single = 所有作用域共用 1 个滚动长会话（豆包侧边栏只占 1 行；所有调用全局串行，后台理解期间主人提问需排队；
+           *          各项目群原文与主人对话混在同一会话历史中，跨项目隔离与提示注入面弱于 project；轮数/时长上限为全部作用域共享，
+           *          建议调大 max_turns；仅单一滚动 harness（启用理解且支持滚动时优先 context.harness，否则 roles.brain）走共享会话，其他 harness 降级为无状态）；
+           * ephemeral = 每次新建并在结束后清理
+           */
+          mode: z.enum(["single", "project", "ephemeral"]).default("project"),
           /** 单个滚动会话最多连续复用轮数，达到后自动轮转新建并删旧会话 */
           max_turns: z.number().int().min(1).max(200).default(20),
           /** 单个滚动会话最长存活小时数，超过后自动轮转新建并删旧会话 */
