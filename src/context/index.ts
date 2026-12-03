@@ -735,23 +735,31 @@ export class ContextService {
    * 落定事件、每轮周期、每次读取草稿列表时都会对一遍，进程中途退出也不会卡在“发送中”。
    */
   syncDraft(id: string, render = true): void {
-    const d = this.store.draft(id);
-    if (!d || d.status !== "approved") return;
-    const fx = this.app.ledger.effectsOf(`ctx-draft:${id}`).at(-1);
-    if (fx && !fx.terminal) return;
-    if (!fx) {
-      // 确认与执行意图同一事务提交（见 context.draft_approve），「已确认」却查不到执行记录只可能是旧版本在两步之间中断
-      // （或记录已被清理）。不自动补发：标为失败，交给你核实后重新确认或丢弃
-      this.store.setDraft(d.id, { status: "failed", error: "确认时进程中断，未找到对应的执行记录，可能没有发出；请核实后重新确认或丢弃" });
-    } else if (fx.state === "done") {
-      const url = this.app.store.get(`effect.result.${fx.id}`);
-      this.store.setDraft(d.id, { status: "sent", error: "", ...(url ? { target: { ...d.target, url } } : {}) });
-      // 回复 / 评论发出去了：记一笔，不自动关闭事项，等下一轮证据（对方确认等）
-      if (d.item_id) this.store.setItemField(d.item_id, { meta: { replied_at: Date.now() } });
-    } else {
-      this.store.setDraft(d.id, { status: "failed", error: fx.error || `发送失败（${fx.state}）` });
-    }
-    if (render) this.renderDraft(d.id);
+    // 读草稿、查 outbox 与回写在同一写事务内完成，与 context.draft_approve 串行，避免覆盖并发中已重新确认或已发送的草稿
+    const changed = this.store.tx(() => {
+      const d = this.store.draft(id);
+      if (!d || d.status !== "approved") return false;
+      const fx = this.app.ledger.effectsOf(`ctx-draft:${id}`).at(-1);
+      if (fx && !fx.terminal) return false;
+      if (!fx) {
+        // 确认与执行意图同一事务提交（见 context.draft_approve），「已确认」却查不到执行记录只可能是旧版本在两步之间中断
+        // （或记录已被清理）。不自动补发：标为失败，交给你核实后重新确认或丢弃
+        const err =
+          d.kind === "kb_entry"
+            ? "确认时进程中断，未确认是否已写入知识库；请核实后重新确认或丢弃"
+            : "确认时进程中断，未找到对应的执行记录，可能没有发出；请核实后重新确认或丢弃";
+        this.store.setDraft(d.id, { status: "failed", error: err });
+      } else if (fx.state === "done") {
+        const url = this.app.store.get(`effect.result.${fx.id}`);
+        this.store.setDraft(d.id, { status: "sent", error: "", ...(url ? { target: { ...d.target, url } } : {}) });
+        // 回复 / 评论发出去了：记一笔，不自动关闭事项，等下一轮证据（对方确认等）
+        if (d.item_id) this.store.setItemField(d.item_id, { meta: { replied_at: Date.now() } });
+      } else {
+        this.store.setDraft(d.id, { status: "failed", error: fx.error || `发送失败（${fx.state}）` });
+      }
+      return true;
+    });
+    if (changed && render) this.renderDraft(id);
   }
 
   syncDrafts(): void {
@@ -1477,10 +1485,14 @@ export function registerContext(app: App): ContextService | undefined {
         const rawKind = d.target.kb_kind as KnowledgeRow["kind"] | undefined;
         const kbKind: KnowledgeRow["kind"] = rawKind && validKinds.has(rawKind) ? rawKind : "conclusion";
         let row: KnowledgeRow | undefined;
+        let curStatus = d.status;
         try {
           // 确认、写入知识、标记已写入同一事务：中途中断整体回滚，不会停在「写入中」
           row = svc.store.tx(() => {
-            if (!svc.store.casDraft(d.id, ["proposed", "failed"], "approved", content)) return undefined;
+            if (!svc.store.casDraft(d.id, ["proposed", "failed"], "approved", content)) {
+              curStatus = svc.store.draft(d.id)?.status ?? d.status;
+              return undefined;
+            }
             const r = svc.store.upsertKnowledge({
               project_id: d.project_id || d.target.project_id || "",
               kind: kbKind,
@@ -1492,12 +1504,15 @@ export function registerContext(app: App): ContextService | undefined {
             return r;
           });
         } catch (e) {
-          // 事务已回滚；只在草稿仍可确认时记下失败原因，不覆盖并发中已被处理的草稿
-          const cur = svc.store.draft(d.id);
-          if (cur && (cur.status === "proposed" || cur.status === "failed")) svc.store.setDraft(d.id, { status: "failed", error: errMsg(e) });
+          // 事务已回滚；单条原子条件更新只在草稿仍可确认时记下失败原因，不覆盖并发中已被处理的草稿，且二次写库失败不遮盖原错误
+          try {
+            svc.store.casDraft(d.id, ["proposed", "failed"], "failed", undefined, errMsg(e));
+          } catch {
+            // best-effort：保留原始异常
+          }
           throw e;
         }
-        if (!row) throw new CommandError("conflict", d.status === "sent" ? "已经写入知识库" : d.status === "discarded" ? "草稿已丢弃" : "正在写入中");
+        if (!row) throw new CommandError("conflict", curStatus === "sent" ? "已经写入知识库" : curStatus === "discarded" ? "草稿已丢弃" : "正在写入中");
         await bestEffortSyncKnowledgeToLlmWiki(app, svc.store);
         try {
           svc.renderDraft(d.id, "✅ 已确认写入知识库");
@@ -1514,14 +1529,18 @@ export function registerContext(app: App): ContextService | undefined {
         throw new CommandError("invalid", errMsg(e));
       }
       // 确认与发送意图同一事务提交：中途中断要么都没发生（仍可再次确认），要么由 outbox 接着投递，
-      // 不会留下没有发送意图、永远停在「发送中」的草稿
+      // 不会留下没有发送意图、永远停在「发送中」的草稿；CAS 已保证单次确认唯一，省略时间去重键避免同毫秒重试碰撞
+      let curStatus = d.status;
       const approved = ledger.tx(() => {
-        if (!svc.store.casDraft(d.id, ["proposed", "failed"], "approved", content)) return false;
-        ledger.emitInTx(`ctx-draft:${d.id}`, [effect], `ctx-draft-${d.id}-${Date.now()}`);
+        if (!svc.store.casDraft(d.id, ["proposed", "failed"], "approved", content)) {
+          curStatus = svc.store.draft(d.id)?.status ?? d.status;
+          return false;
+        }
+        ledger.emitInTx(`ctx-draft:${d.id}`, [effect]);
         return true;
       });
       if (!approved) {
-        throw new CommandError("conflict", d.status === "sent" ? "已经发送过了" : d.status === "discarded" ? "草稿已丢弃" : "正在发送中");
+        throw new CommandError("conflict", curStatus === "sent" ? "已经发送过了" : curStatus === "discarded" ? "草稿已丢弃" : "正在发送中");
       }
       return ok(d.kind === "weekly_report" ? "正在新建文档" : "正在以你的身份发送", d.id);
     },

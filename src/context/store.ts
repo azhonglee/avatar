@@ -1000,10 +1000,10 @@ export class ContextStore {
   }
 
   /** 草稿状态的比较并交换：只有当前状态在 from 里才改（卡片和控制台同时操作只有一次生效） */
-  casDraft(id: string, from: DraftRow["status"][], to: DraftRow["status"], content?: string): boolean {
+  casDraft(id: string, from: DraftRow["status"][], to: DraftRow["status"], content?: string, error = ""): boolean {
     const r = this.db
-      .prepare(`UPDATE ctx_draft SET status = ?, content = COALESCE(?, content), error = '', updated = ? WHERE id = ? AND status IN (${from.map(() => "?").join(",")})`)
-      .run(to, content ?? null, Date.now(), id, ...from);
+      .prepare(`UPDATE ctx_draft SET status = ?, content = COALESCE(?, content), error = ?, updated = ? WHERE id = ? AND status IN (${from.map(() => "?").join(",")})`)
+      .run(to, content ?? null, error, Date.now(), id, ...from);
     return Number(r.changes) > 0;
   }
 
