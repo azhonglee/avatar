@@ -143,7 +143,7 @@ export interface SessionScopeRow {
 }
 
 export interface SessionRow {
-  /** 会话作用域：brain:global | project:<rootId> | global */
+  /** 会话作用域：single | brain:global | project:<rootId> | global */
   scope: string;
   /** 豆包侧边栏展示名，如 "Avatar · 全局大脑" / "Avatar · 方舟 Managed Agents" */
   title: string;
@@ -1115,20 +1115,16 @@ export class ContextStore {
 
   /** 删除单个逻辑作用域的预热记录；不传 scope 时清空全部 */
   deleteSessionScope(scope?: string): number {
-    const r = scope
-      ? this.db.prepare("DELETE FROM ctx_session_scope WHERE scope = ?").run(scope)
-      : this.db.prepare("DELETE FROM ctx_session_scope").run();
+    const r =
+      scope !== undefined
+        ? this.db.prepare("DELETE FROM ctx_session_scope WHERE scope = ?").run(scope)
+        : this.db.prepare("DELETE FROM ctx_session_scope").run();
     return Number(r.changes);
   }
 
   /** 共享会话续接派生出新云端会话时，把预热记录整体迁移到新会话 */
   rebindSessionScopes(oldSessionId: string, newSessionId: string): number {
     return Number(this.db.prepare("UPDATE ctx_session_scope SET session_id = ? WHERE session_id = ?").run(newSessionId, oldSessionId).changes);
-  }
-
-  /** 共享会话轮转/重建后，清理不再属于当前共享会话的预热记录 */
-  pruneSessionScopes(keepSessionId: string): number {
-    return Number(this.db.prepare("DELETE FROM ctx_session_scope WHERE session_id != ?").run(keepSessionId).changes);
   }
 
   totals(): { projects: number; open_items: number; knowledge: number; people: number } {

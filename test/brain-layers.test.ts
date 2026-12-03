@@ -1151,15 +1151,441 @@ describe("核心 Brain 两层能力与项目级滚动会话", () => {
       await getDeliveryBot(app)!.handle("重置后提问", { signal: new AbortController().signal, attempt: 1, messageId: "single-b3b" });
       const newSid = svc.store.session(SINGLE_SCOPE)!.session_id;
       assert.equal(prompts().at(-1)!.resumeId, "");
+      assert.ok(svc.store.sessionScope(BRAIN_GLOBAL_SCOPE), "切换前共享会话预热行应真实存在");
 
       // 8) 切回 project 模式：共享会话被清理，大脑重新使用自己的作用域会话
       app.cfg.context.session.mode = "project";
       await getDeliveryBot(app)!.handle("切换后提问", { signal: new AbortController().signal, attempt: 1, messageId: "single-b4" });
       assert.ok(stub.readCalls().some((c) => c.cmd === "delete" && c.sessionId === newSid), "切回 project 后必须清理遗留共享会话");
       assert.equal(svc.store.session(SINGLE_SCOPE), undefined);
-      assert.equal(svc.store.sessionScope(scopeMa.scope), undefined, "共享会话预热状态应一并清理");
+      assert.equal(svc.store.sessionScope(BRAIN_GLOBAL_SCOPE), undefined, "共享会话预热状态应一并清理");
       assert.ok(svc.store.session(BRAIN_GLOBAL_SCOPE));
       assert.equal(prompts().at(-1)!.resumeId, "");
+    } finally {
+      app.store.db.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("single 模式并发与边界回归：cycle 串行化、热切换 TOCTOU/在途冷启动清理、等锁与跨模式 reset、singleHarness 回退、轮转与续接失败清预热、空串保护", async () => {
+    const dir = makeTmp("pa-brain-single-edge-");
+    const stub = makeDoubaoStub(dir);
+    const { app, svc } = makeBrainApp(dir, stub.script, { mode: "single", max_turns: 20 });
+    try {
+      const now = Date.now();
+
+      // M1) cycle() 在 single 模式下有效并发收束为 1，避免多批同时排队占满全局锁阻塞主人私聊，且仍能顺序处理全部待理解项目
+      app.cfg.context.understand_parallel = 4;
+      const pA = svc.store.upsertProject({ name: "核心引擎 Alpha", stage: "开发中", health: "ok" }, now);
+      const pB = svc.store.upsertProject({ name: "独立沙箱 Beta", stage: "联调中", health: "ok" }, now);
+      svc.store.setConvPref("oc_alpha", "核心引擎 Alpha 研发群", "focus");
+      svc.store.setConvPref("oc_beta", "独立沙箱 Beta 联调群", "focus");
+      svc.store.addObs([
+        { id: "im:cy_a", source: "im", kind: "group", conv: "oc_alpha", conv_name: "核心引擎 Alpha 研发群", actor_id: "ou_1", actor_name: "甲", is_me: false, time: now - 30_000, text: "Alpha 本周发布", url: "", meta: { chat_type: "group" } },
+        { id: "im:cy_b", source: "im", kind: "group", conv: "oc_beta", conv_name: "独立沙箱 Beta 联调群", actor_id: "ou_2", actor_name: "乙", is_me: false, time: now - 20_000, text: "Beta 联调通过", url: "", meta: { chat_type: "group" } },
+      ]);
+      const origPullAll = svc.connectors.pullAll.bind(svc.connectors);
+      const origRunBatch = svc.understander.runBatch.bind(svc.understander);
+      let inFlightBatches = 0;
+      let maxConcurrentBatches = 0;
+      svc.connectors.pullAll = async () => [];
+      svc.understander.runBatch = async (...args) => {
+        inFlightBatches++;
+        maxConcurrentBatches = Math.max(maxConcurrentBatches, inFlightBatches);
+        try {
+          return await origRunBatch(...args);
+        } finally {
+          inFlightBatches--;
+        }
+      };
+      try {
+        const rep = await svc.cycle("w-single-cycle");
+        assert.equal(maxConcurrentBatches, 1, "single 模式下 cycle() 每轮只应派发 1 批，避免多批并发占满全局锁");
+        assert.equal(rep.convs, 2, "串行逐批仍应处理完本轮所有待理解项目");
+        assert.ok(svc.store.sessionScope(projectScope(pA.id)));
+        assert.ok(svc.store.sessionScope(projectScope(pB.id)));
+      } finally {
+        svc.connectors.pullAll = origPullAll;
+        svc.understander.runBatch = origRunBatch;
+      }
+
+      // L2) deleteSessionScope("") 不得误清全表
+      assert.equal(svc.store.deleteSessionScope(""), 0, "传入空串不得误清全部预热记录");
+      assert.ok(svc.store.sessionScope(projectScope(pA.id)));
+
+      // L1a) single 模式下达到 max_turns 触发轮转：新建会话时必须清理其他逻辑作用域的旧预热
+      app.cfg.context.session.max_turns = 2;
+      const beforeRotSid = svc.store.session(SINGLE_SCOPE)!.session_id;
+      const rotRun = await svc.sessions.run({
+        scope: projectScope(pA.id),
+        title: "Avatar · 核心引擎 Alpha",
+        harness: "doubao",
+        invoke: async ({ isResume, resumeSessionId }) => {
+          assert.equal(isResume, false);
+          assert.equal(resumeSessionId, undefined);
+          return { ok: true, exitCode: 0, text: "ok", timedOut: false, aborted: false, sessionId: "s_rot_new" };
+        },
+        parse: (r) => r.text,
+      });
+      assert.equal(rotRun.rotated, true);
+      assert.equal(svc.store.session(SINGLE_SCOPE)?.session_id, "s_rot_new");
+      assert.equal(svc.store.sessionScope(projectScope(pA.id))?.session_id, "s_rot_new");
+      assert.equal(svc.store.sessionScope(projectScope(pB.id)), undefined, "轮转新建会话后其他作用域的旧预热记录必须被清理");
+      assert.ok(stub.readCalls().some((c) => c.cmd === "delete" && c.sessionId === beforeRotSid));
+      app.cfg.context.session.max_turns = 20;
+
+      // L1b) single 模式下续接失败回退冷启动且冷启动也失败时，ctx_session 与 ctx_session_scope 必须同时清空，不留脏行
+      let failCall = 0;
+      await assert.rejects(
+        () =>
+          svc.sessions.run({
+            scope: projectScope(pA.id),
+            title: "Avatar · 核心引擎 Alpha",
+            harness: "doubao",
+            invoke: async () => {
+              failCall++;
+              return { ok: false, exitCode: 1, text: "", timedOut: false, aborted: false };
+            },
+            parse: (r) => {
+              if (!r.ok) throw new Error("boom");
+              return r.text;
+            },
+          }),
+        /boom/,
+      );
+      assert.equal(failCall, 2, "续接失败应触发一次冷启动回退");
+      assert.equal(svc.store.session(SINGLE_SCOPE), undefined);
+      assert.equal(svc.store.sessionScope(projectScope(pA.id)), undefined, "续接失败清理共享会话时必须同步清空预热表");
+
+      // M4) singleHarness()：context.harness 非滚动（如 codex-exec）或 understand=false 时，应回退到 roles.brain，不得误把大脑降级为无状态
+      app.cfg.harnesses.codex = { type: "codex-exec", cmd: "codex", extraArgs: [], env: {} };
+      app.cfg.harnesses.doubaoAlt = { ...app.cfg.harnesses.doubao };
+      app.cfg.context.harness = "codex";
+      app.cfg.context.understand = true;
+      assert.equal(svc.sessions.singleHarness(), "doubao", "非滚动 context.harness 不得占用 singleHarness()");
+      const brainWithCodexCtx = await svc.sessions.run({
+        scope: BRAIN_GLOBAL_SCOPE,
+        title: BRAIN_GLOBAL_TITLE,
+        harness: "doubao",
+        invoke: async ({ keepSession }) => {
+          assert.equal(keepSession, true);
+          return { ok: true, exitCode: 0, text: "ok", timedOut: false, aborted: false, sessionId: "s_m4" };
+        },
+        parse: (r) => r.text,
+      });
+      assert.equal(brainWithCodexCtx.result.sessionId, "s_m4");
+      assert.equal(svc.store.session(SINGLE_SCOPE)?.session_id, "s_m4");
+
+      app.cfg.context.harness = "doubaoAlt";
+      app.cfg.context.understand = false;
+      assert.equal(svc.sessions.singleHarness(), "doubao", "关闭 understand 时 singleHarness() 应回退到 roles.brain");
+      app.cfg.context.understand = true;
+      assert.equal(svc.sessions.singleHarness(), "doubaoAlt", "启用 understand 且 context.harness 支持滚动时应优先选用 context.harness");
+      app.cfg.context.harness = "";
+
+      // M3b) single 模式下在全局锁外排队等待的调用：排队期间被 reset(scope) 后，进锁执行完毕不得回写预热状态
+      let releaseHolder!: () => void;
+      const holderGate = new Promise<void>((r) => (releaseHolder = r));
+      let holderEntered!: () => void;
+      const holderReady = new Promise<void>((r) => (holderEntered = r));
+      const holder = svc.sessions.run({
+        scope: BRAIN_GLOBAL_SCOPE,
+        title: BRAIN_GLOBAL_TITLE,
+        harness: "doubao",
+        invoke: async ({ resumeSessionId }) => {
+          holderEntered();
+          await holderGate;
+          return { ok: true, exitCode: 0, text: "ok", timedOut: false, aborted: false, sessionId: resumeSessionId };
+        },
+        parse: (r) => r.text,
+      });
+      await holderReady;
+      const queuedRun = svc.sessions.run({
+        scope: "project:queued-reset",
+        title: "Avatar · 排队重置",
+        harness: "doubao",
+        invoke: async ({ resumeSessionId }) => ({
+          ok: true,
+          exitCode: 0,
+          text: "ok",
+          timedOut: false,
+          aborted: false,
+          sessionId: resumeSessionId,
+        }),
+        parse: (r) => r.text,
+      });
+      // 等 queuedRun 越过 pruneForeignSessions 真正进入 SINGLE_SCOPE 锁队列后再触发 reset
+      await new Promise((r) => setTimeout(r, 10));
+      await svc.sessions.reset("project:queued-reset");
+      releaseHolder();
+      await Promise.all([holder, queuedRun]);
+      assert.equal(svc.store.sessionScope("project:queued-reset"), undefined, "排队等锁期间被重置的作用域执行后不得回写预热状态");
+      assert.ok(svc.store.sessionScope(BRAIN_GLOBAL_SCOPE));
+
+      // M3c) 全量 reset() 不得在拿锁前提前抹掉排队中 single 调用的预热状态；拿到锁后应完整清空会话与预热表
+      let releaseFirst!: () => void;
+      const firstGate = new Promise<void>((r) => (releaseFirst = r));
+      let firstEntered!: () => void;
+      const firstReady = new Promise<void>((r) => (firstEntered = r));
+      const firstCall = svc.sessions.run({
+        scope: "project:first",
+        title: "Avatar · First",
+        harness: "doubao",
+        invoke: async ({ resumeSessionId }) => {
+          firstEntered();
+          await firstGate;
+          return { ok: true, exitCode: 0, text: "ok", timedOut: false, aborted: false, sessionId: resumeSessionId };
+        },
+        parse: (r) => r.text,
+      });
+      await firstReady;
+      let queuedBrainIsResume: boolean | undefined;
+      const secondCall = svc.sessions.run({
+        scope: BRAIN_GLOBAL_SCOPE,
+        title: BRAIN_GLOBAL_TITLE,
+        harness: "doubao",
+        invoke: async ({ isResume, resumeSessionId }) => {
+          queuedBrainIsResume = isResume;
+          return { ok: true, exitCode: 0, text: "ok", timedOut: false, aborted: false, sessionId: resumeSessionId };
+        },
+        parse: (r) => r.text,
+      });
+      // 等 secondCall 真正排进 SINGLE_SCOPE 锁队列后，再让全量 reset() 排在它之后
+      await new Promise((r) => setTimeout(r, 10));
+      const fullResetPromise = svc.sessions.reset();
+      releaseFirst();
+      await Promise.all([firstCall, secondCall, fullResetPromise]);
+      assert.equal(queuedBrainIsResume, true, "全量 reset() 排队等锁期间不得提前抹掉前序排队调用的预热状态");
+      assert.equal(svc.store.session(SINGLE_SCOPE), undefined);
+      assert.equal(svc.store.sessionScope(BRAIN_GLOBAL_SCOPE), undefined);
+      assert.equal(svc.store.sessionScope("project:first"), undefined);
+
+      // M2a) 热切换模式 TOCTOU：pruneForeignSessions 等锁期间切回原模式时，不得误删已重新生效的会话，也不得按过期 single 模式落库
+      app.cfg.context.session.mode = "project";
+      let releaseToctou!: () => void;
+      const toctouGate = new Promise<void>((r) => (releaseToctou = r));
+      let toctouEntered!: () => void;
+      const toctouReady = new Promise<void>((r) => (toctouEntered = r));
+      const toctouProj = svc.sessions.run({
+        scope: "project:toctou",
+        title: "Avatar · TOCTOU",
+        harness: "doubao",
+        invoke: async () => {
+          toctouEntered();
+          await toctouGate;
+          return { ok: true, exitCode: 0, text: "ok", timedOut: false, aborted: false, sessionId: "s_toctou" };
+        },
+        parse: (r) => r.text,
+      });
+      await toctouReady;
+      app.cfg.context.session.mode = "single";
+      const singlePruner = svc.sessions.run({
+        scope: BRAIN_GLOBAL_SCOPE,
+        title: BRAIN_GLOBAL_TITLE,
+        harness: "doubao",
+        invoke: async () => ({ ok: true, exitCode: 0, text: "ok", timedOut: false, aborted: false, sessionId: "s_rebound_brain" }),
+        parse: (r) => r.text,
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      // 等锁期间热切回 project 模式
+      app.cfg.context.session.mode = "project";
+      releaseToctou();
+      await Promise.all([toctouProj, singlePruner]);
+      assert.equal(svc.store.session("project:toctou")?.session_id, "s_toctou", "等锁期间切回 project 后不得误删 project 会话");
+      assert.equal(svc.store.session(SINGLE_SCOPE), undefined, "等锁期间切回 project 后不得再按过期 single 模式创建共享会话");
+      assert.equal(svc.store.session(BRAIN_GLOBAL_SCOPE)?.session_id, "s_rebound_brain", "应按最新 project 模式重新派发到自身作用域");
+      assert.ok(!stub.readCalls().some((c) => c.cmd === "delete" && c.sessionId === "s_toctou"));
+      await svc.sessions.reset();
+
+      // M2a-ephemeral) single 模式下排队等锁期间热切为 ephemeral：进锁重检后释放锁并降级无状态，不再持久化或推进共享会话
+      app.cfg.context.session.mode = "single";
+      let releaseEphHolder!: () => void;
+      const ephHolderGate = new Promise<void>((r) => (releaseEphHolder = r));
+      let ephHolderEntered!: () => void;
+      const ephHolderReady = new Promise<void>((r) => (ephHolderEntered = r));
+      const ephHolder = svc.sessions.run({
+        scope: BRAIN_GLOBAL_SCOPE,
+        title: BRAIN_GLOBAL_TITLE,
+        harness: "doubao",
+        invoke: async () => {
+          ephHolderEntered();
+          await ephHolderGate;
+          return { ok: true, exitCode: 0, text: "ok", timedOut: false, aborted: false, sessionId: "s_before_eph" };
+        },
+        parse: (r) => r.text,
+      });
+      await ephHolderReady;
+      let queuedKeepSession: boolean | undefined;
+      const ephQueued = svc.sessions.run({
+        scope: "project:eph-queued",
+        title: "Avatar · EphQueued",
+        harness: "doubao",
+        invoke: async ({ keepSession, resumeSessionId }) => {
+          queuedKeepSession = keepSession;
+          assert.equal(resumeSessionId, undefined);
+          return { ok: true, exitCode: 0, text: "ok", timedOut: false, aborted: false, sessionId: "s_eph_stateless" };
+        },
+        parse: (r) => r.text,
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      app.cfg.context.session.mode = "ephemeral";
+      releaseEphHolder();
+      await Promise.all([ephHolder, ephQueued]);
+      assert.equal(queuedKeepSession, false, "等锁期间切为 ephemeral 后必须降级为无状态（keepSession=false）");
+      assert.equal(svc.store.session(SINGLE_SCOPE)?.session_id, "s_before_eph");
+      assert.equal(svc.store.session(SINGLE_SCOPE)?.turns, 1, "降级为无状态的调用不得推进共享会话轮数");
+      assert.equal(svc.store.sessionScope("project:eph-queued"), undefined);
+      await svc.sessions.reset();
+
+      // M1-starve) single 模式 par=1 时，首会话触发 UnderstandParseError 不得队头饿死同轮其他健康项目；环境错误仍应立即中断本轮
+      app.cfg.context.session.mode = "single";
+      app.cfg.context.understand_parallel = 4;
+      const pBad = svc.store.upsertProject({ name: "坏报文项目 Bad", stage: "测试", health: "ok" }, now);
+      const pGood = svc.store.upsertProject({ name: "健康项目 Good", stage: "测试", health: "ok" }, now);
+      svc.store.setConvPref("oc_bad", "坏报文项目 Bad 群", "focus");
+      svc.store.setConvPref("oc_good", "健康项目 Good 群", "focus");
+      svc.store.addObs([
+        { id: "im:bad_1", source: "im", kind: "group", conv: "oc_bad", conv_name: "坏报文项目 Bad 群", actor_id: "ou_1", actor_name: "甲", is_me: false, time: now - 16_000, text: "触发坏 JSON", url: "", meta: { chat_type: "group" } },
+        { id: "im:good_1", source: "im", kind: "group", conv: "oc_good", conv_name: "健康项目 Good 群", actor_id: "ou_2", actor_name: "乙", is_me: false, time: now - 15_000, text: "健康消息待处理", url: "", meta: { chat_type: "group" } },
+      ]);
+      const origPull2 = svc.connectors.pullAll.bind(svc.connectors);
+      const origBatch2 = svc.understander.runBatch.bind(svc.understander);
+      const visitedParseCycle: string[] = [];
+      svc.connectors.pullAll = async () => [];
+      svc.understander.runBatch = async (wid, convs, sig, scope) => {
+        visitedParseCycle.push(convs[0].conv);
+        if (convs[0].conv === "oc_bad") throw new UnderstandParseError("bad json");
+        return origBatch2(wid, convs, sig, scope);
+      };
+      try {
+        const repParse = await svc.cycle("w-single-parse-err");
+        assert.deepEqual(visitedParseCycle, ["oc_bad", "oc_good"], "首会话触发 UnderstandParseError 不得队头阻塞同轮其余健康项目");
+        assert.equal(repParse.convs, 1);
+        assert.equal(app.store.get("ctx.fail.oc_bad"), "1");
+        assert.ok(svc.store.sessionScope(projectScope(pGood.id)), "健康项目应在同一周期内完成理解");
+        assert.equal(svc.store.sessionScope(projectScope(pBad.id)), undefined);
+      } finally {
+        svc.connectors.pullAll = origPull2;
+        svc.understander.runBatch = origBatch2;
+      }
+
+      // 环境故障（非 UnderstandParseError）仍应立即熔断本轮，不继续打后续健康会话
+      svc.store.addObs([
+        { id: "im:good_2", source: "im", kind: "group", conv: "oc_good", conv_name: "健康项目 Good 群", actor_id: "ou_2", actor_name: "乙", is_me: false, time: now - 10_000, text: "环境故障后续消息", url: "", meta: { chat_type: "group" } },
+      ]);
+      const visitedEnvCycle: string[] = [];
+      svc.connectors.pullAll = async () => [];
+      svc.understander.runBatch = async (_wid, convs) => {
+        visitedEnvCycle.push(convs[0].conv);
+        throw new Error("spawn ENOENT");
+      };
+      try {
+        await svc.cycle("w-single-env-err");
+        assert.equal(visitedEnvCycle.length, 1, "遇到环境/上游故障应立即熔断本轮，不继续调用后续项目");
+      } finally {
+        svc.connectors.pullAll = origPull2;
+        svc.understander.runBatch = origBatch2;
+      }
+      await svc.sessions.reset();
+
+      // M2b) 切换模式时清理正在首次冷启动（仅在 locks 中尚未写库）的旧模式会话
+      app.cfg.context.session.mode = "project";
+      let releaseColdProj!: () => void;
+      const coldProjGate = new Promise<void>((r) => (releaseColdProj = r));
+      let coldProjEntered!: () => void;
+      const coldProjReady = new Promise<void>((r) => (coldProjEntered = r));
+      const coldProj = svc.sessions.run({
+        scope: "project:inflight-cold",
+        title: "Avatar · 在途冷启动",
+        harness: "doubao",
+        invoke: async () => {
+          coldProjEntered();
+          await coldProjGate;
+          return { ok: true, exitCode: 0, text: "ok", timedOut: false, aborted: false, sessionId: "s_inflight_cold" };
+        },
+        parse: (r) => r.text,
+      });
+      await coldProjReady;
+      assert.equal(svc.store.session("project:inflight-cold"), undefined, "冷启动结束前 ctx_session 尚无记录");
+      app.cfg.context.session.mode = "single";
+      const singleAfterSwitch = svc.sessions.run({
+        scope: BRAIN_GLOBAL_SCOPE,
+        title: BRAIN_GLOBAL_TITLE,
+        harness: "doubao",
+        invoke: async () => ({ ok: true, exitCode: 0, text: "ok", timedOut: false, aborted: false, sessionId: "s_single_clean" }),
+        parse: (r) => r.text,
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      releaseColdProj();
+      await Promise.all([coldProj, singleAfterSwitch]);
+      assert.equal(svc.store.session("project:inflight-cold"), undefined, "切换 single 后必须等待并清理旧模式在途首次冷启动会话");
+      assert.ok(stub.readCalls().some((c) => c.cmd === "delete" && c.sessionId === "s_inflight_cold"));
+      assert.deepEqual(svc.store.sessions().map((x) => [x.scope, x.session_id]), [[SINGLE_SCOPE, "s_single_clean"]]);
+
+      // M3a) 从 single 切回 project 过渡期：即便残留 ctx_session_scope，reset(scope) 仍须等待该 scope 正在进行的物理冷启动锁
+      app.cfg.context.session.mode = "project";
+      let releaseCross!: () => void;
+      const crossGate = new Promise<void>((r) => (releaseCross = r));
+      let crossEntered!: () => void;
+      const crossReady = new Promise<void>((r) => (crossEntered = r));
+      const crossRun = svc.sessions.run({
+        scope: "project:cross-reset",
+        title: "Avatar · 跨模式重置",
+        harness: "doubao",
+        invoke: async () => {
+          crossEntered();
+          await crossGate;
+          return { ok: true, exitCode: 0, text: "ok", timedOut: false, aborted: false, sessionId: "s_cross_proj" };
+        },
+        parse: (r) => r.text,
+      });
+      await crossReady;
+      // 模拟过渡期残留 ctx_session_scope 行，确认 reset(scope) 不会因该行误走单会话早退而跳过物理锁
+      svc.store.upsertSessionScope({ scope: "project:cross-reset", session_id: "s_single_stale", updated: Date.now(), overview_hash: "", project_hash: "" });
+      const crossResetP = svc.sessions.reset("project:cross-reset");
+      await new Promise((r) => setTimeout(r, 20));
+      releaseCross();
+      const [, crossResetRes] = await Promise.all([crossRun, crossResetP]);
+      assert.equal(crossResetRes.count, 1, "存在物理冷启动锁时 reset(scope) 必须等待锁并清理物理会话，不得误走单会话早退");
+      assert.equal(svc.store.session("project:cross-reset"), undefined);
+      assert.equal(svc.store.sessionScope("project:cross-reset"), undefined);
+      assert.ok(stub.readCalls().some((c) => c.cmd === "delete" && c.sessionId === "s_cross_proj"));
+
+      // L2-transition) project -> single 过渡期存在旧物理锁时，reset(scope) 走物理清理分支也须递增 primeEpochs，防止在途 single 调用回写预热
+      app.cfg.context.session.mode = "project";
+      let releaseLegacy!: () => void;
+      const legacyGate = new Promise<void>((r) => (releaseLegacy = r));
+      let legacyEntered!: () => void;
+      const legacyReady = new Promise<void>((r) => (legacyEntered = r));
+      const legacyRun = svc.sessions.run({
+        scope: "project:trans-prime",
+        title: "Avatar · 过渡预热",
+        harness: "doubao",
+        invoke: async () => {
+          legacyEntered();
+          await legacyGate;
+          return { ok: true, exitCode: 0, text: "ok", timedOut: false, aborted: false, sessionId: "s_legacy_trans" };
+        },
+        parse: (r) => r.text,
+      });
+      await legacyReady;
+      app.cfg.context.session.mode = "single";
+      const singleTransRun = svc.sessions.run({
+        scope: "project:trans-prime",
+        title: "Avatar · 过渡预热",
+        harness: "doubao",
+        invoke: async () => ({ ok: true, exitCode: 0, text: "ok", timedOut: false, aborted: false, sessionId: "s_single_trans" }),
+        parse: (r) => r.text,
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      // 此时 project:trans-prime 仍持有物理锁，reset 走物理清理分支但亦须递增 primeEpochs
+      const transResetP = svc.sessions.reset("project:trans-prime");
+      await new Promise((r) => setTimeout(r, 10));
+      releaseLegacy();
+      await Promise.all([legacyRun, singleTransRun, transResetP]);
+      assert.equal(svc.store.session("project:trans-prime"), undefined);
+      assert.equal(svc.store.session(SINGLE_SCOPE)?.session_id, "s_single_trans");
+      assert.equal(svc.store.sessionScope("project:trans-prime"), undefined, "过渡期物理 reset 同样应递增 primeEpochs，禁止在途 single 调用回写预热");
     } finally {
       app.store.db.close();
       fs.rmSync(dir, { recursive: true, force: true });

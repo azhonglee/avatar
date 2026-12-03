@@ -292,7 +292,7 @@ const Schema = z.object({
            * project = 全局大脑 + 全局图谱 + 每个顶层项目各复用 1 个滚动长会话（跨群连贯记忆，定时/按轮数轮转）；
            * single = 所有作用域共用 1 个滚动长会话（豆包侧边栏只占 1 行；所有调用全局串行，后台理解期间主人提问需排队；
            *          各项目群原文与主人对话混在同一会话历史中，跨项目隔离与提示注入面弱于 project；轮数/时长上限为全部作用域共享，
-           *          建议调大 max_turns；仅 context.harness（缺省 roles.brain）走共享会话，其他 harness 的调用降级为无状态）；
+           *          建议调大 max_turns；仅单一滚动 harness（启用理解且支持滚动时优先 context.harness，否则 roles.brain）走共享会话，其他 harness 降级为无状态）；
            * ephemeral = 每次新建并在结束后清理
            */
           mode: z.enum(["single", "project", "ephemeral"]).default("project"),

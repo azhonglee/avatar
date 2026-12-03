@@ -106,7 +106,7 @@ context:
     mode: project             # project：全局大脑 1 个 + 每个顶层活跃项目各 1 个滚动长会话；ephemeral：每次无痕新建并清理；
                               # single：所有作用域共用 1 个滚动会话（侧边栏仅 1 行）。代价：全局串行（后台理解时提问需排队）、各项目群原文与主人对话
                               # 共处同一会话历史（跨项目隔离与提示注入面弱于 project）、max_turns 由全部作用域共享（建议调到 60+）、
-                              # 仅 context.harness（缺省 roles.brain）使用共享会话，其他 harness 降级为无状态
+                              # 仅单一滚动 harness（启用理解且支持滚动时优先 context.harness，否则 roles.brain）使用共享会话，其他 harness 降级为无状态
     max_turns: 20             # 单个滚动会话最多复用轮数，达到后自动轮转并同步最新权威图谱
     max_age_hours: 24         # 单个滚动会话最长存活小时数，超时自动轮转
     delete_rotated: true      # 轮转或重置时自动删除旧云端会话，保持侧边栏每个作用域仅占 1 行
