@@ -738,8 +738,12 @@ export class ContextService {
     const d = this.store.draft(id);
     if (!d || d.status !== "approved") return;
     const fx = this.app.ledger.effectsOf(`ctx-draft:${id}`).at(-1);
-    if (!fx || !fx.terminal) return;
-    if (fx.state === "done") {
+    if (fx && !fx.terminal) return;
+    if (!fx) {
+      // 确认与执行意图同一事务提交（见 context.draft_approve），「已确认」却查不到执行记录只可能是旧版本在两步之间中断
+      // （或记录已被清理）。不自动补发：标为失败，交给你核实后重新确认或丢弃
+      this.store.setDraft(d.id, { status: "failed", error: "确认时进程中断，未找到对应的执行记录，可能没有发出；请核实后重新确认或丢弃" });
+    } else if (fx.state === "done") {
       const url = this.app.store.get(`effect.result.${fx.id}`);
       this.store.setDraft(d.id, { status: "sent", error: "", ...(url ? { target: { ...d.target, url } } : {}) });
       // 回复 / 评论发出去了：记一笔，不自动关闭事项，等下一轮证据（对方确认等）
@@ -1469,28 +1473,39 @@ export function registerContext(app: App): ContextService | undefined {
       const content = a.content?.trim() || d.content;
       if (!content.trim()) throw new CommandError("invalid", "内容不能为空");
       if (d.kind === "kb_entry") {
-        if (!svc.store.casDraft(d.id, ["proposed", "failed"], "approved", content)) {
-          throw new CommandError("conflict", d.status === "sent" ? "已经写入知识库" : d.status === "discarded" ? "草稿已丢弃" : "正在写入中");
-        }
+        const validKinds = new Set<KnowledgeRow["kind"]>(["decision", "conclusion", "doc", "howto", "fact"]);
+        const rawKind = d.target.kb_kind as KnowledgeRow["kind"] | undefined;
+        const kbKind: KnowledgeRow["kind"] = rawKind && validKinds.has(rawKind) ? rawKind : "conclusion";
+        let row: KnowledgeRow | undefined;
         try {
-          const validKinds = new Set<KnowledgeRow["kind"]>(["decision", "conclusion", "doc", "howto", "fact"]);
-          const rawKind = d.target.kb_kind as KnowledgeRow["kind"] | undefined;
-          const kbKind: KnowledgeRow["kind"] = rawKind && validKinds.has(rawKind) ? rawKind : "conclusion";
-          const row = svc.store.upsertKnowledge({
-            project_id: d.project_id || d.target.project_id || "",
-            kind: kbKind,
-            title: d.target.title || "未命名知识",
-            content,
-            confidence: 1,
+          // 确认、写入知识、标记已写入同一事务：中途中断整体回滚，不会停在「写入中」
+          row = svc.store.tx(() => {
+            if (!svc.store.casDraft(d.id, ["proposed", "failed"], "approved", content)) return undefined;
+            const r = svc.store.upsertKnowledge({
+              project_id: d.project_id || d.target.project_id || "",
+              kind: kbKind,
+              title: d.target.title || "未命名知识",
+              content,
+              confidence: 1,
+            });
+            svc.store.setDraft(d.id, { status: "sent", error: "", target: { ...d.target, knowledge_id: r.id } });
+            return r;
           });
-          svc.store.setDraft(d.id, { status: "sent", error: "", target: { ...d.target, knowledge_id: row.id } });
-          await bestEffortSyncKnowledgeToLlmWiki(app, svc.store);
-          svc.renderDraft(d.id, "✅ 已确认写入知识库");
-          return ok(`已写入知识库「${truncate(row.title, 50)}」`, row.id);
         } catch (e) {
-          svc.store.setDraft(d.id, { status: "failed", error: errMsg(e) });
+          // 事务已回滚；只在草稿仍可确认时记下失败原因，不覆盖并发中已被处理的草稿
+          const cur = svc.store.draft(d.id);
+          if (cur && (cur.status === "proposed" || cur.status === "failed")) svc.store.setDraft(d.id, { status: "failed", error: errMsg(e) });
           throw e;
         }
+        if (!row) throw new CommandError("conflict", d.status === "sent" ? "已经写入知识库" : d.status === "discarded" ? "草稿已丢弃" : "正在写入中");
+        await bestEffortSyncKnowledgeToLlmWiki(app, svc.store);
+        try {
+          svc.renderDraft(d.id, "✅ 已确认写入知识库");
+        } catch (e) {
+          // 知识已写入、草稿已标记：卡片刷新失败只记日志，不误报为命令失败
+          log("warn", "刷新知识沉淀草稿卡片失败", { draft: d.id, err: errMsg(e) });
+        }
+        return ok(`已写入知识库「${truncate(row.title, 50)}」`, row.id);
       }
       let effect: Effect;
       try {
@@ -1498,10 +1513,16 @@ export function registerContext(app: App): ContextService | undefined {
       } catch (e) {
         throw new CommandError("invalid", errMsg(e));
       }
-      if (!svc.store.casDraft(d.id, ["proposed", "failed"], "approved", content)) {
+      // 确认与发送意图同一事务提交：中途中断要么都没发生（仍可再次确认），要么由 outbox 接着投递，
+      // 不会留下没有发送意图、永远停在「发送中」的草稿
+      const approved = ledger.tx(() => {
+        if (!svc.store.casDraft(d.id, ["proposed", "failed"], "approved", content)) return false;
+        ledger.emitInTx(`ctx-draft:${d.id}`, [effect], `ctx-draft-${d.id}-${Date.now()}`);
+        return true;
+      });
+      if (!approved) {
         throw new CommandError("conflict", d.status === "sent" ? "已经发送过了" : d.status === "discarded" ? "草稿已丢弃" : "正在发送中");
       }
-      ledger.emit(`ctx-draft:${d.id}`, [effect], `ctx-draft-${d.id}-${Date.now()}`);
       return ok(d.kind === "weekly_report" ? "正在新建文档" : "正在以你的身份发送", d.id);
     },
   });
