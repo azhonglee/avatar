@@ -21,6 +21,7 @@ export interface CommandArgs {
   "dispatch.rework": { id: string; feedback: string };
   "dispatch.switch_harness": { id: string; harness: string };
   "dispatch.send_patch": { id: string };
+  "dispatch.release_session": { id: string };
   "delivery.create_pr": { id: string; title?: string; draft?: boolean };
   "delivery.merge_local": { id: string; target_branch?: string };
   "delivery.discard": { id: string };

@@ -137,6 +137,7 @@ export type CommandName =
   | "dispatch.rework"
   | "dispatch.switch_harness"
   | "dispatch.send_patch"
+  | "dispatch.release_session"
   | "delivery.create_pr"
   | "delivery.merge_local"
   | "delivery.discard"

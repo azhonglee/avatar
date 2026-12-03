@@ -26,6 +26,7 @@ import {
   runPaSetup,
   runPaUp,
 } from "./setup.ts";
+import { acpxStepSessionRetirer } from "./harness.ts";
 import { errMsg } from "./util.ts";
 
 const USAGE = `用法：pa <命令>
@@ -193,7 +194,12 @@ async function main(): Promise<void> {
     }
     const cfg = loadConfig();
     const cliFile = fileURLToPath(import.meta.url);
-    const res = await stopPaDaemon({ dataDir: cfg.dataDir, cliFile });
+    const res = await stopPaDaemon({
+      dataDir: cfg.dataDir,
+      cliFile,
+      // 超时强杀后：acpx 持久会话由脱离的 owner 执行，进程组清理覆盖不到，并发退役（cancel + sessions close）
+      retireSessions: acpxStepSessionRetirer(cfg),
+    });
     if (res.status === "not_running") {
       console.log(`personal-agent 后台进程未在运行（锁文件：${res.lockFile}）`);
     } else {

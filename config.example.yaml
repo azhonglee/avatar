@@ -161,6 +161,7 @@ delivery:
     timeout_sec: 3600
     fix_rounds: 1             # 校验不通过时返工几轮
     max_attempts: 2           # 同一阶段最多尝试几次（含进程崩溃中断），超过后落“执行出错（errored）”
+    worker_session: false     # 实验：acpx 执行者用持久会话，返工轮续接同一会话（中断重入换新会话，终态关闭）；审查者始终无状态
     repos: {}                 # 任务描述里写 “repo: 别名” 即在该仓库的独立 worktree 里执行（仅本机编辑 config.yaml 修改）
     # repos:
     #   web: ~/code/web

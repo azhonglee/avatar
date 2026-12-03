@@ -7,6 +7,8 @@ export interface Ctx {
   signal: AbortSignal;
   /** 当前状态的第几次尝试（崩溃重启后接着计数） */
   attempt: number;
+  /** 本 handler 注册时的尝试上限（与引擎判定耗尽用同一个值；handler 自行构造上下文时可缺省） */
+  maxAttempts?: number;
 }
 
 export interface Handler<P = Record<string, unknown>> {
@@ -25,8 +27,13 @@ export interface Handler<P = Record<string, unknown>> {
    * 至多一次的工作（agent 作业、自由对话）设为 false：重启后按“中断”处理，不悄悄重跑。
    */
   refundOnStop?: boolean;
-  /** 重试耗尽：给出终态和需要投递的副作用（通知、卡片更新等）。 */
+  /** 重试耗尽：给出终态和需要投递的副作用（通知、卡片更新等）。patch.error 缺省时记为最后一次错误。 */
   onExhausted(item: WorkItem<P>, lastError: string): { patch: Patch<P>; effects?: Effect[] };
+  /**
+   * 可选：重试耗尽、落终态之前调用（仍持有租约），做不能进事务的清理（如结束外部会话），并可用 ledger.transition
+   * 持久化清理结果；引擎随后重读该工作项再调用 onExhausted，让终态如实反映清理是否成功。失败只记日志。
+   */
+  beforeExhausted?(item: WorkItem<P>): Promise<void>;
 }
 
 export class Aborted extends Error {
@@ -151,11 +158,11 @@ export class Engine {
 
   private async execute(h: Handler<never>, item: WorkItem, ctrl: AbortController): Promise<void> {
     if (item.attempts > h.maxAttempts) {
-      this.exhaust(h, item, item.error || `已尝试 ${item.attempts - 1} 次（含中断）`);
+      await this.exhaust(h, item, item.error || `已尝试 ${item.attempts - 1} 次（含中断）`);
       return;
     }
     try {
-      await h.run(item as never, { signal: ctrl.signal, attempt: item.attempts });
+      await h.run(item as never, { signal: ctrl.signal, attempt: item.attempts, maxAttempts: h.maxAttempts });
       // 正常返回但没到终态：handler 已经把 next_at 写好（等待重试 / 下一阶段），释放租约
       this.ledger.release(item.id);
     } catch (e) {
@@ -178,7 +185,7 @@ export class Engine {
       const cur = this.ledger.get(item.id);
       if (!cur || cur.terminal) return;
       if (cur.attempts >= h.maxAttempts) {
-        this.exhaust(h, cur, msg);
+        await this.exhaust(h, cur, msg);
         return;
       }
       const delay = Math.min(this.opts.retryBaseMs * 2 ** (cur.attempts - 1), this.opts.retryMaxMs);
@@ -187,13 +194,22 @@ export class Engine {
     }
   }
 
-  private exhaust(h: Handler<never>, item: WorkItem, lastError: string): void {
+  private async exhaust(h: Handler<never>, item: WorkItem, lastError: string): Promise<void> {
+    let cur = item;
+    if (h.beforeExhausted) {
+      try {
+        await h.beforeExhausted(item as never);
+      } catch (e) {
+        log("warn", "重试耗尽前的清理失败", { work: item.id, err: errMsg(e) });
+      }
+      cur = this.ledger.get(item.id) ?? item;
+    }
     try {
       let finalState = "";
-      this.ledger.transitionWith(item, () => {
-        const r = h.onExhausted(item as never, lastError);
+      this.ledger.transitionWith(cur, () => {
+        const r = h.onExhausted(cur as never, lastError);
         finalState = r.patch.state ?? "";
-        return { patch: { ...r.patch, terminal: true, error: lastError }, effects: r.effects ?? [] };
+        return { patch: { ...r.patch, terminal: true, error: r.patch.error ?? lastError }, effects: r.effects ?? [] };
       });
       log("error", "工作重试耗尽", { work: item.id, state: finalState, err: lastError });
     } catch (e) {
