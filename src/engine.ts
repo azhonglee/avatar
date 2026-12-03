@@ -27,6 +27,8 @@ export interface Handler<P = Record<string, unknown>> {
   refundOnStop?: boolean;
   /** 重试耗尽：给出终态和需要投递的副作用（通知、卡片更新等）。 */
   onExhausted(item: WorkItem<P>, lastError: string): { patch: Patch<P>; effects?: Effect[] };
+  /** 可选：重试耗尽落终态的事务提交之后调用（做不能进事务的本地清理，如结束外部会话）。失败只记日志。 */
+  afterExhausted?(item: WorkItem<P>): Promise<void>;
 }
 
 export class Aborted extends Error {
@@ -151,7 +153,7 @@ export class Engine {
 
   private async execute(h: Handler<never>, item: WorkItem, ctrl: AbortController): Promise<void> {
     if (item.attempts > h.maxAttempts) {
-      this.exhaust(h, item, item.error || `已尝试 ${item.attempts - 1} 次（含中断）`);
+      await this.exhaust(h, item, item.error || `已尝试 ${item.attempts - 1} 次（含中断）`);
       return;
     }
     try {
@@ -178,7 +180,7 @@ export class Engine {
       const cur = this.ledger.get(item.id);
       if (!cur || cur.terminal) return;
       if (cur.attempts >= h.maxAttempts) {
-        this.exhaust(h, cur, msg);
+        await this.exhaust(h, cur, msg);
         return;
       }
       const delay = Math.min(this.opts.retryBaseMs * 2 ** (cur.attempts - 1), this.opts.retryMaxMs);
@@ -187,10 +189,11 @@ export class Engine {
     }
   }
 
-  private exhaust(h: Handler<never>, item: WorkItem, lastError: string): void {
+  private async exhaust(h: Handler<never>, item: WorkItem, lastError: string): Promise<void> {
+    let done: WorkItem;
     try {
       let finalState = "";
-      this.ledger.transitionWith(item, () => {
+      done = this.ledger.transitionWith(item, () => {
         const r = h.onExhausted(item as never, lastError);
         finalState = r.patch.state ?? "";
         return { patch: { ...r.patch, terminal: true, error: lastError }, effects: r.effects ?? [] };
@@ -198,6 +201,13 @@ export class Engine {
       log("error", "工作重试耗尽", { work: item.id, state: finalState, err: lastError });
     } catch (e) {
       log("error", "处理重试耗尽失败", { work: item.id, err: errMsg(e) });
+      return;
+    }
+    if (!h.afterExhausted) return;
+    try {
+      await h.afterExhausted(done as never);
+    } catch (e) {
+      log("warn", "重试耗尽后的清理失败", { work: item.id, err: errMsg(e) });
     }
   }
 

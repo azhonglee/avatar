@@ -96,6 +96,8 @@ export interface Step {
   summary: string;
   started: number;
   ended: number | null;
+  /** 外部 agent 会话（JSON；旧库迁移后为空串） */
+  session?: string;
 }
 
 /** 是否为草稿系统托管的对外写入 effect（由草稿卡片与草稿状态机负责重试/丢弃，不得经通用 failure 卡片或 work.retry 绕过）。 */
@@ -211,6 +213,8 @@ export class Ledger {
       ["tokens_out", "INTEGER NOT NULL DEFAULT 0"],
       ["cost_usd", "REAL NOT NULL DEFAULT 0"],
       ["duration_ms", "INTEGER NOT NULL DEFAULT 0"],
+      // 本步骤使用的外部 agent 会话（JSON，如 acpx 具名会话身份）；强制停机时据此结束进程组清理覆盖不到的会话执行者
+      ["session", "TEXT NOT NULL DEFAULT ''"],
     ] as const) {
       const cols = db.prepare("PRAGMA table_info(steps)").all() as { name: string }[];
       if (!cols.some((c) => c.name === col)) db.exec(`ALTER TABLE steps ADD COLUMN ${col} ${def}`);
@@ -498,6 +502,11 @@ export class Ledger {
 
   setStepPid(id: number, pid: number): void {
     this.db.prepare("UPDATE steps SET pid = ? WHERE id = ?").run(pid, id);
+  }
+
+  /** 登记本步骤使用的外部 agent 会话（JSON）。 */
+  setStepSession(id: number, session: string): void {
+    this.db.prepare("UPDATE steps SET session = ? WHERE id = ?").run(session, id);
   }
 
   endStep(id: number, status: "ok" | "failed", summary: string): void {

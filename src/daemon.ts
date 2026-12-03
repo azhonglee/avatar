@@ -107,18 +107,23 @@ function isProcessGroupAlive(pgid: number): boolean {
   }
 }
 
+/** 被停 daemon 名下仍在运行的步骤（pid 为 harness 进程组；session 为该步骤登记的外部 agent 会话 JSON）。 */
+interface OwnedRunningStep {
+  pid: number;
+  session: string;
+}
+
 /**
- * 在对被停 daemon 触发 SIGKILL 之前收集仅归属于 targetPids 的活跃 harness 进程组：
+ * 在对被停 daemon 触发 SIGKILL 之前收集仅归属于 targetPids 的运行中步骤：
  *   - 优先按 daemon.heartbeat 中的精确 owner（含 randomUUID）匹配，彻底杜绝历史遗留 PID 复用误杀；
  *   - 其次按 `${hostname}:${targetPid}:` 精确前缀匹配，不触碰并发 CLI 作业（pa dispatch / pa ask 等）；
- *   - 带 PRAGMA busy_timeout 避免被并发写入阻塞。
+ *   - 带 PRAGMA busy_timeout 避免被并发写入阻塞；旧库没有 session 列时按空串处理。
  */
-export function collectOwnedRunningHarnessGroups(dataDir: string, targetPids: ReadonlySet<number>): number[] {
+function collectOwnedRunningSteps(dataDir: string, targetPids: ReadonlySet<number>): OwnedRunningStep[] {
   const dbPath = path.join(dataDir, "state.db");
   if (!fs.existsSync(dbPath) || !targetPids.size) return [];
   const host = os.hostname();
-  const selfPgid = getDaemonProcessGroupId(process.pid);
-  const pgids = new Set<number>();
+  const out: OwnedRunningStep[] = [];
 
   try {
     const db = new DatabaseSync(dbPath, { readOnly: true });
@@ -139,13 +144,12 @@ export function collectOwnedRunningHarnessGroups(dataDir: string, targetPids: Re
         // kv 表不存在时忽略
       }
 
+      const hasSession = (db.prepare("PRAGMA table_info(steps)").all() as { name: string }[]).some((c) => c.name === "session");
       const rows = db
-        .prepare("SELECT DISTINCT pid, owner FROM steps WHERE status = 'running' AND pid > 1 AND owner != ''")
-        .all() as { pid: number; owner: string }[];
+        .prepare(`SELECT pid, owner, ${hasSession ? "session" : "'' AS session"} FROM steps WHERE status = 'running' AND owner != ''`)
+        .all() as { pid: number; owner: string; session: string }[];
 
       for (const row of rows) {
-        const pgid = row.pid;
-        if (!Number.isSafeInteger(pgid) || pgid <= 1 || pgid === process.pid || pgid === selfPgid) continue;
         const owner = String(row.owner ?? "");
         const matched = exactOwner
           ? owner === exactOwner
@@ -153,7 +157,7 @@ export function collectOwnedRunningHarnessGroups(dataDir: string, targetPids: Re
               const parts = owner.split(":");
               return parts.length >= 2 && parts[0] === host && targetPids.has(Number(parts[1]));
             })();
-        if (matched && isProcessGroupAlive(pgid)) pgids.add(pgid);
+        if (matched) out.push({ pid: Number(row.pid) || 0, session: String(row.session ?? "") });
       }
     } finally {
       db.close();
@@ -161,8 +165,23 @@ export function collectOwnedRunningHarnessGroups(dataDir: string, targetPids: Re
   } catch {
     return [];
   }
+  return out;
+}
 
+/** 被停 daemon 名下仍存活的 harness 进程组（排除自身与自身进程组）。 */
+export function collectOwnedRunningHarnessGroups(dataDir: string, targetPids: ReadonlySet<number>): number[] {
+  const selfPgid = getDaemonProcessGroupId(process.pid);
+  const pgids = new Set<number>();
+  for (const { pid } of collectOwnedRunningSteps(dataDir, targetPids)) {
+    if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid || pid === selfPgid) continue;
+    if (isProcessGroupAlive(pid)) pgids.add(pid);
+  }
   return [...pgids];
+}
+
+/** 被停 daemon 名下运行中步骤登记的外部 agent 会话（原始 JSON，去重；由调用方解析与校验）。 */
+export function collectOwnedRunningSessions(dataDir: string, targetPids: ReadonlySet<number>): string[] {
+  return [...new Set(collectOwnedRunningSteps(dataDir, targetPids).map((s) => s.session).filter(Boolean))];
 }
 
 async function terminateHarnessGroups(pgids: number[]): Promise<void> {
@@ -226,12 +245,31 @@ export function runPaSupervisor(opts: RunPaSupervisorOptions): Promise<void> {
   return runSupervisor(PA_PROFILE, opts);
 }
 
-export function stopPaDaemon(opts: StopPaDaemonOptions): Promise<StopPaDaemonResult> {
+export function stopPaDaemon(
+  opts: StopPaDaemonOptions & {
+    /**
+     * 强制终止后结束 harness 进程组清理覆盖不到的外部会话执行者（如 acpx 脱离的 queue owner）。
+     * 由装配层注入（内核不理解会话格式）；参数为运行中步骤登记的会话 JSON。失败只记日志，不影响停机结果。
+     */
+    retireSessions?: (sessions: string[]) => Promise<void>;
+  },
+): Promise<StopPaDaemonResult> {
+  const { retireSessions, ...rest } = opts;
   return stopDaemon(PA_PROFILE, {
-    ...opts,
+    ...rest,
     prepareForceKill: ({ pid, childWorkers, dataDir }) => {
-      const pgids = collectOwnedRunningHarnessGroups(dataDir, new Set<number>([pid, ...childWorkers]));
-      return () => terminateHarnessGroups(pgids);
+      const owners = new Set<number>([pid, ...childWorkers]);
+      const pgids = collectOwnedRunningHarnessGroups(dataDir, owners);
+      const sessions = retireSessions ? collectOwnedRunningSessions(dataDir, owners) : [];
+      return async () => {
+        await terminateHarnessGroups(pgids);
+        if (!sessions.length || !retireSessions) return;
+        try {
+          await retireSessions(sessions);
+        } catch {
+          // 尽力而为：会话退役失败不改变停机结果（重启接管时派单仍会 fail-closed 退役 inflight 会话）
+        }
+      };
     },
   });
 }

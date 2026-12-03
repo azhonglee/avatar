@@ -37,6 +37,12 @@ export interface HarnessRun {
   exposePaConfig?: boolean;
   /** 严格零工具隔离（用于非可信请求与对外可见个人会话）：强制 tools="none"、lark="none"、exposePaConfig=false，并拒绝无法保证零工具的 harness/extraArgs */
   strictNoTools?: boolean;
+  /**
+   * 仅 acpx：使用具名持久会话（先 `sessions ensure --name <session>`，再 `-s <session> --file -` 发本轮提示词），
+   * 而非一次性 `exec`。会话由 acpx 的脱离进程（queue owner）持有，调用方负责在用完后调用 `retireAcpxSession` 取消并关闭。
+   * 与 strictNoTools 互斥（零工具隔离禁止复用会话）。
+   */
+  session?: string;
 }
 
 /**
@@ -396,20 +402,61 @@ export async function runHarness(cfg: Config, run: HarnessRun): Promise<HarnessR
     }
     assertStrictNoToolsHarness(cfg, run.harness);
   }
+  if (run.session !== undefined) {
+    if (h.type !== "acpx") throw new Error(`harness ${run.harness}（${h.type}）不支持 acpx 持久会话`);
+    if (run.strictNoTools) throw new Error("严格零工具隔离模式禁止复用 acpx 持久会话");
+    if (!ACPX_SESSION_NAME_RE.test(run.session)) throw new Error(`非法的 acpx 会话名：${run.session}`);
+    // owner 的权限与守卫环境在首次启动时即固定，复用会话无法按次收窄；只允许执行者这一种固定画像使用
+    if (run.tools !== "write" || run.lark !== "agent") throw new Error('acpx 持久会话仅用于执行者（tools="write"、lark="agent"）');
+  }
   if (h.type === "codex-exec") return runCodexExec(cfg, run, h);
   if (h.type === "doubao-cli") return runDoubaoCli(cfg, run, h);
-  const args = ["--cwd", run.cwd, "--format", "quiet", "--timeout", String(run.timeoutSec)];
-  args.push(run.tools === "write" ? "--approve-all" : run.tools === "read" ? "--approve-reads" : "--deny-all");
-  args.push("--non-interactive-permissions", "deny");
-  if (run.tools === "none") args.push("--no-terminal");
-  if (h.model) args.push("--model", h.model);
-  args.push(...h.extraArgs);
-  if (h.agentCommand) args.push("--agent", h.agentCommand, "exec", "--file", "-");
-  else args.push(h.agent!, "exec", "--file", "-");
+  const globalArgs = ["--cwd", run.cwd, "--format", "quiet", "--timeout", String(run.timeoutSec)];
+  globalArgs.push(run.tools === "write" ? "--approve-all" : run.tools === "read" ? "--approve-reads" : "--deny-all");
+  globalArgs.push("--non-interactive-permissions", "deny");
+  if (run.tools === "none") globalArgs.push("--no-terminal");
+  if (h.model) globalArgs.push("--model", h.model);
+  globalArgs.push(...h.extraArgs);
+  const agentSel = acpxAgentSelector(h);
+  const args = run.session
+    ? [...globalArgs, ...agentSel, "-s", run.session, "--file", "-"]
+    : [...globalArgs, ...agentSel, "exec", "--file", "-"];
 
   fs.mkdirSync(run.cwd, { recursive: true });
   const env = buildHarnessEnv(cfg, run, h);
   const started = new Date().toISOString();
+  let ensureLog: string[] = [];
+  if (run.session) {
+    // 幂等确保具名会话存在（acpx 的会话提示词不会自动建会话，缺失时退出码 4）；
+    // 与提示词使用完全相同的全局参数与环境，确保脱离进程（queue owner）启动时继承同样的权限与守卫。
+    const ensureArgs = [...globalArgs, ...agentSel, "sessions", "ensure", "--name", run.session];
+    const e = await runProcess(cfg.bins.acpx, ensureArgs, {
+      cwd: run.cwd,
+      env,
+      stdinFd: "ignore",
+      timeoutMs: ACPX_SESSION_ENSURE_TIMEOUT_MS,
+      group: true,
+      signal: run.signal,
+      // 也登记 ensure 的进程组：它可能冷启动适配器，崩溃接管与强制停机时需能结束它
+      onSpawn: run.onSpawn,
+    });
+    ensureLog = [`# acpx ${ensureArgs.join(" ")}`, `# ensure exit=${e.code} timedOut=${e.timedOut}`, e.stdout.trim(), e.stderr.trim()].filter(Boolean);
+    const aborted = !!run.signal?.aborted;
+    if (e.code !== 0 || e.timedOut || aborted) {
+      fs.writeFileSync(
+        run.logFile,
+        [`# ${started} harness=${run.harness} tools=${run.tools} lark=${run.lark} cwd=${run.cwd} session=${run.session}`, ...ensureLog, "## prompt", run.prompt].join("\n"),
+      );
+      const detail = (e.stderr || e.stdout).trim();
+      return {
+        ok: false,
+        exitCode: e.code,
+        text: `acpx 会话 ${run.session} 创建失败（exit ${e.code}${e.timedOut ? "，超时" : ""}）${detail ? `：${detail.slice(0, 500)}` : ""}`,
+        timedOut: e.timedOut,
+        aborted,
+      };
+    }
+  }
   const r = await runProcess(cfg.bins.acpx, args, {
     cwd: run.cwd,
     env,
@@ -420,12 +467,21 @@ export async function runHarness(cfg: Config, run: HarnessRun): Promise<HarnessR
     signal: run.signal,
     onSpawn: run.onSpawn,
   });
+  // 会话模式下本轮提示词由脱离的 queue owner 执行，结束提交方进程组并不会停止它：任何非成功结束（中止、兜底超时、
+  // acpx 自身超时或异常退出）都显式协作式取消，再交还调用方（调用方随后可能 reset 回检查点、换会话重跑）。
+  let cancelNote = "";
+  if (run.session && (r.code !== 0 || r.timedOut || run.signal?.aborted)) {
+    const ok = await cancelAcpxSession(cfg, acpxSessionRef(cfg, run.harness, run.cwd, run.session));
+    cancelNote = `# session cancel=${ok ? "ok" : "failed"}`;
+  }
   fs.writeFileSync(
     run.logFile,
     [
-      `# ${started} harness=${run.harness} tools=${run.tools} lark=${run.lark} cwd=${run.cwd}`,
+      `# ${started} harness=${run.harness} tools=${run.tools} lark=${run.lark} cwd=${run.cwd}${run.session ? ` session=${run.session}` : ""}`,
+      ...ensureLog,
       `# acpx ${args.join(" ")}`,
       `# exit=${r.code} timedOut=${r.timedOut} aborted=${!!run.signal?.aborted}`,
+      ...(cancelNote ? [cancelNote] : []),
       "## prompt",
       run.prompt,
       "## stdout",
@@ -441,6 +497,116 @@ export async function runHarness(cfg: Config, run: HarnessRun): Promise<HarnessR
   }
   const aborted = !!run.signal?.aborted;
   return { ok: r.code === 0 && !r.timedOut && !aborted, exitCode: r.code, text: r.stdout.trim(), timedOut: r.timedOut, aborted };
+}
+
+// ───────────────────────── acpx 持久会话 ─────────────────────────
+
+/** acpx 会话名白名单（作为命令行参数传给 acpx，拒绝空白、引号、路径分隔符与以 - 开头的值）。 */
+const ACPX_SESSION_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+/** sessions ensure 的进程兜底超时：首次可能冷启动适配器（如 npx 拉包），给足时间。 */
+const ACPX_SESSION_ENSURE_TIMEOUT_MS = 180_000;
+/** cancel / close 的进程兜底超时：只做 IPC 与记录读写；需落在守护进程 90 秒优雅退出窗口内。 */
+const ACPX_SESSION_MGMT_TIMEOUT_MS = 30_000;
+/** acpx 文档约定的退出码 4：会话不存在。会话都不存在，自然不可能还有提示词在跑，cancel/close 均按已停止处理。 */
+const ACPX_EXIT_NO_SESSION = 4;
+
+/**
+ * 一个 acpx 具名会话的完整身份：acpx 按 (agent, cwd, name) 定位会话。`agent_args` 在建会话时按当时的 harness 配置
+ * （extraArgs + agent / --agent 选择器）记录下来，退役时原样使用，避免中途改了 harness 配置后 cancel/close 找错会话。
+ */
+export interface AcpxSessionRef {
+  harness: string;
+  name: string;
+  cwd: string;
+  agent_args: string[];
+}
+
+function acpxAgentSelector(h: Harness): string[] {
+  return h.agentCommand ? ["--agent", h.agentCommand] : [h.agent!];
+}
+
+/** 该 harness 能否使用 acpx 持久会话（codex-exec / doubao-cli 不经 acpx，回退为无状态调用）。 */
+export function supportsAcpxSession(cfg: Config, harnessName: string): boolean {
+  return cfg.harnesses[harnessName]?.type === "acpx";
+}
+
+/** 按当前 harness 配置构造会话身份（调用方应在建会话时持久化它）。 */
+export function acpxSessionRef(cfg: Config, harnessName: string, cwd: string, name: string): AcpxSessionRef {
+  const h = cfg.harnesses[harnessName];
+  if (!h || h.type !== "acpx") throw new Error(`harness ${harnessName} 不是 acpx 类型`);
+  return { harness: harnessName, name, cwd, agent_args: [...h.extraArgs, ...acpxAgentSelector(h)] };
+}
+
+/** 从持久化数据（账本 payload / steps 表）还原会话身份；字段不合法时返回 undefined，绝不把可疑值拼进命令行。 */
+export function parseAcpxSessionRef(v: unknown): AcpxSessionRef | undefined {
+  if (!v || typeof v !== "object") return undefined;
+  const o = v as Record<string, unknown>;
+  if (typeof o.harness !== "string" || typeof o.name !== "string" || typeof o.cwd !== "string" || !path.isAbsolute(o.cwd)) return undefined;
+  if (!ACPX_SESSION_NAME_RE.test(o.name)) return undefined;
+  if (!Array.isArray(o.agent_args) || !o.agent_args.length || !o.agent_args.every((a) => typeof a === "string")) return undefined;
+  return { harness: o.harness, name: o.name, cwd: o.cwd, agent_args: o.agent_args as string[] };
+}
+
+/** 会话管理命令：沿用建会话时记录的身份参数；环境走与 harness 相同的守卫构造（零工具、零飞书），不暴露 PA_CONFIG。 */
+async function runAcpxSessionMgmt(cfg: Config, ref: AcpxSessionRef, tail: string[]): Promise<{ ok: boolean; detail: string }> {
+  if (!ACPX_SESSION_NAME_RE.test(ref.name)) return { ok: false, detail: `非法的 acpx 会话名：${ref.name}` };
+  if (!parseAcpxSessionRef(ref)) return { ok: false, detail: "会话身份不完整" };
+  const h = cfg.harnesses[ref.harness];
+  const mgmtRun: HarnessRun = { harness: ref.harness, prompt: "", cwd: ref.cwd, tools: "none", lark: "none", timeoutSec: 30, logFile: "" };
+  const env = h ? buildHarnessEnv(cfg, mgmtRun, h) : scrubPersonalWebEnv(process.env);
+  delete env.PA_CONFIG;
+  const args = ["--cwd", ref.cwd, "--format", "quiet", ...ref.agent_args, ...tail];
+  try {
+    const r = await runProcess(cfg.bins.acpx, args, {
+      cwd: fs.existsSync(ref.cwd) ? ref.cwd : undefined,
+      env,
+      stdinFd: "ignore",
+      timeoutMs: ACPX_SESSION_MGMT_TIMEOUT_MS,
+      group: true,
+    });
+    const detail = (r.stderr || r.stdout).trim().slice(0, 300);
+    const ok = !r.timedOut && (r.code === 0 || r.code === ACPX_EXIT_NO_SESSION);
+    return { ok, detail: r.timedOut ? `超时 ${detail}` : detail };
+  } catch (e) {
+    return { ok: false, detail: errMsg(e) };
+  }
+}
+
+/** 协作式取消会话里正在跑的提示词（acpx `cancel -s`；没有在跑时 acpx 也以 0 退出）。绝不抛错。 */
+export async function cancelAcpxSession(cfg: Config, ref: AcpxSessionRef): Promise<boolean> {
+  const r = await runAcpxSessionMgmt(cfg, ref, ["cancel", "-s", ref.name]);
+  if (!r.ok) log("warn", "取消 acpx 会话提示词失败", { harness: ref.harness, session: ref.name, err: r.detail });
+  return r.ok;
+}
+
+/**
+ * 退役一个具名会话：先协作式取消在跑的提示词，再软关闭（acpx 会让 owner 发 ACP session/close 并结束适配器进程）。
+ * 绝不抛错，返回两步各自是否成功；两步都失败时调用方必须按「无法确认旧执行者已停止」保守处理（fail-closed）。
+ */
+export async function retireAcpxSession(cfg: Config, ref: AcpxSessionRef): Promise<{ cancelled: boolean; closed: boolean }> {
+  const cancelled = await cancelAcpxSession(cfg, ref);
+  const r = await runAcpxSessionMgmt(cfg, ref, ["sessions", "close", ref.name]);
+  // cancel 成功而 close 失败时，会话只是空闲泄漏（owner 会在空闲 TTL 后退出），不影响工作区安全
+  if (!r.ok) log("warn", "关闭 acpx 会话失败", { harness: ref.harness, session: ref.name, err: r.detail });
+  return { cancelled, closed: r.ok };
+}
+
+/**
+ * 供 `pa stop` / `pa down` / setup 重启等强制停机路径使用：逐个退役运行中步骤登记的会话（steps.session 原始 JSON）。
+ * 不合法的记录直接跳过，绝不拼进命令行。
+ */
+export function acpxStepSessionRetirer(cfg: Config): (sessions: string[]) => Promise<void> {
+  return async (sessions) => {
+    for (const raw of sessions) {
+      let ref: AcpxSessionRef | undefined;
+      try {
+        ref = parseAcpxSessionRef(JSON.parse(raw));
+      } catch {
+        ref = undefined;
+      }
+      if (ref) await retireAcpxSession(cfg, ref);
+    }
+  };
 }
 
 /** 守卫与透传入口需要真实可执行文件的绝对路径，否则会递归调用自己。 */

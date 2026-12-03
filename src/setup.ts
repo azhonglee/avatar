@@ -28,7 +28,7 @@ import {
 import type { DoctorCheck, DoctorReport } from "./platform-types.ts";
 import { GatewayConfigSchema, expandHomePath } from "./gateway/config.ts";
 import { ENV_NAME_RE, isLoopbackHostname, validateLoopbackGatewayUrl } from "./gateway/protocol.ts";
-import { inspectCodexSandbox, resolveBin } from "./harness.ts";
+import { acpxStepSessionRetirer, inspectCodexSandbox, resolveBin } from "./harness.ts";
 import { consoleBaseUrl, isLoopbackHost, resolveConsoleHost, serverToken, signLoginTicket } from "./server/index.ts";
 import { applyConfigYamlPatch, validateConfig, writeConfigAtomic } from "./settings.ts";
 import {
@@ -404,7 +404,13 @@ export interface SetupDeps {
   runPersonalWebSetup: (app: App, opts?: PersonalWebSetupArgs) => Promise<PersonalWebSetupSummary>;
   inspectPersonalWebGateway: (app: App, opts?: { env?: NodeJS.ProcessEnv; timeoutMs?: number }) => Promise<PersonalWebGatewayInspection>;
   startPaDaemon: (opts: { dataDir: string; cliFile: string; env?: NodeJS.ProcessEnv }) => Promise<StartPaDaemonResult>;
-  stopPaDaemon: (opts: { dataDir: string; cliFile?: string; env?: NodeJS.ProcessEnv }) => Promise<StopPaDaemonResult>;
+  stopPaDaemon: (opts: {
+    dataDir: string;
+    cliFile?: string;
+    env?: NodeJS.ProcessEnv;
+    /** 强制停机后退役运行中步骤登记的外部 agent 会话（见 daemon.ts stopPaDaemon） */
+    retireSessions?: (sessions: string[]) => Promise<void>;
+  }) => Promise<StopPaDaemonResult>;
   isPaLockHeld: (lockFile: string, env?: NodeJS.ProcessEnv) => boolean;
   readPaLockInfo: (lockFile: string) => PaLockInfo;
   sendHandshakeCard: (cfg: Config) => Promise<HandshakeSendResult>;
@@ -2432,7 +2438,7 @@ async function finalizeBootAndOverview(
           const doRestart = await io.confirm(`检测到 personal-agent 已在后台运行且${reasonText}，现在重启使其生效吗？`, true);
           if (doRestart) {
             await tuiWithSpinner(io, "正在优雅重启 personal-agent…", async (sp) => {
-              await deps.stopPaDaemon({ dataDir: cfg.dataDir, cliFile: deps.cliFile, env: childEnv });
+              await deps.stopPaDaemon({ dataDir: cfg.dataDir, cliFile: deps.cliFile, env: childEnv, retireSessions: acpxStepSessionRetirer(cfg) });
               const started = await deps.startPaDaemon({ dataDir: cfg.dataDir, cliFile: deps.cliFile, env: childEnv });
               paRestarted = true;
               paStarted = started.status === "started";
@@ -2943,7 +2949,7 @@ export async function runPaSetup(opts: PaSetupOptions = {}): Promise<PaSetupResu
               const doRestart = await io.confirm("检测到 personal-agent 正在后台运行且配置已更新，现在重启使其生效吗？", true);
               if (doRestart) {
                 await tuiWithSpinner(io, "正在优雅重启 personal-agent…", async (sp) => {
-                  await deps.stopPaDaemon({ dataDir: cfg.dataDir, cliFile: deps.cliFile, env: childEnv });
+                  await deps.stopPaDaemon({ dataDir: cfg.dataDir, cliFile: deps.cliFile, env: childEnv, retireSessions: acpxStepSessionRetirer(cfg) });
                   const started = await deps.startPaDaemon({ dataDir: cfg.dataDir, cliFile: deps.cliFile, env: childEnv });
                   paRestarted = true;
                   paStarted = started.status === "started";
@@ -3315,6 +3321,7 @@ export async function runPaDown(opts: PaUpDownOptions = {}): Promise<PaDownResul
       dataDir: cfg.dataDir,
       cliFile: deps.cliFile,
       env: childEnv,
+      retireSessions: acpxStepSessionRetirer(cfg),
     });
     if (res.status === "not_running") {
       paNotRunning = true;
