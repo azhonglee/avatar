@@ -127,6 +127,25 @@ test("派单卡片：通过验收后给出交付操作；合并/放弃带确认�
   assert.match(text(c), /✅ 准备  →  ✅ 执行  →  ✅ 验收/);
 });
 
+test("派单卡片：执行者会话无法确认已停止（session_unretired）时展示结论与带会话名的错误，并给出带二次确认的人工解除按钮", () => {
+  const c = dispatchCard(
+    dview({
+      state: "errored",
+      terminal: true,
+      reason: "session_unretired",
+      error: "无法确认执行者会话 pa-g1-abc123 已停止（acpx sessions close 未成功）",
+      actions: ["dispatch.release_session", "dispatch.retry", "dispatch.rework", "dispatch.switch_harness"],
+    }),
+    ctx,
+  );
+  assert.match(text(c), /无法确认上次的执行者会话已停止/);
+  assert.match(text(c), /pa-g1-abc123/);
+  const btn = buttonFor(c, "dispatch.release_session");
+  assert.ok(btn.confirm, "人工解除必须二次确认");
+  assert.equal(btn.type, "danger");
+  assert.ok(cmds(c).indexOf("dispatch.release_session") < cmds(c).indexOf("dispatch.retry"), "解除排在重试之前");
+});
+
 test("派单卡片：需介入 / 出错 / 取消的颜色与阶段；交付状态与 PR 链接；没有可执行命令时没有操作按钮", () => {
   const nh = dispatchCard(dview({ state: "needs_human", terminal: true, reason: "rejected", checks: [{ kind: "command", name: "校验命令", status: "fail", detail: "退出码 1" }], checksRound: 2 }), ctx);
   assert.equal((nh.header as J).template, "orange");

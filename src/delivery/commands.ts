@@ -14,11 +14,13 @@ import type { Dispatcher, DispatchPayload } from "./dispatch.ts";
 /** 派单当前可执行的命令（飞书派单卡片按钮据此显示）。 */
 export function availableActions(
   w: WorkItem<DispatchPayload>,
-  o: { delivery: DeliveryStatus; providers: number; deliveryEnabled: boolean; isLatest: boolean },
+  o: { delivery: DeliveryStatus; providers: number; deliveryEnabled: boolean; isLatest: boolean; sessionReleased?: boolean },
 ): CommandName[] {
   if (!w.terminal) return w.cancel ? [] : ["dispatch.cancel"];
   if (!o.isLatest) return []; // 只能操作该任务最新的一次派单
   const acts: CommandName[] = ["dispatch.retry", "dispatch.rework", "dispatch.switch_harness"];
+  // 终态仍带着无法确认已停止的执行者会话：给主人一个人工确认已结束的出口（否则重试会一直继承它）
+  if (w.payload.worker_session?.inflight && !o.sessionReleased) acts.push("dispatch.release_session");
   const hasBranch = !!w.payload.branch;
   const deliverable = ["accepted", "unverified", "needs_human"].includes(w.state);
   if (hasBranch && o.delivery !== "discarded") {
@@ -95,6 +97,19 @@ export function registerDispatchCommands(app: App, dispatcher: Dispatcher): void
       const w = terminalDispatch(ledger, a.id);
       const id = dispatcher.redispatch(w.ref, { reason: "手动重试", harness: w.payload.harness || undefined, from: w.id });
       return { ok: true, message: "已重新派单", target: id };
+    },
+  });
+
+  commands.register({
+    name: "dispatch.release_session",
+    title: "确认执行者会话已结束",
+    schema: S.id,
+    target: (a) => a.id,
+    run: async (a) => {
+      const w = terminalDispatch(ledger, a.id);
+      if (!w.payload.worker_session?.inflight) throw new CommandError("conflict", "该派单没有未确认停止的执行者会话");
+      const name = dispatcher.releaseWorkerSession(w);
+      return { ok: true, message: `已登记执行者会话 ${name} 由你确认已结束；重试将直接在当前工作区继续，不再尝试关闭它`, target: a.id };
     },
   });
 

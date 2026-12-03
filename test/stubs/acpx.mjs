@@ -1,11 +1,18 @@
 // acpx 桩：按提示词内容模拟不同角色的 harness 回复，并把调用记到 STUB_ACPX_LOG。
-// 会话模式（STUB_ACPX_SESSIONS 指向状态目录）：模拟 `sessions ensure/close`、`cancel -s` 与 `-s <name>` 会话提示词；
+// 会话模式（STUB_ACPX_SESSIONS 指向状态目录）：模拟 `sessions ensure/close`、`cancel -s` 与 `prompt -s <name>` 会话提示词；
 // 卡住（STUB_HANG_FILE=armed）时像真实 acpx 一样由脱离的 owner 进程执行，结束提交方进程组不会停止它，只有 cancel/close 能。
+// 与 acpx 0.23.0 实测行为对齐：
+// - 会话提示词必须带 prompt 子命令；顶层直接 `-s` 是未知选项（exit 2）。
+// - `cancel -s` 只是协作式请求：会话不存在 / 没有在跑时打印 nothing to cancel 并以 0 退出。
+// - `sessions close` 才真正结束 owner；会话不存在（或已关闭）时以 1 退出并打印 `No named session`。
 // STUB_ACPX_MGMT_FAIL=1：cancel / sessions close 一律失败且不结束 owner（模拟 owner 卡死、IPC 不通）；
+// STUB_ACPX_CLOSE_FAIL=1：只有 sessions close 失败；STUB_ACPX_CANCEL_IGNORED=1：cancel 以 0 退出但 agent 不理会（owner 继续跑）。
 // STUB_ACPX_PROMPT_EXIT=<码>：会话提示词卡住时提交方立即以该退出码返回（模拟 acpx 自身超时），owner 继续跑。
 // STUB_ACPX_MGMT_DELAY_MS=<毫秒>：与 MGMT_FAIL 合用，失败前先卡一会儿（模拟 owner 不响应直到超时）。
-// STUB_ACPX_ENSURE_FAIL_ONCE=<标记文件>：标记文件存在时 ensure 失败一次（删除标记），模拟冷启动超时。
-// 会话不存在时 cancel / close 以 4 退出（acpx 文档约定的 NO_SESSION 退出码）。
+// STUB_ACPX_ENSURE_FAIL_ONCE=<标记文件>：标记文件存在时 ensure 失败一次（删除标记），模拟冷启动超时；
+//   标记文件内容非空时只对以该内容为前缀的会话名生效（避免其它派单消耗掉这一次失败）。
+// STUB_ACPX_MGMT_FAIL_MSG=<文本>：MGMT_FAIL / CLOSE_FAIL 时输出的错误文本（默认 IPC_TIMEOUT）。
+// 调用记录里 agent_cmd 为 --agent 的值，extra 表示命令行是否带了 harness extraArgs 里的 --stub-marker。
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -29,7 +36,17 @@ const logCall = (rec) => {
   if (!process.env.STUB_ACPX_LOG) return;
   fs.appendFileSync(
     process.env.STUB_ACPX_LOG,
-    JSON.stringify({ perm, cwd, guard: process.env.PA_GUARD_PROFILE ?? "", bytedcli: process.env.PA_BYTEDCLI_REAL ?? "", head: "", ...rec }) + "\n",
+    JSON.stringify({
+      perm,
+      cwd,
+      guard: process.env.PA_GUARD_PROFILE ?? "",
+      bytedcli: process.env.PA_BYTEDCLI_REAL ?? "",
+      t: Date.now(),
+      agent_cmd: flag("--agent") ?? "",
+      extra: argv.includes("--stub-marker"),
+      head: "",
+      ...rec,
+    }) + "\n",
   );
 };
 const alive = (pid) => {
@@ -54,7 +71,7 @@ const killOwner = (s) => {
 const mgmtFail = () => {
   const ms = Number(process.env.STUB_ACPX_MGMT_DELAY_MS || 0);
   if (ms > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-  process.stderr.write("[acpx] error: IPC_TIMEOUT owner not responding\n");
+  process.stderr.write(`${process.env.STUB_ACPX_MGMT_FAIL_MSG || "[acpx] error: IPC_TIMEOUT owner not responding"}\n`);
   process.exit(1);
 };
 const sIdx = argv.indexOf("sessions");
@@ -65,7 +82,8 @@ if (sIdx >= 0) {
   if (sub === "ensure") {
     const name = flag("--name");
     const once = process.env.STUB_ACPX_ENSURE_FAIL_ONCE;
-    if (once && fs.existsSync(once)) {
+    const onlyFor = once && fs.existsSync(once) ? fs.readFileSync(once, "utf8").trim() : "";
+    if (once && fs.existsSync(once) && (!onlyFor || name.startsWith(onlyFor))) {
       fs.rmSync(once);
       logCall({ op: "ensure", agent, session: name, failed: true });
       process.stderr.write("[acpx] error: ADAPTER_START_TIMEOUT\n");
@@ -80,15 +98,15 @@ if (sIdx >= 0) {
   }
   if (sub === "close") {
     const name = argv[sIdx + 2];
-    if (process.env.STUB_ACPX_MGMT_FAIL === "1") {
+    if (process.env.STUB_ACPX_MGMT_FAIL === "1" || process.env.STUB_ACPX_CLOSE_FAIL === "1") {
       logCall({ op: "close", agent, session: name, killed: false, failed: true });
       mgmtFail();
     }
     const s = readSess(name);
-    if (!s) {
+    if (!s || s.closed) {
       logCall({ op: "close", agent, session: name, killed: false, missing: true });
-      process.stderr.write(`[acpx] error: NO_SESSION session ${name} not found\n`);
-      process.exit(4);
+      process.stderr.write(`[acpx] error: RUNTIME No named session ${name} for cwd ${cwd}\n`);
+      process.exit(1);
     }
     const killed = killOwner(s);
     writeSess({ ...s, closed: true, owner_pid: 0 });
@@ -106,10 +124,15 @@ if (cIdx >= 0) {
     mgmtFail();
   }
   const s = readSess(name);
-  if (!s) {
+  if (!s || s.closed) {
     logCall({ op: "cancel", agent, session: name, killed: false, missing: true });
-    process.stderr.write(`[acpx] error: NO_SESSION session ${name} not found\n`);
-    process.exit(4);
+    process.stdout.write("nothing to cancel\n");
+    process.exit(0);
+  }
+  if (process.env.STUB_ACPX_CANCEL_IGNORED === "1") {
+    logCall({ op: "cancel", agent, session: name, killed: false, ignored: true, owner_pid: s.owner_pid ?? 0 });
+    process.stdout.write("cancel requested\n");
+    process.exit(0);
   }
   const killed = killOwner(s);
   if (s) writeSess({ ...s, owner_pid: 0 });
@@ -118,9 +141,15 @@ if (cIdx >= 0) {
   process.exit(0);
 }
 
+const pIdx = argv.indexOf("prompt");
+if (argv.includes("-s") && pIdx < 0) {
+  // acpx 0.23.0：会话提示词必须走 prompt 子命令，顶层 -s 是未知选项
+  process.stderr.write("error: unknown option '-s'\n");
+  process.exit(2);
+}
 const prompt = fs.readFileSync(0, "utf8");
-const session = flag("-s");
-const agent = session ? argv[argv.indexOf("-s") - 1] : argv[argv.indexOf("exec") - 1];
+const session = pIdx >= 0 ? flag("-s") : undefined;
+const agent = pIdx >= 0 ? argv[pIdx - 1] : argv[argv.indexOf("exec") - 1];
 let turn = 0;
 if (session) {
   const s = readSess(session);

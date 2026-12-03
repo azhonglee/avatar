@@ -197,7 +197,7 @@ async function main(): Promise<void> {
     const res = await stopPaDaemon({
       dataDir: cfg.dataDir,
       cliFile,
-      // 超时强杀后：acpx 持久会话由脱离的 owner 执行，进程组清理覆盖不到，逐个协作式取消并关闭
+      // 超时强杀后：acpx 持久会话由脱离的 owner 执行，进程组清理覆盖不到，并发退役（cancel + sessions close）
       retireSessions: acpxStepSessionRetirer(cfg),
     });
     if (res.status === "not_running") {

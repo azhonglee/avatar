@@ -130,7 +130,7 @@ const DispatchSchema = z.object({
   /** 同一阶段最多尝试几次（含进程崩溃中断）；超过后落到 `errored` */
   max_attempts: z.number().int().min(1).default(2),
   /**
-   * 实验：acpx 类执行者使用具名持久会话（`sessions ensure` + `-s`）而非一次性 `exec`，返工轮次续接同一会话、只发审查意见；
+   * 实验：acpx 类执行者使用具名持久会话（`sessions ensure` + `prompt -s`）而非一次性 `exec`，返工轮次续接同一会话、只发审查意见；
    * 中断或失败重入时退役旧会话（cancel + close）并换新会话，终态关闭会话。codex-exec / doubao-cli 不受影响；审查者始终无状态。
    */
   worker_session: z.boolean().default(false),

@@ -166,6 +166,42 @@ test("引擎：崩溃中断计入尝试次数——至多一次的工作被接�
   assert.equal(ledger.get("j")!.state, "errored");
 });
 
+test("引擎：beforeExhausted 在落终态之前执行（仍持租约），可持久化清理结果；onExhausted 看到的是重读后的工作项", async (t) => {
+  const { ledger, engine } = setup(t);
+  const order: string[] = [];
+  engine.register<{ session?: string; cleaned?: boolean }>({
+    kind: "job",
+    concurrency: 1,
+    maxAttempts: 1,
+    async run() {
+      throw new Error("boom");
+    },
+    async beforeExhausted(item) {
+      order.push(`before:terminal=${ledger.get(item.id)!.terminal}`);
+      // 清理失败的一项保留标记；成功的写回
+      if (item.id === "ok") ledger.transition(item, { payload: { cleaned: true } });
+    },
+    onExhausted(item, err) {
+      order.push(`exhausted:${item.id}:${item.payload.cleaned ? "cleaned" : "dirty"}`);
+      return item.payload.cleaned ? { patch: { state: "errored" } } : { patch: { state: "errored", reason: "dirty", error: `清理失败；${err}` } };
+    },
+  });
+  ledger.enqueue({ id: "ok", kind: "job", payload: { session: "s1" } });
+  ledger.enqueue({ id: "bad", kind: "job", payload: { session: "s2" } });
+  // bad：前任在最后一次尝试中崩溃，下一次领取直接走耗尽分支
+  ledger.db.prepare("UPDATE work SET attempts = 1, lease_owner = ?, lease_until = ? WHERE id = 'bad'").run(`${os.hostname()}:${deadPid()}:dead`, Date.now() + 3_600_000);
+  await engine.drain(["job"]);
+  assert.deepEqual(order.filter((o) => o.startsWith("before")), ["before:terminal=false", "before:terminal=false"], "落终态之前调用");
+  assert.ok(order.includes("exhausted:ok:cleaned"), "onExhausted 看到 beforeExhausted 写回的结果");
+  assert.ok(order.includes("exhausted:bad:dirty"));
+  const ok = ledger.get("ok")!;
+  assert.equal(ok.terminal, true);
+  assert.equal(ok.error, "boom", "patch 未给 error 时记为最后一次错误");
+  const bad = ledger.get("bad")!;
+  assert.equal(bad.reason, "dirty");
+  assert.match(bad.error, /^清理失败；/, "patch.error 覆盖默认错误");
+});
+
 test("引擎：优雅退出中止执行、不计入尝试次数；取消在下一次领取时由 handler 收尾", async (t) => {
   const { ledger, engine } = setup(t, { leaseMs: 400 });
   let started = 0;

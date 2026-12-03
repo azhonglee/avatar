@@ -150,13 +150,14 @@ export interface DispatchPayload {
   delivery_rev?: number;
   /**
    * 实验（delivery.dispatch.worker_session）：执行者的 acpx 具名持久会话。返工轮次续接同一会话（执行者保留上一轮上下文）；
-   * `inflight` 在发出提示词前先落库，重入时仍为 true 说明上次被中断或失败，此时先退役旧会话（取消 + 关闭）再换新会话，
-   * 因为工作区会被 reset 回本轮检查点，旧会话的记忆与工作区已不一致。
+   * `inflight` 在发出提示词前先落库，重入时仍为 true 说明上次被中断或失败且未确认关闭，此时先退役旧会话（取消 + 关闭）
+   * 再换新会话，因为工作区会被 reset 回本轮检查点，旧会话的记忆与工作区已不一致。终态仍带着 inflight 会话（无法确认已停止）
+   * 时，重新派单 / 同 ref 新派单会继承它，在碰同一个工作区之前先退役。
    */
   worker_session?: WorkerSession;
 }
 
-/** 执行者会话：acpx 会话完整身份（含建会话时的 agent 参数）+ 进度标记。 */
+/** 执行者会话：acpx 会话身份（定位选择器 + 续接指纹）+ 进度标记。 */
 export interface WorkerSession extends AcpxSessionRef {
   /** 已成功完成的轮数（>0 时本轮按续接提示词发送） */
   turns: number;
@@ -164,11 +165,36 @@ export interface WorkerSession extends AcpxSessionRef {
 }
 
 /**
- * 上一轮留下的（空闲）执行者会话能否在本轮续接：开关仍开着，且工作目录与 acpx 身份参数（agent 选择器 + extraArgs）
+ * 上一轮留下的（空闲）执行者会话能否在本轮续接：开关仍开着，工作目录、agent 选择器与续接指纹（--model、extraArgs）
  * 与建会话时完全一致。否则续接轮会按当前配置悄悄另建会话，而退役仍按记录的旧身份执行、找错对象。
  */
-export function idleWorkerSessionReusable(ws: WorkerSession, cur: { useSession: boolean; cwd: string; agentArgs: string[] }): boolean {
-  return cur.useSession && ws.cwd === cur.cwd && JSON.stringify(ws.agent_args) === JSON.stringify(cur.agentArgs);
+export function idleWorkerSessionReusable(
+  ws: WorkerSession,
+  cur: { useSession: boolean; cwd: string; ref?: Pick<AcpxSessionRef, "selector" | "fingerprint"> },
+): boolean {
+  if (!cur.useSession || !cur.ref || ws.cwd !== cur.cwd) return false;
+  return JSON.stringify(ws.selector) === JSON.stringify(cur.ref.selector) && JSON.stringify(ws.fingerprint) === JSON.stringify(cur.ref.fingerprint);
+}
+
+const releasedKey = (name: string) => `dispatch.worker_session_released.${name}`;
+
+/** 主人已人工确认该执行者会话已结束（经 dispatch.release_session 命令登记），不再继承、不再要求退役成功。 */
+export function workerSessionReleased(store: Store, name: string): boolean {
+  return !!store.get(releasedKey(name));
+}
+
+/** 上一项派单终态时仍带着无法确认已停止的执行者会话：新派单（同 ref、同工作区）继承它，动工作区前先退役。 */
+function inheritUnretiredSession(last: WorkItem<DispatchPayload> | undefined, store: Store): Pick<DispatchPayload, "worker_session"> {
+  const ws = last?.payload?.worker_session;
+  return ws?.inflight && !workerSessionReleased(store, ws.name) ? { worker_session: ws } : {};
+}
+
+function unretiredSessionText(name: string, id: string): string {
+  return (
+    `无法确认执行者会话 ${name} 已停止（acpx sessions close 未成功），为避免旧执行者与新一轮同时改动工作区，未继续执行。` +
+    `重试前会先再次尝试关闭它；若一直无法关闭，请人工确认该会话的 acpx 进程已结束后，在卡片点「已确认会话已结束」` +
+    `或执行 pa command dispatch.release_session '{"id":"${id}"}'，再重试`
+  );
 }
 
 /** 生成执行者会话名：派单短 ID + 随机后缀（同一 worktree 重派或换会话时不与已关闭的旧会话记录重名）。 */
@@ -251,6 +277,7 @@ export class Dispatcher {
           description,
           harness_override: o.harness || undefined,
           ...(o.source_ref ? { source_ref: o.source_ref } : {}),
+          ...inheritUnretiredSession(existing, this.store),
           delivery_rev: rev,
         },
       });
@@ -296,6 +323,7 @@ export class Dispatcher {
         initial_feedback: o.feedback,
         redispatch_of: o.from ?? last?.id,
         ...(p?.source_ref ? { source_ref: p.source_ref } : {}),
+        ...inheritUnretiredSession(last, this.store),
         delivery_rev: rev,
       };
       const added = this.ledger.enqueueInTx({ id: nextId, kind: "dispatch", ref, state: "queued", payload });
@@ -307,30 +335,50 @@ export class Dispatcher {
     return id;
   }
 
+  /**
+   * 主人人工确认某项终态派单记录的执行者会话已结束（acpx 进程已不在、不会再改工作区）后登记：重试 / 同 ref 新派单不再继承它，
+   * 已继承它的派单重入时也不再要求退役成功。只经 dispatch.release_session 命令调用（审计 + 卡片二次确认）。
+   */
+  releaseWorkerSession(w: WorkItem<DispatchPayload>): string {
+    const ws = w.payload.worker_session;
+    if (!ws?.inflight) throw new Error("该派单没有未确认停止的执行者会话");
+    this.store.set(releasedKey(ws.name), String(Date.now()));
+    this.ledger.notifyChanged(w.id);
+    log("warn", "主人确认执行者会话已结束", { task: w.payload.summary, session: ws.name, id: w.id });
+    return ws.name;
+  }
+
   handler(): Handler<DispatchPayload> {
     return {
       kind: "dispatch",
       concurrency: this.cfg.delivery.dispatch.max_parallel,
       maxAttempts: this.cfg.delivery.dispatch.max_attempts,
       run: (item, ctx) => this.advance(item, ctx),
-      onExhausted: (item, err) => this.exhaustedPatch(item, err),
-      // 落 errored 的事务提交之后再退役执行者会话（副作用不进事务）
-      afterExhausted: async (item) => {
-        await this.retireWorkerSession(item.payload);
+      // 落 errored 之前（仍持租约、副作用不进事务）退役执行者会话，并把结果写回 payload，让终态如实反映是否确认停止
+      beforeExhausted: async (item) => {
+        if (!item.payload.worker_session) return;
+        const r = await this.retireWorkerSession(item.payload);
+        if (r?.closed) this.ledger.transition(item, { payload: { ...item.payload, worker_session: undefined } });
       },
+      onExhausted: (item, err) => this.exhaustedPatch(item, err),
     };
   }
 
   private exhaustedPatch(item: Item, err: string): { patch: Patch<DispatchPayload>; effects: Effect[] } {
+    const ws = item.payload.worker_session;
+    // beforeExhausted 未能确认关闭仍在执行的会话：如实落 session_unretired，并把会话名写进错误与通知
+    const unretired = ws?.inflight ? unretiredSessionText(ws.name, item.id) : "";
+    const error = unretired ? `${unretired}\n最后的错误：${err}` : undefined;
     return {
       patch: {
         state: "errored",
         outcome: "errored",
-        reason: "errored",
+        reason: unretired ? "session_unretired" : "errored",
+        ...(error ? { error } : {}),
         payload: { ...item.payload, delivery_rev: nextDeliveryRevInTx(this.store) },
       },
       effects: this.fallbackNotify(
-        `❌ 派单执行出错：${item.payload.summary || item.id}\nID：\`${item.id}\`\n错误：${truncate(err, 400)}`,
+        `❌ 派单执行出错：${item.payload.summary || item.id}\nID：\`${item.id}\`\n${unretired ? `${unretired}\n` : ""}错误：${truncate(err, 400)}`,
         "failure",
       ),
     };
@@ -338,7 +386,7 @@ export class Dispatcher {
 
   /**
    * 退役派单记录的执行者会话（取消在跑提示词 + 关闭）。无会话返回 undefined；
-   * 会话身份无法还原（数据损坏）时视为两步都失败，交由调用方 fail-closed。绝不抛错。
+   * 会话身份无法还原（数据损坏）时按未确认关闭返回，交由调用方 fail-closed。绝不抛错。
    */
   private async retireWorkerSession(
     p: Pick<DispatchPayload, "worker_session" | "summary">,
@@ -361,21 +409,28 @@ export class Dispatcher {
   }
 
   /**
-   * 重入时（上次提示词被中断、失败或进程被强杀）先退役仍标记 inflight 的旧会话，再允许任何后续动作
-   * （回检查点 reset、换新会话重跑，或因取消/预算直接落终态）。旧会话由脱离的 acpx owner 执行，结束我们的进程组
-   * 并不能让它停手，因此这里 fail-closed：cancel 与 close 都失败（无法确认旧执行者已停止）时抛错交给引擎退避重试，
-   * 绝不在旧执行者可能仍在写的工作区上 reset 或另起执行者；重试耗尽落 errored，由主人人工核实。
+   * 重入时（上次提示词被中断、失败或进程被强杀，或继承自上一项派单）先退役仍标记 inflight 的旧会话，再允许任何后续动作
+   * （准备工作区、回检查点 reset、换新会话重跑，或因取消/预算直接落终态）。旧会话由脱离的 acpx owner 执行，结束我们的
+   * 进程组并不能让它停手，而 acpx 的 cancel 只是协作式请求（会话不存在时也以 0 退出），能确认停止的只有 sessions close。
+   * 因此这里 fail-closed：close 未确认（失败 / 超时）时抛错交给引擎退避重试，绝不在旧执行者可能仍在写的工作区上 reset
+   * 或另起执行者。已取消或已是最后一次尝试时直接落 errored(session_unretired)（不再交给引擎重领 / 耗尽后重复退役），
+   * 会话名写进错误与通知，由主人人工核实；之后的重新派单会继承该会话并再次先退役。
    */
-  private async retireStaleWorkerSession(it: Item): Promise<Item> {
+  private async retireStaleWorkerSession(it: Item, ctx: Ctx): Promise<Item> {
     const ws = it.payload.worker_session;
     if (!ws?.inflight) return it;
+    if (workerSessionReleased(this.store, ws.name)) {
+      log("warn", "执行者会话已由主人人工确认结束，不再退役", { task: it.payload.summary, session: ws.name });
+      return this.ledger.transition(it, { payload: { ...it.payload, worker_session: undefined } });
+    }
     const r = await this.retireWorkerSession(it.payload);
-    if (r && !r.cancelled && !r.closed) {
-      const why = `无法确认上次的执行者会话 ${ws.name} 已停止（acpx cancel 与 sessions close 均失败），为避免旧执行者与新一轮同时改动工作区，暂不继续；请人工核实该会话后再重新派单`;
+    if (r && !r.closed) {
+      const why = unretiredSessionText(ws.name, it.id);
       // 已取消的派单：引擎对“已取消 + 中止”的失败会退回尝试次数并立即重领，抛错会无限循环且永不落终态。
-      // 这里直接落 errored（不 reset、不另起执行者），保留会话记录，advance 收尾时会再尽力退役一次。
-      if (this.ledger.isCancelled(it.id)) {
-        this.finish(it, "errored", "session_unretired", [], { ...it.payload, feedback: why });
+      // 最后一次尝试：与引擎判定耗尽用同一个上限（注册时的值），避免热改配置后两处不一致。
+      const maxAttempts = ctx.maxAttempts ?? this.cfg.delivery.dispatch.max_attempts;
+      if (this.ledger.isCancelled(it.id) || ctx.attempt >= maxAttempts) {
+        this.finish(it, "errored", "session_unretired", [], { ...it.payload, feedback: why }, why);
         return this.ledger.get<DispatchPayload>(it.id)!;
       }
       throw new Error(why);
@@ -401,7 +456,7 @@ export class Dispatcher {
     const header = labelMap[state] ?? `派单结束（${state}）`;
     const lines = [`${header}：${p.summary || it.id}`, `ID：\`${it.id}\`${p.harness ? ` · 执行者：\`${p.harness}\`` : ""}${p.branch ? ` · 分支：\`${p.branch}\`` : ""}`];
     if (reason && reason !== "passed") lines.push(`原因：${reason}`);
-    if (p.feedback && state === "needs_human") lines.push(`说明：${truncate(p.feedback.trim(), 400)}`);
+    if (p.feedback && (state === "needs_human" || reason === "session_unretired")) lines.push(`说明：${truncate(p.feedback.trim(), 400)}`);
     if (p.diff_stat) lines.push(`改动概览：\n\`\`\`\n${truncate(p.diff_stat.trim(), 800)}\n\`\`\``);
     if (p.branch && ["accepted", "unverified", "needs_human"].includes(state)) {
       lines.push(`终端审阅：\`pa delivery diff ${it.id}\` · 合并/提 PR：\`pa command delivery.merge_local '{"id":"${it.id}"}'\``);
@@ -415,13 +470,14 @@ export class Dispatcher {
 
   async advance(start: Item, ctx: Ctx): Promise<void> {
     await this.advanceSteps(start, ctx);
-    // 落到终态（通过 / 需人工 / 已取消等）后退役执行者会话；未到终态（中止、失去租约、待重试）时保留，由重入逻辑决定续接或换新
+    // 落到终态（通过 / 需人工 / 已取消等）后关闭空闲的执行者会话；未到终态（中止、失去租约、待重试）时保留，由重入逻辑决定续接或换新。
+    // session_unretired 刚刚退役失败，不立刻重复等待（会话记录保留给重新派单再退役）。
     const cur = this.ledger.get<DispatchPayload>(start.id);
-    if (cur?.terminal && cur.payload.worker_session) await this.retireWorkerSession(cur.payload);
+    if (cur?.terminal && cur.reason !== "session_unretired" && cur.payload.worker_session) await this.retireWorkerSession(cur.payload);
   }
 
   private async advanceSteps(start: Item, ctx: Ctx): Promise<void> {
-    let it = await this.retireStaleWorkerSession(start);
+    let it = await this.retireStaleWorkerSession(start, ctx);
     if (it.terminal) return;
     for (;;) {
       if (this.ledger.isCancelled(it.id)) {
@@ -444,7 +500,7 @@ export class Dispatcher {
     }
   }
 
-  private finish(it: Item, state: string, reason: string, effects: Effect[], payload?: DispatchPayload): void {
+  private finish(it: Item, state: string, reason: string, effects: Effect[], payload?: DispatchPayload, error?: string): void {
     const finalPayload = payload ?? it.payload;
     const notifyKind: NotifyKind = state === "errored" ? "failure" : "result";
     const allEffects = [...effects, ...this.fallbackNotify(this.formatTerminalFallbackNotify(it, state, reason, finalPayload), notifyKind)];
@@ -454,6 +510,7 @@ export class Dispatcher {
         terminal: true,
         outcome: state,
         reason,
+        ...(error ? { error } : {}),
         payload: { ...finalPayload, delivery_rev: nextDeliveryRevInTx(this.store) },
       },
       effects: allEffects,
@@ -513,10 +570,14 @@ export class Dispatcher {
     // 这里只处理开关被热关闭：上一轮的会话此刻空闲（不在跑提示词），尽力关闭后改走无状态 exec。
     // 以及 harness 配置变了（agent / agentCommand / extraArgs，冷配置重启后生效）：续接轮的 ensure 与提示词会按当前配置发出，
     // 与账本里记录的建会话身份不一致，会悄悄另建一个会话、退役时却找错对象，因此同样关闭旧会话后换新会话。
-    const useSession = this.cfg.delivery.dispatch.worker_session && supportsAcpxSession(this.cfg, p.harness);
+    const wantSession = this.cfg.delivery.dispatch.worker_session && supportsAcpxSession(this.cfg, p.harness);
+    const curRef = wantSession ? acpxSessionRef(this.cfg, p.harness, p.cwd, "probe") : undefined;
+    // 会话身份日后无法安全还原（如 agent 以 - 开头、agentCommand 全空白）时不建会话、回退无状态 exec：
+    // 必须在落 inflight 之前判定，否则建会话被拒后会留下一个“关不掉”的记录，把派单卡进 session_unretired
+    const useSession = !!curRef && !!parseAcpxSessionRef(curRef);
+    if (curRef && !useSession) log("warn", "执行者 harness 的 acpx 会话身份无法安全还原，本轮回退为无状态调用", { task: p.summary, harness: p.harness });
     let ws = p.worker_session;
-    const curArgs = useSession ? acpxSessionRef(this.cfg, p.harness, p.cwd, "probe").agent_args : [];
-    if (ws && !idleWorkerSessionReusable(ws, { useSession, cwd: p.cwd, agentArgs: curArgs })) {
+    if (ws && !idleWorkerSessionReusable(ws, { useSession, cwd: p.cwd, ref: curRef })) {
       await this.retireWorkerSession(p);
       ws = undefined;
     }
@@ -549,7 +610,8 @@ export class Dispatcher {
             cwd: p.cwd,
             // 万一 acpx 未能续接原会话（owner 过期且适配器不支持 session/load 时可能悄悄新建会话），执行者仍有任务原文可依
             summary: p.summary.replace(/^\s*\[[\w-]+\]\s*/, ""),
-            description: truncate(p.description, 2000),
+            // 不截断：owner 空闲 TTL（默认 300 秒）可能短于校验 + 审查耗时，适配器不支持 session/load 时这里是唯一的任务原文
+            description: p.description,
             feedback: p.feedback || "（无）",
           })
         : render(loadPrompt("worker.md"), {
@@ -561,7 +623,8 @@ export class Dispatcher {
     const logFile = path.join(this.logDir(p.guid), `worker-${round}-${ctx.attempt}.log`);
     const step = this.ledger.startStep({ work_id: it.id, name: `worker#${round}`, harness: p.harness, log: logFile });
     // 登记本步骤使用的会话：`pa stop` 超时强杀时据此对脱离的 owner 执行 cancel/close（进程组清理覆盖不到它）
-    if (ws) this.ledger.setStepSession(step, JSON.stringify(parseAcpxSessionRef(ws)));
+    const stepRef = ws && parseAcpxSessionRef(ws);
+    if (stepRef) this.ledger.setStepSession(step, JSON.stringify(stepRef));
     let r: Awaited<ReturnType<typeof runHarness>>;
     try {
       r = await runHarness(this.cfg, {
@@ -585,6 +648,8 @@ export class Dispatcher {
     const report = r.text || "（无输出）";
     if (!r.ok) {
       this.ledger.endStep(step, "failed", r.aborted ? "中止" : truncate(report, 500));
+      // runHarness 已在非成功结束时退役会话；确认关闭（owner 已结束）则清掉记录，重入时直接回检查点，不必再等一次退役
+      if (ws && r.sessionClosed) it = this.ledger.transition(it, { payload: { ...p, worker_session: undefined } });
       checkpoint(ctx);
       throw new Error(`${p.harness} 执行失败（exit ${r.exitCode}${r.timedOut ? "，超时" : ""}）：${truncate(report, 800)}`);
     }

@@ -30,7 +30,7 @@ import {
 } from "./attachments.ts";
 import type { BotHandler } from "./bot.ts";
 import { availableActions } from "./commands.ts";
-import type { CheckResult, DispatchPayload } from "./dispatch.ts";
+import { workerSessionReleased, type CheckResult, type DispatchPayload } from "./dispatch.ts";
 
 /**
  * 任务交付域自包含飞书交互卡片（Schema 2.0，零 src/server/* 与 Web 派单页依赖）：
@@ -110,6 +110,7 @@ export const REASON_TEXT: Record<string, string> = {
   errored: "执行反复失败",
   cancelled: "已取消，已有改动保留在工作目录",
   budget: "超出用量预算，已暂停",
+  session_unretired: "无法确认上次的执行者会话已停止，为避免并发改动工作区未继续执行，请人工核实",
 };
 
 const DELIVERY_TEXT: Record<DeliveryStatus, string> = {
@@ -136,6 +137,7 @@ const DELIVERY_CMD_LABELS: Record<string, string> = {
   "dispatch.rework": "带意见返工",
   "dispatch.switch_harness": "换执行者重试",
   "dispatch.send_patch": "发送完整 Diff",
+  "dispatch.release_session": "确认执行者会话已结束",
   "delivery.create_pr": "创建 PR",
   "delivery.merge_local": "合并到本地分支",
   "delivery.discard": "放弃",
@@ -256,6 +258,16 @@ function buildDispatchCardRaw(
       }),
     );
   if (has("dispatch.send_patch")) buttons.push(button("发送完整 Diff", val("dispatch.send_patch")));
+  if (has("dispatch.release_session"))
+    buttons.push(
+      button("已确认会话已结束", val("dispatch.release_session"), {
+        type: "danger",
+        confirm: {
+          title: "确认旧执行者会话已结束？",
+          text: "仅在你已确认该会话的 acpx 进程已经结束、不会再改动工作目录时使用。确认后重试将不再尝试关闭它，直接在当前工作区继续。",
+        },
+      }),
+    );
   if (has("dispatch.retry")) buttons.push(button("重试", val("dispatch.retry")));
   if (has("delivery.restore")) buttons.push(button("恢复", val("delivery.restore")));
   if (has("delivery.discard"))
@@ -372,6 +384,7 @@ export function buildDispatchCardView(app: App, w: WorkItem<DispatchPayload>): D
     providers: Object.keys(app.cfg.delivery.providers).length,
     deliveryEnabled: app.commands.has("delivery.merge_local"),
     isLatest: latest?.id === w.id,
+    sessionReleased: !!p.worker_session && workerSessionReleased(app.store, p.worker_session.name),
   }).filter((a) => app.commands.has(a));
   return {
     id: w.id,
