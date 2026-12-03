@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { after, before, beforeEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { App } from "../src/app.ts";
@@ -14,6 +15,7 @@ import { getContextApi } from "../src/context/index.ts";
 import type { CtxConvFocusView, CtxCycleReport, CtxItemDetail, CtxItemView, CtxToday } from "../src/api/types.ts";
 import { loadConfig } from "../src/config.ts";
 import { ContextService, shouldRunContextCycle } from "../src/context/index.ts";
+import { ContextStore } from "../src/context/store.ts";
 import type { Ctx } from "../src/engine.ts";
 import type { Effect } from "../src/ledger.ts";
 import { serverToken, startServer } from "../src/server/index.ts";
@@ -317,6 +319,192 @@ test("Meego 评论草稿与周报草稿：确认后分别写 Meego、建文档�
   const doc = calls().filter((x) => x.argv[0] === "docs").at(-1)!;
   assert.equal(doc.input, "# 周报（改）");
   assert.equal(getContextApi(app)!.drafts("sent").find((x) => x.id === w.id)!.url, "https://example.feishu.cn/docx/weekly123");
+});
+
+test("草稿确认原子性：写入发送意图前进程中断，草稿不会卡在「发送中」，可再次确认且只发一次", async (t) => {
+  const d = svc.store.addDraft({ item_id: "", project_id: "", kind: "followup", target: { chat_id: "oc_atomic" }, target_label: "跟进", content: "原子性测试" });
+  const crash = () => {
+    throw new Error("模拟进程在写入发送意图前中断");
+  };
+  const m1 = t.mock.method(app.ledger, "emit", crash);
+  const m2 = t.mock.method(app.ledger, "emitInTx", crash);
+  await assert.rejects(exec("context.draft_approve", { id: d.id }), /模拟进程/);
+  m1.mock.restore();
+  m2.mock.restore();
+  assert.equal(svc.store.draft(d.id)!.status, "proposed", "确认与发送意图同一事务：中断时一起回滚，不留下没有发送意图的「发送中」");
+  assert.equal(effects(`ctx-draft:${d.id}`).length, 0);
+
+  await exec("context.draft_approve", { id: d.id });
+  assert.equal(effects(`ctx-draft:${d.id}`).length, 1);
+  await app.engine.drain(["effect"]);
+  assert.equal(svc.store.draft(d.id)!.status, "sent");
+  assert.equal(calls().filter((c) => c.argv[1] === "+messages-send" && c.argv.includes("oc_atomic")).length, 1, "只发一次");
+});
+
+test("知识沉淀草稿确认原子性：确认、写入知识、标记已写入同一事务，任何已提交时刻都不会停在「写入中」", async (t) => {
+  const d = svc.store.addDraft({ item_id: "", project_id: "", kind: "kb_entry", target: { title: "原子性知识条目", kb_kind: "fact" }, target_label: "沉淀知识", content: "确认与写入同事务" });
+  const peer = new DatabaseSync(path.join(tmp, "data", "state.db"), { readOnly: true });
+  t.after(() => peer.close());
+  // 另一个连接只看得到已提交的状态：这些时刻进程若被强杀，草稿会停在这里
+  const committed: string[] = [];
+  const peek = () => committed.push((peer.prepare("SELECT status FROM ctx_draft WHERE id = ?").get(d.id) as { status: string }).status);
+  const origUpsert = ContextStore.prototype.upsertKnowledge;
+  const origSet = ContextStore.prototype.setDraft;
+  t.mock.method(ContextStore.prototype, "upsertKnowledge", function (this: ContextStore, k: Parameters<ContextStore["upsertKnowledge"]>[0]) {
+    peek();
+    return origUpsert.call(this, k);
+  });
+  t.mock.method(ContextStore.prototype, "setDraft", function (this: ContextStore, id: string, patch: Parameters<ContextStore["setDraft"]>[1]) {
+    if (id === d.id && patch.status === "sent") peek();
+    return origSet.call(this, id, patch);
+  });
+  await exec("context.draft_approve", { id: d.id });
+  assert.deepEqual(committed, ["proposed", "proposed"], "写入知识、标记已写入时「已确认」都尚未单独提交");
+  assert.equal(svc.store.draft(d.id)!.status, "sent");
+});
+
+test("知识沉淀草稿：写入后标记失败整体回滚并标为失败，可重新确认；写入后刷新卡片失败不误报为命令失败", async (t) => {
+  const d = svc.store.addDraft({ item_id: "", project_id: "p_kb_rollback", kind: "kb_entry", target: { title: "回滚测试知识", kb_kind: "fact" }, target_label: "沉淀知识", content: "失败要整体回滚" });
+  const count = () => (app.store.db.prepare("SELECT COUNT(*) AS n FROM ctx_knowledge WHERE project_id = ?").get("p_kb_rollback") as { n: number }).n;
+  const origSet = ContextStore.prototype.setDraft;
+  const m = t.mock.method(ContextStore.prototype, "setDraft", function (this: ContextStore, id: string, patch: Parameters<ContextStore["setDraft"]>[1]) {
+    if (id === d.id && patch.status === "sent") throw new Error("模拟标记已写入失败");
+    return origSet.call(this, id, patch);
+  });
+  await assert.rejects(exec("context.draft_approve", { id: d.id }), /模拟标记已写入失败/);
+  m.mock.restore();
+  const cur = svc.store.draft(d.id)!;
+  assert.equal(cur.status, "failed");
+  assert.match(cur.error, /模拟标记已写入失败/);
+  assert.equal(count(), 0, "已插入的 ctx_knowledge 行必须随事务一起回滚");
+
+  t.mock.method(ContextService.prototype, "renderDraft", () => {
+    throw new Error("模拟刷新卡片失败");
+  });
+  const r = await exec("context.draft_approve", { id: d.id });
+  assert.match(r.message, /已写入知识库/, "知识已写入、草稿已标记，卡片刷新失败不影响命令结果");
+  assert.equal(svc.store.draft(d.id)!.status, "sent");
+  assert.equal(count(), 1);
+});
+
+test("知识沉淀草稿：失败兜底条件更新不覆盖并发已写入状态，且二次写库失败不遮盖原错误", async (t) => {
+  const d1 = svc.store.addDraft({ item_id: "", project_id: "p_kb_race", kind: "kb_entry", target: { title: "并发保护知识", kb_kind: "fact" }, target_label: "沉淀知识", content: "并发写入" });
+  const peer = new DatabaseSync(path.join(tmp, "data", "state.db"));
+  t.after(() => peer.close());
+  const mTx1 = t.mock.method(ContextStore.prototype, "tx", () => {
+    // 模拟 WAL 下并发写者已提交 sent，本连接事务锁竞争失败
+    peer.prepare("UPDATE ctx_draft SET status = 'sent', error = '' WHERE id = ?").run(d1.id);
+    throw new Error("database is locked");
+  });
+  await assert.rejects(exec("context.draft_approve", { id: d1.id }), /database is locked/);
+  mTx1.mock.restore();
+  assert.equal(svc.store.draft(d1.id)!.status, "sent", "原子条件更新绝不覆盖并发已提交的 sent 状态");
+  assert.equal(svc.store.draft(d1.id)!.error, "");
+
+  const d2 = svc.store.addDraft({ item_id: "", project_id: "p_kb_race", kind: "kb_entry", target: { title: "保留原始错误", kb_kind: "fact" }, target_label: "沉淀知识", content: "二次失败不遮盖" });
+  const mTx2 = t.mock.method(ContextStore.prototype, "tx", () => {
+    throw new Error("原始事务异常");
+  });
+  const mCas = t.mock.method(ContextStore.prototype, "casDraft", () => {
+    throw new Error("二次写库异常");
+  });
+  await assert.rejects(exec("context.draft_approve", { id: d2.id }), /原始事务异常/, "catch 内二次写库异常不得遮盖原始错误");
+  mTx2.mock.restore();
+  mCas.mock.restore();
+});
+
+test("syncDraft 事务串行化：对账期间持有写锁，阻止跨连接插队覆盖新确认草稿", (t) => {
+  const d = svc.store.addDraft({ item_id: "", project_id: "", kind: "followup", target: { chat_id: "oc_sync_lock" }, target_label: "跟进", content: "对账加锁测试" });
+  const dKb = svc.store.addDraft({ item_id: "", project_id: "", kind: "kb_entry", target: { title: "旧版卡住知识", kb_kind: "fact" }, target_label: "沉淀知识", content: "旧版卡住" });
+  assert.ok(svc.store.casDraft(d.id, ["proposed"], "approved"));
+  assert.ok(svc.store.casDraft(dKb.id, ["proposed"], "approved"));
+
+  const peer = new DatabaseSync(path.join(tmp, "data", "state.db"));
+  peer.exec("PRAGMA busy_timeout = 0");
+  t.after(() => peer.close());
+
+  let blockedPeer = false;
+  const origEffectsOf = app.ledger.effectsOf.bind(app.ledger);
+  const m = t.mock.method(app.ledger, "effectsOf", (parent: string) => {
+    if (parent === `ctx-draft:${d.id}`) {
+      assert.throws(() => {
+        peer.prepare("UPDATE ctx_draft SET status = 'sent' WHERE id = ?").run(d.id);
+      }, /locked|busy/i, "syncDraft 必须在 BEGIN IMMEDIATE 写事务内完成读-判-写，防止跨连接 TOCTOU");
+      blockedPeer = true;
+    }
+    return origEffectsOf(parent);
+  });
+  getContextApi(app)!.drafts();
+  m.mock.restore();
+
+  assert.equal(blockedPeer, true);
+  assert.equal(svc.store.draft(d.id)!.status, "failed");
+  assert.match(svc.store.draft(d.id)!.error, /可能没有发出/);
+  assert.equal(svc.store.draft(dKb.id)!.status, "failed");
+  assert.match(svc.store.draft(dKb.id)!.error, /知识库/);
+});
+
+test("发送草稿同毫秒重试不吞新意图，且并发冲突报错反映实时状态", async (t) => {
+  const d = svc.store.addDraft({ item_id: "", project_id: "", kind: "followup", target: { chat_id: "oc_same_ms" }, target_label: "跟进", content: "同毫秒重试" });
+  const fixedNow = Date.now();
+  const mNow = t.mock.method(Date, "now", () => fixedNow);
+  try {
+    await exec("context.draft_approve", { id: d.id });
+    const firstFx = effects(`ctx-draft:${d.id}`);
+    assert.equal(firstFx.length, 1);
+    app.store.db.prepare("UPDATE work SET state = 'dead', terminal = 1, error = '模拟发送失败' WHERE id = ?").run(firstFx[0].id);
+    getContextApi(app)!.service.syncDraft(d.id, false);
+    assert.equal(svc.store.draft(d.id)!.status, "failed");
+
+    await exec("context.draft_approve", { id: d.id, content: "同毫秒重试（已修改）" });
+    assert.equal(effects(`ctx-draft:${d.id}`).length, 2, "同毫秒重试必须生成新的 outbox effect，不能被时间去重键吞掉");
+  } finally {
+    mNow.mock.restore();
+  }
+  await app.engine.drain(["effect"]);
+  assert.equal(svc.store.draft(d.id)!.status, "sent");
+  const sent = calls().filter((c) => c.argv[1] === "+messages-send" && c.argv.includes("oc_same_ms"));
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].input, "同毫秒重试（已修改）");
+
+  // 并发冲突文案：在事务前还是 proposed，进事务时已被另一方改成 sent / discarded，报错应反映最新状态
+  const dKb = svc.store.addDraft({ item_id: "", project_id: "", kind: "kb_entry", target: { title: "并发冲突知识", kb_kind: "fact" }, target_label: "沉淀知识", content: "并发冲突" });
+  const origCas = ContextStore.prototype.casDraft;
+  const mCas1 = t.mock.method(ContextStore.prototype, "casDraft", function (this: ContextStore, id: string, from: Parameters<ContextStore["casDraft"]>[1], to: Parameters<ContextStore["casDraft"]>[2], content?: string, error?: string) {
+    if (id === dKb.id && to === "approved") {
+      this.db.prepare("UPDATE ctx_draft SET status = 'sent' WHERE id = ?").run(id);
+      return false;
+    }
+    return origCas.call(this, id, from, to, content, error);
+  });
+  await assert.rejects(exec("context.draft_approve", { id: dKb.id }), /已经写入知识库/);
+  mCas1.mock.restore();
+
+  const dSend = svc.store.addDraft({ item_id: "", project_id: "", kind: "followup", target: { chat_id: "oc_race_discard" }, target_label: "跟进", content: "并发丢弃" });
+  const mCas2 = t.mock.method(ContextStore.prototype, "casDraft", function (this: ContextStore, id: string, from: Parameters<ContextStore["casDraft"]>[1], to: Parameters<ContextStore["casDraft"]>[2], content?: string, error?: string) {
+    if (id === dSend.id && to === "approved") {
+      this.db.prepare("UPDATE ctx_draft SET status = 'discarded' WHERE id = ?").run(id);
+      return false;
+    }
+    return origCas.call(this, id, from, to, content, error);
+  });
+  await assert.rejects(exec("context.draft_approve", { id: dSend.id }), /草稿已丢弃/);
+  mCas2.mock.restore();
+});
+
+test("历史遗留：已确认却没有对应发送意图的草稿（旧版本确认中途中断）对账时标为失败，可核实后重新确认", async () => {
+  const d = svc.store.addDraft({ item_id: "", project_id: "", kind: "followup", target: { chat_id: "oc_legacy" }, target_label: "跟进", content: "历史卡住的草稿" });
+  assert.ok(svc.store.casDraft(d.id, ["proposed"], "approved"));
+  getContextApi(app)!.drafts();
+  const cur = svc.store.draft(d.id)!;
+  assert.equal(cur.status, "failed", "不再永久卡在「发送中」");
+  assert.match(cur.error, /中断/);
+  assert.equal(calls().filter((c) => c.argv.includes("oc_legacy")).length, 0, "对账不会自动补发");
+
+  await exec("context.draft_approve", { id: d.id });
+  await app.engine.drain(["effect"]);
+  assert.equal(svc.store.draft(d.id)!.status, "sent");
+  assert.equal(calls().filter((c) => c.argv[1] === "+messages-send" && c.argv.includes("oc_legacy")).length, 1);
 });
 
 // ───────── 主动反馈 ─────────
@@ -1704,4 +1892,17 @@ test("Understander.apply 原子性：图谱写入与 markProcessed 在同一事�
     localApp?.store.db.close();
     fs.rmSync(isoDir, { recursive: true, force: true });
   }
+});
+
+test("对账覆盖所有已确认草稿：卡住的旧草稿排在 200 份更新的草稿之后也能被对到", () => {
+  const stuck = svc.store.addDraft({ item_id: "", project_id: "", kind: "followup", target: { chat_id: "oc_old" }, target_label: "跟进", content: "很早以前卡住的草稿" });
+  assert.ok(svc.store.casDraft(stuck.id, ["proposed"], "approved"));
+  app.store.db.prepare("UPDATE ctx_draft SET updated = ? WHERE id = ?").run(Date.now() - 30 * DAY, stuck.id);
+  for (let i = 0; i < 200; i++) {
+    const f = svc.store.addDraft({ item_id: "", project_id: "", kind: "followup", target: { chat_id: "oc_filler" }, target_label: "跟进", content: `填充 ${i}` });
+    assert.ok(svc.store.casDraft(f.id, ["proposed"], "discarded"));
+  }
+  getContextApi(app)!.drafts();
+  assert.equal(svc.store.draft(stuck.id)!.status, "failed", "按状态在 SQL 里过滤，不会被更新的 200 份草稿挤出对账范围");
+  assert.ok(svc.store.drafts({ status: ["failed"] }).some((x) => x.id === stuck.id));
 });

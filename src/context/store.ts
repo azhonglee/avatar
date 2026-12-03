@@ -960,8 +960,20 @@ export class ContextStore {
   }
 
   drafts(f: { status?: DraftRow["status"][]; item_id?: string } = {}): DraftRow[] {
-    const rows = this.db.prepare("SELECT * FROM ctx_draft ORDER BY updated DESC LIMIT 200").all() as Row[];
-    return rows.map((r) => this.toDraft(r)).filter((d) => (!f.status || f.status.includes(d.status)) && (!f.item_id || d.item_id === f.item_id));
+    if (f.status && !f.status.length) return [];
+    // 先按条件过滤再取最近 200 条：否则较早的「已确认」草稿会被更新的草稿挤出对账范围
+    const where: string[] = [];
+    const args: string[] = [];
+    if (f.status) {
+      where.push(`status IN (${f.status.map(() => "?").join(",")})`);
+      args.push(...f.status);
+    }
+    if (f.item_id) {
+      where.push("item_id = ?");
+      args.push(f.item_id);
+    }
+    const rows = this.db.prepare(`SELECT * FROM ctx_draft ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY updated DESC LIMIT 200`).all(...args) as Row[];
+    return rows.map((r) => this.toDraft(r));
   }
 
   /** 查找同一来源与标题尚未确认的知识沉淀提案草稿（幂等防重）。 */
@@ -988,10 +1000,10 @@ export class ContextStore {
   }
 
   /** 草稿状态的比较并交换：只有当前状态在 from 里才改（卡片和控制台同时操作只有一次生效） */
-  casDraft(id: string, from: DraftRow["status"][], to: DraftRow["status"], content?: string): boolean {
+  casDraft(id: string, from: DraftRow["status"][], to: DraftRow["status"], content?: string, error = ""): boolean {
     const r = this.db
-      .prepare(`UPDATE ctx_draft SET status = ?, content = COALESCE(?, content), error = '', updated = ? WHERE id = ? AND status IN (${from.map(() => "?").join(",")})`)
-      .run(to, content ?? null, Date.now(), id, ...from);
+      .prepare(`UPDATE ctx_draft SET status = ?, content = COALESCE(?, content), error = ?, updated = ? WHERE id = ? AND status IN (${from.map(() => "?").join(",")})`)
+      .run(to, content ?? null, error, Date.now(), id, ...from);
     return Number(r.changes) > 0;
   }
 
