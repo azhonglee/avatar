@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 792" width="1000" height="792" role="img" aria-labelledby="title desc">
+  <title id="title">Outbox 投递生命周期图</title>
+  <desc id="desc">展示 kind=effect 从事务内入队、按 ref 保序领取、通知门控跳过或延后、幂等执行 op，到抛错退避重试、done 与 dead 终态及 effect.settled 事件的完整投递流程</desc>
+  <defs>
+    <style>
+      .font {
+        font-family: "Noto Sans CJK SC", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      }
+      .title-dark { font-size: 18px; font-weight: 600; fill: #232320; }
+      .title-stone { font-size: 18px; font-weight: 600; fill: #3a3832; }
+      .sub-stone { font-size: 14.5px; font-weight: 400; fill: #6b685f; }
+      .title-amber { font-size: 18px; font-weight: 600; fill: #6e450f; }
+      .sub-amber { font-size: 14.5px; font-weight: 400; fill: #8d5c1d; }
+      .title-green { font-size: 18px; font-weight: 600; fill: #145640; }
+      .sub-green { font-size: 14.5px; font-weight: 400; fill: #217256; }
+      .title-red { font-size: 18px; font-weight: 600; fill: #8c2422; }
+      .sub-red { font-size: 14.5px; font-weight: 400; fill: #a33634; }
+      .note { font-size: 14.5px; font-weight: 400; fill: #6b685f; }
+      .arrow {
+        fill: none;
+        stroke: #8c887d;
+        stroke-width: 1.7;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+      }
+    </style>
+  </defs>
+
+  <!-- 画布白底（兼容亮/暗色 Markdown 主题） -->
+  <rect x="0" y="0" width="1000" height="792" rx="16" fill="#ffffff" />
+
+  <!-- 第 1 层：事务内入队 -->
+  <rect x="232" y="32" width="536" height="88" rx="14" fill="#ffffff" stroke="#d8d6cf" stroke-width="1.3" />
+  <text x="500" y="69" text-anchor="middle" class="font title-dark">入队（与状态迁移同一事务）</text>
+  <text x="500" y="99" text-anchor="middle" class="font sub-stone">transition / emit / enqueue → kind=effect</text>
+
+  <!-- 箭头：入队 -> 领取 claim -->
+  <path class="arrow" d="M 500 120 V 169 M 494.5 162.5 L 500 169.5 L 505.5 162.5" />
+
+  <!-- 第 2 层：按 ref 保序领取 -->
+  <rect x="280" y="172" width="440" height="88" rx="14" fill="#ffffff" stroke="#d8d6cf" stroke-width="1.3" />
+  <text x="500" y="209" text-anchor="middle" class="font title-dark">领取 claim</text>
+  <text x="500" y="239" text-anchor="middle" class="font sub-stone">同 ref 前序未落定则不领</text>
+
+  <!-- 箭头：领取 claim -> 通知门控 gate -->
+  <path class="arrow" d="M 500 260 V 309 M 494.5 302.5 L 500 309.5 L 505.5 302.5" />
+
+  <!-- 第 3 层：通知门控 gate -->
+  <rect x="280" y="312" width="440" height="88" rx="14" fill="#ffffff" stroke="#d8d6cf" stroke-width="1.3" />
+  <text x="500" y="349" text-anchor="middle" class="font title-dark">通知门控 gate</text>
+  <text x="500" y="379" text-anchor="middle" class="font sub-stone">仅 notify / card.upsert / file.send</text>
+
+  <!-- 箭头：通知门控 gate -> 跳过 / 延后 -->
+  <path class="arrow" d="M 720 356 H 765 M 758.5 350.5 L 765.5 356 L 758.5 361.5" />
+
+  <!-- 第 3 层右：跳过 / 延后（石色侧支） -->
+  <rect x="768" y="312" width="204" height="88" rx="14" fill="#f1efe8" stroke="#bab6aa" stroke-width="1.4" />
+  <text x="870" y="349" text-anchor="middle" class="font title-stone">跳过 / 延后</text>
+  <text x="870" y="379" text-anchor="middle" class="font sub-stone">延后不计次数</text>
+
+  <!-- 箭头：通知门控 gate -> 执行 op -->
+  <path class="arrow" d="M 500 400 V 449 M 494.5 442.5 L 500 449.5 L 505.5 442.5" />
+
+  <!-- 第 4 层：执行 op -->
+  <rect x="280" y="452" width="440" height="88" rx="14" fill="#ffffff" stroke="#d8d6cf" stroke-width="1.3" />
+  <text x="500" y="489" text-anchor="middle" class="font title-dark">执行 op（内置或注册）</text>
+  <text x="500" y="519" text-anchor="middle" class="font sub-stone">幂等键 / store.once / cid</text>
+
+  <!-- 三路分支箭头：执行 op -> 抛错退避 / done / dead -->
+  <path class="arrow" d="M 500 540 V 605 M 494.5 598.5 L 500 605.5 L 505.5 598.5" />
+  <path class="arrow" d="M 227 605 V 574 H 833 V 605 M 221.5 598.5 L 227 605.5 L 232.5 598.5 M 827.5 598.5 L 833 605.5 L 838.5 598.5" />
+
+  <!-- 退避回环箭头：抛错退避 -> 领取 claim -->
+  <path class="arrow" d="M 107 608 V 216 H 277 M 270.5 210.5 L 277.5 216 L 270.5 221.5" />
+
+  <!-- 第 5 层：三类结果 -->
+  <g>
+    <!-- 抛错 -> 退避 -->
+    <rect x="28" y="608" width="278" height="92" rx="14" fill="#f9efe0" stroke="#be9252" stroke-width="1.45" />
+    <text x="167" y="647" text-anchor="middle" class="font title-amber">抛错 → 退避</text>
+    <text x="167" y="678" text-anchor="middle" class="font sub-amber">5s 起翻倍 · 最多尝试 10 次</text>
+
+    <!-- done -->
+    <rect x="361" y="608" width="278" height="92" rx="14" fill="#e3f3ec" stroke="#53a488" stroke-width="1.45" />
+    <text x="500" y="647" text-anchor="middle" class="font title-green">done</text>
+    <text x="500" y="678" text-anchor="middle" class="font sub-green">发 effect.settled</text>
+
+    <!-- dead -->
+    <rect x="694" y="608" width="278" height="92" rx="14" fill="#fbe9e8" stroke="#c97876" stroke-width="1.45" />
+    <text x="833" y="647" text-anchor="middle" class="font title-red">dead</text>
+    <text x="833" y="678" text-anchor="middle" class="font sub-red">告警卡 / 草稿 failed</text>
+  </g>
+
+  <!-- 底部补充说明 -->
+  <text x="500" y="738" text-anchor="middle" class="font note">退避上限 10 分钟；重试耗尽落 dead，PermanentEffectError / 未注册 op / 非法或缺失文件免重试直落 dead</text>
+  <text x="500" y="764" text-anchor="middle" class="font note">延后释放租约并退回尝试次数待重领；done / skipped / dead 终态均在事务提交后发 effect.settled</text>
+</svg>
