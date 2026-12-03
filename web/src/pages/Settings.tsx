@@ -481,9 +481,10 @@ export function SettingsForm({ view, onSaved }: { view: SettingsView; onSaved: (
               <Select
                 path="context.session.mode"
                 label="会话模式"
-                hint="project 模式为全局大脑与每个活跃顶层项目各保留 1 个滚动长会话；ephemeral 每次新建后自动清理"
+                hint="project 模式为全局大脑与每个活跃顶层项目各保留 1 个滚动长会话；single 所有作用域共用 1 个会话（全局串行，后台理解时提问需排队；各项目原文共处同一会话，跨项目隔离弱于 project；轮数上限全局共享，建议调大）；ephemeral 每次新建后自动清理"
                 options={[
                   { value: "project", label: "全局大脑 + 按顶层项目复用滚动会话（推荐）" },
+                  { value: "single", label: "单会话（所有作用域共用 1 个滚动会话）" },
                   { value: "ephemeral", label: "无痕临时会话（每次新建后清理）" },
                 ]}
               />

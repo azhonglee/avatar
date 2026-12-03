@@ -20,6 +20,9 @@ export const BRAIN_GLOBAL_SCOPE = "brain:global";
 export const BRAIN_GLOBAL_TITLE = "Avatar · 全局大脑";
 export const GRAPH_GLOBAL_SCOPE = "global";
 export const GRAPH_GLOBAL_TITLE = "Avatar · 全局图谱";
+/** session.mode = single 时全局大脑、全局图谱与各项目共用的唯一云端会话 */
+export const SINGLE_SCOPE = "single";
+export const SINGLE_TITLE = "Avatar · 工作上下文";
 
 export function projectScope(rootId: string): string {
   return `project:${rootId}`;
@@ -338,6 +341,8 @@ export class SessionManager {
   store: ContextStore;
   /** per-scope 串行互斥链：同 scope 严格串行，不同 scope 可并发 */
   private readonly locks = new Map<string, Promise<void>>();
+  /** single 模式逻辑作用域重置代数：飞行中的调用若发现代数变化，不再回写该作用域预热状态（重置无需等锁） */
+  private readonly primeEpochs = new Map<string, number>();
 
   constructor(app: App, store: ContextStore) {
     this.app = app;
@@ -350,7 +355,7 @@ export class SessionManager {
 
   /** 判断某 harness 在当前配置下是否启用了云端滚动会话（手工配置了 --resume/-c 时不接管，避免误改名/误删用户会话） */
   isRollingEnabled(harnessName: string): boolean {
-    if (this.cfg.context.session.mode !== "project") return false;
+    if (this.cfg.context.session.mode === "ephemeral") return false;
     const h = this.cfg.harnesses[harnessName];
     return !!h && h.type === "doubao-cli" && !isDoubaoResumed(h.extraArgs);
   }
@@ -409,9 +414,23 @@ export class SessionManager {
     }
   }
 
+  /** single 模式下共享会话固定使用的 harness（与后台理解一致）；其他 harness 的调用降级为无状态，避免共享会话被反复轮转 */
+  singleHarness(): string {
+    return this.cfg.context.harness || this.cfg.roles.brain;
+  }
+
   /** 在指定作用域的滚动会话中执行一次模型调用（自动处理续接、轮转、手删自愈与失败孤儿清理） */
   async run<T>(opts: RollingCallOpts<T>): Promise<RollingCallResult<T>> {
-    if (opts.stateless || !this.isRollingEnabled(opts.harness)) {
+    const singleMode = this.cfg.context.session.mode === "single";
+    const harnessMismatch = singleMode && opts.harness !== this.singleHarness();
+    if (harnessMismatch && !opts.stateless && this.isRollingEnabled(opts.harness)) {
+      log("warn", "single 会话模式下 harness 与共享会话不一致，本次降级为无状态调用", {
+        scope: opts.scope,
+        harness: opts.harness,
+        shared_harness: this.singleHarness(),
+      });
+    }
+    if (opts.stateless || harnessMismatch || !this.isRollingEnabled(opts.harness)) {
       const result = await opts.invoke({
         isResume: false,
         resumeSessionId: undefined,
@@ -423,10 +442,20 @@ export class SessionManager {
       return { value, result, resumed: false, rotated: false };
     }
 
-    return this.withScopeLock(opts.scope, opts.signal, async () => {
+    // single：所有逻辑作用域（全局大脑 / 全局图谱 / 各项目）共用一个物理云端会话与一把串行锁；
+    // 逻辑作用域首次进入当前共享会话时用完整冷启动提示词（isResume=false 但仍 --resume 共享会话），之后才用精简续接提示词
+    const single = singleMode;
+    const physScope = single ? SINGLE_SCOPE : opts.scope;
+    const physTitle = single ? SINGLE_TITLE : opts.title;
+    await this.pruneForeignSessions(single, opts.signal);
+
+    return this.withScopeLock(physScope, opts.signal, async () => {
+      const primeEpoch = this.primeEpochs.get(opts.scope) ?? 0;
+      /** 本次调用期间该逻辑作用域未被重置时才回写预热状态 */
+      const mayPrime = () => (this.primeEpochs.get(opts.scope) ?? 0) === primeEpoch;
       const now = Date.now();
       const sCfg = this.cfg.context.session;
-      const existing = this.store.session(opts.scope);
+      const existing = this.store.session(physScope);
       const needsRotate =
         !!existing &&
         (existing.harness !== opts.harness ||
@@ -437,16 +466,24 @@ export class SessionManager {
 
       // 1) 续接既有会话
       if (existing && !needsRotate) {
+        const primedRow = single ? this.store.sessionScope(opts.scope) : undefined;
+        const primed = !single || (!!primedRow && primedRow.session_id === existing.session_id);
+        const lastOverviewHash = single ? (primed ? primedRow!.overview_hash : "") : (existing.overview_hash ?? "");
+        const lastProjectHash = single ? (primed ? primedRow!.project_hash : "") : (existing.project_hash ?? "");
         const resumeStart = Date.now();
         const r = await opts.invoke({
-          isResume: true,
+          isResume: primed,
           resumeSessionId: existing.session_id,
           keepSession: true,
-          lastOverviewHash: existing.overview_hash ?? "",
-          lastProjectHash: existing.project_hash ?? "",
+          lastOverviewHash,
+          lastProjectHash,
         });
         const elapsedMs = Date.now() - resumeStart;
         if (opts.signal?.aborted || r.aborted) {
+          // 续接中途被取消但已派生新云端会话：清理派生孤儿，保留原滚动会话记录
+          if (r.sessionId && r.sessionId !== existing.session_id) {
+            await deleteDoubaoSession(this.cfg, opts.harness, r.sessionId, { timeoutMs: 5_000 });
+          }
           throw new Error("aborted");
         }
         let resumeErr = "";
@@ -455,22 +492,53 @@ export class SessionManager {
           try {
             const value = opts.parse(r);
             const sid = r.sessionId || existing.session_id;
-            const titleChanged = existing.title !== opts.title;
+            // 豆包 CLI 续接时可能派生出新的云端会话（stderr 返回新 session_id）：必须接管新会话、改名并删除旧会话，
+            // 否则每次续接都会在侧边栏遗留一个以提示词自动命名的会话（如「xx工作图谱更新」），且旧会话永不清理
+            const forked = sid !== existing.session_id;
+            const titleChanged = forked || existing.title !== physTitle;
             const updatedAt = Date.now();
             const hashes = opts.sessionHashes?.();
-            this.store.upsertSession({
-              scope: opts.scope,
-              title: opts.title,
-              harness: opts.harness,
-              session_id: sid,
-              turns: existing.turns + 1,
-              created: existing.created,
-              updated: updatedAt,
-              overview_hash: hashes?.overviewHash ?? existing.overview_hash ?? "",
-              project_hash: hashes?.projectHash ?? existing.project_hash ?? "",
+            this.store.tx(() => {
+              this.store.upsertSession({
+                scope: physScope,
+                title: physTitle,
+                harness: opts.harness,
+                session_id: sid,
+                turns: existing.turns + 1,
+                created: existing.created,
+                updated: updatedAt,
+                overview_hash: single ? "" : (hashes?.overviewHash ?? existing.overview_hash ?? ""),
+                project_hash: single ? "" : (hashes?.projectHash ?? existing.project_hash ?? ""),
+              });
+              if (single) {
+                // 派生新会话时其他逻辑作用域的历史也随之带入新会话，预热状态整体迁移
+                if (forked) this.store.rebindSessionScopes(existing.session_id, sid);
+                if (mayPrime()) {
+                  this.store.upsertSessionScope({
+                    scope: opts.scope,
+                    session_id: sid,
+                    updated: updatedAt,
+                    overview_hash: hashes?.overviewHash ?? lastOverviewHash,
+                    project_hash: hashes?.projectHash ?? lastProjectHash,
+                  });
+                } else {
+                  this.store.deleteSessionScope(opts.scope);
+                }
+              }
             });
             if (titleChanged) {
-              await renameDoubaoSession(this.cfg, opts.harness, sid, opts.title);
+              await renameDoubaoSession(this.cfg, opts.harness, sid, physTitle);
+            }
+            if (forked) {
+              log("info", "滚动会话续接派生新云端会话，已接管", {
+                scope: physScope,
+                old_session_id: existing.session_id,
+                session_id: sid,
+                delete_old: sCfg.delete_rotated,
+              });
+              if (sCfg.delete_rotated) {
+                await deleteDoubaoSession(this.cfg, existing.harness, existing.session_id);
+              }
             }
             return { value, result: r, resumed: true, rotated: false };
           } catch (e) {
@@ -494,11 +562,11 @@ export class SessionManager {
 
         // 续接失败（例如用户在豆包侧手工删了会话、云端会话失效或格式漂移）：清理旧记录并自动冷启动重建一次
         log("warn", "滚动会话续接失败，自动冷启动重建", {
-          scope: opts.scope,
+          scope: physScope,
           session_id: existing.session_id,
           err: truncate(resumeErr, 200),
         });
-        this.store.deleteSession(opts.scope);
+        this.store.deleteSession(physScope);
         if (sCfg.delete_rotated) {
           await deleteDoubaoSession(this.cfg, existing.harness, existing.session_id);
         }
@@ -538,19 +606,36 @@ export class SessionManager {
 
       const persistedAt = Date.now();
       if (cold.sessionId) {
+        const coldSid = cold.sessionId;
         const hashes = opts.sessionHashes?.();
-        this.store.upsertSession({
-          scope: opts.scope,
-          title: opts.title,
-          harness: opts.harness,
-          session_id: cold.sessionId,
-          turns: 1,
-          created: persistedAt,
-          updated: persistedAt,
-          overview_hash: hashes?.overviewHash ?? "",
-          project_hash: hashes?.projectHash ?? "",
+        this.store.tx(() => {
+          this.store.upsertSession({
+            scope: physScope,
+            title: physTitle,
+            harness: opts.harness,
+            session_id: coldSid,
+            turns: 1,
+            created: persistedAt,
+            updated: persistedAt,
+            overview_hash: single ? "" : (hashes?.overviewHash ?? ""),
+            project_hash: single ? "" : (hashes?.projectHash ?? ""),
+          });
+          if (single) {
+            this.store.pruneSessionScopes(coldSid);
+            if (mayPrime()) {
+              this.store.upsertSessionScope({
+                scope: opts.scope,
+                session_id: coldSid,
+                updated: persistedAt,
+                overview_hash: hashes?.overviewHash ?? "",
+                project_hash: hashes?.projectHash ?? "",
+              });
+            } else {
+              this.store.deleteSessionScope(opts.scope);
+            }
+          }
         });
-        await renameDoubaoSession(this.cfg, opts.harness, cold.sessionId, opts.title);
+        await renameDoubaoSession(this.cfg, opts.harness, coldSid, physTitle);
         if (oldToDeleteAfterColdStart && oldToDeleteAfterColdStart.session_id !== cold.sessionId && sCfg.delete_rotated) {
           await deleteDoubaoSession(this.cfg, oldToDeleteAfterColdStart.harness, oldToDeleteAfterColdStart.session_id);
         }
@@ -559,14 +644,42 @@ export class SessionManager {
         if (sCfg.delete_rotated && oldToDeleteAfterColdStart.session_id) {
           await deleteDoubaoSession(this.cfg, oldToDeleteAfterColdStart.harness, oldToDeleteAfterColdStart.session_id);
         }
-        this.store.deleteSession(opts.scope);
+        this.store.deleteSession(physScope);
+        if (single) this.store.deleteSessionScope();
       }
       return { value, result: cold, resumed: false, rotated: needsRotate };
     });
   }
 
+  /**
+   * 切换会话模式后清理另一模式遗留的滚动会话（single 下清理按作用域的旧会话，project 下清理共享会话），
+   * 避免旧模式会话永久滞留在豆包侧边栏。只获取被清理作用域自身的锁、逐个释放，不与本次调用的锁嵌套。
+   */
+  private async pruneForeignSessions(single: boolean, signal?: AbortSignal): Promise<void> {
+    const foreign = this.store.sessions().filter((s) => (single ? s.scope !== SINGLE_SCOPE : s.scope === SINGLE_SCOPE));
+    for (const row of foreign) {
+      await this.withScopeLock(row.scope, signal, async () => {
+        const cur = this.store.session(row.scope);
+        if (!cur) return;
+        if (this.cfg.context.session.delete_rotated && cur.session_id) {
+          await deleteDoubaoSession(this.cfg, cur.harness, cur.session_id);
+        }
+        this.store.deleteSession(cur.scope);
+        if (cur.scope === SINGLE_SCOPE) this.store.deleteSessionScope();
+        log("info", "会话模式已切换，清理旧模式遗留的滚动会话", { scope: cur.scope, session_id: cur.session_id });
+      });
+    }
+  }
+
   /** 重置单个或全部滚动会话（覆盖正在飞行中的首次冷启动锁；开启 delete_rotated 时同步删除云端会话） */
   async reset(scope?: string): Promise<{ count: number; deletedCloud: number }> {
+    // single 模式下重置单个逻辑作用域（如项目被打回/静音）：仅清除其预热状态，下次以完整冷启动提示词重新同步，
+    // 不删除被所有作用域共用的云端会话
+    if (scope && scope !== SINGLE_SCOPE && !this.store.session(scope) && (this.store.sessionScope(scope) || this.locks.has(SINGLE_SCOPE))) {
+      this.primeEpochs.set(scope, (this.primeEpochs.get(scope) ?? 0) + 1);
+      return { count: this.store.deleteSessionScope(scope), deletedCloud: 0 };
+    }
+    if (!scope) this.store.deleteSessionScope();
     const scopes = scope
       ? this.store.session(scope) || this.locks.has(scope)
         ? [scope]
@@ -583,6 +696,7 @@ export class SessionManager {
           if (del.ok) deletedCloud++;
         }
         if (this.store.deleteSession(cur.scope)) count++;
+        if (cur.scope === SINGLE_SCOPE) this.store.deleteSessionScope();
       });
     }
     return { count, deletedCloud };
@@ -593,7 +707,7 @@ export class SessionManager {
     const sCfg = this.cfg.context.session;
     return this.store.sessions().map((s) => ({
       scope: s.scope,
-      kind: s.scope === BRAIN_GLOBAL_SCOPE ? "brain" : s.scope.startsWith("project:") ? "project" : "global",
+      kind: s.scope === SINGLE_SCOPE ? "single" : s.scope === BRAIN_GLOBAL_SCOPE ? "brain" : s.scope.startsWith("project:") ? "project" : "global",
       project_id: s.scope.startsWith("project:") ? s.scope.slice("project:".length) : "",
       title: s.title,
       harness: s.harness,

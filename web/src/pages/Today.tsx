@@ -128,7 +128,8 @@ function SessionsCard({ s }: { s: CtxStatus }) {
   const cmd = useCommand();
   const list = s.sessions ?? [];
   if (!list.length) return null;
-  const kindLabel = (k: "brain" | "project" | "global") => (k === "brain" ? "全局大脑" : k === "project" ? "项目上下文" : "全局图谱");
+  const kindLabel = (k: "single" | "brain" | "project" | "global") =>
+    k === "single" ? "单会话" : k === "brain" ? "全局大脑" : k === "project" ? "项目上下文" : "全局图谱";
   const anyBusy = cmd.isPending("session:all") || list.some((x) => cmd.isPending(`session:${x.scope}`));
   return (
     <Card

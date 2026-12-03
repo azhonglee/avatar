@@ -18,6 +18,8 @@ import {
   projectScope,
   resolveConvProject,
   scopeForConv,
+  SINGLE_SCOPE,
+  SINGLE_TITLE,
 } from "../src/context/brain.ts";
 import { ContextService } from "../src/context/index.ts";
 import { ContextStore } from "../src/context/store.ts";
@@ -92,7 +94,8 @@ if (resumeId && (st.failResumeIds || []).includes(resumeId)) {
   process.exit(1);
 }
 let sid = resumeId;
-if (!sid) {
+if (!sid || st.forkOnResume) {
+  // forkOnResume：模拟真实豆包 CLI 续接时派生新会话（stderr 输出新的 session_id）
   st.seq = (st.seq || 0) + 1;
   sid = "s_" + st.seq;
   writeState(st);
@@ -278,6 +281,29 @@ describe("核心 Brain 两层能力与项目级滚动会话", () => {
       assert.equal(svc.store.session(scopeCanvas.scope), undefined, "解析失败不得写入 ctx_session");
       assert.ok(stub.readCalls().some((c) => c.cmd === "delete" && c.sessionId === "s_5"), "解析失败必须清理刚创建的孤儿云端会话 s_5");
 
+      // 6b) 回归：豆包续接派生新会话（--resume 后 stderr 返回新 session_id）时，必须采用新会话、改名为作用域标题并删除旧会话，
+      //     否则每次续接都会在豆包侧边栏遗留一个以提示词自动命名的会话（如「xx工作图谱更新」）
+      stub.patchState({ forkOnResume: true });
+      svc.store.addObs([
+        { id: "im:a6", source: "im", kind: "group", conv: "oc_group_a", conv_name: "沙箱联调群", actor_id: "ou_1", actor_name: "小明", is_me: false, time: now - 4_000, text: "灰度扩大到 50%", url: "", meta: { chat_type: "group" } },
+      ]);
+      const before6b = stub.readCalls().length;
+      const r6b = await svc.understander.runBatch("w6b", [{ conv: "oc_group_a", conv_name: "沙箱联调群" }], undefined, scopeMa);
+      assert.equal(r6b.resumed, true);
+      const calls6b = stub.readCalls().slice(before6b);
+      const forkPrompt = calls6b.find((c) => c.cmd === "prompt")!;
+      assert.equal(forkPrompt.resumeId, "s_4");
+      const forkSid = forkPrompt.sessionId;
+      assert.notEqual(forkSid, "s_4");
+      assert.equal(svc.store.session(scopeMa.scope)?.session_id, forkSid, "续接派生的新会话应成为该作用域唯一滚动会话");
+      assert.equal(svc.store.session(scopeMa.scope)?.turns, 2);
+      assert.ok(
+        calls6b.some((c) => c.cmd === "rename" && c.argv[1] === forkSid && c.argv[2] === "Avatar · 方舟 Managed Agents"),
+        "派生会话必须改名为作用域标题",
+      );
+      assert.ok(calls6b.some((c) => c.cmd === "delete" && c.sessionId === "s_4"), "派生后必须删除旧会话 s_4，保持每个作用域侧边栏仅 1 行");
+      stub.patchState({ forkOnResume: false });
+
       // 7) 同 scope 串行锁：两个同作用域并发请求不得重叠
       const order: string[] = [];
       await Promise.all([
@@ -297,7 +323,7 @@ describe("核心 Brain 两层能力与项目级滚动会话", () => {
       const resetRes = await app.commands.exec("context.session_reset", { scope: scopeMa.scope }, { source: "cli", actor: "owner" });
       assert.equal(resetRes.ok, true);
       assert.equal(svc.store.session(scopeMa.scope), undefined);
-      assert.ok(stub.readCalls().some((c) => c.cmd === "delete" && c.sessionId === "s_4"));
+      assert.ok(stub.readCalls().some((c) => c.cmd === "delete" && c.sessionId === forkSid));
     } finally {
       app.store.db.close();
       fs.rmSync(dir, { recursive: true, force: true });
@@ -712,6 +738,25 @@ describe("核心 Brain 两层能力与项目级滚动会话", () => {
       assert.equal(svc.store.session("inflight-reset-scope"), undefined);
       stub.patchState({ delayMs: 0 });
 
+      // 回归：续接中途被取消但豆包已派生新会话时，必须清理派生孤儿并保留原滚动会话记录
+      svc.store.upsertSession({ scope: "fork-abort-scope", title: "Avatar · 派生中断", harness: "doubao", session_id: "s_fork_old", turns: 1, created: Date.now(), updated: Date.now(), overview_hash: "", project_hash: "" });
+      const beforeAbort = stub.readCalls().length;
+      await assert.rejects(
+        () =>
+          svc.sessions.run({
+            scope: "fork-abort-scope",
+            title: "Avatar · 派生中断",
+            harness: "doubao",
+            invoke: async () => ({ ok: false, exitCode: 130, text: "", timedOut: false, aborted: true, sessionId: "s_fork_new" }),
+            parse: (r) => r.text,
+          }),
+        /aborted/,
+      );
+      const abortCalls = stub.readCalls().slice(beforeAbort);
+      assert.ok(abortCalls.some((c) => c.cmd === "delete" && c.sessionId === "s_fork_new"), "中断时必须删除续接派生的孤儿会话");
+      assert.ok(!abortCalls.some((c) => c.cmd === "delete" && c.sessionId === "s_fork_old"), "中断时不得删除原滚动会话");
+      assert.equal(svc.store.session("fork-abort-scope")?.session_id, "s_fork_old");
+
       // M2：并发 brain:global 请求在获取锁后实时计算图谱快照，第 2 条能看到第 1 条执行期间写入的新知识
       stub.patchState({ delayMs: 80 });
       const pJob1 = runAgentJob(app.cfg, app.store, app.ledger, {
@@ -969,6 +1014,152 @@ describe("核心 Brain 两层能力与项目级滚动会话", () => {
       } finally {
         migDb.close();
       }
+    } finally {
+      app.store.db.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("single 模式：全局大脑 / 全局图谱 / 各项目共用 1 个云端会话；逻辑作用域首次进入用完整提示词、之后精简续接；派生迁移、单作用域重置与模式切换清理", async () => {
+    const dir = makeTmp("pa-brain-single-");
+    const stub = makeDoubaoStub(dir);
+    const { app, svc } = makeBrainApp(dir, stub.script, { mode: "single", max_turns: 20 });
+    try {
+      const now = Date.now();
+      const ma = svc.store.upsertProject({ name: "方舟 Managed Agents", stage: "灰度", health: "ok" }, now);
+      // 模拟从 project 模式切换过来：遗留一个按作用域的旧会话，single 模式首次调用时应被清理（删云端 + 删记录）
+      svc.store.upsertSession({ scope: projectScope(ma.id), title: "Avatar · 方舟 Managed Agents", harness: "doubao", session_id: "s_legacy", turns: 3, created: now, updated: now, overview_hash: "", project_hash: "" });
+
+      const addObs = (id: string, conv: string, convName: string, text: string, t: number) =>
+        svc.store.addObs([{ id, source: "im", kind: "group", conv, conv_name: convName, actor_id: "ou_1", actor_name: "小明", is_me: false, time: t, text, url: "", meta: { chat_type: "group" } }]);
+      const prompts = () => stub.readCalls().filter((c) => c.cmd === "prompt");
+
+      // 1) 项目作用域理解：冷启动新建唯一共享会话 s_1，改名为单会话标题；遗留旧会话被清理
+      addObs("im:m1", "oc_ma", "方舟 Managed Agents 周会群", "版本下周冻结", now - 60_000);
+      const scopeMa = scopeForConv(svc.store, svc.focus, "oc_ma", "方舟 Managed Agents 周会群");
+      assert.equal(scopeMa.scope, projectScope(ma.id));
+      const r1 = await svc.understander.runBatch("ws1", [{ conv: "oc_ma", conv_name: "方舟 Managed Agents 周会群" }], undefined, scopeMa);
+      assert.equal(r1.resumed, false);
+      assert.equal(prompts()[0].resumeId, "");
+      assert.ok(stub.readCalls().some((c) => c.cmd === "delete" && c.sessionId === "s_legacy"), "切换到 single 后必须清理旧模式遗留会话");
+      assert.ok(stub.readCalls().some((c) => c.cmd === "rename" && c.argv[1] === "s_1" && c.argv[2] === SINGLE_TITLE));
+      assert.deepEqual(svc.store.sessions().map((x) => [x.scope, x.session_id]), [[SINGLE_SCOPE, "s_1"]]);
+
+      // 2) 主人私聊大脑：复用同一个 s_1，但大脑作用域首次进入 → 必须使用完整冷启动提示词（含首轮边界与工具说明）
+      const b1 = await getDeliveryBot(app)!.handle("E2B 网关最近进展如何？", { signal: new AbortController().signal, attempt: 1, messageId: "single-b1" });
+      assert.equal(b1, "大脑回复：s_1");
+      const pb1 = prompts().at(-1)!;
+      assert.equal(pb1.resumeId, "s_1");
+      assert.doesNotMatch(pb1.prompt!, /继续作为主人的核心 Brain/, "大脑作用域首次进入共享会话不得用精简续接模板");
+      assert.match(pb1.prompt!, /# 本次任务/);
+
+      // 3) 大脑第二轮：已预热 → 精简续接模板
+      await getDeliveryBot(app)!.handle("再说说下一步", { signal: new AbortController().signal, attempt: 1, messageId: "single-b2" });
+      const pb2 = prompts().at(-1)!;
+      assert.equal(pb2.resumeId, "s_1");
+      assert.match(pb2.prompt!, /继续作为主人的核心 Brain/);
+
+      // 4) 项目作用域第二轮理解：已预热 → 精简续接模板
+      addObs("im:m2", "oc_ma", "方舟 Managed Agents 周会群", "冻结时间改到周四", now - 50_000);
+      const r2 = await svc.understander.runBatch("ws2", [{ conv: "oc_ma", conv_name: "方舟 Managed Agents 周会群" }], undefined, scopeMa);
+      assert.equal(r2.resumed, true);
+      assert.equal(prompts().at(-1)!.resumeId, "s_1");
+      assert.match(prompts().at(-1)!.prompt!, /继续为/);
+
+      // 5) 全局图谱作用域首次进入：同一 s_1，但用完整理解提示词
+      addObs("im:g1", "oc_misc", "闲聊群", "周五团建", now - 40_000);
+      const scopeG = scopeForConv(svc.store, svc.focus, "oc_misc", "闲聊群");
+      assert.notEqual(scopeG.scope, scopeMa.scope);
+      await svc.understander.runBatch("ws3", [{ conv: "oc_misc", conv_name: "闲聊群" }], undefined, scopeG);
+      assert.equal(prompts().at(-1)!.resumeId, "s_1");
+      assert.doesNotMatch(prompts().at(-1)!.prompt!, /继续为/, "新逻辑作用域首次进入共享会话必须用完整理解提示词");
+
+      // 全程只建过一个云端会话、只改名为单会话标题
+      assert.ok(prompts().every((c) => c.sessionId === "s_1"), "single 模式全程只能使用一个云端会话");
+      assert.ok(stub.readCalls().filter((c) => c.cmd === "rename").every((c) => c.argv[2] === SINGLE_TITLE));
+      assert.equal(svc.store.session(SINGLE_SCOPE)?.turns, 5);
+
+      // 6) 单个逻辑作用域重置（如项目被静音）：只清预热状态、不删共享云端会话；下次该作用域重新用完整提示词
+      const deletesBefore = stub.readCalls().filter((c) => c.cmd === "delete").length;
+      const rr = await svc.sessions.reset(scopeMa.scope);
+      assert.equal(rr.count, 1);
+      assert.equal(rr.deletedCloud, 0);
+      assert.equal(stub.readCalls().filter((c) => c.cmd === "delete").length, deletesBefore);
+      assert.equal(svc.store.session(SINGLE_SCOPE)?.session_id, "s_1");
+      addObs("im:m3", "oc_ma", "方舟 Managed Agents 周会群", "冻结完成", now - 30_000);
+      await svc.understander.runBatch("ws4", [{ conv: "oc_ma", conv_name: "方舟 Managed Agents 周会群" }], undefined, scopeMa);
+      assert.equal(prompts().at(-1)!.resumeId, "s_1");
+      assert.doesNotMatch(prompts().at(-1)!.prompt!, /继续为/, "重置后的作用域必须重新完整同步");
+
+      // 7) 共享会话续接派生新会话：接管 s_2、删 s_1，且其他作用域的预热状态迁移到 s_2（大脑下一轮仍走精简续接）
+      stub.patchState({ forkOnResume: true });
+      addObs("im:g2", "oc_misc", "闲聊群", "团建改期", now - 20_000);
+      await svc.understander.runBatch("ws5", [{ conv: "oc_misc", conv_name: "闲聊群" }], undefined, scopeG);
+      stub.patchState({ forkOnResume: false });
+      const forkSid = svc.store.session(SINGLE_SCOPE)!.session_id;
+      assert.notEqual(forkSid, "s_1");
+      assert.ok(stub.readCalls().some((c) => c.cmd === "delete" && c.sessionId === "s_1"));
+      assert.ok(stub.readCalls().some((c) => c.cmd === "rename" && c.argv[1] === forkSid && c.argv[2] === SINGLE_TITLE));
+      await getDeliveryBot(app)!.handle("还有别的吗", { signal: new AbortController().signal, attempt: 1, messageId: "single-b3" });
+      assert.equal(prompts().at(-1)!.resumeId, forkSid);
+      assert.match(prompts().at(-1)!.prompt!, /继续作为主人的核心 Brain/, "派生后已预热作用域应随之迁移，继续精简续接");
+      assert.equal(svc.store.sessions().length, 1);
+
+      // 7b) harness 与共享会话不一致的调用降级为无状态：不得 --resume 共享会话，也不得触发共享会话轮转
+      app.cfg.harnesses.doubaoAlt = { ...app.cfg.harnesses.doubao };
+      const altRun = await svc.sessions.run({
+        scope: BRAIN_GLOBAL_SCOPE,
+        title: BRAIN_GLOBAL_TITLE,
+        harness: "doubaoAlt",
+        invoke: async ({ isResume, resumeSessionId, keepSession }) => {
+          assert.equal(isResume, false);
+          assert.equal(resumeSessionId, undefined);
+          assert.equal(keepSession, false);
+          return { ok: true, exitCode: 0, text: "ok", timedOut: false, aborted: false };
+        },
+        parse: (r) => r.text,
+      });
+      assert.equal(altRun.resumed, false);
+      assert.equal(svc.store.session(SINGLE_SCOPE)?.session_id, forkSid, "不一致 harness 不得轮转共享会话");
+
+      // 7c) 飞行中重置逻辑作用域（无需等锁）：该调用结束后不得回写预热状态，下次仍用完整提示词
+      let releaseInflight!: () => void;
+      const gate = new Promise<void>((r) => (releaseInflight = r));
+      const inflight = svc.sessions.run({
+        scope: "project:inflight",
+        title: "Avatar · 飞行",
+        harness: "doubao",
+        invoke: async ({ resumeSessionId }) => {
+          await gate;
+          return { ok: true, exitCode: 0, text: "ok", timedOut: false, aborted: false, sessionId: resumeSessionId };
+        },
+        parse: (r) => r.text,
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      await svc.sessions.reset("project:inflight");
+      releaseInflight();
+      await inflight;
+      assert.equal(svc.store.sessionScope("project:inflight"), undefined, "飞行中被重置的作用域不得回写预热状态");
+      assert.ok(svc.store.sessionScope(BRAIN_GLOBAL_SCOPE));
+
+      // 7d) 全量重置：删除共享云端会话并清空全部预热状态
+      const resetAll = await svc.sessions.reset();
+      assert.equal(resetAll.count, 1);
+      assert.ok(stub.readCalls().some((c) => c.cmd === "delete" && c.sessionId === forkSid));
+      assert.equal(svc.store.sessionScope(BRAIN_GLOBAL_SCOPE), undefined);
+      assert.equal(svc.store.sessions().length, 0);
+      await getDeliveryBot(app)!.handle("重置后提问", { signal: new AbortController().signal, attempt: 1, messageId: "single-b3b" });
+      const newSid = svc.store.session(SINGLE_SCOPE)!.session_id;
+      assert.equal(prompts().at(-1)!.resumeId, "");
+
+      // 8) 切回 project 模式：共享会话被清理，大脑重新使用自己的作用域会话
+      app.cfg.context.session.mode = "project";
+      await getDeliveryBot(app)!.handle("切换后提问", { signal: new AbortController().signal, attempt: 1, messageId: "single-b4" });
+      assert.ok(stub.readCalls().some((c) => c.cmd === "delete" && c.sessionId === newSid), "切回 project 后必须清理遗留共享会话");
+      assert.equal(svc.store.session(SINGLE_SCOPE), undefined);
+      assert.equal(svc.store.sessionScope(scopeMa.scope), undefined, "共享会话预热状态应一并清理");
+      assert.ok(svc.store.session(BRAIN_GLOBAL_SCOPE));
+      assert.equal(prompts().at(-1)!.resumeId, "");
     } finally {
       app.store.db.close();
       fs.rmSync(dir, { recursive: true, force: true });

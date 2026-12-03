@@ -103,7 +103,10 @@ context:
     spoken_watch_hours: 24    # 群里我发言或被 @ 后的自动观察时长（小时）；未产出未关事项则自动退回冷群
     digest_interval_min: 180  # 大群 / 低密度项目群 / 机器人通知攒批汇总间隔（分钟；0 表示不做定时低频汇总）
   session:                    # 仅 doubao-cli 生效（覆盖 Layer 1 全局大脑与 Layer 2 项目级上下文）
-    mode: project             # project：全局大脑 1 个 + 每个顶层活跃项目各 1 个滚动长会话；ephemeral：每次无痕新建并清理
+    mode: project             # project：全局大脑 1 个 + 每个顶层活跃项目各 1 个滚动长会话；ephemeral：每次无痕新建并清理；
+                              # single：所有作用域共用 1 个滚动会话（侧边栏仅 1 行）。代价：全局串行（后台理解时提问需排队）、各项目群原文与主人对话
+                              # 共处同一会话历史（跨项目隔离与提示注入面弱于 project）、max_turns 由全部作用域共享（建议调到 60+）、
+                              # 仅 context.harness（缺省 roles.brain）使用共享会话，其他 harness 降级为无状态
     max_turns: 20             # 单个滚动会话最多复用轮数，达到后自动轮转并同步最新权威图谱
     max_age_hours: 24         # 单个滚动会话最长存活小时数，超时自动轮转
     delete_rotated: true      # 轮转或重置时自动删除旧云端会话，保持侧边栏每个作用域仅占 1 行
