@@ -93,9 +93,22 @@ if (role === "bytedcli") {
   const fx = read("meego.json", { list: [] });
   if (argv[0] === "meego" && argv[1] === "todo") {
     if (fx.fail) fail("meego 故障");
+    if (fx.raw_todo !== undefined) {
+      process.stdout.write(typeof fx.raw_todo === "string" ? fx.raw_todo : JSON.stringify(fx.raw_todo) + "\n");
+      process.exit(0);
+    }
     const page = Number(flag("--page") ?? 1);
     const list = page === 1 ? fx.list : [];
     process.stdout.write(JSON.stringify({ status: "success", data: { result: { structuredContent: { list, total: fx.total ?? fx.list.length } } } }) + "\n");
+    process.exit(0);
+  }
+  if (argv[0] === "meego" && argv[1] === "workitem" && argv[2] === "get") {
+    const id = String(flag("--work-item-id") ?? "");
+    const item = (fx.work_items ?? {})[id];
+    if (!item) fail(`workitem ${id} not found`);
+    if (item.fail) fail(item.fail);
+    // 模拟真实 MCP `workitem get` 仅返回 content[0].text JSON（无 structuredContent）
+    process.stdout.write(JSON.stringify({ status: "success", data: { result: { content: [{ type: "text", text: JSON.stringify(item) }] } } }) + "\n");
     process.exit(0);
   }
   if (argv[0] === "meego" && argv[1] === "comment") {

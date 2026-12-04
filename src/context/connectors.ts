@@ -9,21 +9,45 @@ import { hashId, norm, type ContextStore, type Obs } from "./store.ts";
  */
 
 const DAY = 86_400_000;
+const MEEGO_RECONCILE_COOLDOWN_MS = 30 * 60_000;
+const MEEGO_RECONCILE_ERR_BACKOFF_MS = 30 * 60_000;
+const MEEGO_RECONCILE_MAX_PER_CYCLE = 25;
+const MEEGO_RECONCILE_MAX_EVIDENCE = 200;
+
+const CLOSED_MEEGO_KEYS = new Set(["CLOSED", "DONE", "COMPLETED", "REJECTED", "CANCELLED", "CANCELED", "LAUNCHED", "RELEASED"]);
+const CLOSED_MEEGO_NAMES = new Set(["关闭", "已关闭", "已完成", "已上线", "已发布", "已拒绝", "已取消", "不予修复", "无法复现", "重复缺陷", "作废"]);
+const RESOLVED_MEEGO_KEYS = new Set(["RESOLVED", "FIXED"]);
+const RESOLVED_MEEGO_NAMES = new Set(["已修复", "已解决"]);
+
+const VALID_PROJECT_KEY_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/;
+const MEEGO_URL_RE = /https?:\/\/meego\.(?:larkoffice\.com|feishu\.cn)\/([a-zA-Z0-9][a-zA-Z0-9_-]*)\/[a-zA-Z0-9_-]+\/detail\/(\d{6,12})\b/gi;
+const MEEGO_EXPLICIT_ID_RE = /(?:(?<![a-zA-Z])meego\s*[:：#]?\s*|(?:缺陷|工作项|需求|(?<![a-zA-Z])(?:defect|story|issue))\s*(?:单|号)?\s*[:：#]?\s*|(?:·|\[)\s*#)(\d{7,12})\b/gi;
+const MEEGO_BARE_HASH_ID_RE = /#(\d{6,12})\b/g;
+const MEEGO_COORD_ID_RE = /(?:[、,，/]\s*|(?:和|及|与)\s*)#?(\d{7,12})\b/g;
 
 export interface SourceReport {
   source: string;
   count: number;
   error: string;
   dropped?: number;
+  reconciled?: number;
 }
 
 type Raw = Record<string, any>;
 
-/** "2026-11-24 11:19" / ISO / 秒 / 毫秒 → 毫秒（无时区的本地时间按 owner.timezone 解释） */
-export function parseTime(v: unknown, tz = "Asia/Shanghai"): number {
-  const t = parseTimeRaw(v, tz);
+/** 当前进程本地时区（`lark-cli` 无时区 `create_time` 按宿主机本地时区格式化） */
+export function localTimeZone(): string {
+  return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+}
+
+/** "2026-11-24 11:19" / ISO / 秒 / 毫秒 → 毫秒（无时区的本地时间按 tz 解释；`endOfDay` 把纯日期视为当天 23:59:59.999） */
+export function parseTime(v: unknown, tz = "Asia/Shanghai", opts?: { endOfDay?: boolean }): number {
+  const s = typeof v === "string" ? v.trim() : "";
+  const isDateOnly = /^\d{4}-\d{2}-\d{2}$/.test(s);
+  const t = parseTimeRaw(opts?.endOfDay && isDateOnly ? `${s} 23:59:59` : v, tz);
   // 2000 年以前的时间都是占位值（Meego 未排期时返回 1970-01-01、飞书任务的 "0"）
-  return t < 946_684_800_000 ? 0 : t;
+  if (t < 946_684_800_000) return 0;
+  return opts?.endOfDay && isDateOnly ? t + 999 : t;
 }
 
 function parseTimeRaw(v: unknown, tz: string): number {
@@ -208,11 +232,42 @@ export class Connectors {
   }
 
   private async meego(args: string[]): Promise<any> {
+    const label = args.slice(0, 2).join(" ");
     const r = await runProcess(this.cfg.bins.bytedcli, ["meego", ...args, "--json"], { timeoutMs: 120_000 });
     const t = r.stdout.trim();
-    const j = t ? JSON.parse(t.slice(t.indexOf("{"))) : undefined;
-    if (r.code !== 0 || !j || j.status === "error") throw new Error(`bytedcli meego ${args.slice(0, 2).join(" ")} 失败：${(r.stderr || JSON.stringify(j?.error ?? "")).trim().slice(0, 300)}`);
-    return j.data?.result?.structuredContent ?? j.data;
+    const brace = t.indexOf("{");
+    let j: any;
+    if (brace >= 0) {
+      try {
+        j = JSON.parse(t.slice(brace));
+      } catch {
+        j = undefined;
+      }
+    }
+    if (r.code !== 0 || !j || typeof j !== "object" || j.status === "error") {
+      const detail = (r.stderr || (j?.error ? JSON.stringify(j.error) : t)).trim().slice(0, 300);
+      throw new Error(`bytedcli meego ${label} 失败：${detail || `exit ${r.code}`}`);
+    }
+    const result = j.data?.result;
+    if (result?.isError === true) {
+      const errText = Array.isArray(result.content)
+        ? result.content.map((b: Raw) => (typeof b?.text === "string" ? b.text : "")).filter(Boolean).join(" ")
+        : "";
+      throw new Error(`bytedcli meego ${label} 返回 MCP 错误：${errText.slice(0, 300) || "isError=true"}`);
+    }
+    if (result?.structuredContent != null) return result.structuredContent;
+    if (Array.isArray(result?.content)) {
+      for (const block of result.content) {
+        if (typeof block?.text === "string" && /^\s*[{[]/.test(block.text)) {
+          try {
+            return JSON.parse(block.text);
+          } catch {
+            // 非 JSON 文本块，继续回退
+          }
+        }
+      }
+    }
+    return j.data;
   }
 
   /** 跑一轮所有启用的来源 */
@@ -239,94 +294,402 @@ export class Connectors {
 
   // ───────── Meego：待办快照 → 事项 ─────────
 
-  async pullMeego(): Promise<{ count: number }> {
+  async pullMeego(opts?: { forceReconcile?: boolean }): Promise<{ count: number; reconciled?: number }> {
     const all: Raw[] = [];
     let total = 0;
     for (let page = 1; page <= 20; page++) {
-      const sc = await this.meego(["todo", "list", "--action", "todo", "--todo-scope", "all", "--page", String(page)]);
-      const list: Raw[] = sc?.list ?? [];
-      total = Number(sc?.total ?? total);
+      // 只拉进行中（in_progress），避免未开始的后续流程节点与「待ko」需求提前灌入待办
+      const sc = await this.meego(["todo", "list", "--action", "todo", "--todo-scope", "in_progress", "--page", String(page)]);
+      if (!sc || typeof sc !== "object" || !Array.isArray(sc.list)) {
+        throw new Error("bytedcli meego todo 返回缺少有效的 list 数组，放弃本次同步与自动关单");
+      }
+      if (sc.total !== undefined && sc.total !== null) {
+        const parsedTotal = Number(sc.total);
+        if (!Number.isInteger(parsedTotal) || parsedTotal < 0) {
+          throw new Error(`bytedcli meego todo 返回无效的 total 字段：${String(sc.total)}`);
+        }
+        total = parsedTotal;
+      } else if (page === 1) {
+        throw new Error("bytedcli meego todo 返回缺少 total 字段，放弃本次同步与自动关单");
+      }
+      const list: Raw[] = sc.list;
       all.push(...list);
       if (!list.length || all.length >= total) break;
     }
     // 拉不全就不做“消失即完成”的推断，避免误关
     const complete = all.length >= total;
     const now = Date.now();
+    const tz = this.cfg.owner.timezone;
+    const ownerName = (this.app.store.get("ctx.owner_name") ?? "").trim();
     const legacyCut = now - this.cfg.context.legacy_days * DAY;
+
+    // 预校验快照中处于 `已修复`（resolved）的工作项：必须经 workitem get 确认主人非纯 QA 角色才允许自动关单（fail-closed）
+    const workitemCache = new Map<string, { ok: true; data: Raw } | { ok: false }>();
+    const fetchWorkitem = async (projectKey: string, wid: string): Promise<Raw | undefined> => {
+      if (!isValidProjectKey(projectKey)) return undefined;
+      const cached = workitemCache.get(wid);
+      if (cached) return cached.ok ? cached.data : undefined;
+      try {
+        const data = await this.meego(["workitem", "get", "--project-key", projectKey, "--work-item-id", wid]);
+        if (!data || typeof data !== "object") {
+          workitemCache.set(wid, { ok: false });
+          return undefined;
+        }
+        workitemCache.set(wid, { ok: true, data });
+        return data;
+      } catch {
+        workitemCache.set(wid, { ok: false });
+        return undefined;
+      }
+    };
+
+    const resolvedCloseSafe = new Map<string, boolean>();
+    let resolvedFetched = 0;
+    for (const x of all) {
+      const wid = String(x.work_item_info?.work_item_id ?? "").trim();
+      if (!wid || resolvedCloseSafe.has(wid)) continue;
+      const v = classifyMeegoStatus(String(x.state_info?.start_state_key ?? ""), String(x.state_info?.start_state_key_name ?? ""));
+      if (v?.kind !== "resolved") continue;
+      const pk = safeProjectKey(x.project_key);
+      if (!ownerName || !pk || resolvedFetched >= MEEGO_RECONCILE_MAX_PER_CYCLE) {
+        resolvedCloseSafe.set(wid, false);
+        continue;
+      }
+      resolvedFetched++;
+      const detail = await fetchWorkitem(pk, wid);
+      const attr = detail?.work_item_attribute;
+      const liveSt = attr?.work_item_status;
+      const liveVerdict = classifyMeegoStatus(String(liveSt?.key ?? ""), String(liveSt?.name ?? ""));
+      const ok =
+        liveVerdict?.kind === "closed" ||
+        (liveVerdict?.kind === "resolved" && canAutoCloseResolved(attr?.role_members, ownerName));
+      resolvedCloseSafe.set(wid, ok);
+    }
+
     const seen = new Set<string>();
+    const activeWids = new Set<string>();
+    const resolvedByWid = new Map<string, { kind: "closed" | "resolved"; label: string; projectKey: string }>();
+    const recordResolved = (wid: string, v: { kind: "closed" | "resolved"; label: string }, projectKey: string) => {
+      const prev = resolvedByWid.get(wid);
+      if (prev?.kind === "closed") {
+        if (!prev.projectKey && projectKey) resolvedByWid.set(wid, { ...prev, projectKey });
+        return;
+      }
+      resolvedByWid.set(wid, { ...v, projectKey: projectKey || prev?.projectKey || "" });
+    };
     const obs: Obs[] = [];
+
+    // 记录已有正式节点行的 (work_item_id, baseStateKey)，用于过滤无标题/重复的 sub_task_info 影子行
+    const parentNodeStates = new Set<string>();
+    for (const x of all) {
+      const sub = parseSubTask(x.sub_task_info);
+      if (sub) continue;
+      const wid = String(x.work_item_info?.work_item_id ?? "").trim();
+      const nodeName = String(x.node_info?.node_name ?? "").trim();
+      const baseState = baseMeegoStateKey(x.node_info?.node_state_key);
+      if (wid && nodeName && baseState) parentNodeStates.add(`${wid}:${baseState}`);
+    }
+
     const bySpace = new Map<string, Raw[]>();
     for (const x of all) {
       const k = String(x.project_name ?? x.project_key ?? "Meego");
       if (!bySpace.has(k)) bySpace.set(k, []);
       bySpace.get(k)!.push(x);
     }
-    for (const [space, items] of bySpace) {
-      // 空间内最近的排期时间：太久以前的空间视为历史遗留
-      const latest = Math.max(0, ...items.map((x) => Math.max(parseTime(x.schedule?.end_time), parseTime(x.schedule?.start_time))));
-      const legacy = latest > 0 ? latest < legacyCut : items.length > 30;
-      const spaceProject = this.store.upsertProject(
-        { id: hashId("sys_meego", space), name: `Meego · ${space}`, description: `Meego 空间「${space}」里分配给你的节点待办`, status: legacy ? "legacy" : "active", muted: legacy && this.cfg.context.proactive.autonomy.mute_legacy },
-        latest || now,
-      );
-      // 每次按最新快照重新判断（你手动静音 / 恢复过的不再自动改）
-      if (!spaceProject.pinned) {
-        if (legacy && this.cfg.context.proactive.autonomy.mute_legacy) this.store.setProject(spaceProject.id, { status: "legacy", muted: true });
-        else if (!legacy && spaceProject.status === "legacy") this.store.setProject(spaceProject.id, { status: "active", muted: false });
-      }
-      for (const x of items) {
-        const w = x.work_item_info ?? {};
-        const node = x.node_info?.node_name ?? "";
-        const key = `meego:${w.work_item_id}:${x.node_info?.node_state_key ?? node}`;
-        seen.add(key);
-        const end = parseTime(x.schedule?.end_time);
-        const url = `https://meego.larkoffice.com/${x.project_key}/${w.work_item_type_key ?? "story"}/detail/${w.work_item_id}`;
-        // 已被理解层归到具体项目（refs 里有这个工作项）的，用具体项目
-        const linked = this.store.findProject(`meego:${w.work_item_id}`);
-        const oid = `meego_todo:${w.work_item_id}:${x.node_info?.node_state_key ?? node}`;
-        obs.push({
-          id: oid,
-          source: "meego",
-          kind: "meego_todo",
-          conv: `meego:${w.work_item_id}`,
-          conv_name: String(w.work_item_name ?? ""),
-          actor_id: "",
-          actor_name: "Meego",
-          is_me: false,
-          time: end || now,
-          text: `[${w.work_item_type_key}#${w.work_item_id}] ${w.work_item_name}｜节点:${node}${end ? `｜截止 ${x.schedule?.end_time}` : ""}`,
-          url,
-          meta: { project_key: x.project_key, space },
-        });
-        const { item } = this.store.upsertItem(
-          {
-            strong_key: key,
-            title: `${w.work_item_name}｜${node}`,
-            kind: "todo",
-            source: "meego",
-            project_id: linked?.id ?? spaceProject.id,
-            due: end || null,
-            // 临近截止的加分由排序规则按到期时间给（避免和优先级重复计分）；只有逾期才算高优先级
-            priority: end && end < now ? "high" : "medium",
-            confidence: 1,
-            status: "open",
-            meta: { project_key: x.project_key, work_item_id: String(w.work_item_id), work_item_type: w.work_item_type_key, node, url, space, legacy },
-          },
-          now,
+
+    // 全部网络请求完成后，在单一事务内原子落库快照与关单
+    this.store.tx(() => {
+      for (const [space, items] of bySpace) {
+        // 空间内最近的排期时间：太久以前的空间视为历史遗留
+        const latest = Math.max(0, ...items.map((x) => Math.max(parseTime(x.schedule?.end_time, tz, { endOfDay: true }), parseTime(x.schedule?.start_time, tz))));
+        const legacy = latest > 0 ? latest < legacyCut : items.length > 30;
+        const spaceProject = this.store.upsertProject(
+          { id: hashId("sys_meego", space), name: `Meego · ${space}`, description: `Meego 空间「${space}」里分配给你的节点待办`, status: legacy ? "legacy" : "active", muted: legacy && this.cfg.context.proactive.autonomy.mute_legacy },
+          latest || now,
         );
-        this.store.addEvidence("item", item.id, oid, `Meego 待办：${w.work_item_name}｜${node}`, now);
-      }
-    }
-    this.store.addObs(obs);
-    this.store.markProcessed(obs.map((o) => o.id));
-    if (complete) {
-      for (const it of this.store.items({ status: ["open", "snoozed"], source: "meego" })) {
-        if (it.strong_key.startsWith("meego:") && !seen.has(it.strong_key)) {
-          this.store.upsertItem({ ...it, status: "done", close_reason: "Meego 节点已不在你的待办里（已完成或已流转）" });
+        // 每次按最新快照重新判断（你手动静音 / 恢复过的不再自动改）
+        if (!spaceProject.pinned) {
+          if (legacy && this.cfg.context.proactive.autonomy.mute_legacy) this.store.setProject(spaceProject.id, { status: "legacy", muted: true });
+          else if (!legacy && spaceProject.status === "legacy") this.store.setProject(spaceProject.id, { status: "active", muted: false });
+        }
+        for (const x of items) {
+          const w = x.work_item_info ?? {};
+          const wid = String(w.work_item_id ?? "").trim();
+          if (!wid) continue;
+          const itemName = String(w.work_item_name ?? "").trim();
+          const node = String(x.node_info?.node_name ?? "").trim();
+          const stateKey = String(x.node_info?.node_state_key ?? "").trim();
+          const sub = parseSubTask(x.sub_task_info);
+          const subName = sub?.name ?? "";
+          const subId = sub?.id ?? "";
+
+          // 过滤无标题子任务影子行或已被父节点覆盖的匿名子任务，防止生成空标题 "｜" 或重复计数
+          if (sub && !subName) {
+            const baseState = baseMeegoStateKey(stateKey);
+            if (!node || !itemName || (baseState && parentNodeStates.has(`${wid}:${baseState}`))) continue;
+          }
+          const labelParts = [itemName, subName || node].filter(Boolean);
+          if (!labelParts.length) continue;
+
+          const stateVerdict = classifyMeegoStatus(String(x.state_info?.start_state_key ?? ""), String(x.state_info?.start_state_key_name ?? ""));
+          const pk = safeProjectKey(x.project_key);
+          const key = sub && subId ? `meego:${wid}:sub:${subId}` : `meego:${wid}:${stateKey || node}`;
+          if (stateVerdict) {
+            recordResolved(wid, stateVerdict, pk);
+            const mayClose = stateVerdict.kind === "closed" || resolvedCloseSafe.get(wid) === true;
+            if (mayClose) {
+              const existing = this.store.itemByKey(key);
+              if (existing && !existing.user_locked && (existing.status === "open" || existing.status === "snoozed")) {
+                this.store.upsertItem({
+                  ...existing,
+                  status: "done",
+                  close_reason: formatMeegoCloseReason(wid, stateVerdict),
+                });
+              }
+              continue;
+            }
+          }
+
+          seen.add(key);
+          activeWids.add(wid);
+          const end = parseTime(x.schedule?.end_time, tz, { endOfDay: true });
+          const url = `https://meego.larkoffice.com/${x.project_key}/${w.work_item_type_key ?? "story"}/detail/${wid}`;
+          // 已被理解层归到具体项目（refs 里有这个工作项）的，用具体项目
+          const linked = this.store.findProject(`meego:${wid}`);
+          const oid = sub && subId ? `meego_todo:${wid}:sub:${subId}` : `meego_todo:${wid}:${stateKey || node}`;
+          const title = labelParts.join("｜");
+          obs.push({
+            id: oid,
+            source: "meego",
+            kind: "meego_todo",
+            conv: `meego:${wid}`,
+            conv_name: itemName || title,
+            actor_id: "",
+            actor_name: "Meego",
+            is_me: false,
+            time: end || now,
+            text: `[${w.work_item_type_key}#${wid}] ${itemName || title}${subName ? `｜子任务:${subName}` : node ? `｜节点:${node}` : ""}${end ? `｜截止 ${x.schedule?.end_time}` : ""}`,
+            url,
+            meta: { project_key: x.project_key, space },
+          });
+          const { item } = this.store.upsertItem(
+            {
+              strong_key: key,
+              title,
+              kind: "todo",
+              source: "meego",
+              project_id: linked?.id ?? spaceProject.id,
+              due: end || null,
+              // 临近截止的加分由排序规则按到期时间给（避免和优先级重复计分）；只有逾期才算高优先级
+              priority: end && end < now ? "high" : "medium",
+              confidence: 1,
+              status: "open",
+              meta: { project_key: x.project_key, work_item_id: wid, work_item_type: w.work_item_type_key, node: subName || node, url, space, legacy },
+            },
+            now,
+          );
+          this.store.addEvidence("item", item.id, oid, `Meego 待办：${title}`, now);
         }
       }
+      this.store.addObs(obs);
+      this.store.markProcessed(obs.map((o) => o.id));
+      if (complete) {
+        for (const it of this.store.items({ status: ["open", "snoozed"], source: "meego", limit: 3000 })) {
+          if (it.strong_key.startsWith("meego:") && !seen.has(it.strong_key) && !it.user_locked) {
+            const wid = String(it.meta.work_item_id ?? it.strong_key.split(":")[1] ?? "");
+            const rv = wid ? resolvedByWid.get(wid) : undefined;
+            this.store.upsertItem({
+              ...it,
+              status: "done",
+              close_reason: rv ? formatMeegoCloseReason(wid, rv) : "Meego 节点已不在你的待办里（已完成、已流转或尚未开始）",
+            });
+          }
+        }
+      }
+    });
+
+    let reconciled = 0;
+    if (this.cfg.context.proactive.autonomy.auto_close) {
+      reconciled = await this.reconcileMeegoImItems({
+        activeWids,
+        resolvedByWid,
+        workitemCache,
+        force: opts?.forceReconcile,
+        now,
+      });
     }
-    return { count: all.length };
+    return { count: seen.size, ...(reconciled > 0 ? { reconciled } : {}) };
+  }
+
+  /**
+   * 联动对账：把明确指向单个 Meego 工作项的 open IM 事项与 Meego 真实状态对齐（fail-closed）：
+   *   1) 仅当事项标题与全部未截断证据唯一指向单个工作项 ID 时才触发（多 ID 汇总或超上限截断绝不误关）；
+   *   2) Meego 已关闭 / 已上线 → 自动关闭；已修复 → 必须经 `workitem get` 确认主人姓名与 `role_members` 且非纯 QA 角色才关闭；
+   *   3) 纯机器人通知生成的重复 `todo` 且同工作项已有进行中 `source=meego` 事项 → 事务内合并证据并标为 `dismissed` 去重；
+   *   4) 每次跨 `await` 写回均在事务内重查最新行并校验 `user_locked` / `status` / `feedback` 防 TOCTOU。
+   */
+  async reconcileMeegoImItems(opts: {
+    activeWids?: ReadonlySet<string>;
+    resolvedByWid?: ReadonlyMap<string, { kind: "closed" | "resolved"; label: string; projectKey?: string }>;
+    workitemCache?: Map<string, { ok: true; data: Raw } | { ok: false }>;
+    force?: boolean;
+    now?: number;
+    maxQueries?: number;
+  } = {}): Promise<number> {
+    const now = opts.now ?? Date.now();
+    const maxQueries = opts.maxQueries ?? MEEGO_RECONCILE_MAX_PER_CYCLE;
+    const ownerName = (this.app.store.get("ctx.owner_name") ?? "").trim();
+    const cache = opts.workitemCache ?? new Map<string, { ok: true; data: Raw } | { ok: false }>();
+
+    const activeMeegoByWid = new Map<string, string>();
+    const projectKeyByWid = new Map<string, string>();
+    for (const m of this.store.items({ source: "meego", limit: 3000 })) {
+      const wid = String(m.meta.work_item_id ?? m.strong_key.split(":")[1] ?? "").trim();
+      if (!wid) continue;
+      const pk = safeProjectKey(m.meta.project_key);
+      if (pk && !projectKeyByWid.has(wid)) projectKeyByWid.set(wid, pk);
+      if (m.status === "open" && !m.meta.legacy && !activeMeegoByWid.has(wid)) activeMeegoByWid.set(wid, m.id);
+    }
+
+    const candidates = this.store
+      .items({ status: ["open", "snoozed"], source: "im", limit: 3000 })
+      .filter((it) => !it.user_locked && !it.meta.legacy && it.feedback !== "wrong");
+
+    const pendingBuckets = new Map<string, { projectKey: string; priority: boolean; oldestTouch: number; itemIds: string[] }>();
+    let changed = 0;
+
+    for (const it of candidates) {
+      const evRows = this.store.evidence("item", it.id, MEEGO_RECONCILE_MAX_EVIDENCE + 1);
+      // 证据超上限被截断时可能藏有第二个工作项 ID 或真人消息：fail-closed 跳过
+      if (evRows.length > MEEGO_RECONCILE_MAX_EVIDENCE) continue;
+      const evObs = evRows.map((e) => ({ quote: e.quote, obs: this.store.obs(e.obs_id) }));
+      const ref = extractSingleMeegoRef(it, evObs);
+      if (!ref) continue;
+
+      const snapResolved = opts.resolvedByWid?.get(ref.id);
+      const projectKey = safeProjectKey(ref.projectKey) || projectKeyByWid.get(ref.id) || safeProjectKey(snapResolved?.projectKey);
+      const activeMeegoId = activeMeegoByWid.get(ref.id);
+      const isActive = !!opts.activeWids?.has(ref.id) || !!activeMeegoId;
+
+      // 纯机器人通知的 todo 与已存在的 open Meego 事项重复：事务内重查后合并证据并 dismiss 重复项
+      if (activeMeegoId && it.kind === "todo" && evObs.length > 0 && evObs.every((x) => isBotObs(x.obs))) {
+        const dismissed = this.store.tx(() => {
+          const cur = this.store.item(it.id);
+          const meegoCur = this.store.item(activeMeegoId);
+          if (!cur || cur.user_locked || (cur.status !== "open" && cur.status !== "snoozed") || cur.feedback === "wrong") return false;
+          if (!meegoCur || meegoCur.status !== "open") return false;
+          for (const e of evRows) this.store.addEvidence("item", activeMeegoId, e.obs_id, e.quote, e.time);
+          this.store.setItemStatus(it.id, "dismissed", { reason: `与 Meego 待办 #${ref.id} 重复`, lock: false });
+          return true;
+        });
+        if (dismissed) changed++;
+        continue;
+      }
+
+      // 已知在本轮 Meego 快照中处于明确终态（非 resolved）：可直接关闭
+      if (snapResolved?.kind === "closed" && !isActive) {
+        const closed = this.store.tx(() => {
+          const cur = this.store.item(it.id);
+          if (!cur || cur.user_locked || (cur.status !== "open" && cur.status !== "snoozed") || cur.feedback === "wrong") return false;
+          this.store.setItemStatus(it.id, "done", { reason: formatMeegoCloseReason(ref.id, snapResolved), lock: false });
+          return true;
+        });
+        if (closed) changed++;
+        continue;
+      }
+
+      // 仍在进行中、无有效 projectKey（resolved 无 projectKey 时 fail-closed 不关单）
+      if (isActive || !projectKey) continue;
+
+      const isFreshResolved = snapResolved?.kind === "resolved";
+      const lastChecked = Number(it.meta.meego_checked_at ?? 0);
+      const lastErr = Number(it.meta.meego_err_at ?? 0);
+      if (!opts.force && !isFreshResolved) {
+        if (lastChecked > 0 && now - lastChecked < MEEGO_RECONCILE_COOLDOWN_MS) continue;
+        if (lastErr > 0 && now - lastErr < MEEGO_RECONCILE_ERR_BACKOFF_MS) continue;
+      }
+
+      const touch = Math.max(lastChecked, lastErr);
+      const bucket = pendingBuckets.get(ref.id);
+      if (bucket) {
+        bucket.itemIds.push(it.id);
+        if (isFreshResolved) bucket.priority = true;
+        if (touch < bucket.oldestTouch) bucket.oldestTouch = touch;
+      } else {
+        pendingBuckets.set(ref.id, { projectKey, priority: isFreshResolved, oldestTouch: touch, itemIds: [it.id] });
+      }
+    }
+
+    // 优先核验本轮刚变为已修复的项，其次按最久未查排序（避免个别 403/404 饿死老事项）
+    const ordered = [...pendingBuckets.entries()].sort(
+      (a, b) => Number(b[1].priority) - Number(a[1].priority) || a[1].oldestTouch - b[1].oldestTouch,
+    );
+    const selected: typeof ordered = [];
+    let remoteCount = 0;
+    for (const entry of ordered) {
+      const [wid, b] = entry;
+      if (cache.has(wid) || b.priority) {
+        selected.push(entry);
+      } else if (remoteCount < maxQueries) {
+        selected.push(entry);
+        remoteCount++;
+      }
+    }
+
+    for (const [wid, { projectKey, itemIds }] of selected) {
+      let sc: Raw | undefined;
+      const cached = cache.get(wid);
+      if (cached) {
+        sc = cached.ok ? cached.data : undefined;
+      } else {
+        try {
+          const fetched = await this.meego(["workitem", "get", "--project-key", projectKey, "--work-item-id", wid]);
+          if (fetched && typeof fetched === "object") {
+            cache.set(wid, { ok: true, data: fetched });
+            sc = fetched;
+          } else {
+            cache.set(wid, { ok: false });
+            sc = undefined;
+          }
+        } catch {
+          cache.set(wid, { ok: false });
+          sc = undefined;
+        }
+      }
+      if (!sc || typeof sc !== "object") {
+        // fail-closed：接口失败时不关单，记录退避时间避免每轮重复占满配额
+        this.store.tx(() => {
+          for (const id of itemIds) {
+            const cur = this.store.item(id);
+            if (cur && !cur.user_locked && (cur.status === "open" || cur.status === "snoozed")) {
+              this.store.setItemField(id, { meta: { meego_err_at: now } });
+            }
+          }
+        });
+        continue;
+      }
+      const attr = sc.work_item_attribute;
+      const st = attr?.work_item_status;
+      const verdict = classifyMeegoStatus(String(st?.key ?? ""), String(st?.name ?? ""));
+      const mayClose =
+        verdict?.kind === "closed" ||
+        (verdict?.kind === "resolved" && canAutoCloseResolved(attr?.role_members, ownerName));
+      this.store.tx(() => {
+        for (const id of itemIds) {
+          const cur = this.store.item(id);
+          if (!cur || cur.user_locked || (cur.status !== "open" && cur.status !== "snoozed") || cur.feedback === "wrong") continue;
+          if (verdict && mayClose) {
+            this.store.setItemStatus(id, "done", { reason: formatMeegoCloseReason(wid, verdict), lock: false });
+            this.store.setItemField(id, { meta: { meego_checked_at: now, meego_status: verdict.label, meego_err_at: 0 } });
+            changed++;
+          } else {
+            this.store.setItemField(id, { meta: { meego_checked_at: now, meego_err_at: 0, ...(st?.name ? { meego_status: String(st.name) } : {}) } });
+          }
+        }
+      });
+    }
+
+    return changed;
   }
 
   // ───────── 飞书任务 → 事项 ─────────
@@ -357,8 +720,8 @@ export class Connectors {
         const guid = String(t.guid).trim();
         const key = `task:${guid}`;
         seen.add(key);
-        const created = parseTime(t.created_at);
-        const due = parseTime(t.due_at) || null;
+        const created = parseTime(t.created_at, this.cfg.owner.timezone);
+        const due = parseTime(t.due_at, this.cfg.owner.timezone, { endOfDay: true }) || null;
         const isLegacy = created > 0 && created < legacyCut && (!due || due < now - 30 * DAY);
         const oid = `task:${guid}`;
         const title = String(t.summary ?? "(无标题任务)");
@@ -390,14 +753,13 @@ export class Connectors {
   // ───────── 飞书消息 → 观测 ─────────
 
   private botAllowed(m: Raw): boolean {
-    const name = String(m.sender?.name ?? m.sender_name ?? "");
-    const text = String(m.content ?? m.text ?? "");
+    const name = String(m.sender?.name ?? m.sender_name ?? "").trim();
+    const target = name || String(m.content ?? m.text ?? "").slice(0, 300);
     return this.cfg.context.bot_allow.some((p) => {
       try {
-        const re = new RegExp(p, "i");
-        return re.test(name) || re.test(text.slice(0, 300));
+        return new RegExp(p, "i").test(target);
       } catch {
-        return name.includes(p);
+        return target.includes(p);
       }
     });
   }
@@ -406,7 +768,7 @@ export class Connectors {
     return this.cfg.context.groups_deny.some((d) => d && (chatId === d || (chatName && chatName.includes(d))));
   }
 
-  private toObs(m: Raw, kind: string, me: string): Obs | undefined {
+  private toObs(m: Raw, kind: string, me: string, hostTz: string): Obs | undefined {
     const sender = m.sender ?? {};
     const senderType = String(sender.sender_type ?? sender.type ?? m.sender_type ?? "");
     const msgType = String(m.msg_type ?? m.message_type ?? "");
@@ -425,7 +787,7 @@ export class Connectors {
       actor_id: senderId,
       actor_name: String(sender.name ?? m.sender_name ?? ""),
       is_me: isMe,
-      time: parseTime(m.create_time ?? m.time, this.cfg.owner.timezone),
+      time: parseTime(m.create_time ?? m.time, hostTz),
       text: text.slice(0, 2000),
       url: m.chat_id ? `https://applink.feishu.cn/client/chat/open?openChatId=${m.chat_id}` : "",
       meta: {
@@ -442,6 +804,7 @@ export class Connectors {
   async pullIm(): Promise<{ count: number; dropped: number }> {
     const me = this.cfg.owner.open_id;
     const now = Date.now();
+    const hostTz = localTimeZone();
     const lookback = this.cfg.context.lookback_days * DAY;
     const since = Number(this.kv("cursor.im") ?? 0) || now - lookback;
     const start = isoLocal(since - 5 * 60_000); // 留 5 分钟重叠，靠 ID 去重
@@ -460,14 +823,14 @@ export class Connectors {
     const extraDirectAt = new Map<string, { name: string; at: number }>();
     for (const m of atMe) {
       if ((m.chat_type === "group" || m.chat_type === "topic_group") && m.chat_id) {
-        const at = parseTime(m.create_time, this.cfg.owner.timezone) || now;
+        const at = parseTime(m.create_time, hostTz) || now;
         const cur = extraDirectAt.get(m.chat_id);
         if (!cur || at > cur.at) extraDirectAt.set(m.chat_id, { name: String(m.chat_name ?? cur?.name ?? ""), at });
       }
     }
     for (const m of mine) {
       if (m.chat_type === "group" || m.chat_type === "topic_group") {
-        const at = parseTime(m.create_time, this.cfg.owner.timezone);
+        const at = parseTime(m.create_time, hostTz);
         const cur = spoken[m.chat_id];
         if (!cur || at > cur.at) spoken[m.chat_id] = { name: String(m.chat_name ?? cur?.name ?? ""), at };
       }
@@ -522,7 +885,7 @@ export class Connectors {
         dropped++;
         continue;
       }
-      const o = this.toObs(m, kind, me);
+      const o = this.toObs(m, kind, me, hostTz);
       if (o) obs.push(o);
     }
     // 私聊没有会话名：用对方名字
@@ -670,6 +1033,124 @@ export class Connectors {
     this.setKv("calendar", JSON.stringify(meetings));
     return { count: meetings.length };
   }
+}
+
+function isValidProjectKey(v: string): boolean {
+  return VALID_PROJECT_KEY_RE.test(v);
+}
+
+function safeProjectKey(raw: unknown): string {
+  const s = String(raw ?? "").trim();
+  return isValidProjectKey(s) ? s : "";
+}
+
+function parseSubTask(raw: unknown): { id: string; name: string } | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const o = raw as { id?: unknown; name?: unknown };
+  const id = String(o.id ?? "").trim();
+  const name = String(o.name ?? "").trim();
+  return id || name ? { id, name } : undefined;
+}
+
+function baseMeegoStateKey(raw: unknown): string {
+  const m = String(raw ?? "").trim().match(/^(?:node_)?(state_\d+)(?:_\d+)?$/i);
+  return m ? m[1].toLowerCase() : "";
+}
+
+export function classifyMeegoStatus(key: string, name: string): { kind: "closed" | "resolved"; label: string } | undefined {
+  const k = key.trim().toUpperCase();
+  const n = name.trim();
+  if (CLOSED_MEEGO_KEYS.has(k) || CLOSED_MEEGO_NAMES.has(n)) return { kind: "closed", label: n || k };
+  if (RESOLVED_MEEGO_KEYS.has(k) || RESOLVED_MEEGO_NAMES.has(n)) return { kind: "resolved", label: n || k };
+  return undefined;
+}
+
+function formatMeegoCloseReason(wid: string, v: { kind: "closed" | "resolved"; label: string }): string {
+  return v.kind === "resolved"
+    ? `Meego #${wid} 状态已流转为「${v.label}」（待验证）`
+    : `Meego #${wid} 状态已流转为「${v.label}」`;
+}
+
+function isBotObs(o: Obs | undefined): boolean {
+  if (!o) return false;
+  return o.kind === "bot" || String(o.meta.sender_type ?? "") === "app";
+}
+
+/** 校验 `已修复`（resolved）状态是否允许自动关单（fail-closed：缺主人名、缺 role_members 或主人仅为 QA 时一律拒绝） */
+function canAutoCloseResolved(roleMembers: unknown, ownerName: string): boolean {
+  if (!ownerName.trim() || !Array.isArray(roleMembers) || roleMembers.length === 0) return false;
+  let inQa = false;
+  let inDev = false;
+  for (const r of roleMembers) {
+    if (!r || typeof r !== "object") continue;
+    const rec = r as { key?: string; name?: string; members?: { name?: string }[] };
+    const names = Array.isArray(rec.members) ? rec.members.map((m) => String(m?.name ?? "").trim()) : [];
+    if (!names.includes(ownerName)) continue;
+    const k = String(rec.key ?? "").toLowerCase();
+    const n = String(rec.name ?? "").toLowerCase();
+    if (k === "qa" || n === "qa" || n.includes("测试")) inQa = true;
+    if (k === "operator" || k === "issue_operator" || k === "rd" || n.includes("经办") || n.includes("开发") || n.includes("研发") || n.includes("后端") || n.includes("前端")) {
+      inDev = true;
+    }
+  }
+  return !(inQa && !inDev);
+}
+
+/** 从文本中提取 Meego 工作项引用；凡文本已命中至少一个显式引用时，一并收集同文本内的并列 `#ID` / 分隔符 ID 防多 ID 漏检 */
+export function extractMeegoRefsFromText(text: string): Map<string, string> {
+  const out = new Map<string, string>();
+  if (!text) return out;
+  for (const m of text.matchAll(MEEGO_URL_RE)) {
+    const pk = m[1];
+    const id = m[2];
+    if (id && isValidProjectKey(pk)) out.set(id, pk);
+  }
+  for (const m of text.matchAll(MEEGO_EXPLICIT_ID_RE)) {
+    const id = m[1];
+    if (id && !out.has(id)) out.set(id, "");
+  }
+  if (out.size > 0) {
+    for (const m of text.matchAll(MEEGO_BARE_HASH_ID_RE)) {
+      const id = m[1];
+      if (id && !out.has(id)) out.set(id, "");
+    }
+    for (const m of text.matchAll(MEEGO_COORD_ID_RE)) {
+      const id = m[1];
+      if (id && !out.has(id)) out.set(id, "");
+    }
+  }
+  return out;
+}
+
+/** 仅当事项标题、meta 与全部证据合并后唯一指向单个 Meego 工作项时返回 `{ id, projectKey }`，多 ID 一律返回 undefined（fail-closed） */
+export function extractSingleMeegoRef(
+  item: { title: string; meta: Record<string, unknown> },
+  evidences: { quote: string; obs?: Obs }[],
+): { id: string; projectKey: string } | undefined {
+  const allRefs = new Map<string, string>();
+  const put = (id: string, pk: string) => {
+    const cleanPk = safeProjectKey(pk);
+    if (!allRefs.has(id) || (cleanPk && !allRefs.get(id))) allRefs.set(id, cleanPk);
+  };
+  const absorb = (txt: string) => {
+    for (const [id, pk] of extractMeegoRefsFromText(txt)) put(id, pk);
+  };
+  const metaWid = String(item.meta.work_item_id ?? "").trim();
+  if (/^\d{6,12}$/.test(metaWid)) put(metaWid, String(item.meta.project_key ?? ""));
+  absorb(item.title);
+  absorb(String(item.meta.url ?? ""));
+  for (const ev of evidences) {
+    if (ev.obs) {
+      absorb(ev.obs.url);
+      // 优先使用完整观测正文，避免截断的 quote 把同一 URL 的工作项 ID 切出短前缀造成假多 ID
+      absorb(ev.obs.text || ev.quote);
+    } else {
+      absorb(ev.quote);
+    }
+  }
+  if (allRefs.size !== 1) return undefined;
+  const [[id, projectKey]] = [...allRefs.entries()];
+  return { id, projectKey };
 }
 
 /** 一个 Meego 工作项是否被某项目引用（理解层把具体项目和工作项挂上后，事项从空间项目移到具体项目） */

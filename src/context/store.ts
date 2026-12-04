@@ -573,7 +573,7 @@ export class ContextStore {
           p.description || hit.description,
           p.my_role || hit.my_role,
           p.stage || hit.stage,
-          p.health || hit.health,
+          p.health && p.health !== "unknown" ? p.health : hit.health,
           hit.pinned ? hit.status : (p.status ?? hit.status),
           p.parent_id !== undefined && p.parent_id !== hit.id && !hit.pinned ? p.parent_id : hit.parent_id,
           now,
@@ -668,9 +668,26 @@ export class ContextStore {
     return (this.db.prepare(q).all(...args, f.limit ?? 1000) as Row[]).map((r) => this.toItem(r));
   }
 
-  /** 同一项目里标题相近的未关闭事项（去重用） */
+  /** 按 Meego 工作项 ID 精确查找系统同步事项（全状态无截断，优先返回未关闭项） */
+  findMeegoItemByWorkItemId(wid: string): ItemRow | undefined {
+    const clean = wid.trim();
+    if (!clean) return undefined;
+    const r = this.db
+      .prepare(
+        `SELECT * FROM ctx_item
+         WHERE source = 'meego' AND (strong_key LIKE ? OR json_extract(meta, '$.work_item_id') = ?)
+         ORDER BY CASE WHEN status IN ('open', 'snoozed') THEN 0 ELSE 1 END, last_seen DESC
+         LIMIT 1`,
+      )
+      .get(`meego:${clean}:%`, clean) as Row | undefined;
+    return r ? this.toItem(r) : undefined;
+  }
+
+  /** 同一项目里标题相近的未关闭非系统事项（去重用；跳过 meego/task 及强标识事项防覆写） */
   similarOpenItem(projectId: string, title: string, kind?: CtxItemKind): ItemRow | undefined {
-    const cands = this.items({ status: ["open", "snoozed"], project_id: projectId, limit: 300 });
+    const cands = this.items({ status: ["open", "snoozed"], project_id: projectId, limit: 300 }).filter(
+      (it) => it.source !== "meego" && it.source !== "task" && !it.strong_key,
+    );
     let best: { it: ItemRow; s: number } | undefined;
     for (const it of cands) {
       const s = similarity(it.title, title) + (kind && it.kind === kind ? 0.05 : 0);
@@ -846,16 +863,31 @@ export class ContextStore {
     const recent = this.db.prepare("SELECT * FROM ctx_update WHERE project_id = ? AND time >= ?").all(u.project_id, u.time - 2 * 86_400_000) as unknown as UpdateRow[];
     if (recent.some((x) => similarity(x.summary, u.summary) >= 0.6)) return undefined;
     const id = newId("upd");
-    this.db.prepare("INSERT INTO ctx_update (id, project_id, time, summary, created) VALUES (?, ?, ?, ?, ?)").run(id, u.project_id, u.time, u.summary, Date.now());
-    return { id, ...u, created: Date.now() };
+    const created = Date.now();
+    const activityAt = Math.min(u.time, created);
+    this.tx(() => {
+      this.db.prepare("INSERT INTO ctx_update (id, project_id, time, summary, created) VALUES (?, ?, ?, ?, ?)").run(id, u.project_id, u.time, u.summary, created);
+      if (u.project_id) {
+        this.db.prepare("UPDATE ctx_project SET last_activity = MAX(last_activity, ?) WHERE id = ?").run(activityAt, u.project_id);
+      }
+    });
+    return { id, ...u, created };
   }
 
   /** 按确定性主键（如 `dlv:<dispatchId>:<milestone>`）幂等写入项目动态，重复事件与对账绝不重复落库。 */
   addDedupUpdate(id: string, u: { project_id: string; time: number; summary: string }): boolean {
-    const r = this.db
-      .prepare("INSERT OR IGNORE INTO ctx_update (id, project_id, time, summary, created) VALUES (?, ?, ?, ?, ?)")
-      .run(id, u.project_id, u.time, u.summary, Date.now());
-    return Number(r.changes ?? 0) > 0;
+    const created = Date.now();
+    const activityAt = Math.min(u.time, created);
+    return this.tx(() => {
+      const r = this.db
+        .prepare("INSERT OR IGNORE INTO ctx_update (id, project_id, time, summary, created) VALUES (?, ?, ?, ?, ?)")
+        .run(id, u.project_id, u.time, u.summary, created);
+      const inserted = Number(r.changes ?? 0) > 0;
+      if (inserted && u.project_id) {
+        this.db.prepare("UPDATE ctx_project SET last_activity = MAX(last_activity, ?) WHERE id = ?").run(activityAt, u.project_id);
+      }
+      return inserted;
+    });
   }
 
   updates(f: { since?: number; project_id?: string; limit?: number } = {}): UpdateRow[] {

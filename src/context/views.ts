@@ -236,17 +236,31 @@ export class ContextViews {
     };
   }
 
-  /** 项目及其子项目的 id */
+  /** 项目及其活跃未静音子项目的 id（仅按子项目自身状态过滤，查看已静音上级时仍保留其子项目汇总） */
   private family(p: ProjectRow): string[] {
-    return p.parent_id ? [p.id] : [p.id, ...this.store.children(p.id).map((c) => c.id)];
+    return p.parent_id ? [p.id] : [p.id, ...this.store.children(p.id).filter((c) => c.status === "active" && !c.muted).map((c) => c.id)];
   }
 
   projectSummary(p: ProjectRow): CtxProjectSummary {
-    const ids = this.family(p);
-    const items = ids.flatMap((id) => this.store.items({ status: ["open"], project_id: id, limit: 2000 })).filter((i) => !i.meta.legacy);
-    const high = items.filter((i) => i.priority === "high" || i.kind === "risk").length;
-    const overdue = items.some((i) => i.due && i.due < Date.now());
-    const health = p.health !== "unknown" ? p.health : high || overdue ? "risk" : items.length ? "ok" : "unknown";
+    const now = Date.now();
+    const activeChildren = p.parent_id ? [] : this.store.children(p.id).filter((c) => c.status === "active" && !c.muted);
+    const ids = [p.id, ...activeChildren.map((c) => c.id)];
+    const items = ids
+      .flatMap((id) => this.store.items({ status: ["open"], project_id: id, limit: 2000 }))
+      .filter((i) => !i.meta.legacy && i.feedback !== "wrong" && i.feedback !== "unimportant");
+    // 仅高优先级或已逾期事项计入紧急/风险：既避免中低优先级 risk / 历史讨论冲突把所有项目标红，也确保存在高优/逾期时不会显示绿色「正常」
+    const high = items.filter((i) => i.priority === "high" || (!!i.due && i.due < now)).length;
+    let health: ProjectRow["health"];
+    if (p.health === "blocked") {
+      health = items.length > 0 ? "blocked" : "unknown";
+    } else if (high > 0) {
+      health = "risk";
+    } else if (items.length > 0) {
+      health = "ok";
+    } else {
+      health = p.health === "ok" ? "ok" : "unknown";
+    }
+    const lastActivity = Math.max(p.last_activity, ...activeChildren.map((c) => c.last_activity));
     const parent = p.parent_id ? this.proj(p.parent_id) : undefined;
     return {
       id: p.id,
@@ -259,11 +273,11 @@ export class ContextViews {
       health,
       open_items: items.length,
       high_items: high,
-      last_activity: p.last_activity,
+      last_activity: lastActivity,
       refs: p.refs,
       parent_id: p.parent_id,
       parent_name: parent?.name ?? "",
-      children: ids.length - 1,
+      children: activeChildren.length,
     };
   }
 

@@ -12,6 +12,7 @@ import {
   SessionManager,
   type ScopeTarget,
 } from "./brain.ts";
+import { extractMeegoRefsFromText, parseTime } from "./connectors.ts";
 import type { ContextStore, ItemRow, KnowledgeRow, Obs, ProjectRow } from "./store.ts";
 
 /**
@@ -178,7 +179,7 @@ export class Understander {
     const tz = this.cfg.owner.timezone;
     const rootProject = opts.scope?.rootProject;
     const actors = new Set(selected.obs.map((o) => o.actor_name).filter(Boolean));
-    const related = this.relatedItems(new Set(selected.convs), actors, rootProject?.id);
+    const related = this.relatedItems(new Set(selected.convs), actors, selected.obs, rootProject?.id);
     const allProjects = this.store
       .projects({ includeLegacy: true })
       .filter((p) => !p.name.startsWith("Meego · ") && p.name !== "飞书任务" && p.name !== "飞书任务（历史）");
@@ -249,27 +250,138 @@ export class Understander {
     return this.processedCache.get(id)!;
   }
 
-  /** 和这些会话 / 项目族 / 人有关的未关闭事项（补齐同项目跨群闭环可见性） */
-  private relatedItems(convs: Set<string>, actors: Set<string>, rootProjectId?: string): ItemRow[] {
+  /** 传递展开 oc_ ↔ pw_chat: 历史别名（同一 open_id 对应多个 native_id 时全部纳入，跳过空 open_id） */
+  private expandConvAliases(convs: Set<string>): Set<string> {
+    const out = new Set<string>();
+    for (const c of convs) if (c) out.add(c);
+    const aliases = this.store.allPwChatAliases();
+    if (!aliases.length) return out;
+    const pwToOpen = new Map<string, string>();
+    const openToPws = new Map<string, string[]>();
+    for (const a of aliases) {
+      const open = a.open_id.trim();
+      const raw = a.native_id.trim();
+      if (!open || !raw) continue;
+      const pw = raw.startsWith("pw_chat:") ? raw : `pw_chat:${raw}`;
+      pwToOpen.set(pw, open);
+      const list = openToPws.get(open) ?? [];
+      list.push(pw);
+      openToPws.set(open, list);
+    }
+    for (const c of [...out]) {
+      const open = pwToOpen.get(c) ?? (openToPws.has(c) ? c : "");
+      if (!open) continue;
+      out.add(open);
+      for (const pw of openToPws.get(open) ?? []) out.add(pw);
+    }
+    return out;
+  }
+
+  /** 和这些会话 / 项目族 / 人 / Meego ID 有关的未关闭事项（单次 JOIN 预查证据，补齐跨群闭环可见性并展示已有 Meego 事项防重） */
+  private relatedItems(convs: Set<string>, actors: Set<string>, obs: Obs[], rootProjectId?: string): ItemRow[] {
+    const expandedConvs = this.expandConvAliases(convs);
+    const batchMeegoIds = new Set<string>();
+    for (const o of obs) {
+      for (const id of extractMeegoRefsFromText(o.text).keys()) batchMeegoIds.add(id);
+      for (const id of extractMeegoRefsFromText(o.url).keys()) batchMeegoIds.add(id);
+    }
     const fam = rootProjectId ? new Set(projectFamilyIds(this.store, rootProjectId)) : undefined;
-    const open = this.store.items({ status: ["open", "snoozed"], limit: 2000 }).filter((i) => i.source !== "meego" && i.source !== "task");
-    const scored = open
-      .map((it) => {
-        let s = 0;
-        for (const e of this.store.evidence("item", it.id, 10)) {
-          const o = this.store.obs(e.obs_id);
-          if (o && convs.has(o.conv)) {
-            s += 3;
+    const allOpen = this.store
+      .items({ status: ["open", "snoozed"], limit: 2000 })
+      .filter((i) => !i.meta.legacy && i.feedback !== "wrong");
+
+    const convHitItems = new Set<string>();
+    if (expandedConvs.size > 0) {
+      const convList = [...expandedConvs];
+      const ph = convList.map(() => "?").join(",");
+      const rows = this.store.db
+        .prepare(
+          `SELECT DISTINCT e.entity_id
+           FROM ctx_evidence e
+           JOIN ctx_obs o ON o.id = e.obs_id
+           JOIN ctx_item i ON i.id = e.entity_id
+           WHERE e.entity = 'item' AND i.status IN ('open', 'snoozed') AND o.conv IN (${ph})`,
+        )
+        .all(...convList) as { entity_id: string }[];
+      for (const r of rows) convHitItems.add(r.entity_id);
+    }
+
+    const widHitItems = new Set<string>();
+    if (batchMeegoIds.size > 0) {
+      const evRows = this.store.db
+        .prepare(
+          `SELECT e.entity_id, e.quote, o.text, o.url
+           FROM ctx_evidence e
+           LEFT JOIN ctx_obs o ON o.id = e.obs_id
+           JOIN ctx_item i ON i.id = e.entity_id
+           WHERE e.entity = 'item' AND i.status IN ('open', 'snoozed') AND i.source NOT IN ('meego', 'task')`,
+        )
+        .all() as { entity_id: string; quote: string; text: string | null; url: string | null }[];
+      for (const r of evRows) {
+        if (widHitItems.has(r.entity_id)) continue;
+        const body = r.text || r.quote;
+        let hit = false;
+        for (const id of extractMeegoRefsFromText(body).keys()) {
+          if (batchMeegoIds.has(id)) {
+            hit = true;
             break;
           }
         }
+        if (!hit && r.url) {
+          for (const id of extractMeegoRefsFromText(r.url).keys()) {
+            if (batchMeegoIds.has(id)) {
+              hit = true;
+              break;
+            }
+          }
+        }
+        if (hit) widHitItems.add(r.entity_id);
+      }
+    }
+
+    const nonSys = allOpen.filter((i) => i.source !== "meego" && i.source !== "task");
+    const scored = nonSys
+      .map((it) => {
+        let s = 0;
+        let widHit = widHitItems.has(it.id);
+        if (!widHit && batchMeegoIds.size > 0) {
+          const metaWid = String(it.meta.work_item_id ?? "").trim();
+          if (metaWid && batchMeegoIds.has(metaWid)) widHit = true;
+          else {
+            for (const id of extractMeegoRefsFromText(it.title).keys()) {
+              if (batchMeegoIds.has(id)) {
+                widHit = true;
+                break;
+              }
+            }
+          }
+        }
+        if (widHit) s += 5;
+        if (convHitItems.has(it.id)) s += 3;
         if (fam && fam.has(it.project_id)) s += 2;
         if (it.counterpart && [...actors].some((a) => it.counterpart.includes(a))) s += 1;
         return { it, s };
       })
       .filter((x) => x.s > 0)
-      .sort((a, b) => b.s - a.s || b.it.last_seen - a.it.last_seen);
-    return scored.slice(0, 45).map((x) => x.it);
+      .sort((a, b) => b.s - a.s || b.it.last_seen - a.it.last_seen)
+      .slice(0, 100)
+      .map((x) => x.it);
+
+    const meegoOpen = allOpen
+      .filter((i) => i.source === "meego")
+      .map((it) => {
+        const wid = String(it.meta.work_item_id ?? it.strong_key.split(":")[1] ?? "").trim();
+        let s = 0;
+        if (wid && batchMeegoIds.has(wid)) s += 5;
+        if (fam && fam.has(it.project_id)) s += 2;
+        return { it, s };
+      })
+      .filter((x) => x.s > 0)
+      .sort((a, b) => b.s - a.s || b.it.last_seen - a.it.last_seen)
+      .slice(0, 25)
+      .map((x) => x.it);
+
+    return [...scored, ...meegoOpen];
   }
 
   private unlinkedMeego(): string {
@@ -407,13 +519,30 @@ export class Understander {
           continue;
         }
         const at = latestTime(evs);
+        const refTrim = it.ref.trim();
+        // 先拦截系统同步事项（`meego:<ID>` 或 meego/task 行 ID），避免提前 upsertProject 产生孤儿项目，且全状态查找不回落新建重复 IM 事项
+        if (/^meego:\d{6,12}$/i.test(refTrim)) {
+          const wid = refTrim.slice("meego:".length);
+          const meegoRow = this.store.findMeegoItemByWorkItemId(wid);
+          if (meegoRow) {
+            for (const e of evs) this.store.addEvidence("item", meegoRow.id, e.obs_id, e.quote, byId.get(e.obs_id)!.time);
+            res.updated++;
+            continue;
+          }
+        }
+        const existing = refTrim ? this.store.item(refTrim) : undefined;
+        // 保护系统同步的 meego/task 事项不被理解层覆盖标题或状态
+        if (existing && (existing.source === "meego" || existing.source === "task")) {
+          for (const e of evs) this.store.addEvidence("item", existing.id, e.obs_id, e.quote, byId.get(e.obs_id)!.time);
+          res.updated++;
+          continue;
+        }
         let project = resolveProject(it.project, at);
         if (!project && it.project.trim()) {
           project = this.store.upsertProject({ name: it.project.trim() }, at);
           batchProjects.set(it.project, project);
         }
-        const existing = it.ref ? this.store.item(it.ref) : undefined;
-        const due = it.due ? Date.parse(it.due) : NaN;
+        const due = it.due ? parseTime(it.due, this.cfg.owner.timezone, { endOfDay: true }) : 0;
         const wantDone = it.status === "done";
         const status = wantDone ? (auto.auto_close ? "done" : existing?.status ?? "open") : "open";
         const { item, created } = this.store.upsertItem(
@@ -424,7 +553,7 @@ export class Understander {
             project_id: project?.id ?? existing?.project_id ?? "",
             status,
             priority: it.priority as CtxPriority,
-            due: Number.isNaN(due) ? (existing?.due ?? null) : due,
+            due: due > 0 ? due : (existing?.due ?? null),
             counterpart: it.counterpart,
             next_step: it.next_step,
             confidence: it.confidence,
@@ -612,6 +741,11 @@ function projectLine(p: ProjectRow): string {
 
 function itemLine(i: ItemRow, store: ContextStore): string {
   const p = store.project(i.project_id);
+  if (i.source === "meego") {
+    const wid = String(i.meta.work_item_id ?? i.strong_key.split(":")[1] ?? "").trim();
+    const tag = wid ? `meego:${wid}` : i.id;
+    return `- [${tag}] todo｜${i.title}｜项目:${p?.name ?? "-"}｜${i.status}（Meego 自动同步，勿重复新建事项）`;
+  }
   return `- [${i.id}] ${i.kind}｜${i.title}｜项目:${p?.name ?? "-"}｜对方:${i.counterpart || "-"}｜${i.status}`;
 }
 

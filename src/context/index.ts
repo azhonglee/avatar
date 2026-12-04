@@ -189,9 +189,10 @@ export class ContextService {
     const kv = this.app.store;
     try {
       this.store.wakeSnoozed();
+      // 先补齐主人姓名，供 Meego 采集对账校验 `已修复` 缺陷是否纯 QA 角色（fail-closed）
+      await this.ensureOwnerName();
       rep.sources = await this.connectors.pullAll();
       for (const s of rep.sources) if (s.error) rep.errors.push(`${s.source}: ${s.error}`);
-      await this.ensureOwnerName();
       const created: ItemRow[] = [];
       if (this.cfg.context.understand) {
         // 每轮最多理解 max_convs_per_cycle 个会话批次；按图谱关注分级（直接信号 / focus 优先，digest 到点再批处理，cold 跳过）
