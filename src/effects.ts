@@ -1,6 +1,6 @@
 import type { Config } from "./config.ts";
 import type { Handler } from "./engine.ts";
-import { resolveSafeDataRelPath, type Lark } from "./lark.ts";
+import { isDefiniteReplyFallbackError, resolveSafeDataRelPath, type Lark } from "./lark.ts";
 import type { Effect, Ledger, NotifyKind, WorkItem } from "./ledger.ts";
 import type { Store } from "./store.ts";
 import { deepFind, errMsg } from "./util.ts";
@@ -213,7 +213,8 @@ export async function upsertCard(
     ];
     try {
       sent = await lark.run(replyArgs, { as: "bot", input: content });
-    } catch {
+    } catch (err) {
+      if (!isDefiniteReplyFallbackError(err)) throw err;
       sent = await lark.run(
         ["im", "+messages-send", "--user-id", owner, "--msg-type", "interactive", "--content", "-", "--idempotency-key", idem.slice(0, 50)],
         { as: "bot", input: content },

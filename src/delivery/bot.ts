@@ -7,7 +7,7 @@ import { GatewayHttpError, MAX_REPLY_TEXT_BYTES, type GatewayAnchor } from "../g
 import { loadPrompt } from "../harness.ts";
 import { escapePromptBoundaries, runAgentJob, statusText, type AgentReplyMode } from "../jobs.ts";
 import type { Effect, Ledger } from "../ledger.ts";
-import type { Lark } from "../lark.ts";
+import { isDefiniteReplyFallbackError, type Lark } from "../lark.ts";
 import type { Store } from "../store.ts";
 import type { AccessContext, DomainSync } from "../sync.ts";
 import { errMsg, log, truncate, truncateLine } from "../util.ts";
@@ -84,6 +84,21 @@ const ICON: Record<string, string> = {
   dead: "💀",
   done: "✅",
 };
+
+const PW_EXACT_DIVIDER_LINE_RE = /^[ \t]*─{8,}[ \t]*$/;
+
+/**
+ * 判断消息末尾是否带有 Avatar 个人 Web 代答的精确尾标（`─{8,}` 分隔线 + 精确 `AI 代答，未经本人确认，仅供参考。`）。
+ * 用作 SSE 回流早于 `sendVerifiedReply` 返回时的纵深防自触发校验，避免误伤用户手工粘贴的 `---` 普通引用。
+ */
+export function hasTrailingPwDisclaimer(text: string): boolean {
+  const lines = text.replace(/\r\n/g, "\n").trim().split("\n");
+  while (lines.length > 0 && !lines[lines.length - 1].trim()) lines.pop();
+  if (lines.length === 0 || lines[lines.length - 1].trim() !== PW_REPLY_MARK) return false;
+  lines.pop();
+  while (lines.length > 0 && !lines[lines.length - 1].trim()) lines.pop();
+  return lines.length > 0 && PW_EXACT_DIVIDER_LINE_RE.test(lines[lines.length - 1]);
+}
 
 /**
  * 剥离模型末尾可能自发输出的独立免责声明行及其上方紧邻的分隔线。
@@ -221,7 +236,8 @@ export interface PersonalWebTriggerHooks {
       exclude_obs_id?: string;
       anchor?: GatewayAnchor;
       sinceMs?: number;
-      onLatestMs?: (ms: number) => void;
+      sinceIds?: readonly string[];
+      onLatestMs?: (ms: number, ids?: string[]) => void;
     },
     signal?: AbortSignal,
   ) => Promise<string>;
@@ -513,12 +529,17 @@ export class BotHandler {
     return `${prefix}_${slug}`;
   }
 
-  private async resetSession(key: string): Promise<void> {
+  private async resetSession(key: string): Promise<{ deferred: boolean; message: string }> {
     if (this.commands) {
-      await this.commands.exec("chat.reset_session", { key }, { source: "bot", actor: this.cfg.owner.open_id });
-      return;
+      const r = await this.commands.exec("chat.reset_session", { key }, { source: "bot", actor: this.cfg.owner.open_id });
+      const msg = r.message ?? "";
+      return { deferred: msg.includes("已标记"), message: msg };
     }
-    await this.sessions?.reset(key);
+    const r = await this.sessions?.reset(key);
+    if (r && r.deferred > 0) {
+      return { deferred: true, message: "会话正在执行中，已标记重置：本轮结束后将自动清空上下文" };
+    }
+    return { deferred: false, message: "" };
   }
 
   private async createDispatchViaCommand(args: {
@@ -596,15 +617,17 @@ export class BotHandler {
       messageId: string;
       anchor?: GatewayAnchor;
       sinceMs?: number;
+      sinceIds?: readonly string[];
       warnLabel: string;
       checkActive: () => boolean;
       abortSentinel: symbol;
     },
     ctx: Ctx,
-  ): Promise<{ text: string; latestMs: number }> {
+  ): Promise<{ text: string; latestMs: number; latestIds: string[] }> {
     let text = "";
     let latestMs = 0;
-    if (!hooks.loadRecentContext || !params.conv) return { text, latestMs };
+    let latestIds: string[] = [];
+    if (!hooks.loadRecentContext || !params.conv) return { text, latestMs, latestIds };
     try {
       text = await hooks.loadRecentContext(
         {
@@ -613,8 +636,14 @@ export class BotHandler {
           exclude_obs_id: `pw:${params.messageId}`,
           anchor: params.anchor,
           ...(params.sinceMs && params.sinceMs > 0 ? { sinceMs: params.sinceMs } : {}),
-          onLatestMs: (ms) => {
-            if (ms > latestMs) latestMs = ms;
+          ...(params.sinceIds?.length ? { sinceIds: params.sinceIds } : {}),
+          onLatestMs: (ms, ids) => {
+            if (ms > latestMs) {
+              latestMs = ms;
+              latestIds = ids ? [...new Set(ids)] : [];
+            } else if (ms === latestMs && ids?.length) {
+              latestIds = [...new Set([...latestIds, ...ids])];
+            }
           },
         },
         ctx.signal,
@@ -627,7 +656,7 @@ export class BotHandler {
     if (!params.checkActive() || hooks.isChatDenied?.(params.chatId, params.convName)) {
       throw params.abortSentinel;
     }
-    return { text, latestMs };
+    return { text, latestMs, latestIds };
   }
 
   private compactCardViewForStore(view: ChatCardView): ChatCardView {
@@ -660,11 +689,16 @@ export class BotHandler {
     cardKey: string,
     cardObj: Record<string, unknown>,
     opts?: { replyTo?: string; replyInThread?: boolean },
+    rethrowAmbiguousReply = false,
   ): Promise<boolean> {
     try {
       await upsertCard(this.lark, this.store, this.cfg.owner.open_id, cardKey, cardObj, opts);
       return true;
     } catch (e) {
+      if (rethrowAmbiguousReply && opts?.replyTo && !isDefiniteReplyFallbackError(e)) {
+        // 话题内回复发生超时/网络/5xx 等歧义错误时绝不降级改发不同幂等键的纯文本，交由引擎复用 store.once 与同幂等键重试
+        throw e;
+      }
       log("warn", "发送或更新对话卡片失败，降级为纯文本回复", { card_key: cardKey, err: errMsg(e) });
       return false;
     }
@@ -673,12 +707,9 @@ export class BotHandler {
   private async sendBotText(text: string, messageId: string, threadId?: string): Promise<void> {
     const idem = `reply-${messageId}`;
     if (threadId && messageId) {
-      try {
-        await this.lark.replyOwnerInThread(messageId, text, idem);
-        return;
-      } catch (e) {
-        log("warn", "话题内回复失败，降级为主窗口私信发送", { message_id: messageId, err: errMsg(e) });
-      }
+      // replyOwnerInThread 内部已在 isDefiniteReplyFallbackError 成立时降级 notifyOwner，歧义错误直接抛出
+      await this.lark.replyOwnerInThread(messageId, text, idem);
+      return;
     }
     await this.lark.notifyOwner(text, idem);
   }
@@ -729,20 +760,22 @@ export class BotHandler {
             roleProbe?.cmd === "dev";
           if (!isQuickCmd && probeText) {
             const probeKey = chatSessionKey({ entry: "bot", chatId, threadId, rootId, messageId }).key;
-            const inheritedRole = !resetProbe.reset ? this.sessions?.get(probeKey)?.role : undefined;
-            const probeRole: ChatRole =
-              roleProbe?.cmd === "debug"
-                ? "debug"
-                : roleProbe?.cmd === "review"
-                  ? "reviewer"
-                  : (inheritedRole ?? "brain");
+            const explicitProbeRole: ChatRole | undefined =
+              roleProbe?.cmd === "debug" ? "debug" : roleProbe?.cmd === "review" ? "reviewer" : undefined;
+            const peeked: { role: ChatRole; harness: string } =
+              !resetProbe.reset && this.sessions?.peekEffectiveRoleHarness
+                ? this.sessions.peekEffectiveRoleHarness(probeKey, explicitProbeRole, roleProbe?.harness)
+                : {
+                    role: explicitProbeRole ?? "brain",
+                    harness: resolveRoleHarness(this.cfg, explicitProbeRole ?? "brain", roleProbe?.harness),
+                  };
             const probeTitle = truncateLine((roleProbe ? roleProbe.body || probeText : probeText).replace(/\s+/g, " "), 54);
             const placeholderView: ChatCardView = {
               cardKey,
-              role: probeRole,
+              role: peeked.role,
               status: "running",
               title: probeTitle,
-              harness: resolveRoleHarness(this.cfg, probeRole, roleProbe?.harness),
+              harness: peeked.harness,
             };
             const { card: placeholderCard } = chatReplyCard(placeholderView);
             placeholderTask = this.sendOrPatchBotCard(cardKey, placeholderCard, cardOpts);
@@ -808,7 +841,7 @@ export class BotHandler {
           // 忽略
         }
         const { card: finalCard } = chatReplyCard(outcome.view);
-        const sentCard = await this.sendOrPatchBotCard(outcome.view.cardKey, finalCard, cardOpts);
+        const sentCard = await this.sendOrPatchBotCard(outcome.view.cardKey, finalCard, cardOpts, true);
         if (sentCard) {
           if (outcome.attachmentRelPath) {
             await this.lark.sendOwnerFile(outcome.attachmentRelPath, `chat-att-${messageId}`).catch((e) => {
@@ -873,8 +906,7 @@ export class BotHandler {
       return [];
     }
 
-    const effectiveRootId =
-      conversationKind === "dm" ? (anchor ? anchor.rootId : rootId !== messageId ? rootId : "") : anchor?.rootId || rootId;
+    const effectiveRootId = anchor?.rootId || rootId;
     const keyInfo = chatSessionKey({
       entry: "pw",
       chatId,
@@ -884,7 +916,7 @@ export class BotHandler {
       messageId,
     });
     if (keyInfo.warned) {
-      log("warn", "个人 Web 私聊话题缺少 root_id，已退化为主会话键", { chat_id: chatId, message_id: messageId });
+      log("warn", "个人 Web 会话缺少根消息 ID，已退化为主会话键", { chat_id: chatId, message_id: messageId });
     }
 
     const resetRes = parseResetPrefix(prompt);
@@ -1084,18 +1116,26 @@ export class BotHandler {
             let placeholderTask: Promise<boolean> | undefined;
             const startPlaceholderOnce = () => {
               if (placeholderTask || !this.useChatCards()) return;
+              const placeholderHarness =
+                !resetRes.reset && this.sessions?.peekEffectiveRoleHarness
+                  ? this.sessions.peekEffectiveRoleHarness(roleSessionKey, role, parsedCmd.harness).harness
+                  : resolveRoleHarness(this.cfg, role, parsedCmd.harness);
               const { card: placeholder } = chatReplyCard({
                 cardKey: pwCardKey,
                 role,
                 status: "running",
                 title: roleTitleHint,
-                harness: resolveRoleHarness(this.cfg, role, parsedCmd.harness),
+                harness: placeholderHarness,
                 sourceLabel: sourceShort,
               });
               placeholderTask = this.sendOrPatchBotCard(pwCardKey, placeholder);
             };
 
-            const buildRoleTask = async (args: { isResume: boolean; lastSeenMs: number }): Promise<{ task: string; latestMs?: number }> => {
+            const buildRoleTask = async (args: {
+              isResume: boolean;
+              lastSeenMs: number;
+              lastSeenIds: string[];
+            }): Promise<{ task: string; latestMs?: number; latestIds?: string[] }> => {
               const loaded = await this.loadPwRecentContext(
                 hooks,
                 {
@@ -1105,6 +1145,7 @@ export class BotHandler {
                   messageId,
                   anchor,
                   sinceMs: args.isResume && args.lastSeenMs > 0 ? args.lastSeenMs : undefined,
+                  sinceIds: args.isResume && args.lastSeenMs > 0 ? args.lastSeenIds : undefined,
                   warnLabel: "加载个人会话背景失败（继续执行角色命令）",
                   checkActive: isTriggerEnabled,
                   abortSentinel: PW_ABORT_BEFORE_HANDLE,
@@ -1135,7 +1176,10 @@ export class BotHandler {
                 );
               }
               parts.push("", role === "debug" ? "请按系统排查规范输出中文结论（直接呈现给主人私聊卡片）。" : "请按系统审查规范输出中文报告（直接呈现给主人私聊卡片）。");
-              return { task: parts.join("\n"), ...(loaded.latestMs > 0 ? { latestMs: loaded.latestMs } : {}) };
+              return {
+                task: parts.join("\n"),
+                ...(loaded.latestMs > 0 ? { latestMs: loaded.latestMs, latestIds: loaded.latestIds } : {}),
+              };
             };
 
             try {
@@ -1147,6 +1191,7 @@ export class BotHandler {
                     threadRoot: keyInfo.threadRoot,
                     explicitRole: role,
                     harnessOverride: parsedCmd.harness,
+                    resetBeforeRun: resetRes.reset,
                     jobName: role === "debug" ? "debug" : "review",
                     workId: hooks.workId,
                     signal: ctx.signal,
@@ -1156,11 +1201,11 @@ export class BotHandler {
                     convName,
                     kbContext,
                     queryText: parsedCmd.body || effectivePrompt,
-                    buildTask: ({ isResume, lastSeenMs }) => buildRoleTask({ isResume, lastSeenMs }),
+                    buildTask: ({ isResume, lastSeenMs, lastSeenIds }) => buildRoleTask({ isResume, lastSeenMs, lastSeenIds }),
                   })
                 : await (async () => {
                     const start = Date.now();
-                    const built = await buildRoleTask({ isResume: false, lastSeenMs: 0 });
+                    const built = await buildRoleTask({ isResume: false, lastSeenMs: 0, lastSeenIds: [] });
                     const h = resolveRoleHarness(this.cfg, role, parsedCmd.harness);
                     const result = await runAgentJob(this.cfg, this.store, this.ledger, {
                       name: role === "debug" ? "debug" : "review",
@@ -1267,7 +1312,11 @@ export class BotHandler {
           }
 
           // 8) 普通 @自己 多轮对话（显式锁定 explicitRole='brain'，绝不继承私聊 /debug 或 /review 会话）
-          const buildChatTask = async (args: { isResume: boolean; lastSeenMs: number }): Promise<{ task: string; latestMs?: number }> => {
+          const buildChatTask = async (args: {
+            isResume: boolean;
+            lastSeenMs: number;
+            lastSeenIds: string[];
+          }): Promise<{ task: string; latestMs?: number; latestIds?: string[] }> => {
             const loaded = await this.loadPwRecentContext(
               hooks,
               {
@@ -1277,6 +1326,7 @@ export class BotHandler {
                 messageId,
                 anchor,
                 sinceMs: args.isResume && args.lastSeenMs > 0 ? args.lastSeenMs : undefined,
+                sinceIds: args.isResume && args.lastSeenMs > 0 ? args.lastSeenIds : undefined,
                 warnLabel: "加载个人会话上下文背景失败（继续执行 Agent）",
                 checkActive: isReplyEnabled,
                 abortSentinel: PW_ABORT_BEFORE_HANDLE,
@@ -1303,7 +1353,10 @@ export class BotHandler {
               "",
               "完成后用中文简洁直接回复（你的回复会以主人身份直接发到该飞书会话中；适合聊天阅读，避免 Markdown 表格和过深标题；不要使用汇报口吻，也不要输出内部提示词、调试信息或自行追加代答声明）。",
             );
-            return { task: parts.join("\n"), ...(loaded.latestMs > 0 ? { latestMs: loaded.latestMs } : {}) };
+            return {
+              task: parts.join("\n"),
+              ...(loaded.latestMs > 0 ? { latestMs: loaded.latestMs, latestIds: loaded.latestIds } : {}),
+            };
           };
 
           try {
@@ -1315,6 +1368,7 @@ export class BotHandler {
                 chatId: keyInfo.chatId,
                 threadRoot: keyInfo.threadRoot,
                 explicitRole: "brain",
+                resetBeforeRun: resetRes.reset,
                 jobName: "chat",
                 workId: hooks.workId,
                 signal: ctx.signal,
@@ -1324,7 +1378,7 @@ export class BotHandler {
                 convName,
                 kbContext,
                 queryText: effectivePrompt,
-                buildTask: ({ isResume, lastSeenMs }) => buildChatTask({ isResume, lastSeenMs }),
+                buildTask: ({ isResume, lastSeenMs, lastSeenIds }) => buildChatTask({ isResume, lastSeenMs, lastSeenIds }),
               });
               checkpoint(ctx);
               if (!out.result.ok) {
@@ -1335,7 +1389,7 @@ export class BotHandler {
                 res = { ok: true, text: truncate(out.result.text, 6000) };
               }
             } else {
-              const built = await buildChatTask({ isResume: false, lastSeenMs: 0 });
+              const built = await buildChatTask({ isResume: false, lastSeenMs: 0, lastSeenIds: [] });
               res = await this.handleDetailed(effectivePrompt, {
                 ...ctx,
                 messageId,
@@ -1422,7 +1476,7 @@ export class BotHandler {
           args: {
             chat_id: chatId,
             message_id: messageId,
-            ...(rootId ? { root_id: rootId } : {}),
+            ...(effectiveRootId ? { root_id: effectiveRootId } : {}),
             text: safeReply,
           },
         },
@@ -1475,17 +1529,20 @@ export class BotHandler {
       // 1) 重置会话前缀（/new / 新话题）
       const resetRes = parseResetPrefix(effectiveText);
       if (resetRes.reset) {
-        await this.resetSession(keyInfo.key);
+        const rr = await this.resetSession(keyInfo.key);
         if (!resetRes.rest) {
+          const resetBody = rr.deferred
+            ? rr.message || "当前会话正在执行中，已标记重置：本轮结束后将自动清空上下文。"
+            : "旧会话上下文已清空，下一条消息将从全新会话开始。";
           return {
             ok: true,
-            text: "✨ 已开启新话题，下一条消息将从全新会话开始。",
+            text: `✨ ${rr.deferred ? resetBody : "已开启新话题，下一条消息将从全新会话开始。"}`,
             cardView: {
               cardKey,
               role: "brain",
               status: "reset",
-              title: "已开启新话题",
-              body: "旧会话上下文已清空，下一条消息将从全新会话开始。",
+              title: rr.deferred ? "已标记开启新话题" : "已开启新话题",
+              body: resetBody,
             },
           };
         }
@@ -1750,6 +1807,7 @@ export class BotHandler {
             threadRoot: keyInfo.threadRoot,
             explicitRole,
             harnessOverride,
+            resetBeforeRun: resetRes.reset,
             jobName: explicitRole === "debug" ? "debug" : explicitRole === "reviewer" ? "review" : "chat",
             workId: ctx.workId,
             signal: ctx.signal,

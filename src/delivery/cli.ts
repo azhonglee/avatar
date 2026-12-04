@@ -117,6 +117,7 @@ export async function runAskCli(app: App, args: string[]): Promise<void> {
     threadRoot: "",
     explicitRole,
     harnessOverride,
+    resetBeforeRun: wantReset,
     jobName: "ask",
     access: { channel: "cli", actorId: "owner" },
     queryText: taskBody,
@@ -422,7 +423,11 @@ export async function runDeliveryCli(app: App, rest: string[]): Promise<void> {
       });
       console.log(`活跃对话代理会话（共 ${rows.length} 个）：`);
       for (const r of rows) {
-        const flag = r.inflight ? " ⚠️ inflight" : "";
+        const flags = [
+          r.inflight ? "⚠️ inflight" : "",
+          r.pending_reset ? "🔄 pending-reset" : "",
+        ].filter(Boolean);
+        const flag = flags.length ? ` ${flags.join(" ")}` : "";
         console.log(`- ${r.key}  [${r.entry}/${r.role}]  ${r.backend}:${r.harness}  轮数=${r.turns}  最近=${fmt.format(new Date(r.updated))}${flag}`);
       }
       return;

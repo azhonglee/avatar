@@ -22,7 +22,7 @@ import {
 } from "../gateway/protocol.ts";
 import type { Store } from "../store.ts";
 import { errMsg, expandHome, isRealConvName, log, realConvName, truncate } from "../util.ts";
-import { MAX_AGENT_TRIGGER_AGE_MS, type PersonalWebReactArgs } from "./bot.ts";
+import { hasTrailingPwDisclaimer, MAX_AGENT_TRIGGER_AGE_MS, type PersonalWebReactArgs } from "./bot.ts";
 import { getDeliveryChatSessions } from "./chat-sessions.ts";
 
 /**
@@ -40,6 +40,7 @@ export const CURSOR_KV_KEY = "pw.gateway.cursor";
 /** 与游标配套保存的网关事件库实例标识：变化说明网关库被重建，游标必须重置 */
 export const EPOCH_KV_KEY = "pw.gateway.db_epoch";
 export const STATE_KV_KEY = "pw.state";
+export const SENT_REPLY_IDS_KV_KEY = "pw.sent_reply_ids";
 const REPLY_STARTED_PREFIX = "pw.reply_started.";
 const ALIAS_CHAT_NAME_PREFIX = "pw.alias.chat_name.";
 const ALIAS_ACTOR_PREFIX = "pw.alias.actor.";
@@ -155,6 +156,14 @@ export function migratePersonalWebKv(store: Store): number {
 const WATCH_INTERVAL_MS = 3_000;
 const LAST_MSG_PERSIST_INTERVAL_MS = 30_000;
 const MAX_SEEN_TRIGGER_IDS = 1_000;
+const MAX_SENT_REPLY_IDS = 500;
+const PENDING_REPLY_TTL_MS = 60_000;
+/** 个人 Web 非话题主窗口单次拉取背景条数上限（避免 thread_context_limit 默认 30 放大主窗口上下文） */
+const MAIN_WINDOW_CONTEXT_LIMIT = 12;
+
+function normalizeReplyFingerprint(text: string): string {
+  return text.replace(/\r\n/g, "\n").trim();
+}
 /** 超过该时效的历史重放消息不再自动触发个人 Web Agent 回复，避免停机或重置游标时误回旧消息 */
 export { MAX_AGENT_TRIGGER_AGE_MS };
 
@@ -753,6 +762,7 @@ export function unbindPersonalWebAccount(app: App): { previousOwnerId: string } 
     CURSOR_KV_KEY,
     EPOCH_KV_KEY,
     STATE_KV_KEY,
+    SENT_REPLY_IDS_KV_KEY,
     LEGACY_SPOKEN_GROUPS_KV_KEY,
     ...LEGACY_PW_KV_MAP.map(([oldKey]) => oldKey),
   ];
@@ -1108,6 +1118,8 @@ export class PersonalWebBridge {
   private readonly hooks: PersonalWebBridgeHooks;
   private stopCtrl: AbortController | undefined;
   private readonly seenTriggerMsgIds = new Set<string>();
+  private readonly sentReplyMsgIds = new Set<string>();
+  private readonly pendingReplies = new Map<string, { chatId: string; text: string; expiresAt: number }>();
   private readonly openGroupInflight = new Map<string, Promise<void>>();
   private readonly openGroupFailedAt = new Map<string, number>();
   private lastMsgPersistedAt = 0;
@@ -1117,6 +1129,7 @@ export class PersonalWebBridge {
     this.app = app;
     this.hooks = hooks;
     migratePersonalWebKv(app.store);
+    this.loadSentReplyIds();
     const saved = this.loadSavedState();
     this.state = saved ?? {
       state: "idle",
@@ -1537,6 +1550,64 @@ export class PersonalWebBridge {
     return this.app.store.get(`${ALIAS_ACTOR_PREFIX}${actorId}`) || this.app.sync.lookupConvAlias("actor", actorId);
   }
 
+  private loadSentReplyIds(): void {
+    const raw = this.app.store.get(SENT_REPLY_IDS_KV_KEY);
+    if (!raw) return;
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (!Array.isArray(parsed)) return;
+      for (const item of parsed.slice(-MAX_SENT_REPLY_IDS)) {
+        if (typeof item === "string" && item.trim()) this.sentReplyMsgIds.add(item.trim());
+      }
+    } catch {
+      // 忽略损坏的历史记录
+    }
+  }
+
+  private recordSentReplyId(replyId: string): void {
+    const id = replyId.trim();
+    if (!id) return;
+    if (this.sentReplyMsgIds.has(id)) {
+      this.sentReplyMsgIds.delete(id);
+    }
+    this.sentReplyMsgIds.add(id);
+    while (this.sentReplyMsgIds.size > MAX_SENT_REPLY_IDS) {
+      const oldest = this.sentReplyMsgIds.values().next().value;
+      if (oldest === undefined) break;
+      this.sentReplyMsgIds.delete(oldest);
+    }
+    try {
+      this.app.store.set(SENT_REPLY_IDS_KV_KEY, JSON.stringify([...this.sentReplyMsgIds]));
+    } catch {
+      // 停机关闭数据库时忽略
+    }
+  }
+
+  /**
+   * 过滤 Avatar 自己经个人 Web 网关发出的回复回流（防以 /do /dev /debug /review 开头自触发）：
+   *   1. 持久化 `pw.sent_reply_ids` 精确匹配 `replyId`（跨重启有效）；
+   *   2. 在途 `pendingReplies` 精确匹配 `(chat_id, normalized text)`（覆盖 SSE 回流早于 HTTP 响应返回的竞态）；
+   *   3. 本人消息末尾携带标准代答分隔线与免责尾标（纵深兜底富文本渲染后的竞态回流）。
+   */
+  private isOwnEchoedReply(msg: GatewayMessagePayload, isMe: boolean, nowMs: number): "reply_id" | "disclaimer" | "pending" | undefined {
+    if (this.sentReplyMsgIds.has(msg.id)) return "reply_id";
+    if (!isMe) return undefined;
+    if (hasTrailingPwDisclaimer(msg.text)) return "disclaimer";
+    if (this.pendingReplies.size > 0) {
+      const fp = normalizeReplyFingerprint(msg.text);
+      for (const [cid, entry] of this.pendingReplies) {
+        if (entry.expiresAt < nowMs) {
+          this.pendingReplies.delete(cid);
+          continue;
+        }
+        if (entry.chatId === msg.conversationId && entry.text === fp) {
+          return "pending";
+        }
+      }
+    }
+    return undefined;
+  }
+
   private recordTriggeredMsgId(id: string): void {
     this.seenTriggerMsgIds.add(id);
     if (this.seenTriggerMsgIds.size > MAX_SEEN_TRIGGER_IDS) {
@@ -1555,11 +1626,11 @@ export class PersonalWebBridge {
     this.app.sync.recordConvAlias({ chatId, name: normalized, chatType });
   }
 
-  /** 处理单条来自独立网关的事件（仅用于 IM 实时 Agent 触发与会话清理，绝不写入工作上下文）。 */
+  /** 处理单条来自独立网关的事件（仅用于 IM 实时 Agent 触发与按话题根精准清理，绝不写入工作上下文）。 */
   async handleGatewayEvent(ev: GatewayEvent): Promise<void> {
     if (ev.kind === "delete") {
-      if (ev.chat_id) {
-        void getDeliveryChatSessions(this.app)?.retireByChat("pw", ev.chat_id).catch(() => undefined);
+      if (ev.chat_id && ev.message_id) {
+        void getDeliveryChatSessions(this.app)?.retireByThreadRoot("pw", ev.chat_id, ev.message_id).catch(() => undefined);
       }
       return;
     }
@@ -1609,6 +1680,18 @@ export class PersonalWebBridge {
     if (!this.cfg.delivery.enabled || !gwCfg.agent_trigger || !isHuman) return;
     if (msg.conversationKind !== "dm" && msg.conversationKind !== "group") return;
     if (this.seenTriggerMsgIds.has(msg.id)) return;
+    const echoReason = this.isOwnEchoedReply(msg, isMe, nowMs);
+    if (echoReason) {
+      this.recordTriggeredMsgId(msg.id);
+      if (echoReason !== "reply_id") {
+        log("info", "已跳过疑似 Avatar 自身个人 Web 回复回流（防自触发）", {
+          chat_id: msg.conversationId,
+          message_id: msg.id,
+          reason: echoReason,
+        });
+      }
+      return;
+    }
 
     const freshEnough = Number.isFinite(msg.createdAtMs) && msg.createdAtMs > 0 && nowMs - msg.createdAtMs <= MAX_AGENT_TRIGGER_AGE_MS;
     if (!freshEnough) return;
@@ -1652,7 +1735,7 @@ export class PersonalWebBridge {
     });
   }
 
-  /** 为个人 Web 触发的 Agent 按需经网关只读接口拉取并格式化最近会话背景（纯内存读取；支持按 sinceMs 增量过滤）。 */
+  /** 为个人 Web 触发的 Agent 按需经网关只读接口拉取并格式化最近会话背景（纯内存读取；支持按 sinceMs + sinceIds 增量过滤，主窗口上限 12，始终保留显式引用消息）。 */
   async readRecentContext(
     opts: {
       conv: string;
@@ -1660,7 +1743,8 @@ export class PersonalWebBridge {
       exclude_obs_id?: string;
       anchor?: GatewayAnchor;
       sinceMs?: number;
-      onLatestMs?: (ms: number) => void;
+      sinceIds?: readonly string[];
+      onLatestMs?: (ms: number, ids?: string[]) => void;
     },
     signal?: AbortSignal,
   ): Promise<string> {
@@ -1678,9 +1762,19 @@ export class PersonalWebBridge {
       return "";
     }
     try {
-      const maxContextLines = Math.floor(this.cfg.delivery.chat_session.thread_context_limit);
-      if (maxContextLines <= 0) {
-        if (opts.anchor.createdAtMs > 0) opts.onLatestMs?.(opts.anchor.createdAtMs);
+      const parentId = (opts.anchor.parentId ?? "").trim();
+      const rootId = (opts.anchor.rootId ?? "").trim();
+      const anchorId = (opts.anchor.id ?? "").trim();
+      const quotedCandidate = parentId || rootId;
+      const quotedId = quotedCandidate && quotedCandidate !== anchorId ? quotedCandidate : "";
+      const isThread = Boolean(opts.anchor.threadId?.trim() || (rootId && rootId !== anchorId));
+      const threadLimit = Math.max(0, Math.floor(this.cfg.delivery.chat_session.thread_context_limit));
+      const maxContextLines = isThread ? threadLimit : Math.min(MAIN_WINDOW_CONTEXT_LIMIT, threadLimit);
+      const anchorTs = typeof opts.anchor.createdAtMs === "number" && Number.isFinite(opts.anchor.createdAtMs) && opts.anchor.createdAtMs > 0
+        ? opts.anchor.createdAtMs
+        : 0;
+      if (maxContextLines <= 0 && !quotedId) {
+        if (anchorTs > 0) opts.onLatestMs?.(anchorTs, anchorId ? [anchorId] : []);
         return "";
       }
       const fetchLimit = Math.max(15, maxContextLines + 3);
@@ -1689,7 +1783,7 @@ export class PersonalWebBridge {
         verifyGatewayOwnerForWorkspace(this.app, resp.owner_id);
       }
       if (!resp.messages.length) {
-        if (opts.anchor.createdAtMs > 0) opts.onLatestMs?.(opts.anchor.createdAtMs);
+        if (anchorTs > 0) opts.onLatestMs?.(anchorTs, anchorId ? [anchorId] : []);
         return "";
       }
       const ownerId = resp.owner_id || this.state.owner_id;
@@ -1726,27 +1820,33 @@ export class PersonalWebBridge {
         minute: "2-digit",
         hour12: false,
       });
-      const parentId = (opts.anchor?.parentId ?? "").trim();
-      const rootId = (opts.anchor?.rootId ?? "").trim();
-      const anchorId = (opts.anchor?.id ?? "").trim();
-      const quotedCandidate = parentId || rootId;
-      const quotedId = quotedCandidate && quotedCandidate !== anchorId ? quotedCandidate : "";
       const sinceMs = typeof opts.sinceMs === "number" && Number.isFinite(opts.sinceMs) && opts.sinceMs > 0 ? opts.sinceMs : 0;
+      const seenIdSet = new Set((opts.sinceIds ?? []).map((id) => id.trim()).filter(Boolean));
       const ordered = [...resp.messages].sort(
         (a, b) => (a.createdAtMs || 0) - (b.createdAtMs || 0) || (a.position || 0) - (b.position || 0),
       );
-      let latestMs = opts.anchor.createdAtMs > 0 ? opts.anchor.createdAtMs : 0;
+      let latestMs = anchorTs;
+      const latestIdSet = new Set<string>(anchorTs > 0 && anchorId ? [anchorId] : []);
       const visibleMsgs: Array<{ id: string; line: string }> = [];
       for (const m of ordered) {
         const text = m.text.trim();
         if (!m.id || !text || m.id === excludeMsgId) continue;
         const msgChatName = this.knownChatName(m.conversationId, m.chatName || resolvedConvName);
         if (this.isDeniedChat(m.conversationId, msgChatName, true)) continue;
-        if (typeof m.createdAtMs === "number" && Number.isFinite(m.createdAtMs) && m.createdAtMs > latestMs) {
-          latestMs = m.createdAtMs;
-        }
+        const msgTs = typeof m.createdAtMs === "number" && Number.isFinite(m.createdAtMs) && m.createdAtMs > 0 ? m.createdAtMs : 0;
         const isQuoted = !!quotedId && m.id === quotedId;
-        if (sinceMs > 0 && !isQuoted && (m.createdAtMs || 0) <= sinceMs) continue;
+        if (maxContextLines > 0 && msgTs > 0) {
+          if (msgTs > latestMs) {
+            latestMs = msgTs;
+            latestIdSet.clear();
+            latestIdSet.add(m.id);
+          } else if (msgTs === latestMs) {
+            latestIdSet.add(m.id);
+          }
+        }
+        if (maxContextLines <= 0 && !isQuoted) continue;
+        // 网关 createdAtMs 为秒级精度：仅跳过严格早于 sinceMs 的消息，或同秒且已出现在 sinceIds 中的消息
+        if (sinceMs > 0 && !isQuoted && (msgTs < sinceMs || (msgTs === sinceMs && seenIdSet.has(m.id)))) continue;
         const isMe = !!ownerId && m.actorId === ownerId;
         const displayName = msgChatName || resolvedConvName;
         const actorName = isMe
@@ -1759,11 +1859,15 @@ export class PersonalWebBridge {
           line: `[${fmt.format(new Date(m.createdAtMs || Date.now()))}] {{QUOTE_TAG}}${isMe ? "【我】" : actorName}: ${truncate(text, 300)}`,
         });
       }
-      if (latestMs > 0) opts.onLatestMs?.(latestMs);
+      if (latestMs > 0) opts.onLatestMs?.(latestMs, [...latestIdSet]);
       const formatted = visibleMsgs.map((m) => {
         const isQuoted = !!quotedId && m.id === quotedId;
         return { isQuoted, line: m.line.replace("{{QUOTE_TAG}}", isQuoted ? "【被引用】" : "") };
       });
+      if (maxContextLines <= 0) {
+        const quotedEntry = formatted.find((x) => x.isQuoted);
+        return quotedEntry ? quotedEntry.line : "";
+      }
       if (formatted.length <= maxContextLines) return formatted.map((x) => x.line).join("\n");
       const tail = formatted.slice(-maxContextLines);
       if (tail.some((x) => x.isQuoted)) return tail.map((x) => x.line).join("\n");
@@ -1809,7 +1913,13 @@ export class PersonalWebBridge {
 
     const expectedOwner = (this.app.store.get(BOUND_OWNER_KV_KEY) ?? "").trim() || undefined;
     const deny = this.clientDenyRules();
-    this.app.store.set(startedKey, String(Date.now()));
+    const nowFn = this.hooks.now ?? Date.now;
+    this.app.store.set(startedKey, String(nowFn()));
+    this.pendingReplies.set(args.cid, {
+      chatId: args.chat_id,
+      text: normalizeReplyFingerprint(args.text),
+      expiresAt: Number.POSITIVE_INFINITY,
+    });
     try {
       const res = await client.sendReply({
         chat_id: args.chat_id,
@@ -1822,11 +1932,30 @@ export class PersonalWebBridge {
         client_deny: deny.rules,
         ...(deny.exactNames.length ? { client_deny_exact: deny.exactNames } : {}),
       });
+      if (res.replyId?.trim()) {
+        this.recordSentReplyId(res.replyId);
+        this.pendingReplies.delete(args.cid);
+      } else {
+        // 网关未返回 replyId 时保留短 TTL 指纹，防延迟回流自触发
+        this.pendingReplies.set(args.cid, {
+          chatId: args.chat_id,
+          text: normalizeReplyFingerprint(args.text),
+          expiresAt: nowFn() + PENDING_REPLY_TTL_MS,
+        });
+      }
       this.app.store.db.prepare("DELETE FROM kv WHERE k = ?").run(startedKey);
       return res;
     } catch (err) {
       if (isDefinitePreSendGatewayError(err)) {
+        this.pendingReplies.delete(args.cid);
         this.app.store.db.prepare("DELETE FROM kv WHERE k = ?").run(startedKey);
+      } else {
+        // 歧义失败（如超时）：飞书侧可能已发出并回流，保留短窗口指纹防自触发
+        this.pendingReplies.set(args.cid, {
+          chatId: args.chat_id,
+          text: normalizeReplyFingerprint(args.text),
+          expiresAt: nowFn() + PENDING_REPLY_TTL_MS,
+        });
       }
       if (err instanceof GatewayHttpError && err.permanent) {
         throw new PermanentEffectError(err.message, err);

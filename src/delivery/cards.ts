@@ -498,13 +498,23 @@ export function bindDeliveryCards(app: App, bot: BotHandler): void {
       },
     );
 
-    cards.register("chat", (id, notice) => {
+    cards.register("chat", (id, notice, cmd, _args, res) => {
       const cardKey = `chat:${id}`;
       const raw = app.store.get(`chat.card.${id}`);
       if (!raw) return;
       try {
         const saved = JSON.parse(raw) as ChatCardView;
-        const { card: rebuilt } = chatReplyCard({ ...saved, cardKey, notice });
+        const next: ChatCardView = { ...saved, cardKey };
+        if (cmd === "dispatch.create" && res.ok) {
+          next.canCreateDev = false;
+          next.devHandoff = undefined;
+          try {
+            app.store.set(`chat.card.${id}`, JSON.stringify(next));
+          } catch {
+            // 忽略
+          }
+        }
+        const { card: rebuilt } = chatReplyCard({ ...next, notice });
         cards.emit(cardKey, rebuilt);
       } catch {
         // 忽略损坏快照

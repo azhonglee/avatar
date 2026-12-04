@@ -7,6 +7,7 @@ import YAML from "yaml";
 import { loadConfig } from "../src/config.ts";
 import {
   chatReplyCard,
+  devHandoffRef,
   MAX_CHAT_CARD_BYTES,
   parseReviewMeta,
   splitCardBody,
@@ -14,6 +15,7 @@ import {
 } from "../src/delivery/chat-cards.ts";
 import { getDeliveryBot } from "../src/delivery/index.ts";
 import { upsertCard } from "../src/effects.ts";
+import { isDefiniteReplyFallbackError, LarkError } from "../src/lark.ts";
 import { createApp } from "../src/modules.ts";
 
 function makeTmp(prefix: string): string {
@@ -361,6 +363,191 @@ describe("chat-cards: Schema 2.0 beautified cards, budget, thread reply, and bot
       );
       assert.equal(fxCrash[0]?.op, "card.upsert", "已有占位卡在 attempt > 1 恢复时必须原地 patch 覆盖 ⏳");
       assert.match(JSON.stringify(fxCrash[0]), /已中断/);
+    } finally {
+      app.store.db.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("PR #28 regressions: deterministic devHandoff ref hides button after click, reply fallback is fail-closed on timeout, and truncated reflects built.truncated only", async () => {
+    // 1) PR #28 #7：确定性 ref + 重复点击复用派单 + 刷新后隐藏按钮
+    const ref1 = devHandoffRef("chat:bot_om_abc123");
+    assert.equal(ref1, "local:card_bot_om_abc123");
+    assert.match(ref1, /^(?:local|ctx):[A-Za-z0-9_:-]{1,120}$/);
+    const refSpecial = devHandoffRef("chat:含中文.特殊字符/" + "x".repeat(120));
+    assert.match(refSpecial, /^(?:local|ctx):[A-Za-z0-9_:-]{1,120}$/);
+
+    const dir = makeTmp("pa-card-pr28-");
+    const cfgPath = path.join(dir, "config.yaml");
+    fs.writeFileSync(
+      cfgPath,
+      YAML.stringify({
+        config_version: 2,
+        data_dir: dir,
+        owner: { open_id: "ou_owner" },
+        cards: { enabled: true },
+        context: { enabled: false },
+        delivery: { enabled: true },
+        bins: { lark: path.resolve("test/stubs/lark-cli"), acpx: path.resolve("test/stubs/acpx") },
+        harnesses: { brain: { type: "doubao-cli", cmd: "echo" } },
+        roles: { brain: "brain", worker: "brain", debug: "brain", reviewer: "brain" },
+      }),
+    );
+    const app = createApp(loadConfig(cfgPath));
+    try {
+      const view = {
+        cardKey: "chat:bot_m42",
+        sessionKey: "bot:owner",
+        role: "reviewer" as const,
+        status: "done" as const,
+        title: "PR #28 审查",
+        body: "发现 1 个问题",
+        devHandoff: { summary: "按审查修复：PR #28", description: "详情" },
+        canCreateDev: true,
+      };
+      const built = chatReplyCard(view);
+      const rawJson = JSON.stringify(built.card);
+      assert.ok(rawJson.includes(`"ref":"local:card_bot_m42"`), "转 /dev 修复按钮必须携带由卡片键派生的确定性 ref");
+
+      const first = await app.commands.exec(
+        "dispatch.create",
+        { summary: "按审查修复：PR #28", description: "详情", task_kind: "dev", ref: ref1 },
+        { source: "card", actor: "ou_owner" },
+      );
+      const second = await app.commands.exec(
+        "dispatch.create",
+        { summary: "按审查修复：PR #28", description: "详情", task_kind: "dev", ref: ref1 },
+        { source: "card", actor: "ou_owner" },
+      );
+      assert.equal(second.target, first.target, "重复点击必须复用同一在途派单");
+      assert.match(second.message, /复用/);
+      assert.equal(app.ledger.list({ kinds: ["dispatch"], limit: 10 }).length, 1);
+
+      // 模拟 CardService 注册并触发 dispatch.create 成功后的 chat 卡片刷新
+      app.store.set("chat.card.bot_m42", JSON.stringify(view));
+      const emitted: Record<string, unknown>[] = [];
+      let chatRenderer: ((id: string, notice: string, cmd: string, args: Record<string, unknown>, res: { ok: boolean; message: string; target: string }) => void) | undefined;
+      app.ext.cards = {
+        onAction: async () => undefined,
+        setupHandshakeCard: () => ({}),
+        ctx: () => ({ harnesses: ["brain"], consoleBase: "", timezone: "Asia/Shanghai" }),
+        emit: (_k, json) => emitted.push(json),
+        schedule: () => undefined,
+        now: () => undefined,
+        cancel: () => undefined,
+        register: (type, render) => {
+          if (type === "chat") chatRenderer = render;
+        },
+        registerKeyResolver: () => undefined,
+        registerCommandLabels: () => undefined,
+        registerEventLabels: () => undefined,
+        registerFailureFormatter: () => undefined,
+        registerWorkWatcher: () => undefined,
+      };
+      app.bus.emit("cards.registered", {});
+      assert.ok(chatRenderer);
+      chatRenderer("bot_m42", "已创建开发派单", "dispatch.create", {}, { ok: true, message: "ok", target: first.target ?? "" });
+      assert.equal(emitted.length, 1);
+      assert.doesNotMatch(JSON.stringify(emitted[0]), /转 \/dev 修复/, "创建成功后应隐藏转 /dev 修复按钮");
+      // 再次因其他按钮刷新（如开启新话题），按钮仍保持隐藏
+      chatRenderer("bot_m42", "已开启新话题", "chat.reset_session", {}, { ok: true, message: "ok", target: "bot:owner" });
+      assert.doesNotMatch(JSON.stringify(emitted[1]), /转 \/dev 修复/, "快照持久化后再次刷新仍应隐藏转 /dev 修复按钮");
+
+      // 2) PR #28 #8 + M4：+messages-reply 仅在确定未创建回复的错误时回退 +messages-send，超时/网络/5xx/Go 错误/log_id/未知错误 fail-closed 抛出
+      assert.equal(isDefiniteReplyFallbackError(new LarkError("lark-cli im +messages-reply 超时", 1, "timeout", "", "", true)), false);
+      assert.equal(isDefiniteReplyFallbackError(new Error("socket hang up")), false);
+      assert.equal(isDefiniteReplyFallbackError(new Error("502 Bad Gateway")), false);
+      assert.equal(isDefiniteReplyFallbackError(new Error("exit 1")), false);
+      assert.equal(isDefiniteReplyFallbackError(new Error("POST .../reply?reply_in_thread=true: context deadline exceeded")), false);
+      assert.equal(isDefiniteReplyFallbackError(new Error("unexpected EOF (--reply-in-thread)")), false);
+      assert.equal(isDefiniteReplyFallbackError(new Error("request failed log_id=req-230001-abc")), false);
+      assert.equal(isDefiniteReplyFallbackError(new LarkError("parse body failed", 1, "invalid_response")), false);
+      assert.equal(isDefiniteReplyFallbackError(new LarkError("bad json", 1, "invalid_json")), false);
+      assert.equal(isDefiniteReplyFallbackError(new Error("reply unsupported")), true);
+      assert.equal(isDefiniteReplyFallbackError(new Error("reply_in_thread is not allowed in this chat")), true);
+      assert.equal(isDefiniteReplyFallbackError(new Error("code 230006: thread reply not allowed")), true);
+      assert.equal(isDefiniteReplyFallbackError(new LarkError("forbidden", 1, "permission")), true);
+      assert.equal(isDefiniteReplyFallbackError(new LarkError("bad param", 1, "invalid_param")), true);
+
+      const calls: string[][] = [];
+      app.lark.run = async (args: string[]) => {
+        calls.push(args);
+        if (args[1] === "+messages-reply") {
+          throw new LarkError("lark-cli im +messages-reply 超时", 1, "timeout", "", "", true);
+        }
+        return { data: { message_id: "om_dup" } };
+      };
+      await assert.rejects(
+        () => upsertCard(app.lark, app.store, "ou_owner", "chat:timeout_test", { schema: "2.0" }, { replyTo: "om_r", replyInThread: true }),
+        /超时/,
+      );
+      assert.equal(calls.length, 1, "upsertCard 超时绝不得降级调用 +messages-send");
+      await assert.rejects(() => app.lark.replyOwnerInThread("om_r", "hello", "idem-1"), /超时/);
+      assert.equal(calls.length, 2, "replyOwnerInThread 超时绝不得降级调用 +messages-send");
+
+      // M4：机器人私聊话题内最终发卡遇到超时时，onMessage 必须直接抛出等待同幂等键重试，绝不降级 sendBotText 双发纯文本
+      const bot = getDeliveryBot(app)!;
+      const beforeThreadCalls = calls.length;
+      await assert.rejects(
+        () =>
+          bot.onMessage(
+            {
+              sender_id: "ou_owner",
+              chat_type: "p2p",
+              chat_id: "oc_dm",
+              thread_id: "omt_1",
+              root_id: "om_root",
+              message_id: "om_th_timeout",
+              content: "/status",
+            },
+            { signal: new AbortController().signal, attempt: 1 },
+          ),
+        /超时/,
+      );
+      const threadCardCalls = calls.slice(beforeThreadCalls).filter((c) => c[1] === "+messages-send" || c[1] === "+messages-reply");
+      assert.equal(threadCardCalls.length, 1, "话题最终发卡超时后绝不得改调 sendBotText 发送第二条消息");
+      assert.equal(threadCardCalls[0][1], "+messages-reply");
+
+      // 3) PR #28 #12：attempt i>0 若正文与折叠区均未裁剪，truncated 应为 false（不多发附件）
+      // 构造 primary (<=8000B) + devHandoff + 约 580B 的 notice + 转义开销，使 attempt[0] 略超 20KB 而 attempt[1] (noticeBytes=400) 刚好放下且正文完整
+      const quoteBody = '"'.repeat(7_600); // JSON 序列化时每个 `"` 转义为 `\"` 占 2 字节，约 15.2 KB，原始 UTF-8 仅 7600 B（<= attempt[1] 的 8000 B）
+      const longDev = "d".repeat(3_500);
+      const shrinkable = chatReplyCard({
+        cardKey: "chat:no_trunc",
+        role: "reviewer",
+        status: "done",
+        title: "审查",
+        body: quoteBody,
+        devHandoff: { summary: "fix", description: longDev },
+        canCreateDev: true,
+        notice: '"'.repeat(280), // 原始 280B，JSON 转义 560B；若在 attempt[0] 超 20KB、attempt[1] 仍完整放下正文
+      });
+      assert.ok(Buffer.byteLength(JSON.stringify(shrinkable.card), "utf8") <= MAX_CHAT_CARD_BYTES);
+      // 进一步构造精确跨越 attempt[0] (>20480) 到 attempt[1] (<=20480) 的 notice（590 字节 `"` -> 转义 1180B vs 400 字节 -> 转义 800B）
+      let hitNonTruncShrink = false;
+      for (let len = 7_000; len <= 7_950; len += 50) {
+        const v = {
+          cardKey: "chat:exact_shrink",
+          role: "reviewer" as const,
+          status: "done" as const,
+          title: "审查",
+          body: '"'.repeat(len),
+          devHandoff: { summary: "fix", description: "d".repeat(3_500) },
+          canCreateDev: true,
+          notice: '"'.repeat(590),
+        };
+        const res = chatReplyCard(v);
+        const rawLen = Buffer.byteLength(JSON.stringify(res.card), "utf8");
+        assert.ok(rawLen <= MAX_CHAT_CARD_BYTES);
+        // 當 notice 被裁剪到 <= 400 字符时，说明确实走到了 attempt[1] (i=1)
+        const str = JSON.stringify(res.card);
+        if (str.includes("…") && str.includes('\\"'.repeat(len))) {
+          assert.equal(res.truncated, false, "仅因 notice 缩小命中 attempt[1] 且正文完整时，truncated 必须为 false");
+          hitNonTruncShrink = true;
+          break;
+        }
+      }
+      assert.equal(hitNonTruncShrink, true, "应命中 attempt[1] 且正文未裁剪的边界场景");
     } finally {
       app.store.db.close();
       fs.rmSync(dir, { recursive: true, force: true });

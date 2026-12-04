@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   button,
   buttonRow,
@@ -27,6 +28,18 @@ import type { ChatRole } from "./chat-sessions.ts";
  *   - 🧐 /review 审查卡（按严重度绿/橙/红动态配色）：总体判定 + 问题分级 + 细节折叠 + 一键转 /dev 修复；
  *   - ⚠️ 失败 / 中断 / 新话题卡（red / orange / turquoise）。
  */
+
+/** 由卡片键派生确定性派单 ref（满足 dispatch.create 校验规则），防止重复点击「转 /dev 修复」创建重复派单。 */
+export function devHandoffRef(cardKey: string): string {
+  const raw = (cardKey.startsWith("chat:") ? cardKey.slice("chat:".length) : cardKey).trim();
+  const clean = raw.replace(/[^A-Za-z0-9_:-]/g, "_");
+  if (clean && clean === raw && clean.length <= 100) {
+    return `local:card_${clean}`;
+  }
+  const hash = createHash("sha256").update(cardKey).digest("hex").slice(0, 12);
+  const prefix = clean.slice(0, 80);
+  return prefix ? `local:card_${prefix}_${hash}` : `local:card_${hash}`;
+}
 
 export const MAX_CHAT_CARD_BYTES = MAX_DISPATCH_CARD_BYTES;
 const MAX_INLINE_BODY_BYTES = 11_000;
@@ -264,6 +277,7 @@ function buildChatCardRaw(
       summary: truncateLine(v.devHandoff.summary, 180),
       description: truncateUtf8(v.devHandoff.description, 3_600, "\n…"),
       task_kind: "dev",
+      ref: devHandoffRef(v.cardKey),
       ...(v.devHandoff.repo ? { repo: v.devHandoff.repo } : {}),
     };
     const devVal: ActionValue = { cmd: "dispatch.create", args: devArgs, card: v.cardKey };
@@ -296,7 +310,7 @@ export function chatReplyCard(v: ChatCardView): { card: Card; truncated: boolean
   for (let i = 0; i < attempts.length; i++) {
     const built = buildChatCardRaw(v, attempts[i]);
     if (Buffer.byteLength(JSON.stringify(built.card), "utf8") <= MAX_CHAT_CARD_BYTES) {
-      return { card: built.card, truncated: i > 0 || built.truncated };
+      return { card: built.card, truncated: built.truncated };
     }
   }
   const minimal = buildChatCardRaw({ ...v, devHandoff: undefined, notice: undefined }, {
@@ -305,7 +319,7 @@ export function chatReplyCard(v: ChatCardView): { card: Card; truncated: boolean
     includeCollapsed: false,
     noticeBytes: 0,
   });
-  return { card: minimal.card, truncated: true };
+  return { card: minimal.card, truncated: minimal.truncated };
 }
 
 /** 超长回复写入 `<dataDir>/attachments/` 并返回相对路径，供随卡片补发完整 `.md` 文件。 */

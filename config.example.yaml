@@ -162,13 +162,13 @@ delivery:
     deny_chats: []            # 禁止自动代答的会话（chat_id / pw_chat:<id> / 群名关键字；模式 2 关闭工作上下文时仍 fail-closed 生效）
   chat_session:               # 统一对话会话管理（机器人私聊 / 个人 Web @自己 / pa ask 共用）与美化卡片
     enabled: true             # false：全部对话入口无状态
-    main_idle_hours: 12       # 主窗口空闲过期小时数
-    thread_idle_days: 7       # 话题空闲过期天数
+    main_idle_hours: 12       # 主窗口空闲过期小时数（主要对 doubao-cli 云端会话生效；acpx 同时受 acpx_idle_minutes 与守护进程重启关闭约束）
+    thread_idle_days: 7       # 话题空闲过期天数（主要对 doubao-cli 云端会话生效；acpx 最长保活 acpx_idle_minutes 且停机会关闭）
     max_turns: 20             # 单会话最多连续复用轮数，达到后自动轮转
     delete_rotated: true      # 轮转或重置时删除旧 doubao-cli 云端会话
     max_acpx_sessions: 6      # 最多同时保活的 acpx 对话会话数（超出按 LRU 关闭脱离进程）
-    acpx_idle_minutes: 60     # acpx 对话会话空闲自动关闭分钟数
-    thread_context_limit: 30  # 群话题单次拉取外部消息条数上限
+    acpx_idle_minutes: 60     # acpx 对话会话空闲自动关闭分钟数（优雅停机也会关闭全部非他进程持有的 acpx 会话）
+    thread_context_limit: 30  # 个人 Web 话题单次拉取外部消息条数上限（主窗口上限 12；设为 0 时仍保留显式引用消息）
     card_reply: true          # 机器人私聊与全局命令回执默认发美化 Schema 2.0 交互卡片
   dispatch:
     default_harness: claude   # 任务标题没写 [harness] 前缀时用谁

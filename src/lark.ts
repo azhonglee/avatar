@@ -9,17 +9,48 @@ export class LarkError extends Error {
   type: string;
   subtype: string;
   hint: string;
-  constructor(message: string, exitCode: number, type = "", subtype = "", hint = "") {
+  timedOut: boolean;
+  constructor(message: string, exitCode: number, type = "", subtype = "", hint = "", timedOut = false) {
     super(message);
     this.exitCode = exitCode;
     this.type = type;
     this.subtype = subtype;
     this.hint = hint;
+    this.timedOut = timedOut;
   }
   /** 退出码 10 是 lark-cli 的高风险写操作确认关卡：必须交给人确认，不能自动加确认参数绕过。 */
   get isHighRisk(): boolean {
     return this.exitCode === 10;
   }
+}
+
+const AMBIGUOUS_LARK_ERROR_RE =
+  /\b(?:timeout|timed?\s*out|etimedout|econnreset|econnrefused|enotfound|eai_again|epipe|socket\s+hang\s+up|broken\s+pipe|(?:unexpected\s+)?eof|connection\s+(?:reset|closed|refused)|tls\s+handshake|context\s+(?:deadline\s+exceeded|canceled)|network|aborted?|429|50[0234]|internal\s+(?:server\s+)?error|service\s+unavailable|bad\s+gateway|gateway\s+timeout|rate\s*limit|too\s+many\s+requests)\b|超时|网络|中止|限流/i;
+
+const DEFINITE_REPLY_FALLBACK_TYPE_RE =
+  /^(?:validation|invalid(?:_(?:param(?:eter)?s?|arg(?:ument)?s?|request|input|flag|message|id|scope|token))?|not_found|permission(?:_\w+)?|forbidden|unauthorized|unsupported(?:_\w+)?|unknown_(?:command|flag)|bad_request)$/i;
+
+const DEFINITE_REPLY_FALLBACK_CODE_RE =
+  /(?:^|[\s:=(,\[{"'])(?:230001|230002|230006|230011|230014|230025|230027|230028|230040|231003|99991668|99991672)(?=$|[\s:),\]}"'])/;
+
+const DEFINITE_REPLY_FALLBACK_MSG_RE =
+  /\b(?:unsupported|not\s+support(?:ed)?|reply[-_]in[-_]thread.{0,24}(?:invalid|not\s+allow(?:ed)?|forbidden|unsupported|not\s+support(?:ed)?)|message\s+not\s+found|withdrawn|recalled|permission\s+denied|no\s+permission|forbidden|unauthorized|missing\s+scope|invalid\s+message|unknown\s+(?:flag|command))\b|不支持|消息不存在|已撤回|已删除|无权限|权限不足/i;
+
+/**
+ * 判断 `im +messages-reply` 的失败是否属于「确定未创建回复」的前置/能力/权限错误，
+ * 仅此时才允许降级改调 `im +messages-send`；超时、网络抖动、5xx 或未知报错一律 fail-closed 不降级，避免跨接口重复发信。
+ */
+export function isDefiniteReplyFallbackError(err: unknown): boolean {
+  if (err instanceof LarkError && err.timedOut) return false;
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  if (AMBIGUOUS_LARK_ERROR_RE.test(msg)) return false;
+  if (err instanceof LarkError) {
+    if (err.type && AMBIGUOUS_LARK_ERROR_RE.test(err.type)) return false;
+    if (err.subtype && AMBIGUOUS_LARK_ERROR_RE.test(err.subtype)) return false;
+    if (err.type && DEFINITE_REPLY_FALLBACK_TYPE_RE.test(err.type.trim())) return true;
+    if (err.subtype && DEFINITE_REPLY_FALLBACK_TYPE_RE.test(err.subtype.trim())) return true;
+  }
+  return DEFINITE_REPLY_FALLBACK_CODE_RE.test(msg) || DEFINITE_REPLY_FALLBACK_MSG_RE.test(msg);
 }
 
 export type Identity = "user" | "bot";
@@ -43,6 +74,9 @@ export class Lark {
       timeoutMs: opts.timeoutMs ?? 120_000,
       signal: opts.signal,
     });
+    if (r.timedOut) {
+      throw new LarkError(`lark-cli ${args.slice(0, 2).join(" ")} 超时`, r.code === 0 ? 1 : r.code, "timeout", "", "", true);
+    }
     const env = parseEnvelope(r.stdout) ?? parseEnvelope(r.stderr);
     if (r.code === 0 && env?.ok === true) return env.data ?? env;
     if (r.code === 0 && env === undefined && r.stdout.trim()) return r.stdout;
@@ -53,6 +87,7 @@ export class Lark {
       e.type,
       e.subtype,
       e.hint,
+      false,
     );
   }
 
@@ -64,7 +99,7 @@ export class Lark {
       cwd: this.cfg.dataDir,
       timeoutMs: 30_000,
     });
-    if (r.timedOut) throw new LarkError("lark-cli auth status 超时", 1);
+    if (r.timedOut) throw new LarkError("lark-cli auth status 超时", 1, "timeout", "", "", true);
     const s = parseEnvelope(r.stdout) ?? parseEnvelope(r.stderr);
     if (r.code !== 0 || !s || s.ok === false) {
       const e = (s?.error ?? {}) as Record<string, string>;
@@ -95,7 +130,8 @@ export class Lark {
       const out = await this.run(args, { as: "bot", input: markdown });
       const id = deepFind(out, "message_id");
       return typeof id === "string" ? id.trim() : "";
-    } catch {
+    } catch (err) {
+      if (!isDefiniteReplyFallbackError(err)) throw err;
       await this.notifyOwner(markdown, idempotencyKey);
       return "";
     }

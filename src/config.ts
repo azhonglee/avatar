@@ -363,9 +363,9 @@ const Schema = z.object({
         .object({
           /** 是否启用按会话 / 话题独立的 Local Agent 会话（false = 全部对话入口无状态） */
           enabled: z.boolean().default(true),
-          /** 主窗口会话空闲过期小时数 */
+          /** 主窗口会话空闲过期小时数（主要对 doubao-cli 云端会话生效；acpx 同时受 acpx_idle_minutes 与停机关闭约束） */
           main_idle_hours: z.number().int().min(1).max(720).default(12),
-          /** 话题会话空闲过期天数 */
+          /** 话题会话空闲过期天数（主要对 doubao-cli 云端会话生效；acpx 同时受 acpx_idle_minutes 与停机关闭约束） */
           thread_idle_days: z.number().int().min(1).max(90).default(7),
           /** 单个会话最多连续复用轮数，达到后自动轮转 */
           max_turns: z.number().int().min(1).max(200).default(20),
@@ -373,9 +373,9 @@ const Schema = z.object({
           delete_rotated: z.boolean().default(true),
           /** 最多同时保活的 acpx 对话会话数（超出按 LRU 淘汰并关闭脱离进程） */
           max_acpx_sessions: z.number().int().min(1).max(50).default(6),
-          /** acpx 对话会话空闲自动关闭分钟数（释放脱离进程） */
+          /** acpx 对话会话空闲自动关闭分钟数（释放脱离进程；守护进程优雅停机也会关闭全部非他进程持有的 acpx 会话） */
           acpx_idle_minutes: z.number().int().min(5).max(1440).default(60),
-          /** 群话题单次拉取外部消息条数上限 */
+          /** 个人 Web 话题单次拉取外部消息条数上限（主窗口上限 12；设为 0 时仍保留显式引用消息） */
           thread_context_limit: z.number().int().min(0).max(50).default(30),
           /** 机器人私聊与全局命令回执默认发送美化 Schema 2.0 交互卡片 */
           card_reply: z.boolean().default(true),

@@ -78,7 +78,7 @@ export function registerDispatchCommands(app: App, dispatcher: Dispatcher): void
     }),
     target: (a) => a.summary,
     run: async (a) => {
-      const id = dispatcher.create({
+      const created = dispatcher.createIdempotent({
         summary: a.summary,
         description: a.description,
         harness: a.harness,
@@ -90,10 +90,12 @@ export function registerDispatchCommands(app: App, dispatcher: Dispatcher): void
       const cardsOn = Boolean(app.ext.cards && cfg.cards.enabled);
       return {
         ok: true,
-        message: cardsOn
-          ? `已创建${a.task_kind === "dev" ? "开发" : ""}派单，进度会通过飞书卡片实时更新`
-          : `已创建${a.task_kind === "dev" ? "开发" : ""}派单，进度与结果会通过飞书私信通知`,
-        target: id,
+        message: created.reused
+          ? "该任务已有进行中的派单，已直接复用"
+          : cardsOn
+            ? `已创建${a.task_kind === "dev" ? "开发" : ""}派单，进度会通过飞书卡片实时更新`
+            : `已创建${a.task_kind === "dev" ? "开发" : ""}派单，进度与结果会通过飞书私信通知`,
+        target: created.id,
       };
     },
   });
