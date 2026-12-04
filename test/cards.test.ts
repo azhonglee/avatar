@@ -14,7 +14,7 @@ import { createApp } from "../src/modules.ts";
 import { getDeliveryBot } from "../src/delivery/index.ts";
 import { parseAction } from "../src/cards/actions.ts";
 import { CardService, failureWorthy, registerCards } from "../src/cards/index.ts";
-import { failureCard, type FailureCardView, type RenderCtx } from "../src/cards/templates.ts";
+import { failureCard, input, INPUT_MAX_LENGTH, type FailureCardView, type RenderCtx } from "../src/cards/templates.ts";
 import { dispatchCard, doFormCard, stageLine, type DispatchCardView } from "../src/delivery/cards.ts";
 import { CommandError } from "../src/commands.ts";
 import { loadConfig } from "../src/config.ts";
@@ -218,6 +218,20 @@ test("卡片控制台链接携带签名票据：内核失败告警卡经 /login?
   const f = openUrls(failureCard(fview(), tctx));
   assert.ok(f.includes("http://127.0.0.1:7878/login?ticket=1893456000000.sig_abc&next=%2Fhealth"), JSON.stringify(f));
   assert.deepEqual(openUrls(doFormCard({ key: "do:om_9", harnesses: [], defaultHarness: "", repos: [], submitted: { summary: "修 bug", message: "已创建派单", dispatchId: "dispatch:g:1" } }, tctx)), []);
+});
+
+test("input 原语：max_length 始终钳制在飞书 JSON 2.0 合法范围 1..1000", () => {
+  assert.equal(INPUT_MAX_LENGTH, 1000);
+  assert.equal(input("a", { placeholder: "p" }).max_length, 1000);
+  assert.equal(input("a", { placeholder: "p", maxLength: 200 }).max_length, 200);
+  assert.equal(input("a", { placeholder: "p", maxLength: 1000 }).max_length, 1000);
+  assert.equal(input("a", { placeholder: "p", maxLength: 123.9 }).max_length, 123);
+  assert.equal(input("a", { placeholder: "p", maxLength: 4000 }).max_length, 1000);
+  assert.equal(input("a", { placeholder: "p", maxLength: Infinity }).max_length, 1000);
+  assert.equal(input("a", { placeholder: "p", maxLength: 0 }).max_length, 1);
+  assert.equal(input("a", { placeholder: "p", maxLength: -5 }).max_length, 1);
+  assert.equal(input("a", { placeholder: "p", maxLength: -Infinity }).max_length, 1);
+  assert.equal(input("a", { placeholder: "p", maxLength: Number.NaN }).max_length, 1000);
 });
 
 // ───────── 回调解析 ─────────

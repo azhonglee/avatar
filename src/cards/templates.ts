@@ -31,6 +31,7 @@ export {
   grey,
   header,
   input,
+  INPUT_MAX_LENGTH,
   linkButton,
   md,
   noticeEl,

@@ -14,6 +14,7 @@ import { createApp } from "../src/modules.ts";
 import { getContextApi } from "../src/context/index.ts";
 import type { CtxConvFocusView, CtxCycleReport, CtxItemDetail, CtxItemView, CtxToday } from "../src/api/types.ts";
 import { loadConfig } from "../src/config.ts";
+import { draftCard } from "../src/context/cards.ts";
 import { ContextService, shouldRunContextCycle } from "../src/context/index.ts";
 import { ContextStore } from "../src/context/store.ts";
 import type { Ctx } from "../src/engine.ts";
@@ -319,6 +320,103 @@ test("Meego 评论草稿与周报草稿：确认后分别写 Meego、建文档�
   const doc = calls().filter((x) => x.argv[0] === "docs").at(-1)!;
   assert.equal(doc.input, "# 周报（改）");
   assert.equal(getContextApi(app)!.drafts("sent").find((x) => x.id === w.id)!.url, "https://example.feishu.cn/docx/weekly123");
+});
+
+test("草稿卡片 max_length 回归：<=1000 字保留表单编辑（max_length=1000），>1000 字降级预览直发完整原文不截断", async () => {
+  const findAll = (node: unknown, pred: (n: J) => boolean, out: J[] = []): J[] => {
+    if (Array.isArray(node)) node.forEach((n) => findAll(n, pred, out));
+    else if (node && typeof node === "object") {
+      if (pred(node as J)) out.push(node as J);
+      Object.values(node).forEach((v) => findAll(v, pred, out));
+    }
+    return out;
+  };
+  const cbVal = (b: J) => (b.behaviors as { type: string; value?: J }[] | undefined)?.find((x) => x.type === "callback")?.value;
+  const openUrls = (c: unknown) =>
+    findAll(c, (n) => n.tag === "button" && (n.behaviors as { type: string }[])[0]?.type === "open_url").map((b) => (b.behaviors as J[])[0].default_url as string);
+  const baseDraft = {
+    id: "drf_len_test",
+    item_id: "",
+    project_id: "",
+    kind: "reply" as const,
+    status: "proposed" as const,
+    target_label: "回复 王五",
+    url: "",
+    error: "",
+    created: Date.now(),
+    updated: Date.now(),
+  };
+
+  // 1) 刚好 1000 字符：保留 form + input，且 max_length 严格为 1000（避免飞书 ErrCode 11310）
+  const exact1000 = "甲".repeat(1000);
+  for (const status of ["proposed", "failed"] as const) {
+    const c = draftCard({ ...baseDraft, status, content: exact1000, error: status === "failed" ? "上次超时" : "" }, { consoleBase: "http://127.0.0.1:7878", timezone: "Asia/Shanghai" });
+    const inputs = findAll(c, (n) => n.tag === "input");
+    assert.equal(inputs.length, 1);
+    assert.equal(inputs[0].max_length, 1000);
+    assert.equal(inputs[0].default_value, exact1000);
+    assert.equal(findAll(c, (n) => n.tag === "form").length, 1);
+  }
+
+  // 2) 1001 字符（<= 1500 预览上限）：不渲染 input/form，完整预览，无二次确认弹窗，提供带票据的 /drafts 链接
+  const len1001 = "乙".repeat(1001);
+  const c1001 = draftCard(
+    { ...baseDraft, content: len1001 },
+    { consoleBase: "http://127.0.0.1:7878", consoleTicket: "1893456000000.sig_t", timezone: "Asia/Shanghai" },
+  );
+  assert.equal(findAll(c1001, (n) => n.tag === "input" || n.tag === "form").length, 0);
+  assert.ok(text(c1001).includes(len1001), "1001 字在 1500 预览上限内完整展示");
+  assert.ok(!text(c1001).includes("已截断"));
+  const approve1001 = findAll(c1001, (n) => n.tag === "button" && cbVal(n)?.cmd === "context.draft_approve")[0];
+  assert.deepEqual(cbVal(approve1001), { cmd: "context.draft_approve", args: { id: "drf_len_test" }, card: "ctx-draft:drf_len_test" });
+  assert.equal(approve1001.confirm, undefined);
+  assert.deepEqual(openUrls(c1001), ["http://127.0.0.1:7878/login?ticket=1893456000000.sig_t&next=%2Fdrafts"]);
+  assert.equal(findAll(c1001, (n) => n.tag === "button" && cbVal(n)?.cmd === "context.draft_discard").length, 1);
+
+  // 未配置 consoleBase 时不生成控制台编辑链接
+  const cNoConsole = draftCard({ ...baseDraft, content: len1001 }, { consoleBase: "", timezone: "Asia/Shanghai" });
+  assert.deepEqual(openUrls(cNoConsole), []);
+
+  // 3) 1800 字符（> 1500 预览截断）：reply 与 kb_entry 均附带对应动词的二次确认弹窗
+  const len1800 = `HEAD_${"丙".repeat(1790)}_TAIL`;
+  const cReplyLong = draftCard({ ...baseDraft, content: len1800 }, { consoleBase: "", timezone: "Asia/Shanghai" });
+  assert.equal(findAll(cReplyLong, (n) => n.tag === "input" || n.tag === "form").length, 0);
+  assert.match(text(cReplyLong), /已截断，原长 1800 字符/);
+  const approveReply = findAll(cReplyLong, (n) => n.tag === "button" && cbVal(n)?.cmd === "context.draft_approve")[0];
+  assert.match(JSON.stringify(approveReply.confirm), /确认发送完整草稿/);
+
+  const cKbLong = draftCard({ ...baseDraft, kind: "kb_entry", content: len1800 }, { consoleBase: "", timezone: "Asia/Shanghai" });
+  assert.match(text(cKbLong), /直接确认会写入完整原文/);
+  const approveKb = findAll(cKbLong, (n) => n.tag === "button" && cbVal(n)?.cmd === "context.draft_approve")[0];
+  assert.match(JSON.stringify(approveKb.confirm), /确认写入完整草稿/);
+
+  // 4) 端到端回调：点击超长草稿卡片的直发按钮（无 form_value），实际发出的必须是完整 1800 字符原文
+  const longDraft = svc.store.addDraft({
+    item_id: "",
+    project_id: "",
+    kind: "followup",
+    target: { chat_id: "oc_long_draft" },
+    target_label: "跟进长草稿",
+    content: len1800,
+  });
+  svc.renderDraft(longDraft.id);
+  const rendered = lastCard(`ctx-draft:${longDraft.id}`)!.card;
+  assert.equal(findAll(rendered, (n) => n.tag === "input").length, 0);
+  const btn = findAll(rendered, (n) => n.tag === "button" && cbVal(n)?.cmd === "context.draft_approve")[0];
+  await app.ext.cards!.onAction(
+    {
+      operator_id: "ou_owner",
+      action_tag: "button",
+      message_id: "om_long_card",
+      event_id: "ev_long_draft_1",
+      action_value: JSON.stringify(cbVal(btn)),
+    },
+    ctxStub,
+  );
+  await app.engine.drain(["effect"]);
+  const sentLong = calls().filter((c) => c.argv[1] === "+messages-send" && c.argv.includes("oc_long_draft")).at(-1)!;
+  assert.equal(sentLong.input, len1800, "超长草稿直发不得被 1000/1500 预览上限截断");
+  assert.equal(svc.store.draft(longDraft.id)!.status, "sent");
 });
 
 test("草稿确认原子性：写入发送意图前进程中断，草稿不会卡在「发送中」，可再次确认且只发一次", async (t) => {

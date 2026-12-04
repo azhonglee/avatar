@@ -1,6 +1,6 @@
 import type { CommandName } from "../platform-types.ts";
 import type { CtxConflictView, CtxDraftView, CtxItemDetail, CtxItemView, CtxMeeting, CtxToday, CtxUpdateView } from "./types.ts";
-import { button, buttonRow, card, esc, form, grey, header, input, linkButton, md, noticeEl, type ActionValue, type Card } from "../cards/templates.ts";
+import { button, buttonRow, card, esc, form, grey, header, input, INPUT_MAX_LENGTH, linkButton, md, noticeEl, type ActionValue, type Card } from "../cards/templates.ts";
 import { consoleLinkUrl } from "../server/url.ts";
 import { truncate } from "../util.ts";
 
@@ -199,7 +199,9 @@ export function itemCard(it: CtxItemDetail, ctx: CtxRenderCtx, draftable: boolea
   return card(header(truncate(it.title, 60), status.color, KIND_LABEL[it.kind] ?? "提醒", status), elements, `${KIND_LABEL[it.kind] ?? "提醒"}：${it.title}`);
 }
 
-/** 草稿卡：可编辑后确认发送 */
+const DRAFT_PREVIEW_MAX = 1500;
+
+/** 草稿卡：短草稿可卡片内编辑后确认；超过飞书输入框上限时展示预览并提供直发完整原文与控制台编辑入口 */
 export function draftCard(d: CtxDraftView, ctx: CtxRenderCtx, itemTitle = ""): Card {
   const key = `ctx-draft:${d.id}`;
   const label = DRAFT_LABEL[d.kind] ?? "草稿";
@@ -224,17 +226,44 @@ export function draftCard(d: CtxDraftView, ctx: CtxRenderCtx, itemTitle = ""): C
       : d.status === "failed"
         ? "重新发送"
         : `以我的身份发送${d.kind === "weekly_report" ? "（新建文档）" : ""}`;
-    elements.push(
-      form("f_draft", [input("content", { placeholder: "草稿内容", multiline: true, maxLength: 4000, value: d.content, label: "确认前可以直接修改" })], {
-        text: submitLabel,
-        name: "btn_draft_send",
-        value: { cmd: "context.draft_approve", args: { id: d.id }, card: key },
+    const approveValue: ActionValue = { cmd: "context.draft_approve", args: { id: d.id }, card: key };
+    const discardBtn = button("丢弃", { cmd: "context.draft_discard", args: { id: d.id }, card: key }, { type: "danger" });
+    if (d.content.length <= INPUT_MAX_LENGTH) {
+      elements.push(
+        form("f_draft", [input("content", { placeholder: "草稿内容", multiline: true, maxLength: INPUT_MAX_LENGTH, value: d.content, label: "确认前可以直接修改" })], {
+          text: submitLabel,
+          name: "btn_draft_send",
+          value: approveValue,
+          type: "primary_filled",
+        }),
+        buttonRow([discardBtn]),
+      );
+    } else {
+      const verb = isKb ? "写入" : "发送";
+      const editUrl = consoleLink(ctx, "/drafts");
+      const previewTruncated = d.content.length > DRAFT_PREVIEW_MAX;
+      const hint = editUrl
+        ? `草稿共 ${d.content.length} 字符，超过飞书卡片输入框 ${INPUT_MAX_LENGTH} 字符上限；直接确认会${verb}完整原文，如需修改请前往控制台。`
+        : `草稿共 ${d.content.length} 字符，超过飞书卡片输入框 ${INPUT_MAX_LENGTH} 字符上限；直接确认会${verb}完整原文，如需修改请在 Web 控制台草稿页操作。`;
+      const approveBtn = button(submitLabel, approveValue, {
         type: "primary_filled",
-      }),
-      buttonRow([button("丢弃", { cmd: "context.draft_discard", args: { id: d.id }, card: key }, { type: "danger" })]),
-    );
+        ...(previewTruncated
+          ? {
+              confirm: {
+                title: `确认${verb}完整草稿？`,
+                text: `卡片预览仅展示前 ${DRAFT_PREVIEW_MAX} 字符，确认后将${verb}完整原文（共 ${d.content.length} 字符）。`,
+              },
+            }
+          : {}),
+      });
+      elements.push(
+        md(esc(truncate(d.content, DRAFT_PREVIEW_MAX))),
+        md(grey(hint), { text_size: "notation" }),
+        buttonRow([approveBtn, ...(editUrl ? [linkButton("在控制台编辑", editUrl)] : []), discardBtn]),
+      );
+    }
   } else {
-    elements.push(md(grey(esc(truncate(d.content, 1500)))));
+    elements.push(md(grey(esc(truncate(d.content, DRAFT_PREVIEW_MAX)))));
   }
   elements.push(...noticeEl(ctx.notice));
   return card(header(`${label}草稿`, status.color, truncate(d.target_label, 40), status), elements, `${label}草稿：${d.target_label}`);

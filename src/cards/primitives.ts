@@ -102,7 +102,12 @@ export function select(name: string, options: { label: string; value: string }[]
   };
 }
 
+/** 飞书卡片 JSON 2.0 `input` 组件 `max_length` 平台上限（超过会报 ErrCode 11310）。 */
+export const INPUT_MAX_LENGTH = 1000;
+
 export function input(name: string, o: { placeholder: string; label?: string; required?: boolean; multiline?: boolean; maxLength?: number; value?: string }): El {
+  const rawMax = o.maxLength ?? INPUT_MAX_LENGTH;
+  const maxLength = Number.isNaN(rawMax) ? INPUT_MAX_LENGTH : Math.min(INPUT_MAX_LENGTH, Math.max(1, Math.trunc(rawMax)));
   return {
     tag: "input",
     name,
@@ -111,7 +116,7 @@ export function input(name: string, o: { placeholder: string; label?: string; re
     ...(o.required ? { required: true } : {}),
     ...(o.multiline ? { input_type: "multiline_text", rows: 2, auto_resize: true, max_rows: 6 } : {}),
     ...(o.value ? { default_value: o.value } : {}),
-    max_length: o.maxLength ?? 1000,
+    max_length: maxLength,
     width: "fill",
   };
 }
