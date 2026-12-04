@@ -334,10 +334,12 @@ export async function runDoctor(app: App, o: DoctorOptions = {}): Promise<Doctor
   };
   for (const [name, h] of Object.entries(cfg.harnesses)) {
     add(`harness:${name}`, `执行者 ${name}`, async () => {
+      const defaultWorker = cfg.roles.worker || cfg.delivery.dispatch.default_harness || cfg.roles.brain;
       const roles = [
         cfg.roles.brain === name && "brain",
+        cfg.roles.debug === name && "debug",
         cfg.delivery.enabled && cfg.roles.reviewer === name && "reviewer",
-        cfg.delivery.enabled && (cfg.delivery.dispatch.default_harness || cfg.roles.brain) === name && "默认执行者",
+        cfg.delivery.enabled && defaultWorker === name && "默认执行者",
         cfg.context.enabled && (cfg.context.harness || cfg.roles.brain) === name && "工作上下文",
       ].filter(Boolean);
       const problems: string[] = [];
@@ -369,7 +371,7 @@ export async function runDoctor(app: App, o: DoctorOptions = {}): Promise<Doctor
           const sb = inspectCodexSandbox(h);
           const sbLabel = sb.mode === "external" ? "外部配置" : sb.mode;
           how = `${cmdPath} exec（Codex CLI，sandbox=${sbLabel}）`;
-          if (sb.mode === "read-only" && cfg.delivery.enabled && (cfg.delivery.dispatch.default_harness || cfg.roles.brain) === name) {
+          if (sb.mode === "read-only" && cfg.delivery.enabled && defaultWorker === name) {
             problems.push("只读沙箱（read-only）不能执行需要写代码的派单");
             fixes.push(
               sb.explicitInArgs

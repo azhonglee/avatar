@@ -29,6 +29,8 @@ import {
   truncateUtf8,
 } from "./attachments.ts";
 import type { BotHandler } from "./bot.ts";
+import { chatReplyCard, type ChatCardView } from "./chat-cards.ts";
+import { resolveRoleHarness } from "./chat-sessions.ts";
 import { availableActions } from "./commands.ts";
 import { workerSessionReleased, type CheckResult, type DispatchPayload } from "./dispatch.ts";
 
@@ -75,6 +77,10 @@ export interface DispatchCardView {
   deliveryError: string;
   /** 当前可执行的命令（已按注册情况过滤） */
   actions: CommandName[];
+  /** 任务类型：general（/do）| dev（/dev） */
+  taskKind?: "general" | "dev";
+  /** 触发来源会话展示名 */
+  sourceLabel?: string;
 }
 
 export interface DoFormView {
@@ -138,6 +144,7 @@ const DELIVERY_CMD_LABELS: Record<string, string> = {
   "dispatch.switch_harness": "换执行者重试",
   "dispatch.send_patch": "发送完整 Diff",
   "dispatch.release_session": "确认执行者会话已结束",
+  "chat.reset_session": "开启新话题",
   "delivery.create_pr": "创建 PR",
   "delivery.merge_local": "合并到本地分支",
   "delivery.discard": "放弃",
@@ -180,6 +187,12 @@ function buildDispatchCardRaw(
 
   const facts = [
     `**进度**　${stageLine(v)}`,
+    [
+      v.taskKind ? `**类型**　${v.taskKind === "dev" ? "开发任务 /dev" : "通用任务 /do"}` : "",
+      v.sourceLabel ? `**来源**　${esc(v.sourceLabel)}` : "",
+    ]
+      .filter(Boolean)
+      .join("　　"),
     [
       v.maxRounds ? `**轮次**　${v.round || 1}/${v.maxRounds}` : "",
       v.harness ? `**执行者**　${esc(v.harness)}` : "",
@@ -304,7 +317,8 @@ function buildDispatchCardRaw(
   const clippedNotice = ctx.notice ? truncateUtf8(ctx.notice, budgets.noticeBytes) : undefined;
   elements.push(...noticeEl(clippedNotice));
 
-  const subtitle = [stateText, v.dispatchNo > 1 ? `第 ${v.dispatchNo} 次派单` : ""].filter(Boolean).join(" · ");
+  const kindTag = v.taskKind === "dev" ? "开发 /dev" : v.taskKind === "general" ? "任务 /do" : "";
+  const subtitle = [kindTag, stateText, v.dispatchNo > 1 ? `第 ${v.dispatchNo} 次派单` : ""].filter(Boolean).join(" · ");
   return card(header(v.summary || "派单", st.color, subtitle, { text: stateText, color: st.color }), elements, `派单 · ${stateText}：${v.summary}`);
 }
 
@@ -412,6 +426,8 @@ export function buildDispatchCardView(app: App, w: WorkItem<DispatchPayload>): D
     deliveryUrl: del.url,
     deliveryError: del.status === "failed" ? (app.ledger.latest("delivery", w.id)?.error ?? "") : "",
     actions,
+    taskKind: p.task_kind,
+    sourceLabel: p.source_chat?.conv_name || (p.source_chat?.entry === "bot" ? "机器人私聊" : undefined),
   };
 }
 
@@ -420,7 +436,7 @@ function buildDoView(app: App, key: string, extra: Partial<DoFormView> = {}): Do
   return {
     key,
     harnesses: Object.keys(cfg.harnesses),
-    defaultHarness: cfg.delivery.dispatch.default_harness || cfg.roles.brain,
+    defaultHarness: resolveRoleHarness(cfg, "worker"),
     repos: Object.keys(cfg.delivery.dispatch.repos),
     ...extra,
   };
@@ -481,6 +497,29 @@ export function bindDeliveryCards(app: App, bot: BotHandler): void {
         return w ? { id: w.id } : {};
       },
     );
+
+    cards.register("chat", (id, notice, cmd, _args, res) => {
+      const cardKey = `chat:${id}`;
+      const raw = app.store.get(`chat.card.${id}`);
+      if (!raw) return;
+      try {
+        const saved = JSON.parse(raw) as ChatCardView;
+        const next: ChatCardView = { ...saved, cardKey };
+        if (cmd === "dispatch.create" && res.ok) {
+          next.canCreateDev = false;
+          next.devHandoff = undefined;
+          try {
+            app.store.set(`chat.card.${id}`, JSON.stringify(next));
+          } catch {
+            // 忽略
+          }
+        }
+        const { card: rebuilt } = chatReplyCard({ ...next, notice });
+        cards.emit(cardKey, rebuilt);
+      } catch {
+        // 忽略损坏快照
+      }
+    });
 
     cards.register("do", (msgId, notice, _cmd, args, res) => {
       const key = `do:${msgId}`;

@@ -1,6 +1,6 @@
 /**
  * 架构与模块边界约束测试（零新增依赖，复用 devDependencies 中的 TypeScript AST 解析器）。
- * 守护 docs/开发规范.md 与 AGENTS.md 中的 9 条硬约束：
+ * 守护 docs/开发规范.md 与 AGENTS.md 中的 10 条硬约束：
  *   1. src/gateway/ 独立部署边界：零依赖 Avatar 上层业务模块；
  *   2. 网关客户端隔离边界：Avatar 主进程仅允许从 src/gateway/ 导入 {client,protocol,config,daemon-core}.ts，
  *      且这些公开白名单文件自身的本地依赖也必须封闭在白名单内，防止直接或间接引入网关服务端与 feishu-web 协议层；
@@ -13,7 +13,8 @@
  *   8. 内核反向隔离：除 modules.ts（仅导入域 index.ts）与 src/api/types.ts（仅纯类型导出 context/types.ts）外，
  *      共享内核禁止导入 src/context/** 或 src/delivery/**；
  *   9. SQLite 表归属与下线清理：ctx_* 表名仅允许出现在 src/context/**，src/** 禁止读写 signals 表，
- *      src/server/** 与 web/src/** 禁止残留已下线派单/候选页面与 API 路由。
+ *      src/server/** 与 web/src/** 禁止残留已下线派单/候选页面与 API 路由；
+ *  10. 对话会话表归属：chat_session SQLite 表读写仅允许出现在 src/delivery/**。
  */
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -389,4 +390,17 @@ test("架构边界 #9：SQLite 表归属（ctx_* 表仅限 src/context/**、零 
   assert.deepEqual(ctxViolations, [], `ctx_* 表名仅允许出现在 src/context/**：\n${ctxViolations.join("\n")}`);
   assert.deepEqual(signalsViolations, [], `src/** 禁止任何 signals 表 SQL 读写：\n${signalsViolations.join("\n")}`);
   assert.deepEqual(removedRouteViolations, [], `src/server/** 与 web/src/** 禁止残留已下线派单/候选页面与 API 路由：\n${removedRouteViolations.join("\n")}`);
+});
+
+test("架构边界 #10：chat_session SQLite 表读写仅允许出现在 src/delivery/**", () => {
+  const violations: string[] = [];
+  const CHAT_SESSION_SQL_RE =
+    /\b(?:FROM|INTO|UPDATE|DELETE\s+FROM|CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?|DROP\s+TABLE|ALTER\s+TABLE|ON)\s+chat_session\b/gi;
+  for (const file of listTsFiles(SRC_DIR)) {
+    if (isInside(file, DELIVERY_DIR)) continue;
+    const code = fs.readFileSync(file, "utf8");
+    const m = code.match(CHAT_SESSION_SQL_RE);
+    if (m) violations.push(`${relFromRoot(file)}: ${[...new Set(m)].join(", ")}`);
+  }
+  assert.deepEqual(violations, [], `chat_session 表仅允许出现在 src/delivery/**：\n${violations.join("\n")}`);
 });

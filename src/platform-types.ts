@@ -138,6 +138,7 @@ export type CommandName =
   | "dispatch.switch_harness"
   | "dispatch.send_patch"
   | "dispatch.release_session"
+  | "chat.reset_session"
   | "delivery.create_pr"
   | "delivery.merge_local"
   | "delivery.discard"

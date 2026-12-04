@@ -191,7 +191,11 @@ const Schema = z.object({
   roles: z.object({
     /** 机器人对话、知识库整理、通用作业等“大脑”工作用哪个 harness */
     brain: z.string(),
-    /** 派单结果交叉审查用哪个 harness（仅 delivery.enabled 时生效）；留空则不审查 */
+    /** /do、/dev 任务执行者（留空回退 delivery.dispatch.default_harness || roles.brain） */
+    worker: z.string().default(""),
+    /** /debug 问题排查角色（留空回退 roles.brain） */
+    debug: z.string().default(""),
+    /** /review 审查角色与派单交叉审查（仅 delivery.enabled 时用于派单审查；留空则派单不审查、/review 回退 roles.brain） */
     reviewer: z.string().default(""),
   }),
   /** Web 控制台与 API（默认监听 0.0.0.0，同局域网可直接访问，令牌鉴权；仅限本机可改为 127.0.0.1） */
@@ -354,6 +358,29 @@ const Schema = z.object({
       enabled: z.boolean().default(true),
       /** 独立个人 Web 网关客户端（仅用于 IM 触发 Agent 与回复消息，不写入工作上下文和知识库） */
       gateway: GatewayClientSchema.prefault({}),
+      /** 统一对话会话管理（按 chat_key 关联本地代理 Agent 会话，以及默认美化消息卡片开关） */
+      chat_session: z
+        .object({
+          /** 是否启用按会话 / 话题独立的 Local Agent 会话（false = 全部对话入口无状态） */
+          enabled: z.boolean().default(true),
+          /** 主窗口会话空闲过期小时数（主要对 doubao-cli 云端会话生效；acpx 同时受 acpx_idle_minutes 与停机关闭约束） */
+          main_idle_hours: z.number().int().min(1).max(720).default(12),
+          /** 话题会话空闲过期天数（主要对 doubao-cli 云端会话生效；acpx 同时受 acpx_idle_minutes 与停机关闭约束） */
+          thread_idle_days: z.number().int().min(1).max(90).default(7),
+          /** 单个会话最多连续复用轮数，达到后自动轮转 */
+          max_turns: z.number().int().min(1).max(200).default(20),
+          /** 轮转或重置时是否自动删除旧 doubao-cli 云端会话 */
+          delete_rotated: z.boolean().default(true),
+          /** 最多同时保活的 acpx 对话会话数（超出按 LRU 淘汰并关闭脱离进程） */
+          max_acpx_sessions: z.number().int().min(1).max(50).default(6),
+          /** acpx 对话会话空闲自动关闭分钟数（释放脱离进程；守护进程优雅停机也会关闭全部非他进程持有的 acpx 会话） */
+          acpx_idle_minutes: z.number().int().min(5).max(1440).default(60),
+          /** 个人 Web 话题单次拉取外部消息条数上限（主窗口上限 12；设为 0 时仍保留显式引用消息） */
+          thread_context_limit: z.number().int().min(0).max(50).default(30),
+          /** 机器人私聊与全局命令回执默认发送美化 Schema 2.0 交互卡片 */
+          card_reply: z.boolean().default(true),
+        })
+        .prefault({}),
       /** 编码派单执行配置 */
       dispatch: DispatchSchema.prefault({}),
       /** 验收关卡：派单“完成”由它定义，而不是由执行者退出码定义 */
@@ -769,7 +796,8 @@ export function loadConfig(file = defaultConfigPath()): Config {
   const cfg = parsed.data;
   const harnessRefs = [
     cfg.roles.brain,
-    ...(cfg.delivery.enabled ? [cfg.roles.reviewer, cfg.delivery.dispatch.default_harness] : []),
+    cfg.roles.debug,
+    ...(cfg.delivery.enabled ? [cfg.roles.worker, cfg.roles.reviewer, cfg.delivery.dispatch.default_harness] : []),
     ...(cfg.context.enabled ? [cfg.context.harness] : []),
   ].filter(Boolean);
   for (const name of harnessRefs) {

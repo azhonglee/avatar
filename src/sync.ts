@@ -1,4 +1,3 @@
-import type { HarnessResult } from "./harness.ts";
 import type {
   AccessContext,
   BrainSnapshotRequest,
@@ -30,33 +29,9 @@ export type * from "./sync-types.ts";
  *   4. 防提示注入写回通道：personal_web 路径硬拒绝写回知识库，其余路径生成待确认草稿。
  */
 
-export interface RunBrainSessionOpts<T> {
-  harness: string;
-  stateless?: boolean;
-  signal?: AbortSignal;
-  invoke: (ctx: {
-    isResume: boolean;
-    resumeSessionId?: string;
-    keepSession: boolean;
-    lastOverviewHash: string;
-    lastProjectHash: string;
-  }) => Promise<HarnessResult>;
-  parse: (r: HarnessResult) => T;
-  sessionHashes?: () => { overviewHash?: string; projectHash?: string };
-  canFallback?: (r: HarnessResult, err: string, elapsedMs: number) => boolean;
-}
-
-export interface RunBrainSessionResult<T> {
-  value: T;
-  result: HarnessResult;
-  resumed: boolean;
-  rotated: boolean;
-}
-
 export interface ContextSyncProvider {
   kbSearch?(access: AccessContext, query: string, opts?: KbSearchOpts): Promise<KbSearchResult>;
   brainSnapshot?(access: AccessContext, req: BrainSnapshotRequest): BrainSnapshotResult;
-  runBrainSession?<T>(access: AccessContext, opts: RunBrainSessionOpts<T>): Promise<RunBrainSessionResult<T>>;
   isConvDenied?(convIds: string[], convName: string, chatNameResolved: boolean): boolean;
   convDenyRules?(): ConvDenyRules;
   proposeKbEntry?(access: AccessContext, req: ProposeKbEntryRequest): Promise<ProposeKbEntryResult>;
@@ -136,19 +111,6 @@ export class DomainSync {
       log("warn", "跨域大脑快照获取失败，降级为空", { channel: access.channel, err: errMsg(e) });
       return EMPTY_BRAIN;
     }
-  }
-
-  async runBrainSession<T>(access: AccessContext, opts: RunBrainSessionOpts<T>): Promise<RunBrainSessionResult<T>> {
-    if (this.ctx?.runBrainSession) {
-      return await this.ctx.runBrainSession(access, opts);
-    }
-    const result = await opts.invoke({
-      isResume: false,
-      keepSession: false,
-      lastOverviewHash: "",
-      lastProjectHash: "",
-    });
-    return { value: opts.parse(result), result, resumed: false, rotated: false };
   }
 
   /**

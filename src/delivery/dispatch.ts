@@ -12,6 +12,7 @@ import type { Store } from "../store.ts";
 import type { SourceRef } from "../sync.ts";
 import { errMsg, log, render, runProcess, truncate } from "../util.ts";
 import { buildDispatchPatchAttachment, buildOverflowCheckEffects, readDispatchDiffStat } from "./attachments.ts";
+import { resolveRoleHarness } from "./chat-sessions.ts";
 
 export interface DispatchTask {
   guid: string;
@@ -28,15 +29,24 @@ export function dispatchShortId(ref: string): string {
 
 // ───────────────────────── 纯函数：解析与决策（单元测试覆盖） ─────────────────────────
 
-/** 从任务标题前缀 `[codex]` 或描述里的 `harness: codex` 行解析执行者。 */
+/** 剥离描述中的不可信外部背景 / 引用 / 模型输出区块，防止其中的 repo:/harness: 行劫持工作区或执行者。 */
+function stripUntrustedBlocks(desc: string): string {
+  return desc.replace(
+    /<(recent_messages|quoted_message|untrusted_context)\b[^>]*>[\s\S]*?(?:<\/\1>|$)/gi,
+    "",
+  );
+}
+
+/** 从任务标题前缀 `[codex]` 或描述（排除不可信背景块）里的 `harness: codex` 行解析执行者。 */
 export function parseHarness(t: Pick<DispatchTask, "summary" | "description">, known: string[]): string | undefined {
-  const m = t.summary.match(/^\s*\[([\w-]+)\]/) ?? t.description.match(/^\s*harness\s*[:：]\s*([\w-]+)\s*$/im);
+  const safeDesc = stripUntrustedBlocks(t.description);
+  const m = t.summary.match(/^\s*\[([\w-]+)\]/) ?? safeDesc.match(/^\s*harness\s*[:：]\s*([\w-]+)\s*$/im);
   return m && known.includes(m[1]) ? m[1] : undefined;
 }
 
-/** 描述里的 `repo: 别名或路径` 行。 */
+/** 描述（排除不可信背景块）里的 `repo: 别名或路径` 行。 */
 export function parseRepo(t: Pick<DispatchTask, "description">): string | undefined {
-  return t.description.match(/^\s*repo\s*[:：]\s*(\S+)\s*$/im)?.[1];
+  return stripUntrustedBlocks(t.description).match(/^\s*repo\s*[:：]\s*(\S+)\s*$/im)?.[1];
 }
 
 /** 交叉审查必须换一个 harness：执行者正好是 reviewer 时改由 brain 审；都相同则没有审查者。 */
@@ -138,6 +148,8 @@ export interface DispatchPayload {
   diff_stat?: string;
   /** 终态自动随卡片发往私聊的附件文件名清单（如 .patch / -review.md / -verify.txt） */
   attachments?: string[];
+  /** 显式指定的仓库别名或路径（优先于 description 正则解析，防不可信文本劫持） */
+  repo_override?: string;
   /** 重新派单时指定的执行者（覆盖标题前缀 / 默认执行者） */
   harness_override?: string;
   /** 重新派单（带意见返工）时，第一轮就带上的意见 */
@@ -146,6 +158,10 @@ export interface DispatchPayload {
   redispatch_of?: string;
   /** 跨领域来源引用（例如来自工作上下文事项委托） */
   source_ref?: SourceRef;
+  /** 任务类型：general（/do 通用任务）| dev（/dev 开发交付任务） */
+  task_kind?: "general" | "dev";
+  /** 来源对话会话元数据（便于在派单卡片上标注来源群/私聊） */
+  source_chat?: { entry: "bot" | "pw" | "cli"; chat_id: string; conv_name?: string; message_id?: string };
   /** 事务内单调递增修订号（源自 kv['delivery.rev']，防反向同步乱序覆盖） */
   delivery_rev?: number;
   /**
@@ -256,10 +272,13 @@ export class Dispatcher {
     repo?: string;
     ref?: string;
     source_ref?: SourceRef;
+    task_kind?: "general" | "dev";
+    source_chat?: DispatchPayload["source_chat"];
   }): { id: string; reused: boolean } {
     const ref = o.ref?.trim() || `local:${randomUUID().replace(/-/g, "").slice(0, 10)}`;
     const summary = `${o.harness ? `[${o.harness}] ` : ""}${o.summary.trim()}`;
-    const description = [o.description?.trim() ?? "", o.repo ? `repo: ${o.repo}` : ""].filter(Boolean).join("\n");
+    const repoClean = o.repo?.trim() || "";
+    const description = [repoClean ? `repo: ${repoClean}` : "", o.description?.trim() ?? ""].filter(Boolean).join("\n");
     const res = this.ledger.tx(() => {
       const existing = this.ledger.latest<DispatchPayload>("dispatch", ref);
       if (existing && !existing.terminal) return { id: existing.id, reused: true };
@@ -275,8 +294,11 @@ export class Dispatcher {
           guid: ref,
           summary,
           description,
+          ...(repoClean ? { repo_override: repoClean } : {}),
           harness_override: o.harness || undefined,
           ...(o.source_ref ? { source_ref: o.source_ref } : {}),
+          ...(o.task_kind ? { task_kind: o.task_kind } : {}),
+          ...(o.source_chat ? { source_chat: o.source_chat } : {}),
           ...inheritUnretiredSession(existing, this.store),
           delivery_rev: rev,
         },
@@ -299,7 +321,16 @@ export class Dispatcher {
    * 创建本地派单并入队账本（无飞书任务看板依赖）。
    * 若传入固定 ref（如 ctx:<item_id>），同一 ref 已有未终结派单时直接返回该活跃派单 ID（幂等）。
    */
-  create(o: { summary: string; description?: string; harness?: string; repo?: string; ref?: string; source_ref?: SourceRef }): string {
+  create(o: {
+    summary: string;
+    description?: string;
+    harness?: string;
+    repo?: string;
+    ref?: string;
+    source_ref?: SourceRef;
+    task_kind?: "general" | "dev";
+    source_chat?: DispatchPayload["source_chat"];
+  }): string {
     return this.createIdempotent(o).id;
   }
 
@@ -322,7 +353,10 @@ export class Dispatcher {
         harness_override: o.harness,
         initial_feedback: o.feedback,
         redispatch_of: o.from ?? last?.id,
+        ...(p?.repo_override ? { repo_override: p.repo_override } : {}),
         ...(p?.source_ref ? { source_ref: p.source_ref } : {}),
+        ...(p?.task_kind ? { task_kind: p.task_kind } : {}),
+        ...(p?.source_chat ? { source_chat: p.source_chat } : {}),
         ...inheritUnretiredSession(last, this.store),
         delivery_rev: rev,
       };
@@ -526,10 +560,10 @@ export class Dispatcher {
       description: it.payload.description ?? "",
     };
     const override = it.payload.harness_override && this.cfg.harnesses[it.payload.harness_override] ? it.payload.harness_override : undefined;
-    const harness = override ?? parseHarness(t, Object.keys(this.cfg.harnesses)) ?? (this.cfg.delivery.dispatch.default_harness || this.cfg.roles.brain);
+    const harness = resolveRoleHarness(this.cfg, "worker", override ?? parseHarness(t, Object.keys(this.cfg.harnesses)));
     const reviewer = pickReviewer(this.cfg.roles, harness);
     const prev = it.payload.redispatch_of ? this.ledger.get<DispatchPayload>(it.payload.redispatch_of)?.payload : undefined;
-    const ws = await this.prepareWorkspace(t, prev);
+    const ws = await this.prepareWorkspace(t, prev, it.payload.repo_override);
     fs.mkdirSync(this.logDir(t.guid), { recursive: true });
     const basePayload: DispatchPayload = {
       guid: t.guid,
@@ -547,10 +581,13 @@ export class Dispatcher {
       report: "",
       feedback: it.payload.initial_feedback ?? "",
       history: [],
+      ...(it.payload.repo_override ? { repo_override: it.payload.repo_override } : {}),
       harness_override: override,
       initial_feedback: it.payload.initial_feedback,
       redispatch_of: it.payload.redispatch_of,
       ...(it.payload.source_ref ? { source_ref: it.payload.source_ref } : {}),
+      ...(it.payload.task_kind ? { task_kind: it.payload.task_kind } : {}),
+      ...(it.payload.source_chat ? { source_chat: it.payload.source_chat } : {}),
     };
     const startEffects = this.fallbackNotify(
       `🚀 派单开始执行：${t.summary || it.id}\n执行者：\`${harness}\`${reviewer ? ` · 审查：\`${reviewer}\`` : ""}${ws.branch ? ` · 分支：\`${ws.branch}\`` : ""}\nID：\`${it.id}\``,
@@ -616,7 +653,10 @@ export class Dispatcher {
           })
         : render(loadPrompt("worker.md"), {
             summary: p.summary.replace(/^\s*\[[\w-]+\]\s*/, ""),
-            description: p.description,
+            description:
+              p.task_kind === "dev"
+                ? `[开发任务 /dev：请在独立分支完成代码实现、自测校验并提交改动，等待审查与交付]\n\n${p.description}`
+                : p.description,
             cwd: p.cwd,
             feedback: p.feedback || "（无）",
           });
@@ -840,8 +880,9 @@ export class Dispatcher {
   async prepareWorkspace(
     t: DispatchTask,
     prev?: Pick<DispatchPayload, "cwd" | "branch" | "base">,
+    repoOverride?: string,
   ): Promise<{ cwd: string; branch: string; base: string; verify: string }> {
-    const repoRef = parseRepo(t);
+    const repoRef = repoOverride?.trim() || parseRepo(t);
     const short = dispatchShortId(t.guid);
     const isLegacyBoardRef = !t.guid.startsWith("local:") && !t.guid.startsWith("ctx:");
     const rawLegacyShort = isLegacyBoardRef ? t.guid.slice(0, 8) : "";

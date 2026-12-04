@@ -61,15 +61,41 @@ export function registerDispatchCommands(app: App, dispatcher: Dispatcher): void
         .string()
         .refine((r) => !!cfg.delivery.dispatch.repos[r] || fs.existsSync(path.resolve(expandHome(r))), { message: "未配置的仓库别名，且路径不存在" })
         .optional(),
+      task_kind: z.enum(["general", "dev"]).optional(),
+      ref: z
+        .string()
+        .trim()
+        .regex(/^(?:local|ctx):[A-Za-z0-9_:-]{1,120}$/, "ref 格式无效")
+        .optional(),
+      source_chat: z
+        .object({
+          entry: z.enum(["bot", "pw", "cli"]),
+          chat_id: z.string().trim().min(1).max(120),
+          conv_name: z.string().trim().max(200).optional(),
+          message_id: z.string().trim().max(120).optional(),
+        })
+        .optional(),
     }),
     target: (a) => a.summary,
     run: async (a) => {
-      const id = dispatcher.create({ summary: a.summary, description: a.description, harness: a.harness, repo: a.repo });
+      const created = dispatcher.createIdempotent({
+        summary: a.summary,
+        description: a.description,
+        harness: a.harness,
+        repo: a.repo,
+        task_kind: a.task_kind,
+        ref: a.ref,
+        source_chat: a.source_chat,
+      });
       const cardsOn = Boolean(app.ext.cards && cfg.cards.enabled);
       return {
         ok: true,
-        message: cardsOn ? "已创建派单，进度会通过飞书卡片实时更新" : "已创建派单，进度与结果会通过飞书私信通知",
-        target: id,
+        message: created.reused
+          ? "该任务已有进行中的派单，已直接复用"
+          : cardsOn
+            ? `已创建${a.task_kind === "dev" ? "开发" : ""}派单，进度会通过飞书卡片实时更新`
+            : `已创建${a.task_kind === "dev" ? "开发" : ""}派单，进度与结果会通过飞书私信通知`,
+        target: created.id,
       };
     },
   });

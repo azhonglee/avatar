@@ -15,7 +15,7 @@ import {
 } from "./daemon.ts";
 import { formatReport, runDoctor } from "./doctor.ts";
 import { decide, type Profile } from "./guard.ts";
-import { runAgentJob, statusText } from "./jobs.ts";
+import { statusText } from "./jobs.ts";
 import { createApp } from "./modules.ts";
 import {
   SetupCancelledError,
@@ -58,6 +58,8 @@ const USAGE = `用法：pa <命令>
   delivery diff <dispatchId> [--stat]       查看指定派单相对基线的完整 git diff / diff --stat
   delivery log <dispatchId> [--step <步骤>]  查看指定派单的步骤记录与执行日志
   delivery propose-kb <dispatchId> [选项]    将派单结论提交为待确认的知识沉淀草稿（须主人确认后才写入知识库）
+  delivery sessions ls        列出当前活跃的对话代理会话（chat_session，无正文）
+  delivery sessions reset <key|--all>  重置指定或全部对话代理会话并回收底层进程/云端会话
   delivery web-setup [选项]          自动配置个人 Web 网关地址并同步只读令牌到 <data_dir>/gateway.env（0600）
   delivery web-status [--verify]     查询独立飞书个人 Web 网关的连接与缓存状态（登录/登出请使用 feishu-gateway）
   delivery web-unbind         解除当前工作区与个人 Web 账号的绑定并重置本地网关游标（切换网关账号时使用）
@@ -66,7 +68,7 @@ const USAGE = `用法：pa <命令>
   console [--rotate]          打印控制台登录链接（--rotate 作废旧链接）；常驻进程运行时可用
   command <名称> [JSON|--help] 执行命令或查看参数 schema，如 pa command context.item_create --help
   job <名称>                  立即执行 config.yaml 里定义的 agent 作业
-  ask <文字>                  让 superagent 处理一句话并打印回复
+  ask [--new] <文字>          让 superagent 处理一句话并打印回复（--new 开启新会话）
   publish-doc <file.md>       把 Markdown 发布到知识库（LLM Wiki 源文档或飞书文档；--title 标题，--parent 分类或节点名）
   guard-check <profile> -- <lark-cli 参数…>   查看守卫对一条命令的判定
 `;
@@ -364,19 +366,6 @@ async function main(): Promise<void> {
     case "job":
       if (!rest[0]) throw new Error("用法：pa job <名称>");
       return void console.log(await runConfiguredJob(app, rest[0]));
-    case "ask": {
-      const text = rest.join(" ");
-      const r = await runAgentJob(cfg, app.store, app.ledger, {
-        name: "ask",
-        task: text,
-        sync: app.sync,
-        access: { channel: "cli", actorId: "owner" },
-        trustedOwner: true,
-        rollingBrain: true,
-        queryText: text,
-      });
-      return void console.log(r.text);
-    }
     case "publish-doc": {
       const { values, positionals } = parseArgs({
         args: rest,

@@ -1,6 +1,6 @@
 import type { Config } from "./config.ts";
 import type { Handler } from "./engine.ts";
-import { resolveSafeDataRelPath, type Lark } from "./lark.ts";
+import { isDefiniteReplyFallbackError, resolveSafeDataRelPath, type Lark } from "./lark.ts";
 import type { Effect, Ledger, NotifyKind, WorkItem } from "./ledger.ts";
 import type { Store } from "./store.ts";
 import { deepFind, errMsg } from "./util.ts";
@@ -107,7 +107,10 @@ export function effectHandler(
         return;
       }
       if (e.op === "card.upsert") {
-        await upsertCard(lark, store, cfg.owner.open_id, e.args.key, e.args.card);
+        await upsertCard(lark, store, cfg.owner.open_id, e.args.key, e.args.card, {
+          replyTo: e.args.reply_to,
+          replyInThread: e.args.reply_in_thread,
+        });
         ledger.transition(item, { state: "done", terminal: true });
         return;
       }
@@ -151,14 +154,35 @@ export function effectHandler(
 }
 
 export const notify = (markdown: string, kind?: NotifyKind): Effect => ({ op: "notify", args: { markdown, kind } });
-export const card = (key: string, c: Record<string, unknown>, kind?: NotifyKind): Effect => ({ op: "card.upsert", args: { key, card: c, kind } });
+export const card = (
+  key: string,
+  c: Record<string, unknown>,
+  kind?: NotifyKind,
+  opts?: { reply_to?: string; reply_in_thread?: boolean },
+): Effect => ({
+  op: "card.upsert",
+  args: {
+    key,
+    card: c,
+    kind,
+    ...(opts?.reply_to ? { reply_to: opts.reply_to } : {}),
+    ...(opts?.reply_in_thread ? { reply_in_thread: true } : {}),
+  },
+});
 export const sendFile = (rel_path: string, filename?: string, kind?: NotifyKind): Effect => ({ op: "file.send", args: { rel_path, filename, kind } });
 
 /**
- * 同一个 key 只有一张卡片：没发过就以机器人身份私信主人（幂等键 = key），记下 message_id；发过就原地更新。
+ * 同一个 key 只有一张卡片：没发过就以机器人身份私信主人（或回复指定消息/话题，幂等键 = key），记下 message_id；发过就原地更新。
  * 原地更新失败（如消息已被撤回/过期）时重新发一张。
  */
-export async function upsertCard(lark: Lark, store: Store, owner: string, key: string, c: Record<string, unknown>): Promise<string> {
+export async function upsertCard(
+  lark: Lark,
+  store: Store,
+  owner: string,
+  key: string,
+  c: Record<string, unknown>,
+  opts: { replyTo?: string; replyInThread?: boolean } = {},
+): Promise<string> {
   const k = `card.msg.${key}`;
   const content = JSON.stringify(c);
   const existing = store.get(k);
@@ -171,10 +195,37 @@ export async function upsertCard(lark: Lark, store: Store, owner: string, key: s
     }
   }
   const idem = `card-${key}`.slice(0, 50) + (existing ? `-${Date.now() % 100000}` : "");
-  const sent = await lark.run(
-    ["im", "+messages-send", "--user-id", owner, "--msg-type", "interactive", "--content", "-", "--idempotency-key", idem.slice(0, 50)],
-    { as: "bot", input: content },
-  );
+  const replyTo = opts.replyTo?.trim();
+  let sent: unknown;
+  if (replyTo) {
+    const replyArgs = [
+      "im",
+      "+messages-reply",
+      "--message-id",
+      replyTo,
+      ...(opts.replyInThread ? ["--reply-in-thread"] : []),
+      "--msg-type",
+      "interactive",
+      "--content",
+      "-",
+      "--idempotency-key",
+      idem.slice(0, 50),
+    ];
+    try {
+      sent = await lark.run(replyArgs, { as: "bot", input: content });
+    } catch (err) {
+      if (!isDefiniteReplyFallbackError(err)) throw err;
+      sent = await lark.run(
+        ["im", "+messages-send", "--user-id", owner, "--msg-type", "interactive", "--content", "-", "--idempotency-key", idem.slice(0, 50)],
+        { as: "bot", input: content },
+      );
+    }
+  } else {
+    sent = await lark.run(
+      ["im", "+messages-send", "--user-id", owner, "--msg-type", "interactive", "--content", "-", "--idempotency-key", idem.slice(0, 50)],
+      { as: "bot", input: content },
+    );
+  }
   const id = String(deepFind(sent, "message_id") ?? "");
   if (!id) throw new Error(`发送卡片失败：${JSON.stringify(sent).slice(0, 200)}`);
   store.set(k, id);
