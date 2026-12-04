@@ -13,6 +13,7 @@ import {
   type ScopeTarget,
 } from "./brain.ts";
 import { extractMeegoRefsFromText, parseTime } from "./connectors.ts";
+import { formatObsReactions } from "./reactions.ts";
 import type { ContextStore, ItemRow, KnowledgeRow, Obs, ProjectRow } from "./store.ts";
 
 /**
@@ -148,7 +149,9 @@ export class Understander {
 
   /** 按字符预算截取一批待理解的会话窗口与新鲜观测，供冷启动 / 续接提示词共享同一份观测集 */
   selectBatch(convs: { conv: string; conv_name: string }[], maxChars = 24_000): SelectedBatch {
+    this.processedCache.clear();
     const tz = this.cfg.owner.timezone;
+    const ownerOpenId = this.cfg.owner.open_id;
     const sections: string[] = [];
     const all: Obs[] = [];
     const fresh: string[] = [];
@@ -159,7 +162,10 @@ export class Understander {
       if (!list.length) continue;
       const lines = list.map((o) => {
         const isNew = !this.isProcessed(o.id);
-        return `[${o.id}] ${fmt(o.time, tz)} ${o.is_me ? "【我】" : o.actor_name || o.actor_id}: ${truncate(o.text, 500)}${isNew ? " (新)" : ""}`;
+        const rxDirty = isNew && o.meta.reaction_dirty === true;
+        const rxText = formatObsReactions(o.meta, ownerOpenId);
+        const tag = !isNew ? "" : rxDirty ? " (回应更新)" : " (新)";
+        return `[${o.id}] ${fmt(o.time, tz)} ${o.is_me ? "【我】" : o.actor_name || o.actor_id}: ${truncate(o.text, 500)}${rxText}${tag}`;
       });
       const block = `<conv id="${c.conv}" name="${(c.conv_name || list[0].conv_name).replace(/"/g, "'")}">\n${lines.join("\n")}\n</conv>`;
       if (size && size + block.length > maxChars) break;
@@ -410,7 +416,6 @@ export class Understander {
     signal?: AbortSignal,
     scope: ScopeTarget = { scope: GRAPH_GLOBAL_SCOPE, title: GRAPH_GLOBAL_TITLE },
   ): Promise<ApplyResult & { convs: string[]; fresh: number; resumed?: boolean }> {
-    this.processedCache.clear();
     const selected = this.selectBatch(convs);
     if (!selected.fresh.length) {
       // 没有可处理的新观测（理论上不会发生）：把这些会话的待处理标掉，避免周期里反复空转

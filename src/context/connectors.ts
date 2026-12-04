@@ -1,7 +1,27 @@
 import type { App } from "../app.ts";
-import { runProcess } from "../util.ts";
+import { errMsg, log, realConvName, runProcess } from "../util.ts";
 import { FocusManager } from "./focus.ts";
-import { hashId, norm, type ContextStore, type Obs } from "./store.ts";
+import {
+  extractMessageReactions,
+  isRealReactionName,
+  mergeReactionNames,
+  normalizeReactionCounts,
+  normalizeReactionItems,
+  snapshotFromMeta,
+  withReactionSnapshot,
+  type ObsReaction,
+  type ReactionSnapshot,
+} from "./reactions.ts";
+import {
+  hashId,
+  norm,
+  type ContextStore,
+  type Obs,
+  type ReactionConvExcluder,
+  type ReactionPollApplyResult,
+  type ReactionPollCandidateOpts,
+  type ReactionPollUpdate,
+} from "./store.ts";
 
 /**
  * 采集器：只读地从飞书 / Meego 拉取信号，写成观测；Meego 待办和飞书任务直接成为事项（确定性，不需要模型）。
@@ -13,6 +33,15 @@ const MEEGO_RECONCILE_COOLDOWN_MS = 30 * 60_000;
 const MEEGO_RECONCILE_ERR_BACKOFF_MS = 30 * 60_000;
 const MEEGO_RECONCILE_MAX_PER_CYCLE = 25;
 const MEEGO_RECONCILE_MAX_EVIDENCE = 200;
+const REACTION_BATCH_SIZE = 20;
+const REACTION_PAGE_SIZE = 10;
+const REACTION_MAX_PAGES = 3;
+const REACTION_MAX_CONSECUTIVE_ERRORS = 2;
+const REACTION_MAX_WAKEUP_CONVS = 12;
+const REACTION_USER_LOOKUP_MAX = 20;
+const REACTION_USER_CACHE_MAX = 500;
+const REACTION_USER_POS_TTL_MS = 30 * DAY;
+const REACTION_USER_NEG_TTL_MS = DAY;
 
 const CLOSED_MEEGO_KEYS = new Set(["CLOSED", "DONE", "COMPLETED", "REJECTED", "CANCELLED", "CANCELED", "LAUNCHED", "RELEASED"]);
 const CLOSED_MEEGO_NAMES = new Set(["关闭", "已关闭", "已完成", "已上线", "已发布", "已拒绝", "已取消", "不予修复", "无法复现", "重复缺陷", "作废"]);
@@ -778,6 +807,15 @@ export class Connectors {
     const isMe = senderId === me;
     const text = textOf(m.content ?? m.text ?? "");
     if (!text) return undefined;
+    const baseMeta: Record<string, unknown> = {
+      chat_type: chatType,
+      message_id: m.message_id ?? m.id,
+      thread_id: m.thread_id ?? "",
+      parent_id: m.parent_id ?? m.root_id ?? "",
+      sender_type: senderType,
+      ...(kind === "at_me" ? { at_me: true } : {}),
+    };
+    const rx = extractMessageReactions(m.reactions);
     return {
       id: `im:${m.message_id ?? m.id}`,
       source: "im",
@@ -790,14 +828,7 @@ export class Connectors {
       time: parseTime(m.create_time ?? m.time, hostTz),
       text: text.slice(0, 2000),
       url: m.chat_id ? `https://applink.feishu.cn/client/chat/open?openChatId=${m.chat_id}` : "",
-      meta: {
-        chat_type: chatType,
-        message_id: m.message_id ?? m.id,
-        thread_id: m.thread_id ?? "",
-        parent_id: m.parent_id ?? m.root_id ?? "",
-        sender_type: senderType,
-        ...(kind === "at_me" ? { at_me: true } : {}),
-      },
+      meta: rx ? withReactionSnapshot(baseMeta, rx) : baseMeta,
     };
   }
 
@@ -809,8 +840,9 @@ export class Connectors {
     const since = Number(this.kv("cursor.im") ?? 0) || now - lookback;
     const start = isoLocal(since - 5 * 60_000); // 留 5 分钟重叠，靠 ID 去重
     const end = isoLocal(now);
+    // 直接相关消息（@我 / 私聊 / 我发出）首拉保留 lark-cli 内置表情富集；普通大群保留 --no-reactions 避免给闲聊刷表情
     const search = (extra: string[]) =>
-      this.paginateLark(["im", "+messages-search", "--start", start, "--end", end, "--page-size", "50", "--no-reactions", ...extra], "messages", 300_000);
+      this.paginateLark(["im", "+messages-search", "--start", start, "--end", end, "--page-size", "50", ...extra], "messages", 300_000);
     const raws: { m: Raw; kind: string }[] = [];
     const atMe = await search(["--is-at-me"]);
     for (const m of atMe) raws.push({ m, kind: "at_me" });
@@ -892,6 +924,13 @@ export class Connectors {
     const p2pName = new Map<string, string>();
     for (const o of obs) if (o.meta.chat_type === "p2p" && !o.is_me && o.actor_name) p2pName.set(o.conv, o.actor_name);
     for (const o of obs) if (o.meta.chat_type === "p2p") o.conv_name = `私聊：${p2pName.get(o.conv) ?? o.conv_name}`;
+    const incomingWithRx = obs
+      .map((o) => ({ obs: o, items: Array.isArray(o.meta.reactions) ? (o.meta.reactions as ObsReaction[]) : [] }))
+      .filter((x) => x.items.length > 0);
+    if (incomingWithRx.length) {
+      await this.resolveReactionNames(incomingWithRx, me, now);
+      for (const x of incomingWithRx) x.obs.meta.reactions = x.items;
+    }
     // 观测落库与所有游标推进同事务提交：落库失败时绝不提前推进任何群游标或全局游标
     let n = 0;
     this.store.tx(() => {
@@ -901,7 +940,332 @@ export class Connectors {
       for (const chatId of succeededChats) this.setKv(`cursor.chat.${chatId}`, String(now));
       this.setKv("cursor.im", String(now));
     });
-    return { count: n, dropped };
+    // 增量回查未关闭事项证据与近 24h 活跃直接消息的表情回应（best-effort，不阻塞消息拉取与游标推进）
+    let rxWoken = 0;
+    try {
+      const rx = await this.pollImReactions({ now });
+      rxWoken = rx.wokenObs;
+    } catch (e) {
+      log("warn", "IM 表情回应回查失败（已保留本轮消息拉取）", { err: errMsg(e) });
+    }
+    return { count: n + rxWoken, dropped };
+  }
+
+  /**
+   * 构造 reaction 回查/落库复核共用的会话排除谓词（fail-closed）：
+   * 复用 `FocusManager.evaluateAll()` 覆盖最新真实群名 `groups_deny`、`pw_chat:` 别名与同名静音；
+   * 存在按名 `groups_deny` 规则且非 P2P 群名缺失/仅占位时保守拒绝。
+   */
+  private buildReactionConvExcluder(now: number): ReactionConvExcluder {
+    const { byConv } = this.focus.evaluateAll({ now });
+    const hasNameDenyRule = this.cfg.context.groups_deny.some((r) => {
+      const t = r.trim();
+      return !!t && !t.startsWith("oc_") && !t.startsWith("pw_chat:");
+    });
+    const hasResolvedGroupName = (raw: string, conv: string): boolean => {
+      const nm = realConvName(raw);
+      return !!nm && nm !== conv && !nm.startsWith("oc_") && !nm.startsWith("pw_chat:");
+    };
+    return (conv, convName, chatType) => {
+      if (this.store.isConvMuted(conv) || this.denied(conv, convName)) return true;
+      const ev = byConv.get(conv);
+      if (ev?.tier === "muted") return true;
+      if (hasNameDenyRule) {
+        const isP2p = chatType === "p2p" || ev?.chat_type === "p2p" || (!ev && convName.startsWith("私聊："));
+        if (!isP2p && !hasResolvedGroupName(ev?.name ?? "", conv) && !hasResolvedGroupName(convName, conv)) return true;
+      }
+      return false;
+    };
+  }
+
+  /**
+   * 经 `im.reactions.batch_query` 批量回查本人与他人的事后表情回应（不拉正文、不展开 thread_replies）。
+   * 单条 `invalid`/`no_permission` 记 `reactions_skip`；分页缺/重/多余 `page_token` 或中途失败 fail-closed 不覆盖旧快照；
+   * 连续批次失败触发熔断；语义变更唤醒按 `maxWakeupConvs` 限流平滑消化存量。
+   */
+  async pollImReactions(
+    opts: ReactionPollCandidateOpts & { now?: number; maxWakeupConvs?: number } = {},
+  ): Promise<ReactionPollApplyResult & { checked: number; batches: number }> {
+    const now = opts.now ?? Date.now();
+    const me = this.cfg.owner.open_id;
+    const preExclude = this.buildReactionConvExcluder(now);
+    const callerExclude = opts.excludeConv;
+    const excludeConv: ReactionConvExcluder = callerExclude
+      ? (conv, convName, chatType) => preExclude(conv, convName, chatType) || callerExclude(conv, convName, chatType)
+      : preExclude;
+    const candidates = this.store.reactionPollCandidates(now, { ...opts, excludeConv });
+    if (!candidates.length) {
+      return { checked: 0, batches: 0, wokenObs: 0, wokenConvs: 0, updated: 0, skipped: 0, deferred: 0, deferredConvs: 0 };
+    }
+
+    const byMid = new Map<string, Obs>();
+    for (const o of candidates) {
+      if (!o.id.startsWith("im:om_") || o.id.length <= 6) continue;
+      byMid.set(o.id.slice(3), o);
+    }
+    if (!byMid.size) {
+      return { checked: 0, batches: 0, wokenObs: 0, wokenConvs: 0, updated: 0, skipped: 0, deferred: 0, deferredConvs: 0 };
+    }
+
+    const rawItemsByMid = new Map<string, unknown[]>();
+    const countsByMid = new Map<string, Record<string, number> | undefined>();
+    const seenTokensByMid = new Map<string, Set<string>>();
+    const seenSuccess = new Set<string>();
+    const skipMids = new Set<string>();
+    const abortedMids = new Set<string>();
+    const truncatedMids = new Set<string>();
+    let batches = 0;
+    let consecutiveErrors = 0;
+    let tripped = false;
+
+    let queries: { message_id: string; page_token?: string }[] = [...byMid.keys()].map((message_id) => ({ message_id }));
+    for (let page = 1; page <= REACTION_MAX_PAGES && queries.length > 0 && !tripped; page++) {
+      const nextQueries: { message_id: string; page_token?: string }[] = [];
+      for (let i = 0; i < queries.length; i += REACTION_BATCH_SIZE) {
+        const chunk = queries.slice(i, i + REACTION_BATCH_SIZE);
+        const chunkMids = new Set(chunk.map((q) => q.message_id));
+        batches++;
+        let raw: any;
+        try {
+          raw = await this.lark(
+            [
+              "im",
+              "reactions",
+              "batch_query",
+              "--params",
+              JSON.stringify({ user_id_type: "open_id" }),
+              "--data",
+              JSON.stringify({ queries: chunk, page_size_per_message: REACTION_PAGE_SIZE }),
+            ],
+            60_000,
+          );
+        } catch (e) {
+          consecutiveErrors++;
+          log("warn", "im.reactions.batch_query 批次失败，跳过本批", { page, size: chunk.length, consecutiveErrors, err: errMsg(e) });
+          if (page > 1) for (const q of chunk) abortedMids.add(q.message_id);
+          if (consecutiveErrors >= REACTION_MAX_CONSECUTIVE_ERRORS) {
+            tripped = true;
+            for (const q of nextQueries) abortedMids.add(q.message_id);
+            if (page > 1) for (const q of queries.slice(i + REACTION_BATCH_SIZE)) abortedMids.add(q.message_id);
+            break;
+          }
+          continue;
+        }
+        const data = raw?.data && typeof raw.data === "object" ? raw.data : raw;
+        const hasDetails = Array.isArray(data?.success_msg_reaction_details);
+        const hasFails = Array.isArray(data?.fail_msg_reaction_details);
+        if (!hasDetails && !hasFails) {
+          consecutiveErrors++;
+          if (page > 1) for (const q of chunk) abortedMids.add(q.message_id);
+          if (consecutiveErrors >= REACTION_MAX_CONSECUTIVE_ERRORS) {
+            tripped = true;
+            for (const q of nextQueries) abortedMids.add(q.message_id);
+            if (page > 1) for (const q of queries.slice(i + REACTION_BATCH_SIZE)) abortedMids.add(q.message_id);
+            break;
+          }
+          continue;
+        }
+        consecutiveErrors = 0;
+        if (page === 1 && Array.isArray(data?.success_msg_reaction_counts)) {
+          for (const c of data.success_msg_reaction_counts) {
+            const mid = typeof c?.message_id === "string" ? c.message_id : "";
+            if (mid && chunkMids.has(mid)) countsByMid.set(mid, normalizeReactionCounts(c.reaction_count));
+          }
+        }
+        for (const f of hasFails ? data.fail_msg_reaction_details : []) {
+          const mid = typeof f?.message_id === "string" ? f.message_id : "";
+          if (!mid || !chunkMids.has(mid)) continue;
+          const reason = typeof f?.fail_reason === "string" ? f.fail_reason : "";
+          if (reason === "invalid" || reason === "no_permission") skipMids.add(mid);
+          else abortedMids.add(mid);
+        }
+        const seenInChunk = new Set<string>();
+        for (const d of hasDetails ? data.success_msg_reaction_details : []) {
+          const mid = typeof d?.message_id === "string" ? d.message_id : "";
+          if (!mid || !chunkMids.has(mid) || skipMids.has(mid) || abortedMids.has(mid)) continue;
+          if (seenInChunk.has(mid) || !Array.isArray(d?.message_reaction_items)) {
+            abortedMids.add(mid);
+            continue;
+          }
+          seenInChunk.add(mid);
+          if (page === 1) seenSuccess.add(mid);
+          const list = rawItemsByMid.get(mid) ?? [];
+          list.push(...d.message_reaction_items);
+          rawItemsByMid.set(mid, list);
+          const token = typeof d.page_token === "string" ? d.page_token.trim() : "";
+          if (d.has_more === true) {
+            if (page === REACTION_MAX_PAGES) {
+              truncatedMids.add(mid);
+            } else if (!token) {
+              // 尚未到达分页上限却缺少 page_token：fail-closed，避免用残缺前页覆盖完整快照
+              abortedMids.add(mid);
+            } else {
+              let seenToks = seenTokensByMid.get(mid);
+              if (!seenToks) {
+                seenToks = new Set();
+                seenTokensByMid.set(mid, seenToks);
+              }
+              if (seenToks.has(token)) {
+                abortedMids.add(mid);
+              } else {
+                seenToks.add(token);
+                nextQueries.push({ message_id: mid, page_token: token });
+              }
+            }
+          } else if (token) {
+            // has_more !== true 却携带非空 page_token：响应矛盾，fail-closed
+            abortedMids.add(mid);
+          }
+        }
+        if (page > 1) {
+          for (const q of chunk) {
+            if (!seenInChunk.has(q.message_id) && !skipMids.has(q.message_id)) abortedMids.add(q.message_id);
+          }
+        }
+      }
+      queries = nextQueries.filter((q) => !skipMids.has(q.message_id) && !abortedMids.has(q.message_id));
+    }
+
+    const updates: ReactionPollUpdate[] = [];
+    const needNames: { obs: Obs; items: ObsReaction[]; update: ReactionPollUpdate }[] = [];
+    let checked = 0;
+    for (const [mid, o] of byMid) {
+      if (skipMids.has(mid)) {
+        updates.push({ obsId: o.id, checkedAt: now, skip: true });
+        continue;
+      }
+      if (!seenSuccess.has(mid) || abortedMids.has(mid)) continue;
+      checked++;
+      const prev = snapshotFromMeta(o.meta);
+      const items = mergeReactionNames(normalizeReactionItems(rawItemsByMid.get(mid) ?? []), prev.items);
+      const counts = countsByMid.get(mid);
+      const snap: ReactionSnapshot = {
+        items,
+        ...(counts ? { counts } : {}),
+        ...(truncatedMids.has(mid) ? { truncated: true } : {}),
+      };
+      const u: ReactionPollUpdate = { obsId: o.id, checkedAt: now, snapshot: snap };
+      updates.push(u);
+      if (items.some((r) => r.op_id !== me && !r.op_name)) needNames.push({ obs: o, items, update: u });
+    }
+
+    if (needNames.length) {
+      await this.resolveReactionNames(needNames, me, now);
+      for (const entry of needNames) {
+        if (entry.update.snapshot) entry.update.snapshot.items = entry.items;
+      }
+    }
+
+    // 跨 await 写库前重新构建静音/排除检查，避免期间被用户静音的会话重新置为 pending
+    const postExclude = this.buildReactionConvExcluder(Date.now());
+    const isConvExcluded: ReactionConvExcluder = callerExclude
+      ? (conv, convName, chatType) => postExclude(conv, convName, chatType) || callerExclude(conv, convName, chatType)
+      : postExclude;
+    const res = this.store.applyReactionPollUpdates(updates, {
+      maxWakeupConvs: opts.maxWakeupConvs ?? REACTION_MAX_WAKEUP_CONVS,
+      isConvExcluded,
+    });
+    return { checked, batches, ...res };
+  }
+
+  /** 按「本人 → 本地 ctx_person/ctx_obs → 当前消息发信人/P2P 对端名 → kv 缓存 → contact +search-user」补齐 reaction 操作者姓名。 */
+  private async resolveReactionNames(targets: { obs: Obs; items: ObsReaction[] }[], me: string, now: number): Promise<void> {
+    const missing = new Set<string>();
+    for (const t of targets) {
+      for (const r of t.items) {
+        if (r.op_id && r.op_id !== me && !isRealReactionName(r.op_name, r.op_id)) missing.add(r.op_id);
+      }
+    }
+    if (!missing.size) return;
+
+    const resolved = this.store.knownActorNames([...missing]);
+    for (const t of targets) {
+      const isP2p = t.obs.meta.chat_type === "p2p";
+      const convPeer = isP2p ? realConvName(t.obs.conv_name) : "";
+      for (const r of t.items) {
+        if (r.op_id === me || resolved.has(r.op_id)) continue;
+        if (!t.obs.is_me && t.obs.actor_id === r.op_id && isRealReactionName(t.obs.actor_name, r.op_id)) {
+          resolved.set(r.op_id, t.obs.actor_name.trim());
+        } else if (
+          isP2p &&
+          (t.obs.is_me || !t.obs.actor_id || t.obs.actor_id === r.op_id) &&
+          convPeer &&
+          !convPeer.startsWith("私聊") &&
+          isRealReactionName(convPeer, r.op_id)
+        ) {
+          resolved.set(r.op_id, convPeer);
+        }
+      }
+    }
+
+    type CachedName = { n: string; t: number };
+    let cache: Record<string, CachedName> = {};
+    try {
+      const parsed = JSON.parse(this.kv("reaction_user_names") ?? "{}");
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) cache = parsed as Record<string, CachedName>;
+    } catch {
+      cache = {};
+    }
+
+    const toFetch: string[] = [];
+    for (const id of missing) {
+      if (resolved.has(id)) continue;
+      const hit = Object.hasOwn(cache, id) ? cache[id] : undefined;
+      if (hit && typeof hit.n === "string" && typeof hit.t === "number") {
+        const validPos = isRealReactionName(hit.n, id);
+        if (validPos) {
+          if (now - hit.t < REACTION_USER_POS_TTL_MS) {
+            resolved.set(id, hit.n.trim());
+            continue;
+          }
+        } else if (hit.n === "" && now - hit.t < REACTION_USER_NEG_TTL_MS) {
+          continue;
+        }
+      }
+      if (id.startsWith("ou_") && toFetch.length < REACTION_USER_LOOKUP_MAX) toFetch.push(id);
+    }
+
+    if (toFetch.length) {
+      try {
+        const raw = await this.lark(["contact", "+search-user", "--user-ids", toFetch.join(",")], 30_000);
+        const data = raw?.data && typeof raw.data === "object" ? raw.data : raw;
+        if (Array.isArray(data?.users)) {
+          const found = new Set<string>();
+          for (const u of data.users) {
+            const oid = typeof u?.open_id === "string" ? u.open_id.trim() : "";
+            const nm = [u?.localized_name, u?.name, u?.display_name]
+              .map((v) => (typeof v === "string" ? v.trim() : ""))
+              .find((v) => isRealReactionName(v, oid));
+            if (!oid || !nm) continue;
+            found.add(oid);
+            resolved.set(oid, nm);
+            cache[oid] = { n: nm, t: now };
+          }
+          // 仅在结果未截断（has_more !== true）时写 24h 负缓存，避免分页遗漏误杀合法用户
+          if (data.has_more !== true) {
+            for (const oid of toFetch) {
+              if (!found.has(oid)) cache[oid] = { n: "", t: now };
+            }
+          }
+          const entries = Object.entries(cache);
+          if (entries.length > REACTION_USER_CACHE_MAX) {
+            entries.sort((a, b) => (b[1]?.t ?? 0) - (a[1]?.t ?? 0));
+            cache = Object.fromEntries(entries.slice(0, REACTION_USER_CACHE_MAX));
+          }
+          this.setKv("reaction_user_names", JSON.stringify(cache));
+        }
+      } catch (e) {
+        log("warn", "reaction 操作者姓名懒查失败（保留 open_id）", { count: toFetch.length, err: errMsg(e) });
+      }
+    }
+
+    for (const t of targets) {
+      t.items = t.items.map((r) => {
+        if (r.op_id === me || isRealReactionName(r.op_name, r.op_id)) return r;
+        const nm = resolved.get(r.op_id);
+        return nm ? { ...r, op_name: nm } : r;
+      });
+    }
   }
 
   // ───────── 妙记 → 观测 ─────────

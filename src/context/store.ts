@@ -1,6 +1,16 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { isRealActorName, isRealConvName, realConvName } from "../util.ts";
+import {
+  hasSemanticReactionChange,
+  isRealReactionName,
+  mergeReactionNames,
+  reactionCountsEqual,
+  reactionSnapshotsEqual,
+  snapshotFromMeta,
+  withReactionSnapshot,
+  type ReactionSnapshot,
+} from "./reactions.ts";
 import type { CtxConvOverride, CtxDraftKind, CtxItemKind, CtxItemStatus, CtxPriority, CtxSource } from "./types.ts";
 
 export { isRealActorName, isRealConvName, realConvName };
@@ -25,6 +35,52 @@ export interface Obs {
   text: string;
   url: string;
   meta: Record<string, unknown>;
+}
+
+const REACTION_META_KEYS = ["reactions", "reaction_counts", "reactions_truncated", "reactions_skip", "reactions_checked_at", "reaction_dirty"] as const;
+
+function preserveReactionMeta(target: Record<string, unknown>, prev: Record<string, unknown>): Record<string, unknown> {
+  const out = { ...target };
+  for (const k of REACTION_META_KEYS) {
+    if (out[k] === undefined && prev[k] !== undefined) out[k] = prev[k];
+  }
+  return out;
+}
+
+const CLEAR_REACTION_DIRTY_SQL =
+  "CASE WHEN meta LIKE '%reaction_dirty%' AND json_valid(meta) THEN json_remove(meta, '$.reaction_dirty') ELSE meta END";
+
+export type ReactionConvExcluder = (conv: string, convName: string, chatType: string) => boolean;
+
+export interface ReactionPollUpdate {
+  obsId: string;
+  checkedAt: number;
+  skip?: boolean;
+  snapshot?: ReactionSnapshot;
+}
+
+export interface ReactionPollApplyResult {
+  wokenObs: number;
+  wokenConvs: number;
+  updated: number;
+  skipped: number;
+  /** 因超过 `maxWakeupConvs` 被无损延后的观测条数 */
+  deferred: number;
+  /** 因超过 `maxWakeupConvs` 被无损延后的去重会话数 */
+  deferredConvs: number;
+}
+
+export interface ReactionPollCandidateOpts {
+  force?: boolean;
+  excludeConv?: ReactionConvExcluder;
+  recentWindowMs?: number;
+  recentIntervalMs?: number;
+  staleIntervalMs?: number;
+  activeDirectWindowMs?: number;
+  freshIngestGraceMs?: number;
+  staleLimit?: number;
+  activeDirectLimit?: number;
+  maxTotal?: number;
 }
 
 export interface ProjectRow {
@@ -233,6 +289,7 @@ export class ContextStore {
         ingested INTEGER NOT NULL, processed INTEGER NOT NULL DEFAULT 0);
       CREATE INDEX IF NOT EXISTS ctx_obs_pending ON ctx_obs (processed, conv, time);
       CREATE INDEX IF NOT EXISTS ctx_obs_conv ON ctx_obs (conv, time);
+      CREATE INDEX IF NOT EXISTS ctx_obs_actor ON ctx_obs (actor_id, ingested DESC);
       CREATE TABLE IF NOT EXISTS ctx_project (
         id TEXT PRIMARY KEY, name TEXT NOT NULL, aliases TEXT NOT NULL DEFAULT '[]', refs TEXT NOT NULL DEFAULT '[]',
         description TEXT NOT NULL DEFAULT '', my_role TEXT NOT NULL DEFAULT '', stage TEXT NOT NULL DEFAULT '',
@@ -323,37 +380,393 @@ export class ContextStore {
    */
   addObs(list: Obs[]): number {
     const now = Date.now();
-    const get = this.db.prepare("SELECT text, kind, meta FROM ctx_obs WHERE id = ?");
+    const get = this.db.prepare("SELECT text, kind, meta, processed FROM ctx_obs WHERE id = ?");
     const ins = this.db.prepare(
       `INSERT INTO ctx_obs (id, source, kind, conv, conv_name, actor_id, actor_name, is_me, time, text, url, meta, ingested, processed)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
     );
     const upd = this.db.prepare("UPDATE ctx_obs SET text = ?, meta = ?, processed = 0 WHERE id = ?");
+    const updMetaOnly = this.db.prepare("UPDATE ctx_obs SET meta = ? WHERE id = ?");
     let n = 0;
     this.tx(() => {
       for (const o of list) {
         if (!o.id || !o.time) continue;
-        const cur = get.get(o.id) as { text: string; kind: string; meta: string } | undefined;
-        const incomingAtMe = o.kind === "at_me" || o.meta?.at_me === true;
+        const cur = get.get(o.id) as { text: string; kind: string; meta: string; processed: number } | undefined;
+        const incomingMeta = o.meta ?? {};
+        const incomingAtMe = o.kind === "at_me" || incomingMeta.at_me === true;
         if (!cur) {
-          ins.run(o.id, o.source, o.kind, o.conv, o.conv_name, o.actor_id, o.actor_name, o.is_me ? 1 : 0, o.time, o.text, o.url, JSON.stringify(o.meta ?? {}), now);
+          ins.run(o.id, o.source, o.kind, o.conv, o.conv_name, o.actor_id, o.actor_name, o.is_me ? 1 : 0, o.time, o.text, o.url, JSON.stringify(incomingMeta), now);
           n++;
         } else {
           const curMeta = j<Record<string, unknown>>(cur.meta, {});
           const curAtMe = cur.kind === "at_me" || curMeta.at_me === true;
+          const hasIncomingReactions = Array.isArray(incomingMeta.reactions);
+          let nextSnap: ReactionSnapshot | undefined;
+          let semanticChanged = false;
+          let snapChanged = false;
+          let isTruncatedDowngrade = false;
+          let invalidateCheckedAt = false;
+          if (hasIncomingReactions) {
+            const prevHasReactions = Array.isArray(curMeta.reactions);
+            const prevSnap = snapshotFromMeta(curMeta);
+            const inSnap = snapshotFromMeta(incomingMeta);
+            isTruncatedDowngrade =
+              prevHasReactions &&
+              prevSnap.items.length > 0 &&
+              inSnap.truncated === true &&
+              (!prevSnap.truncated || inSnap.items.length < prevSnap.items.length);
+            if (isTruncatedDowngrade) {
+              // 不允许单页截断快照降级覆盖已拉齐的更完整快照；若 counts 变化则清掉冷却，交给随后的 batch_query 完整翻页
+              invalidateCheckedAt = !reactionCountsEqual(prevSnap.counts, inSnap.counts);
+            } else {
+              nextSnap = { ...inSnap, items: mergeReactionNames(inSnap.items, prevSnap.items) };
+              semanticChanged = hasSemanticReactionChange(prevSnap.items, nextSnap.items);
+              snapChanged = !reactionSnapshotsEqual(prevSnap, nextSnap);
+            }
+          }
+          const applyReactionUpdate = (base: Record<string, unknown>): Record<string, unknown> => {
+            if (!hasIncomingReactions) return base;
+            if (isTruncatedDowngrade) {
+              const out = { ...base };
+              delete out.reactions_skip;
+              if (invalidateCheckedAt) delete out.reactions_checked_at;
+              return out;
+            }
+            const out = withReactionSnapshot(base, nextSnap!);
+            delete out.reactions_skip;
+            return out;
+          };
           if (cur.text !== o.text) {
-            const nextMeta = curAtMe || incomingAtMe ? { ...o.meta, at_me: true } : (o.meta ?? {});
-            upd.run(o.text, JSON.stringify(nextMeta), o.id);
+            const strippedIncoming = isTruncatedDowngrade
+              ? (() => {
+                  const copy = { ...incomingMeta };
+                  delete copy.reactions;
+                  delete copy.reaction_counts;
+                  delete copy.reactions_truncated;
+                  return copy;
+                })()
+              : incomingMeta;
+            const base = applyReactionUpdate(preserveReactionMeta(strippedIncoming, curMeta));
+            if (curAtMe || incomingAtMe) base.at_me = true;
+            delete base.reaction_dirty;
+            upd.run(o.text, JSON.stringify(base), o.id);
             n++;
           } else if (incomingAtMe && !curAtMe) {
             // 同 ID 消息之前以普通群/机器人消息入库（可能已被跳为背景），后经 --is-at-me 补齐 @我 标记时重新进入待处理
-            upd.run(cur.text, JSON.stringify({ ...curMeta, at_me: true }), o.id);
+            const base = applyReactionUpdate(curMeta);
+            base.at_me = true;
+            delete base.reaction_dirty;
+            upd.run(cur.text, JSON.stringify(base), o.id);
             n++;
+          } else if (hasIncomingReactions && (snapChanged || invalidateCheckedAt || curMeta.reactions_skip === true)) {
+            const base = applyReactionUpdate(curMeta);
+            if (!isTruncatedDowngrade && semanticChanged && cur.processed === 1) {
+              base.reaction_dirty = true;
+              upd.run(cur.text, JSON.stringify(base), o.id);
+              n++;
+            } else {
+              updMetaOnly.run(JSON.stringify(base), o.id);
+            }
           }
         }
       }
     });
     return n;
+  }
+
+  /**
+   * 选出本轮需要通过 `im.reactions.batch_query` 回查表情回应的 `im:om_*` 观测：
+   *   1) 近 30 天内 open/snoozed 非隐藏事项的最新 2 条证据消息（按未查优先 / 最久未查轮转）；
+   *   2) 超过 30 天的 open/snoozed 非隐藏事项最新 1 条证据消息（低频 24h 一次，限量）；
+   *   3) 近 24h 内活跃直接消息（p2p / at_me / mine），避免表情点在证据的相邻补充消息上。
+   */
+  reactionPollCandidates(now = Date.now(), opts: ReactionPollCandidateOpts = {}): Obs[] {
+    const DAY = 86_400_000;
+    const force = opts.force === true;
+    const excludeConv = opts.excludeConv;
+    const recentWindowMs = opts.recentWindowMs ?? 30 * DAY;
+    const recentIntervalMs = force ? 0 : (opts.recentIntervalMs ?? 5 * 60_000);
+    const staleIntervalMs = force ? 0 : (opts.staleIntervalMs ?? 24 * 3_600_000);
+    const activeDirectWindowMs = opts.activeDirectWindowMs ?? 24 * 3_600_000;
+    const freshIngestGraceMs = force ? 0 : (opts.freshIngestGraceMs ?? 30_000);
+    const staleLimit = Math.max(0, opts.staleLimit ?? 20);
+    const activeDirectLimit = Math.max(0, opts.activeDirectLimit ?? 40);
+    const maxTotal = Math.max(0, opts.maxTotal ?? 160);
+    if (maxTotal === 0) return [];
+
+    const projCache = new Map<string, boolean>();
+    const isHiddenProject = (projectId: string): boolean => {
+      if (!projectId) return false;
+      const hit = projCache.get(projectId);
+      if (hit !== undefined) return hit;
+      const h = this.hidden(this.project(projectId));
+      projCache.set(projectId, h);
+      return h;
+    };
+
+    const rowToObs = (r: Row): Obs =>
+      this.toObs({
+        id: r.id,
+        source: r.source,
+        kind: r.kind,
+        conv: r.conv,
+        conv_name: r.conv_name,
+        actor_id: r.actor_id,
+        actor_name: r.actor_name,
+        is_me: r.is_me,
+        time: r.time,
+        text: r.text,
+        url: r.url,
+        meta: r.meta,
+      });
+
+    const isExcluded = (o: Obs): boolean =>
+      !!excludeConv && excludeConv(o.conv, o.conv_name, typeof o.meta.chat_type === "string" ? o.meta.chat_type : "");
+
+    const out: Obs[] = [];
+    const seen = new Set<string>();
+    const pushObs = (o: Obs): boolean => {
+      if (!o.id || seen.has(o.id) || out.length >= maxTotal) return false;
+      seen.add(o.id);
+      out.push(o);
+      return true;
+    };
+
+    // 将 ctx_obs 关联及 source/mute/skip/GLOB 过滤前置到 CTE，确保 rn=1/2 始终指向有效可查证据
+    const evRows = this.db
+      .prepare(
+        `WITH ranked AS (
+           SELECT i.project_id AS _project_id, e.time AS _ev_time,
+                  ROW_NUMBER() OVER (PARTITION BY i.id ORDER BY e.time DESC, e.id DESC) AS _rn,
+                  o.id, o.source, o.kind, o.conv, o.conv_name, o.actor_id, o.actor_name, o.is_me,
+                  o.time, o.text, o.url, o.meta, o.ingested,
+                  COALESCE(CAST(json_extract(o.meta, '$.reactions_checked_at') AS INTEGER), 0) AS _checked_at
+           FROM ctx_item i
+           JOIN ctx_evidence e ON e.entity = 'item' AND e.entity_id = i.id
+           JOIN ctx_obs o ON o.id = e.obs_id
+           WHERE i.status IN ('open', 'snoozed')
+             AND COALESCE(json_extract(i.meta, '$.legacy'), 0) = 0
+             AND i.feedback != 'wrong'
+             AND o.source = 'im'
+             AND o.id GLOB 'im:om_*'
+             AND length(o.id) > 6
+             AND o.conv NOT IN (SELECT conv FROM ctx_mute_conv)
+             AND COALESCE(json_extract(o.meta, '$.reactions_skip'), 0) = 0
+         )
+         SELECT * FROM ranked
+         ORDER BY _checked_at ASC, _ev_time DESC`,
+      )
+      .all() as (Row & { _project_id: string; _rn: number; _ev_time: number; _checked_at: number })[];
+
+    const visibleEvIds = new Set<string>();
+    const hiddenEvIds = new Set<string>();
+    const recentSeen = new Set<string>();
+    const staleSeen = new Set<string>();
+    const recentCandidates: Obs[] = [];
+    const staleCandidates: Obs[] = [];
+
+    for (const r of evRows) {
+      const id = String(r.id ?? "");
+      if (!id) continue;
+      if (isHiddenProject(String(r._project_id ?? ""))) {
+        hiddenEvIds.add(id);
+        continue;
+      }
+      visibleEvIds.add(id);
+      const rn = Number(r._rn);
+      if (rn > 2) continue;
+      const ageAnchor = Math.max(Number(r.time ?? 0), Number(r.ingested ?? 0));
+      const checkedAt = Number(r._checked_at ?? 0);
+      if (ageAnchor >= now - recentWindowMs) {
+        if (!recentSeen.has(id) && (checkedAt === 0 || now - checkedAt >= recentIntervalMs)) {
+          const o = rowToObs(r);
+          if (!isExcluded(o)) {
+            recentSeen.add(id);
+            recentCandidates.push(o);
+          }
+        }
+      } else if (rn === 1 && !staleSeen.has(id) && (checkedAt === 0 || now - checkedAt >= staleIntervalMs)) {
+        const o = rowToObs(r);
+        if (!isExcluded(o)) {
+          staleSeen.add(id);
+          staleCandidates.push(o);
+        }
+      }
+    }
+
+    // 为 stale 与 activeDirect 预留配额，防止 recent 证据 >= maxTotal 时永久饿死其余两桶；未用满的配额再回填给 recent
+    const staleReserve = Math.min(staleLimit, Math.floor(maxTotal / 4));
+    const directReserve = Math.min(activeDirectLimit, Math.floor(maxTotal / 4));
+    const recentPrimaryLimit = Math.max(0, maxTotal - staleReserve - directReserve);
+
+    const recentOverflow: Obs[] = [];
+    let recentAdded = 0;
+    for (const o of recentCandidates) {
+      if (recentAdded < recentPrimaryLimit) {
+        if (pushObs(o)) recentAdded++;
+      } else {
+        recentOverflow.push(o);
+      }
+    }
+
+    let staleAdded = 0;
+    for (const o of staleCandidates) {
+      if (staleAdded >= staleLimit || out.length >= maxTotal) break;
+      if (pushObs(o)) staleAdded++;
+    }
+
+    if (out.length < maxTotal && activeDirectLimit > 0) {
+      const directCutoff = now - activeDirectWindowMs;
+      const PAGE = 200;
+      const MAX_SCAN = 2000;
+      const stmt = this.db.prepare(
+        `SELECT o.id, o.source, o.kind, o.conv, o.conv_name, o.actor_id, o.actor_name, o.is_me,
+                o.time, o.text, o.url, o.meta,
+                COALESCE(CAST(json_extract(o.meta, '$.reactions_checked_at') AS INTEGER), 0) AS _checked_at
+         FROM ctx_obs o
+         WHERE o.source = 'im'
+           AND o.id GLOB 'im:om_*'
+           AND length(o.id) > 6
+           AND o.conv NOT IN (SELECT conv FROM ctx_mute_conv)
+           AND COALESCE(json_extract(o.meta, '$.reactions_skip'), 0) = 0
+           AND MAX(o.time, o.ingested) >= ?
+           AND (o.kind IN ('p2p', 'at_me', 'mine') OR o.is_me = 1 OR COALESCE(json_extract(o.meta, '$.at_me'), 0) != 0)
+           AND (? = 1 OR o.ingested <= ?)
+           AND (? = 1 OR COALESCE(CAST(json_extract(o.meta, '$.reactions_checked_at') AS INTEGER), 0) = 0
+                OR ? - COALESCE(CAST(json_extract(o.meta, '$.reactions_checked_at') AS INTEGER), 0) >= ?)
+         ORDER BY _checked_at ASC, o.time DESC
+         LIMIT ? OFFSET ?`,
+      );
+      let directAdded = 0;
+      for (let offset = 0; offset < MAX_SCAN && directAdded < activeDirectLimit && out.length < maxTotal; offset += PAGE) {
+        const pageRows = stmt.all(
+          directCutoff,
+          force ? 1 : 0,
+          now - freshIngestGraceMs,
+          force ? 1 : 0,
+          now,
+          recentIntervalMs,
+          PAGE,
+          offset,
+        ) as Row[];
+        for (const r of pageRows) {
+          if (directAdded >= activeDirectLimit || out.length >= maxTotal) break;
+          const id = String(r.id ?? "");
+          if (!id || seen.has(id)) continue;
+          if (hiddenEvIds.has(id) && !visibleEvIds.has(id)) continue;
+          const o = rowToObs(r);
+          if (isExcluded(o)) continue;
+          if (pushObs(o)) directAdded++;
+        }
+        if (pageRows.length < PAGE) break;
+      }
+    }
+
+    for (const o of recentOverflow) {
+      if (out.length >= maxTotal) break;
+      pushObs(o);
+    }
+
+    return out;
+  }
+
+  /** 从本地 `ctx_person` 与 `ctx_obs` 批量反查已知 `open_id -> 姓名`（先 trim，排除占位/纯数字/`ou_*`）。 */
+  knownActorNames(openIds: string[]): Map<string, string> {
+    const out = new Map<string, string>();
+    const uniq = [...new Set(openIds.map((x) => x.trim()).filter(Boolean))];
+    if (!uniq.length) return out;
+    const CHUNK = 200;
+    for (let i = 0; i < uniq.length; i += CHUNK) {
+      const part = uniq.slice(i, i + CHUNK);
+      const ph = part.map(() => "?").join(",");
+      const pRows = this.db.prepare(`SELECT id, name FROM ctx_person WHERE id IN (${ph}) AND name != ''`).all(...part) as { id: string; name: string }[];
+      for (const r of pRows) {
+        const nm = r.name.trim();
+        if (isRealReactionName(nm, r.id)) out.set(r.id, nm);
+      }
+      const missing = part.filter((id) => !out.has(id));
+      if (!missing.length) continue;
+      const mph = missing.map(() => "?").join(",");
+      const oRows = this.db
+        .prepare(`SELECT actor_id, actor_name FROM ctx_obs WHERE actor_id IN (${mph}) AND actor_name != '' ORDER BY ingested DESC`)
+        .all(...missing) as { actor_id: string; actor_name: string }[];
+      for (const r of oRows) {
+        const nm = r.actor_name.trim();
+        if (!out.has(r.actor_id) && isRealReactionName(nm, r.actor_id)) out.set(r.actor_id, nm);
+      }
+    }
+    return out;
+  }
+
+  /**
+   * 原子写入批量表情回查结果。
+   * - 跳过过期乱序写（`u.checkedAt < reactions_checked_at`）与跨 `await` 后已静音/排除的会话；
+   * - 超过 `maxWakeupConvs` 的语义变更会话**不覆盖快照也不推进 `reactions_checked_at`**，
+   *   以便下个周期继续优先捕获、平滑消化存量波峰而不丢变更。
+   */
+  applyReactionPollUpdates(
+    updates: ReactionPollUpdate[],
+    opts: { maxWakeupConvs?: number; isConvExcluded?: ReactionConvExcluder } = {},
+  ): ReactionPollApplyResult {
+    const maxWakeupConvs = Math.max(0, opts.maxWakeupConvs ?? 12);
+    const isConvExcluded = opts.isConvExcluded;
+    const get = this.db.prepare("SELECT id, conv, conv_name, meta, processed FROM ctx_obs WHERE id = ?");
+    const updWake = this.db.prepare("UPDATE ctx_obs SET meta = ?, processed = 0 WHERE id = ?");
+    const updMeta = this.db.prepare("UPDATE ctx_obs SET meta = ? WHERE id = ?");
+    const wokenConvs = new Set<string>();
+    const deferredConvSet = new Set<string>();
+    let wokenObs = 0;
+    let updated = 0;
+    let skipped = 0;
+    let deferred = 0;
+
+    this.tx(() => {
+      for (const u of updates) {
+        const cur = get.get(u.obsId) as { id: string; conv: string; conv_name: string; meta: string; processed: number } | undefined;
+        if (!cur) continue;
+        const curMeta = j<Record<string, unknown>>(cur.meta, {});
+        const curCheckedAt = Number(curMeta.reactions_checked_at ?? 0);
+        if (Number.isFinite(curCheckedAt) && curCheckedAt > u.checkedAt) continue;
+        if (this.isConvMuted(cur.conv) || isConvExcluded?.(cur.conv, cur.conv_name, typeof curMeta.chat_type === "string" ? curMeta.chat_type : "")) {
+          continue;
+        }
+        if (u.skip) {
+          updMeta.run(JSON.stringify({ ...curMeta, reactions_skip: true, reactions_checked_at: u.checkedAt }), cur.id);
+          skipped++;
+          continue;
+        }
+        if (!u.snapshot) continue;
+        const prev = snapshotFromMeta(curMeta);
+        const nextSnap: ReactionSnapshot = {
+          ...u.snapshot,
+          items: mergeReactionNames(u.snapshot.items, prev.items),
+        };
+        const semanticChanged = hasSemanticReactionChange(prev.items, nextSnap.items);
+        const snapChanged = !reactionSnapshotsEqual(prev, nextSnap);
+        if (semanticChanged && cur.processed === 1) {
+          if (!wokenConvs.has(cur.conv) && wokenConvs.size >= maxWakeupConvs) {
+            deferred++;
+            deferredConvSet.add(cur.conv);
+            continue;
+          }
+          wokenConvs.add(cur.conv);
+          const nextMeta = withReactionSnapshot(curMeta, nextSnap);
+          delete nextMeta.reactions_skip;
+          nextMeta.reactions_checked_at = u.checkedAt;
+          nextMeta.reaction_dirty = true;
+          updWake.run(JSON.stringify(nextMeta), cur.id);
+          wokenObs++;
+        } else {
+          const nextMeta = snapChanged ? withReactionSnapshot(curMeta, nextSnap) : { ...curMeta };
+          delete nextMeta.reactions_skip;
+          nextMeta.reactions_checked_at = u.checkedAt;
+          updMeta.run(JSON.stringify(nextMeta), cur.id);
+          if (snapChanged) updated++;
+        }
+      }
+    });
+
+    return { wokenObs, wokenConvs: wokenConvs.size, updated, skipped, deferred, deferredConvs: deferredConvSet.size };
   }
 
   /** 删除指定观测（用于消息撤回或编辑清空时移除本地旧正文）。 */
@@ -388,12 +801,40 @@ export class ContextStore {
    * 理解窗口：这个会话最早的一批待处理观测（按时间正序，最多 maxFresh 条）+ 它们之前的若干条已处理观测作为背景。
    * 从最早的待处理开始，保证大群 / 停机后积压的消息分几批都能处理到，不会因为只取最近 N 条而永远卡住。
    */
-  convWindow(conv: string, maxFresh = 60, context = 12): Obs[] {
-    const fresh = this.db.prepare("SELECT * FROM ctx_obs WHERE conv = ? AND processed = 0 ORDER BY time ASC LIMIT ?").all(conv, maxFresh) as Row[];
+  convWindow(conv: string, maxFresh = 60, context = 12, afterContext = 8): Obs[] {
+    const fresh = this.db
+      .prepare("SELECT rowid AS _rowid, id, source, kind, conv, conv_name, actor_id, actor_name, is_me, time, text, url, meta FROM ctx_obs WHERE conv = ? AND processed = 0 ORDER BY time ASC, rowid ASC LIMIT ?")
+      .all(conv, maxFresh) as (Row & { _rowid: number })[];
     if (!fresh.length) return [];
     const t0 = Number(fresh[0].time);
-    const before = this.db.prepare("SELECT * FROM ctx_obs WHERE conv = ? AND processed = 1 AND time <= ? ORDER BY time DESC LIMIT ?").all(conv, t0, context) as Row[];
-    return [...before.reverse(), ...fresh].map((r) => this.toObs(r));
+    const before = this.db
+      .prepare("SELECT rowid AS _rowid, id, source, kind, conv, conv_name, actor_id, actor_name, is_me, time, text, url, meta FROM ctx_obs WHERE conv = ? AND processed = 1 AND time <= ? ORDER BY time DESC, rowid DESC LIMIT ?")
+      .all(conv, t0, context) as (Row & { _rowid: number })[];
+    const stripRowid = (r: Row & { _rowid: number }): { rowid: number; obs: Obs } => {
+      const { _rowid, ...rest } = r;
+      return { rowid: Number(_rowid), obs: this.toObs(rest) };
+    };
+    const freshEntries = fresh.map(stripRowid);
+    const hasReactionDirty = freshEntries.some((e) => e.obs.meta.reaction_dirty === true);
+    let afterEntries: { rowid: number; obs: Obs }[] = [];
+    if (hasReactionDirty && afterContext > 0) {
+      // 旧消息因事后补点/撤销表情重开时，补上 t0 之后最近的已处理背景，防止模型基于过时上下文误判
+      const after = this.db
+        .prepare("SELECT rowid AS _rowid, id, source, kind, conv, conv_name, actor_id, actor_name, is_me, time, text, url, meta FROM ctx_obs WHERE conv = ? AND processed = 1 AND time > ? ORDER BY time DESC, rowid DESC LIMIT ?")
+        .all(conv, t0, afterContext) as (Row & { _rowid: number })[];
+      afterEntries = after.reverse().map(stripRowid);
+    }
+    const merged = [...before.reverse().map(stripRowid), ...freshEntries, ...afterEntries];
+    if (!afterEntries.length) return merged.map((e) => e.obs);
+    const seen = new Set<string>();
+    return merged
+      .filter((e) => {
+        if (seen.has(e.obs.id)) return false;
+        seen.add(e.obs.id);
+        return true;
+      })
+      .sort((a, b) => a.obs.time - b.obs.time || a.rowid - b.rowid || a.obs.id.localeCompare(b.obs.id))
+      .map((e) => e.obs);
   }
 
   convObs(conv: string, since: number, limit = 80): Obs[] {
@@ -402,7 +843,7 @@ export class ContextStore {
   }
 
   markProcessed(ids: string[]): void {
-    const st = this.db.prepare("UPDATE ctx_obs SET processed = 1 WHERE id = ?");
+    const st = this.db.prepare(`UPDATE ctx_obs SET processed = 1, meta = ${CLEAR_REACTION_DIRTY_SQL} WHERE id = ?`);
     this.tx(() => ids.forEach((id) => st.run(id)));
   }
 
@@ -411,7 +852,7 @@ export class ContextStore {
       if (muted) {
         this.db.prepare("DELETE FROM ctx_conv_pref WHERE conv = ?").run(conv);
         this.db.prepare("INSERT OR REPLACE INTO ctx_mute_conv (conv, name, at) VALUES (?, ?, ?)").run(conv, name, Date.now());
-        this.db.prepare("UPDATE ctx_obs SET processed = 1 WHERE conv = ?").run(conv);
+        this.db.prepare(`UPDATE ctx_obs SET processed = 1, meta = ${CLEAR_REACTION_DIRTY_SQL} WHERE conv = ?`).run(conv);
       } else {
         this.db.prepare("DELETE FROM ctx_mute_conv WHERE conv = ?").run(conv);
       }
@@ -469,7 +910,8 @@ export class ContextStore {
          SET processed = 1
          WHERE conv = ? AND processed = 0 AND source = 'im'
            AND is_me = 0 AND kind != 'at_me'
-           AND COALESCE(json_extract(meta, '$.at_me'), 0) = 0`,
+           AND COALESCE(json_extract(meta, '$.at_me'), 0) = 0
+           AND COALESCE(json_extract(meta, '$.reaction_dirty'), 0) = 0`,
       )
       .run(conv);
     return Number(r.changes ?? 0);
@@ -1064,7 +1506,7 @@ export class ContextStore {
 
   /** 某会话所有待处理观测标为已处理（理解反复失败时跳过） */
   skipConv(conv: string): number {
-    return Number(this.db.prepare("UPDATE ctx_obs SET processed = 1 WHERE conv = ? AND processed = 0").run(conv).changes);
+    return Number(this.db.prepare(`UPDATE ctx_obs SET processed = 1, meta = ${CLEAR_REACTION_DIRTY_SQL} WHERE conv = ? AND processed = 0`).run(conv).changes);
   }
 
   /** 今天（since 之后）关闭的事项 */

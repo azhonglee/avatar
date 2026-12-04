@@ -190,7 +190,7 @@ export class FocusManager {
            MAX(CASE WHEN is_me = 1 THEN time ELSE 0 END) AS last_me,
            MAX(CASE WHEN kind = 'at_me' OR COALESCE(json_extract(meta, '$.at_me'), 0) != 0 THEN time ELSE 0 END) AS last_at_me,
            SUM(CASE WHEN processed = 0 THEN 1 ELSE 0 END) AS pending_obs,
-           SUM(CASE WHEN processed = 0 AND (is_me = 1 OR kind = 'at_me' OR COALESCE(json_extract(meta, '$.at_me'), 0) != 0) THEN 1 ELSE 0 END) AS pending_direct,
+           SUM(CASE WHEN processed = 0 AND (is_me = 1 OR kind = 'at_me' OR COALESCE(json_extract(meta, '$.at_me'), 0) != 0 OR COALESCE(json_extract(meta, '$.reaction_dirty'), 0) != 0) THEN 1 ELSE 0 END) AS pending_direct,
            MIN(CASE WHEN processed = 0 THEN time ELSE NULL END) AS oldest_pending_time
          FROM ctx_obs
          WHERE source = 'im' AND conv != ''
@@ -699,7 +699,7 @@ export class FocusManager {
            MAX(conv_name) AS conv_name,
            COUNT(*) AS n,
            MIN(time) AS min_t,
-           SUM(CASE WHEN is_me = 1 OR kind = 'at_me' OR COALESCE(json_extract(meta, '$.at_me'), 0) != 0 THEN 1 ELSE 0 END) AS direct_n
+           SUM(CASE WHEN is_me = 1 OR kind = 'at_me' OR COALESCE(json_extract(meta, '$.at_me'), 0) != 0 OR COALESCE(json_extract(meta, '$.reaction_dirty'), 0) != 0 THEN 1 ELSE 0 END) AS direct_n
          FROM ctx_obs
          WHERE processed = 0
            AND source IN ('im', 'minutes', 'doc')

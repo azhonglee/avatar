@@ -78,7 +78,67 @@ if (role === "lark") {
     case "im +messages-send":
       ok({ message_id: `om_sent_${Date.now()}` });
     case "im reactions":
+      if (argv[2] === "batch_query") {
+        const body = JSON.parse(flag("--data") ?? "{}");
+        const queries = Array.isArray(body.queries) ? body.queries : [];
+        const rxFx = fx.reactions ?? {};
+        if (rxFx.fail) fail(typeof rxFx.fail === "string" ? rxFx.fail : "reactions 故障");
+        if (rxFx.fail_page && queries.some((q) => q.page_token && rxFx.fail_page === q.page_token)) fail("reactions 分页故障");
+        if (rxFx.raw_response) ok(rxFx.raw_response);
+        const failDetails = [];
+        const counts = [];
+        const details = [];
+        for (const q of queries) {
+          const mid = String(q.message_id ?? "");
+          const entry = rxFx[mid];
+          if (entry === undefined) continue;
+          if (entry && typeof entry === "object" && entry.omit) continue;
+          if (entry && typeof entry === "object" && entry.fail_reason) {
+            failDetails.push({ message_id: mid, fail_reason: entry.fail_reason });
+            continue;
+          }
+          if (entry && typeof entry === "object" && entry.pages) {
+            const tok = String(q.page_token ?? "");
+            const pg = entry.pages[tok];
+            if (pg && pg.fail_reason) {
+              failDetails.push({ message_id: mid, fail_reason: pg.fail_reason });
+              continue;
+            }
+            if (!pg) continue;
+            if (!tok && entry.counts) counts.push({ message_id: mid, reaction_count: entry.counts });
+            details.push({
+              message_id: mid,
+              has_more: !!pg.has_more,
+              ...(pg.page_token ? { page_token: pg.page_token } : {}),
+              message_reaction_items: pg.items ?? [],
+            });
+            continue;
+          }
+          const items = Array.isArray(entry) ? entry : (entry?.items ?? []);
+          const rc = Array.isArray(entry?.counts) ? entry.counts : [];
+          counts.push({ message_id: mid, reaction_count: rc });
+          const rec = { message_id: mid, has_more: !!entry?.has_more, ...(entry?.page_token ? { page_token: entry.page_token } : {}), message_reaction_items: items };
+          details.push(rec);
+          if (entry && typeof entry === "object" && entry.duplicate) details.push(rec);
+        }
+        ok({ fail_msg_reaction_details: failDetails, success_msg_reaction_counts: counts, success_msg_reaction_details: details });
+      }
       ok({ reaction_id: `rx_${Date.now()}` });
+    case "contact +search-user": {
+      if (fx.users_fail) fail(typeof fx.users_fail === "string" ? fx.users_fail : "contact 故障");
+      const ids = String(flag("--user-ids") ?? "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const map = fx.users ?? {};
+      const users = [];
+      for (const id of ids) {
+        const v = map[id];
+        if (typeof v === "string" && v) users.push({ open_id: id, localized_name: v });
+        else if (v && typeof v === "object") users.push({ open_id: id, ...v });
+      }
+      ok({ users, has_more: !!fx.users_has_more });
+    }
     case "docs +create":
       ok({ document: { url: "https://example.feishu.cn/docx/weekly123" } });
     case "task +create":
