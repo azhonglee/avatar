@@ -269,6 +269,19 @@ function buildHarnessEnv(cfg: Config, run: HarnessRun, h: Config["harnesses"][st
   else delete env.PA_BYTEDCLI_REAL;
   if (run.exposePaConfig && cfg.file) env.PA_CONFIG = cfg.file;
   else delete env.PA_CONFIG;
+  // acpx 内置 codex 适配器（@agentclientprotocol/codex-acp）未设 CODEX_PATH 时会回退自带的旧版 @openai/codex，
+  // 导致无法识别本机 ~/.codex/config.toml 中较新的模型；未显式配置且当前 PATH 存在可执行 codex 时自动透传。
+  // 若需强制使用适配器内置版本，可在 harnesses.<name>.env 中显式设置 CODEX_PATH: ""。
+  if (
+    h.type === "acpx" &&
+    !h.agentCommand &&
+    h.agent?.trim().toLowerCase() === "codex" &&
+    !Object.hasOwn(h.env, "CODEX_PATH") &&
+    !baseEnv.CODEX_PATH?.trim()
+  ) {
+    const hostCodex = resolveOptionalBin("codex", basePath);
+    if (hostCodex) env.CODEX_PATH = path.resolve(hostCodex);
+  }
   return env;
 }
 
