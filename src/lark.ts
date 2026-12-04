@@ -82,6 +82,42 @@ export class Lark {
     await this.run(args, { as: "bot", input: markdown });
   }
 
+  /** 以机器人身份在指定消息的话题内回复 Markdown；若当前私聊不支持话题回复则由调用方或本方法降级到主窗口私信。 */
+  async replyOwnerInThread(messageId: string, markdown: string, idempotencyKey?: string): Promise<string> {
+    const mid = messageId.trim();
+    if (!mid) {
+      await this.notifyOwner(markdown, idempotencyKey);
+      return "";
+    }
+    const args = ["im", "+messages-reply", "--message-id", mid, "--reply-in-thread", "--markdown", "-"];
+    if (idempotencyKey) args.push("--idempotency-key", idempotencyKey.slice(0, 50));
+    try {
+      const out = await this.run(args, { as: "bot", input: markdown });
+      const id = deepFind(out, "message_id");
+      return typeof id === "string" ? id.trim() : "";
+    } catch {
+      await this.notifyOwner(markdown, idempotencyKey);
+      return "";
+    }
+  }
+
+  /** 按 message_id 只读查询单条消息内容摘要（用于机器人私聊话题冷启动时补读话题根消息）。 */
+  async getMessageText(messageId: string, opts: { as?: Identity; timeoutMs?: number; signal?: AbortSignal } = {}): Promise<string> {
+    const mid = messageId.trim();
+    if (!mid) return "";
+    try {
+      const out = await this.run(["im", "+messages-mget", "--message-ids", mid, "--no-reactions"], {
+        as: opts.as ?? "bot",
+        timeoutMs: opts.timeoutMs ?? 8_000,
+        signal: opts.signal,
+      });
+      const content = deepFind(out, "content") ?? deepFind(out, "text");
+      return typeof content === "string" ? content.trim() : "";
+    } catch {
+      return "";
+    }
+  }
+
   /**
    * 以机器人身份给本人发送文件消息（如完整 .patch 补丁或超长审查/校验报告）。
    * relPath 必须是相对 dataDir 的安全路径（不含 .. 且不越界），与 lark-cli --file 约束一致。

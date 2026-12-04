@@ -120,25 +120,6 @@ describe("DomainSync contract & degradation", () => {
     assert.equal(called, true);
   });
 
-  it("runBrainSession degrades to single stateless invocation when context is disabled", async () => {
-    const sync = new DomainSync();
-    let seenResume: boolean | undefined;
-    const ran = await sync.runBrainSession(
-      { channel: "cli", actorId: "owner" },
-      {
-        harness: "stub",
-        invoke: async (ctx) => {
-          seenResume = ctx.isResume;
-          return { ok: true, exitCode: 0, text: "hello", stderr: "", timedOut: false, aborted: false, durationMs: 1 };
-        },
-        parse: (r) => r.text.toUpperCase(),
-      },
-    );
-    assert.equal(seenResume, false);
-    assert.equal(ran.resumed, false);
-    assert.equal(ran.value, "HELLO");
-  });
-
   it("emitDeliveryLifecycle isolates throwing listeners so remaining subscribers still receive events", () => {
     const sync = new DomainSync();
     const seen: number[] = [];

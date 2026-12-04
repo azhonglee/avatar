@@ -127,8 +127,10 @@ export function crossCheck(cfg: z.infer<typeof ConfigSchema>): Issue[] {
   const hasHarness = (n: string) => Object.hasOwn(cfg.harnesses, n);
   const refs: [string, string][] = [
     ["roles.brain", cfg.roles.brain],
+    ["roles.debug", cfg.roles.debug],
     ...(cfg.delivery.enabled
       ? ([
+          ["roles.worker", cfg.roles.worker],
           ["roles.reviewer", cfg.roles.reviewer],
           ["delivery.dispatch.default_harness", cfg.delivery.dispatch.default_harness],
         ] as [string, string][])

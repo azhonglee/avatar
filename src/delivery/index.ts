@@ -13,7 +13,13 @@ import { errMsg, expandHome, log, truncate } from "../util.ts";
 import { denyReason, prBody, prTitle, retentionText, type DeliveryAction, type DeliveryPayload } from "./body.ts";
 import { BotHandler, getDeliveryBot, setDeliveryBot } from "./bot.ts";
 import { bindDeliveryCards } from "./cards.ts";
-import { runDeliveryCli, runDispatchOnce } from "./cli.ts";
+import {
+  ChatSessionManager,
+  getDeliveryChatSessions,
+  registerChatSessionCommands,
+  setDeliveryChatSessions,
+} from "./chat-sessions.ts";
+import { runAskCli, runDeliveryCli, runDispatchOnce } from "./cli.ts";
 import { availableActions, registerDispatchCommands } from "./commands.ts";
 import { Dispatcher, getDeliveryDispatcher, nextDeliveryRevInTx, parseRepo, setDeliveryDispatcher, type DispatchPayload } from "./dispatch.ts";
 import {
@@ -46,7 +52,7 @@ import {
 import { runPersonalWebSetup } from "./personal-web-setup.ts";
 import { DeliveryError, HttpError, makeProvider, openOrReuse, type ProviderCfg } from "./providers.ts";
 
-export { availableActions, getDeliveryBot, getDeliveryDispatcher, getPersonalWebBridge };
+export { availableActions, getDeliveryBot, getDeliveryChatSessions, getDeliveryDispatcher, getPersonalWebBridge };
 
 /**
  * 任务交付域（右域）：
@@ -121,9 +127,9 @@ function dispatchTaskUrl(cfg: Config, ref: string): string {
   return `https://${cfg.applink_host}/client/todo/detail?guid=${encodeURIComponent(ref)}`;
 }
 
-/** 派单所在仓库（任务描述里的 `repo:`）。 */
+/** 派单所在仓库（优先显式 repo_override，其次任务描述里的 `repo:`）。 */
 function repoOf(cfg: Config, d: DispatchPayload): RepoSpec | undefined {
-  const ref = parseRepo({ description: d.description ?? "" });
+  const ref = d.repo_override?.trim() || parseRepo({ description: d.description ?? "" });
   return ref ? repoSpec(cfg, ref) : undefined;
 }
 
@@ -165,6 +171,12 @@ export function registerDelivery(app: App): void {
     inspect: (opts) => inspectPersonalWebGateway(app, opts),
   };
 
+  // 统一对话会话映射、重置命令与 pa ask 始终注册（即使 delivery.enabled=false，模式 1 下 pa ask [--new] 与 sessions 管理仍正常）
+  const chatSessions = new ChatSessionManager(app);
+  setDeliveryChatSessions(app, chatSessions);
+  registerChatSessionCommands(app, chatSessions);
+
+  cli.register("ask", (args) => runAskCli(app, args));
   cli.register("delivery", (args) => runDeliveryCli(app, args));
   cli.register("dispatch", async () => {
     const r = await runDispatchOnce(app);
@@ -236,6 +248,8 @@ export function registerDelivery(app: App): void {
 
   const bot = new BotHandler(cfg, app.lark, app.store, ledger, dispatcher, () => engine.kick());
   bot.sync = app.sync;
+  bot.sessions = chatSessions;
+  bot.commands = commands;
   bot.cardsEnabled = () => Boolean(app.ext.cards && cfg.cards.enabled);
   setDeliveryBot(app, bot);
 
@@ -336,7 +350,7 @@ export function registerDelivery(app: App): void {
     capabilities: () => ({
       enabled: true,
       harnesses: Object.keys(cfg.harnesses),
-      defaultHarness: cfg.delivery.dispatch.default_harness || cfg.roles.brain,
+      defaultHarness: cfg.roles.worker || cfg.delivery.dispatch.default_harness || cfg.roles.brain,
       repos: Object.entries(cfg.delivery.dispatch.repos).map(([alias, v]) =>
         typeof v === "string"
           ? { alias, hasVerify: false }
@@ -437,7 +451,9 @@ export function registerDelivery(app: App): void {
     return pwBridge.start();
   });
 
-  daemon.addShutdown(() => bot.drainPendingAcks(3_000));
+  daemon.addShutdown(async () => {
+    await Promise.allSettled([bot.drainPendingAcks(3_000), chatSessions.retireAllAcpx()]);
+  });
 
   // 注册机器人私聊与个人 Web 触发事件/对话处理器（模式 1 关闭 delivery 时不订阅 im.message.receive_v1）
   const enqueueBotChat = async (ev: Record<string, unknown>, ctx: { attempt: number }, item: WorkItem<Record<string, unknown>>) => {

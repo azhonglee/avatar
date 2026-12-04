@@ -24,7 +24,6 @@ import { deepFind, errMsg, log, realConvName, render, runProcess, truncate } fro
 import { draftCard, eveningCard, itemCard, KIND_LABEL, morningCard, type CtxRenderCtx } from "./cards.ts";
 import {
   BRAIN_GLOBAL_SCOPE,
-  BRAIN_GLOBAL_TITLE,
   buildBrainIndex,
   buildProjectContextPack,
   matchProjectsByText,
@@ -1887,6 +1886,12 @@ export function registerContext(app: App): ContextService | undefined {
   app.cli.register("context", (args) => runContextCli(app, api, args));
   app.daemon.setFeature("context", () => true);
   app.daemon.addService(() => {
+    // 一次性幂等清理旧版 brain:global 滚动会话与 single 模式预热行（对话会话现已迁入任务交付域 chat_session）
+    if (svc.store.session(BRAIN_GLOBAL_SCOPE) || svc.store.sessionScope(BRAIN_GLOBAL_SCOPE)) {
+      void svc.sessions.reset(BRAIN_GLOBAL_SCOPE).catch((e) => {
+        log("warn", "清理旧版 brain:global 滚动会话失败（忽略）", { err: errMsg(e) });
+      });
+    }
     const handle = svc.start();
     return {
       stop: () => {
@@ -1919,18 +1924,6 @@ export function registerContext(app: App): ContextService | undefined {
         conv: req.conv,
         conv_name: req.convName,
         trustedOwner: isTrustedAccess(access),
-      }),
-    runBrainSession: (access, opts) =>
-      svc.sessions.run({
-        scope: BRAIN_GLOBAL_SCOPE,
-        title: BRAIN_GLOBAL_TITLE,
-        harness: opts.harness,
-        stateless: opts.stateless || !isTrustedAccess(access),
-        signal: opts.signal,
-        invoke: opts.invoke,
-        parse: opts.parse,
-        sessionHashes: opts.sessionHashes,
-        canFallback: opts.canFallback,
       }),
     isConvDenied: (convIds, convName, chatNameResolved) => svc.isConvDenied(convIds, convName, chatNameResolved),
     convDenyRules: () => svc.convDenyRules(),

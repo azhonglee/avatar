@@ -19,7 +19,11 @@ export function meta(app: App, version: string): Meta {
     version,
     owner: { open_id: cfg.owner.open_id, timezone: cfg.owner.timezone },
     harnesses: Object.keys(cfg.harnesses),
-    roles: { brain: cfg.roles.brain, reviewer: cfg.roles.reviewer, default_harness: cfg.delivery.dispatch.default_harness || cfg.roles.brain },
+    roles: {
+      brain: cfg.roles.brain,
+      reviewer: cfg.roles.reviewer,
+      default_harness: cfg.roles.worker || cfg.delivery.dispatch.default_harness || cfg.roles.brain,
+    },
     repos: Object.entries(cfg.delivery.dispatch.repos).map(([alias, v]) =>
       typeof v === "string" ? { alias, path: v } : { alias, path: v.path, verify: v.verify, provider: v.provider },
     ),

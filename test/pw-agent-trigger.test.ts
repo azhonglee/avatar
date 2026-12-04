@@ -193,11 +193,33 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
     assert.equal(matchPersonalWebAgentTrigger("@李迎忠/pa", m0, ownerId, true), undefined);
     assert.equal(matchPersonalWebAgentTrigger("@李迎忠 /pa   ", m0, ownerId, true), undefined);
 
-    // 本人未真实 @自己（空 mentions 或纯文本手打）-> 不触发
+    // 本人未真实 @自己（空 mentions 或纯文本手打）-> 非全局角色命令不触发
     assert.equal(matchPersonalWebAgentTrigger("@李迎忠 帮我看待办", [], ownerId, true), undefined);
     assert.equal(matchPersonalWebAgentTrigger("今天天气不错", [], ownerId, true), undefined);
 
-    // 他人发送（无论是否带 /pa、是否在开头、是否带 /do）-> 一律不触发
+    // 本人直接发送全局角色命令（/do /dev /debug /review，无需 @自己）-> 命中 command 触发
+    assert.deepEqual(matchPersonalWebAgentTrigger("/do 修复登录报错 repo: web", [], ownerId, true), {
+      trigger_kind: "command",
+      prompt: "/do 修复登录报错 repo: web",
+    });
+    assert.deepEqual(matchPersonalWebAgentTrigger("  /DEV 新增导出按钮", [], ownerId, true), {
+      trigger_kind: "command",
+      prompt: "/DEV 新增导出按钮",
+    });
+    assert.deepEqual(matchPersonalWebAgentTrigger("/debug 为什么超时了", [], ownerId, true), {
+      trigger_kind: "command",
+      prompt: "/debug 为什么超时了",
+    });
+    assert.deepEqual(matchPersonalWebAgentTrigger("/review src/auth.ts", [], ownerId, true), {
+      trigger_kind: "command",
+      prompt: "/review src/auth.ts",
+    });
+
+    // 他人发送（无论是否带 /pa、是否在开头、是否直接发 /do /dev /debug /review）-> 一律不触发
+    assert.equal(matchPersonalWebAgentTrigger("/do 删库", [], ownerId, false), undefined);
+    assert.equal(matchPersonalWebAgentTrigger("/dev 改代码", [], ownerId, false), undefined);
+    assert.equal(matchPersonalWebAgentTrigger("/debug 查日志", [], ownerId, false), undefined);
+    assert.equal(matchPersonalWebAgentTrigger("/review pr", [], ownerId, false), undefined);
     assert.equal(matchPersonalWebAgentTrigger("@李迎忠 /pa 帮我查下待办", m0, ownerId, false), undefined);
     assert.equal(matchPersonalWebAgentTrigger("@李迎忠/pa /status", m0, ownerId, false), undefined);
     assert.equal(matchPersonalWebAgentTrigger("@李迎忠 /pa /do 改一下代码", m0, ownerId, false), undefined);
@@ -609,13 +631,11 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
         return origCreateDispatch(...args);
       }) as typeof dispatcher.create;
       try {
-        // 1) 个人 Web 禁用全部内置指令（无论 DM 还是群聊）：不执行、不弹 doForm、不建派单、不跑 harness、不发原会话，仅私信提示改用机器人私聊
+        // 1) 个人 Web 仍禁用仅机器人私聊管理指令（/help /list /status /remember）：不执行、不弹 doForm、不建派单、不跑 harness、不发原会话，仅私信提示改用机器人私聊
         const blockedCmds = [
           { id: "msg-cmd-help", prompt: "/help", conv: "pw_chat:dm-self", conv_name: "私聊：本人", kind: "dm" as const, chat_id: "dm-self" },
           { id: "msg-cmd-help-upper", prompt: "/HELP", conv: "pw_chat:grp-1", conv_name: "研发讨论群", kind: "group" as const, chat_id: "grp-1" },
           { id: "msg-cmd-list", prompt: "/list", conv: "pw_chat:dm-self", conv_name: "私聊：本人", kind: "dm" as const, chat_id: "dm-self" },
-          { id: "msg-cmd-do-empty", prompt: "/do", conv: "pw_chat:grp-1", conv_name: "研发讨论群", kind: "group" as const, chat_id: "grp-1" },
-          { id: "msg-cmd-do-task", prompt: "/do 改代码", conv: "pw_chat:grp-1", conv_name: "研发讨论群", kind: "group" as const, chat_id: "grp-1" },
           { id: "msg-cmd-status", prompt: "/status", conv: "pw_chat:dm-self", conv_name: "私聊：本人", kind: "dm" as const, chat_id: "dm-self" },
         ];
         for (const c of blockedCmds) {
@@ -640,32 +660,29 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
           });
         }
         await app.engine.drain(["event", "chat", "effect"]);
-        assert.equal(sentReplies.length, 0, "个人 Web 内置指令绝不得发送到原会话");
-        assert.equal(doFormCalled, false, "个人 Web 禁用内置指令不得触发 doForm");
-        assert.equal(dispatchCreateCalled, false, "个人 Web 禁用内置指令不得通过 /do 建派单");
-        assert.equal(fs.existsSync(promptFile), false, "个人 Web 命中被禁用内置指令时不得调用 harness");
+        assert.equal(sentReplies.length, 0, "个人 Web 管理指令绝不得发送到原会话");
+        assert.equal(doFormCalled, false, "个人 Web 管理指令不得触发 doForm");
+        assert.equal(dispatchCreateCalled, false, "个人 Web 管理指令不得建派单");
+        assert.equal(fs.existsSync(promptFile), false, "个人 Web 命中被禁用管理指令时不得调用 harness");
         assert.equal(notifyEffects.length, blockedCmds.length);
         for (const msg of notifyEffects) {
           assert.match(msg, /已禁用内置指令[\s\S]*飞书机器人私聊/);
         }
 
-        // 1b) 直接调用 bot.handle() 且 replyMode=personal_web_chat 时同样不得执行内置指令，且隔离执行
+        // 1b) 直接调用 bot.handle() 且 replyMode=personal_web_chat 时同样不得执行内置指令，且不暴露 PA_CONFIG
         const directPwDo = await getDeliveryBot(app)!.handle("/do 改代码", {
           signal: new AbortController().signal,
           attempt: 1,
           messageId: "msg-direct-pw-do",
           trustedOwner: true,
-          rollingBrain: false,
           replyMode: "personal_web_chat",
         });
         assert.equal(dispatchCreateCalled, false);
         assert.equal(directPwDo, "今天有 2 件待办：评审设计文档、完成发布检查。");
         const directMeta = JSON.parse(fs.readFileSync(metaFile, "utf8")) as { argv: string[]; guard: string | null; paConfig: string | null };
-        assert.equal(directMeta.guard, "none");
         assert.equal(directMeta.paConfig, null);
-        assert.ok(directMeta.argv.includes("ask_always"));
 
-        // 2) 本人 DM 自由对话 -> 零工具隔离执行并附加浅灰分隔线与免责尾标
+        // 2) 本人 DM 自由对话 -> 独立会话执行、不暴露 PA_CONFIG 与私有图谱，并附加浅灰分隔线与免责尾标
         fs.rmSync(promptFile, { force: true });
         app.ledger.enqueue({
           id: "event:personal_web.agent_trigger:msg-dm-free",
@@ -695,9 +712,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
           "今天有 2 件待办：评审设计文档、完成发布检查。\n──────────────────\nAI 代答，未经本人确认，仅供参考。",
         );
         const dmMeta = JSON.parse(fs.readFileSync(metaFile, "utf8")) as { argv: string[]; guard: string | null; paConfig: string | null };
-        assert.equal(dmMeta.guard, "none", "个人 Web DM 必须锁定 lark-cli none 守卫");
         assert.equal(dmMeta.paConfig, null, "个人 Web DM 绝不得暴露 PA_CONFIG");
-        assert.ok(dmMeta.argv.includes("ask_always"), "个人 Web DM 必须强制 tools=none（ask_always）");
         assert.doesNotMatch(fs.readFileSync(promptFile, "utf8"), /tl_secret_board_e2e|ou_owner|lark-cli/, "个人 Web DM 不得暴露看板/open_id/CLI 文档");
 
         // 2b) 纵深防御：is_me=false 进入 onPersonalWebTrigger 必须直接拒绝（不执行 /do，不建派单，不发 pw.reply）
@@ -748,7 +763,6 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
           attempt: 1,
           messageId: "msg-handle-untrusted-do",
           trustedOwner: false,
-          rollingBrain: false,
         });
         assert.equal(dispatchCreateCalled, false, "trustedOwner=false 绝不得执行内置 /do 指令");
         assert.equal(fs.existsSync(promptFile), true, "trustedOwner=false 的内置指令词应落入只读自由对话而非指令分派");
@@ -759,7 +773,6 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
           attempt: 1,
           messageId: "msg-handle-untrusted-status",
           trustedOwner: false,
-          rollingBrain: false,
         });
         assert.doesNotMatch(untrustedStatusReply, /最近 24 小时/, "trustedOwner=false 不得执行 /status 暴露运行记录");
       } finally {
@@ -846,9 +859,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
       assert.match(capturedPrompt, /帮我回复一下这条问题/);
       assert.doesNotMatch(capturedPrompt, /留给主人决定的事|tl_secret_board_e2e|ou_owner|lark-cli/, "个人会话触发应使用隔离直接回复口吻且不暴露私有资源");
       const groupMeta = JSON.parse(fs.readFileSync(metaFile, "utf8")) as { argv: string[]; guard: string | null; paConfig: string | null };
-      assert.equal(groupMeta.guard, "none");
       assert.equal(groupMeta.paConfig, null);
-      assert.ok(groupMeta.argv.includes("ask_always"));
 
       // 3b) parentId 为空时回退标注 rootId 为【被引用】、parentId 存在但不可见时不打标签，且同时间戳按 position 稳定排序
       const origReadCtxClient = (pwBridge as unknown as { hooks: { gatewayClient?: unknown } }).hooks.gatewayClient;
@@ -1722,10 +1733,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
           paConfig: string | null;
           bytedcli: string | null;
         };
-        assert.equal(meta.guard, "none");
         assert.equal(meta.paConfig, null);
-        assert.equal(meta.bytedcli, null);
-        assert.ok(meta.argv.includes("ask_always"));
 
         assert.match(prompt, /<knowledge_base>[\s\S]*采用独立网关与读写双令牌隔离/);
         assert.match(prompt, /\[\/knowledge_base\]/, "知识库正文中的闭合标签必须被转义，防 XML 边界逃逸");
@@ -1782,8 +1790,8 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
     }
   });
 
-  it("personal-web rejects codex-exec and doubao-cli/acpx permission-override extraArgs, failing closed to owner notify only", async () => {
-    const dir = makeTmp("pa-pw-bad-harness-");
+  it("untrusted runAgentJob still rejects unsafe harnesses under strictNoTools, while personal-web global commands (/do /dev /debug /review) deliver to owner DM without leaking to group", async () => {
+    const dir = makeTmp("pa-pw-global-cmds-");
     const { script, promptFile } = makeFakeHarnessScript(dir);
     const badHarnesses: Record<string, unknown> = {
       codexRo: { type: "codex-exec", cmd: script },
@@ -1798,7 +1806,7 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
     };
     const app = makeApp(dir, {
       agent_trigger: true,
-      send_replies: true,
+      send_replies: false, // 即使关闭群回写，主人全局命令仍可经机器人私聊交付卡片/通知
       harnessCmd: script,
       harnesses: badHarnesses,
     });
@@ -1811,38 +1819,138 @@ describe("personal_web agent trigger matching, filtering, execution, and reply o
       notified.push(markdown);
     };
     try {
-      let idx = 0;
+      // 1) 非可信调用（trustedOwner=false）依然强制 strictNoTools 拒绝所有违规 harness
       for (const hName of Object.keys(badHarnesses)) {
-        idx++;
-        app.cfg.roles.brain = hName;
-        const msgId = `msg-bad-${idx}`;
-        app.ledger.enqueue({
-          id: `chat:pw:${msgId}`,
-          kind: "chat",
-          ref: "personal_web.agent_trigger",
-          payload: {
-            trigger_kind: "self_mention",
-            prompt: "帮我看下这个问题",
-            raw_text: "@李迎忠 帮我看下这个问题",
-            conv: "pw_chat:grp-sec",
-            conv_name: "安全校验群",
-            conversation_kind: idx % 2 === 0 ? "dm" : "group",
-            chat_id: "grp-sec",
-            message_id: msgId,
-            root_id: msgId,
-            actor_id: "owner-1",
-            actor_name: "李迎忠",
-            is_me: true,
-          },
-        });
-        await app.engine.drain(["event", "chat", "effect"]);
+        await assert.rejects(
+          () =>
+            runAgentJob(app.cfg, app.store, app.ledger, {
+              name: "chat",
+              task: "查下状态",
+              harness: hName,
+              trustedOwner: false,
+            }),
+        );
       }
-      assert.equal(fs.existsSync(promptFile), false, "所有违规 harness 均不得被实际启动");
-      assert.deepEqual(sentReplies, [], "零工具校验拒绝后绝不得向原会话发任何文案");
-      assert.equal(notified.length, Object.keys(badHarnesses).length);
-      for (const m of notified) {
-        assert.match(m, /处理失败/);
+      assert.equal(fs.existsSync(promptFile), false, "非可信调用命中违规 harness 不得启动子进程");
+
+      // 2) 主人在任意外部群直接发送 /do、/dev、/debug、/review（无需 @自己，也不依赖 send_replies）
+      app.cfg.delivery.dispatch.repos.app = dir;
+      const bot = getDeliveryBot(app)!;
+      const fxDo = await bot.onPersonalWebTrigger(
+        {
+          trigger_kind: "command",
+          prompt: "/do 整理本周发布清单",
+          raw_text: "/do 整理本周发布清单",
+          conv: "pw_chat:grp-ext",
+          conv_name: "外部协作群",
+          conversation_kind: "group",
+          chat_id: "grp-ext",
+          message_id: "msg-pw-do-1",
+          root_id: "msg-pw-do-1",
+          actor_id: "owner-1",
+          actor_name: "李迎忠",
+          is_me: true,
+        },
+        { signal: new AbortController().signal, attempt: 1 },
+      );
+      const fxDev = await bot.onPersonalWebTrigger(
+        {
+          trigger_kind: "command",
+          prompt: "/dev 修复登录超时 repo: app",
+          raw_text: "/dev 修复登录超时 repo: app",
+          conv: "pw_chat:grp-ext",
+          conv_name: "外部协作群",
+          conversation_kind: "group",
+          chat_id: "grp-ext",
+          message_id: "msg-pw-dev-1",
+          root_id: "msg-pw-dev-1",
+          actor_id: "owner-1",
+          actor_name: "李迎忠",
+          is_me: true,
+        },
+        { signal: new AbortController().signal, attempt: 1 },
+      );
+      const fxDebug = await bot.onPersonalWebTrigger(
+        {
+          trigger_kind: "command",
+          prompt: "/debug 排查 502 报错",
+          raw_text: "/debug 排查 502 报错",
+          conv: "pw_chat:grp-ext",
+          conv_name: "外部协作群",
+          conversation_kind: "group",
+          chat_id: "grp-ext",
+          message_id: "msg-pw-debug-1",
+          root_id: "msg-pw-debug-1",
+          actor_id: "owner-1",
+          actor_name: "李迎忠",
+          is_me: true,
+        },
+        { signal: new AbortController().signal, attempt: 1 },
+      );
+      const fxReview = await bot.onPersonalWebTrigger(
+        {
+          trigger_kind: "command",
+          prompt: "/review 检查权限校验逻辑",
+          raw_text: "/review 检查权限校验逻辑",
+          conv: "pw_chat:grp-ext",
+          conv_name: "外部协作群",
+          conversation_kind: "group",
+          chat_id: "grp-ext",
+          message_id: "msg-pw-review-1",
+          root_id: "msg-pw-review-1",
+          actor_id: "owner-1",
+          actor_name: "李迎忠",
+          is_me: true,
+        },
+        { signal: new AbortController().signal, attempt: 1 },
+      );
+
+      // 绝不向外部群发送 pw.reply
+      for (const fx of [fxDo, fxDev, fxDebug, fxReview]) {
+        assert.equal(fx.some((e) => e.op === "pw.reply"), false, "全局角色命令结果绝不得泄露到外部群");
       }
+      assert.deepEqual(sentReplies, []);
+
+      // 验证两条派单均已落账本，且 task_kind 区分 general vs dev
+      const dispatches = app.ledger.list<{ task_kind?: string; summary?: string; source_chat?: { entry: string } }>({ kinds: ["dispatch"], limit: 10 });
+      const generalD = dispatches.find((d) => d.payload.summary?.includes("整理本周发布清单"));
+      const devD = dispatches.find((d) => d.payload.summary?.includes("修复登录超时"));
+      assert.equal(generalD?.payload.task_kind, "general");
+      assert.equal(generalD?.payload.source_chat?.entry, "pw");
+      assert.equal(devD?.payload.task_kind, "dev");
+      assert.equal(devD?.payload.source_chat?.entry, "pw");
+
+      // /debug 与 /review 在 cards.enabled=false 时以私信通知回传给主人
+      assert.equal(fxDebug[0]?.op, "notify");
+      assert.equal(fxReview[0]?.op, "notify");
+      assert.match(fxDebug[0].op === "notify" ? fxDebug[0].args.markdown : "", /排查结论[\s\S]*外部协作群/);
+      assert.match(fxReview[0].op === "notify" ? fxReview[0].args.markdown : "", /审查报告[\s\S]*外部协作群/);
+
+      // MEDIUM-3 回归：/do /dev 必须经 Commands.exec 落 audit 表，且非法 repo: 立即拒绝
+      const auditRows = app.store.db
+        .prepare("SELECT command FROM audit WHERE command = 'dispatch.create' AND ok = 1")
+        .all() as { command: string }[];
+      assert.equal(auditRows.length, 2, "个人 Web /do 与 /dev 必须经 Commands.exec 审计落账");
+
+      const fxBadRepo = await bot.onPersonalWebTrigger(
+        {
+          trigger_kind: "command",
+          prompt: "/dev 修复问题 repo: nonexistent_repo_xyz",
+          raw_text: "/dev 修复问题 repo: nonexistent_repo_xyz",
+          conv: "pw_chat:grp-ext",
+          conv_name: "外部协作群",
+          conversation_kind: "group",
+          chat_id: "grp-ext",
+          message_id: "msg-pw-bad-repo",
+          root_id: "msg-pw-bad-repo",
+          actor_id: "owner-1",
+          actor_name: "李迎忠",
+          is_me: true,
+        },
+        { signal: new AbortController().signal, attempt: 1 },
+      );
+      assert.equal(fxBadRepo[0]?.op, "notify");
+      assert.match(fxBadRepo[0].op === "notify" ? fxBadRepo[0].args.markdown : "", /创建派单失败[\s\S]*未配置的仓库别名/);
     } finally {
       app.store.db.close();
       fs.rmSync(dir, { recursive: true, force: true });

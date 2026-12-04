@@ -43,6 +43,8 @@ export interface HarnessRun {
    * 与 strictNoTools 互斥（零工具隔离禁止复用会话）。
    */
   session?: string;
+  /** 仅可信对话持久会话：显式允许在 acpx 具名会话中暴露 PA_CONFIG（并纳入会话指纹，配置路径变更自动轮转） */
+  allowPersistentPaConfig?: boolean;
 }
 
 /**
@@ -413,11 +415,11 @@ export async function runHarness(cfg: Config, run: HarnessRun): Promise<HarnessR
     if (!ACPX_SESSION_NAME_RE.test(run.session)) throw new Error(`非法的 acpx 会话名：${run.session}`);
     // owner 的权限与守卫环境在首次启动时即固定，复用会话无法按次收窄；只允许执行者这一种固定画像使用
     if (run.tools !== "write" || run.lark !== "agent") throw new Error('acpx 持久会话仅用于执行者（tools="write"、lark="agent"）');
-    // owner 脱离调用方长期存活，启动时的环境会被固化：不允许把 PA_CONFIG 交给它
-    if (run.exposePaConfig) throw new Error("acpx 持久会话禁止暴露 PA_CONFIG");
+    // owner 脱离调用方长期存活，启动时的环境会被固化：默认不允许把 PA_CONFIG 交给它；仅可信对话持久会话显式放行并纳入指纹
+    if (run.exposePaConfig && !run.allowPersistentPaConfig) throw new Error("acpx 持久会话禁止暴露 PA_CONFIG");
     // 建会话前先确认它的身份日后能被还原并退役（如 agent 以 - 开头、agentCommand 全空白、cwd 非绝对路径都会被拒绝），
     // 否则一旦失败就再也关不掉它
-    if (!parseAcpxSessionRef(acpxSessionRef(cfg, run.harness, run.cwd, run.session))) {
+    if (!parseAcpxSessionRef(acpxSessionRef(cfg, run.harness, run.cwd, run.session, { exposePaConfig: run.exposePaConfig }))) {
       throw new Error(`harness ${run.harness} 的 acpx 会话身份无法安全还原（检查 agent / agentCommand 与工作目录），拒绝建会话`);
     }
   }
@@ -457,7 +459,7 @@ export async function runHarness(cfg: Config, run: HarnessRun): Promise<HarnessR
     const aborted = !!run.signal?.aborted;
     if (e.code !== 0 || e.timedOut || aborted) {
       // ensure 超时 / 中止时 owner 可能已半启动：同样退役一次，确认关闭后调用方无需再退役
-      const rr = await retireAcpxSession(cfg, acpxSessionRef(cfg, run.harness, run.cwd, run.session));
+      const rr = await retireAcpxSession(cfg, acpxSessionRef(cfg, run.harness, run.cwd, run.session, { exposePaConfig: run.exposePaConfig }));
       fs.writeFileSync(
         run.logFile,
         [
@@ -496,7 +498,7 @@ export async function runHarness(cfg: Config, run: HarnessRun): Promise<HarnessR
   let cancelNote = "";
   let sessionClosed: boolean | undefined;
   if (run.session && (r.code !== 0 || r.timedOut || run.signal?.aborted)) {
-    const rr = await retireAcpxSession(cfg, acpxSessionRef(cfg, run.harness, run.cwd, run.session));
+    const rr = await retireAcpxSession(cfg, acpxSessionRef(cfg, run.harness, run.cwd, run.session, { exposePaConfig: run.exposePaConfig }));
     sessionClosed = rr.closed;
     cancelNote = `# session cancel=${rr.cancelled ? "ok" : "failed"} close=${rr.closed ? "ok" : "failed"}`;
   }
@@ -573,15 +575,22 @@ export function supportsAcpxSession(cfg: Config, harnessName: string): boolean {
 }
 
 /** 按当前 harness 配置构造会话身份（调用方应在建会话时持久化它）。 */
-export function acpxSessionRef(cfg: Config, harnessName: string, cwd: string, name: string): AcpxSessionRef {
+export function acpxSessionRef(
+  cfg: Config,
+  harnessName: string,
+  cwd: string,
+  name: string,
+  opts: { exposePaConfig?: boolean } = {},
+): AcpxSessionRef {
   const h = cfg.harnesses[harnessName];
   if (!h || h.type !== "acpx") throw new Error(`harness ${harnessName} 不是 acpx 类型`);
+  const paCfg = opts.exposePaConfig && cfg.file ? [`--pa-config=${cfg.file}`] : [];
   return {
     harness: harnessName,
     name,
     cwd,
     selector: acpxAgentSelector(h),
-    fingerprint: [...(h.model ? ["--model", h.model] : []), ...h.extraArgs],
+    fingerprint: [...(h.model ? ["--model", h.model] : []), ...paCfg, ...h.extraArgs],
   };
 }
 
@@ -672,7 +681,7 @@ function withoutModelArg(args: string[]): string[] {
   const out: string[] = [];
   for (let i = 0; i < args.length; i++) {
     if (args[i] === "--model") i++;
-    else if (!args[i].startsWith("--model=")) out.push(args[i]);
+    else if (!args[i].startsWith("--model=") && !args[i].startsWith("--pa-config=")) out.push(args[i]);
   }
   return out;
 }

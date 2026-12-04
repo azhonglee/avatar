@@ -23,6 +23,7 @@ import {
 import type { Store } from "../store.ts";
 import { errMsg, expandHome, isRealConvName, log, realConvName, truncate } from "../util.ts";
 import { MAX_AGENT_TRIGGER_AGE_MS, type PersonalWebReactArgs } from "./bot.ts";
+import { getDeliveryChatSessions } from "./chat-sessions.ts";
 
 /**
  * 个人 Web 协议网关客户端桥接层（归任务交付域 `src/delivery/` 独占；零密钥 / 零 Cookie / 零 `src/context/` 依赖）。
@@ -167,7 +168,7 @@ export interface PersonalWebStatus {
   last_error: string;
 }
 
-export type PersonalWebAgentTriggerKind = "self_mention";
+export type PersonalWebAgentTriggerKind = "self_mention" | "command";
 
 export interface PersonalWebAgentMatch {
   trigger_kind: PersonalWebAgentTriggerKind;
@@ -176,7 +177,7 @@ export interface PersonalWebAgentMatch {
 
 export interface PersonalWebAgentTrigger {
   trigger_kind: PersonalWebAgentTriggerKind;
-  /** 去掉 @本人（以及可选 /pa 前缀）后的指令或提问正文 */
+  /** 去掉 @本人（以及可选 /pa 前缀）后的指令或提问正文，或主人直接发送的全局角色命令 */
   prompt: string;
   raw_text: string;
   conv: string;
@@ -198,6 +199,7 @@ interface TextSpan {
 
 const PA_PREFIX_RE = /^\/pa(?=$|\s)/i;
 const PA_AFTER_MENTION_RE = /^(\s*\/pa)(?=$|\s)/i;
+const GLOBAL_ROLE_CMD_RE = /^\s*\/(do|dev|debug|review)(?=$|\s)/i;
 
 function mergeSpans(spans: readonly TextSpan[]): TextSpan[] {
   if (!spans.length) return [];
@@ -254,9 +256,10 @@ function findNextFallbackSpan(text: string, token: string, claimed: readonly Tex
 
 /**
  * 解析个人 Web 会话消息是否命中 Agent 触发条件：
- *   - 仅本人发送（isMe=true）且消息开头（允许前导空白）包含指向本人的真实 @mention 时触发（self_mention）；
- *   - 顺手剥离可选的 /pa 前缀；若剥离后正文为空（如仅发送 `@自己` 或 `@自己 /pa`）则不触发；
- *   - 他人发送（isMe=false）一律不触发。
+ *   - 仅本人发送（isMe=true）时允许触发，他人发送（isMe=false）一律不触发；
+ *   - 触发方式 1（command）：消息开头为全局角色命令 `/do`、`/dev`、`/debug`、`/review`（无需 `@自己`）；
+ *   - 触发方式 2（self_mention）：消息开头（允许前导空白）包含指向本人的真实 @mention，顺手剥离可选 `/pa` 前缀；
+ *   - 若剥离后正文为空（如仅发送 `@自己` 或 `@自己 /pa`）则不触发。
  */
 export function matchPersonalWebAgentTrigger(
   text: string,
@@ -265,6 +268,10 @@ export function matchPersonalWebAgentTrigger(
   isMe: boolean,
 ): PersonalWebAgentMatch | undefined {
   if (!isMe || !ownerId) return undefined;
+  const trimmed = text.trim();
+  if (GLOBAL_ROLE_CMD_RE.test(trimmed)) {
+    return { trigger_kind: "command", prompt: trimmed };
+  }
   const ownerMentions = mentions.filter((m) => m.id === ownerId);
   if (!ownerMentions.length) return undefined;
 
@@ -1548,8 +1555,14 @@ export class PersonalWebBridge {
     this.app.sync.recordConvAlias({ chatId, name: normalized, chatType });
   }
 
-  /** 处理单条来自独立网关的事件（仅用于 IM 实时 Agent 触发，绝不写入工作上下文）。 */
+  /** 处理单条来自独立网关的事件（仅用于 IM 实时 Agent 触发与会话清理，绝不写入工作上下文）。 */
   async handleGatewayEvent(ev: GatewayEvent): Promise<void> {
+    if (ev.kind === "delete") {
+      if (ev.chat_id) {
+        void getDeliveryChatSessions(this.app)?.retireByChat("pw", ev.chat_id).catch(() => undefined);
+      }
+      return;
+    }
     if (ev.kind !== "message") return;
     if (this.needsOcDenyRefresh()) await this.refreshOpenGroupDenyNames();
     this.handleGatewayMessage(ev.message);
@@ -1574,6 +1587,7 @@ export class PersonalWebBridge {
     }
 
     if (this.isDeniedChat(msg.conversationId, chatName, !unresolved)) {
+      void getDeliveryChatSessions(this.app)?.retireByChat("pw", msg.conversationId).catch(() => undefined);
       if (!chatName && unresolved) {
         log("warn", "个人 Web 网关未能解析会话名，无法核对按名称的排除规则，已丢弃", {
           chat_id: msg.conversationId,
@@ -1638,9 +1652,16 @@ export class PersonalWebBridge {
     });
   }
 
-  /** 为个人 Web 触发的 Agent 按需经网关只读接口拉取并格式化最近会话背景（纯内存读取）。 */
+  /** 为个人 Web 触发的 Agent 按需经网关只读接口拉取并格式化最近会话背景（纯内存读取；支持按 sinceMs 增量过滤）。 */
   async readRecentContext(
-    opts: { conv: string; conv_name: string; exclude_obs_id?: string; anchor?: GatewayAnchor },
+    opts: {
+      conv: string;
+      conv_name: string;
+      exclude_obs_id?: string;
+      anchor?: GatewayAnchor;
+      sinceMs?: number;
+      onLatestMs?: (ms: number) => void;
+    },
     signal?: AbortSignal,
   ): Promise<string> {
     const nativeChatId = opts.anchor?.conversationId || (opts.conv.startsWith("pw_chat:") ? opts.conv.slice("pw_chat:".length) : "");
@@ -1657,11 +1678,20 @@ export class PersonalWebBridge {
       return "";
     }
     try {
-      const resp = await client.readContext({ anchor: opts.anchor, limit: 15 }, signal);
+      const maxContextLines = Math.floor(this.cfg.delivery.chat_session.thread_context_limit);
+      if (maxContextLines <= 0) {
+        if (opts.anchor.createdAtMs > 0) opts.onLatestMs?.(opts.anchor.createdAtMs);
+        return "";
+      }
+      const fetchLimit = Math.max(15, maxContextLines + 3);
+      const resp = await client.readContext({ anchor: opts.anchor, limit: fetchLimit }, signal);
       if (resp.owner_id) {
         verifyGatewayOwnerForWorkspace(this.app, resp.owner_id);
       }
-      if (!resp.messages.length) return "";
+      if (!resp.messages.length) {
+        if (opts.anchor.createdAtMs > 0) opts.onLatestMs?.(opts.anchor.createdAtMs);
+        return "";
+      }
       const ownerId = resp.owner_id || this.state.owner_id;
       const ownerName = resp.owner_name || this.state.owner_name || "我";
       const liveRespChatName = realConvName(resp.chat_name);
@@ -1699,15 +1729,24 @@ export class PersonalWebBridge {
       const parentId = (opts.anchor?.parentId ?? "").trim();
       const rootId = (opts.anchor?.rootId ?? "").trim();
       const anchorId = (opts.anchor?.id ?? "").trim();
+      const quotedCandidate = parentId || rootId;
+      const quotedId = quotedCandidate && quotedCandidate !== anchorId ? quotedCandidate : "";
+      const sinceMs = typeof opts.sinceMs === "number" && Number.isFinite(opts.sinceMs) && opts.sinceMs > 0 ? opts.sinceMs : 0;
       const ordered = [...resp.messages].sort(
         (a, b) => (a.createdAtMs || 0) - (b.createdAtMs || 0) || (a.position || 0) - (b.position || 0),
       );
+      let latestMs = opts.anchor.createdAtMs > 0 ? opts.anchor.createdAtMs : 0;
       const visibleMsgs: Array<{ id: string; line: string }> = [];
       for (const m of ordered) {
         const text = m.text.trim();
         if (!m.id || !text || m.id === excludeMsgId) continue;
         const msgChatName = this.knownChatName(m.conversationId, m.chatName || resolvedConvName);
         if (this.isDeniedChat(m.conversationId, msgChatName, true)) continue;
+        if (typeof m.createdAtMs === "number" && Number.isFinite(m.createdAtMs) && m.createdAtMs > latestMs) {
+          latestMs = m.createdAtMs;
+        }
+        const isQuoted = !!quotedId && m.id === quotedId;
+        if (sinceMs > 0 && !isQuoted && (m.createdAtMs || 0) <= sinceMs) continue;
         const isMe = !!ownerId && m.actorId === ownerId;
         const displayName = msgChatName || resolvedConvName;
         const actorName = isMe
@@ -1720,19 +1759,18 @@ export class PersonalWebBridge {
           line: `[${fmt.format(new Date(m.createdAtMs || Date.now()))}] {{QUOTE_TAG}}${isMe ? "【我】" : actorName}: ${truncate(text, 300)}`,
         });
       }
-      const quotedCandidate = parentId || rootId;
-      const quotedId = quotedCandidate && quotedCandidate !== anchorId ? quotedCandidate : "";
+      if (latestMs > 0) opts.onLatestMs?.(latestMs);
       const formatted = visibleMsgs.map((m) => {
         const isQuoted = !!quotedId && m.id === quotedId;
         return { isQuoted, line: m.line.replace("{{QUOTE_TAG}}", isQuoted ? "【被引用】" : "") };
       });
-      const MAX_CONTEXT_LINES = 12;
-      if (formatted.length <= MAX_CONTEXT_LINES) return formatted.map((x) => x.line).join("\n");
-      const tail = formatted.slice(-MAX_CONTEXT_LINES);
+      if (formatted.length <= maxContextLines) return formatted.map((x) => x.line).join("\n");
+      const tail = formatted.slice(-maxContextLines);
       if (tail.some((x) => x.isQuoted)) return tail.map((x) => x.line).join("\n");
       const quotedEntry = formatted.find((x) => x.isQuoted);
       if (!quotedEntry) return tail.map((x) => x.line).join("\n");
-      return [quotedEntry, ...formatted.slice(-(MAX_CONTEXT_LINES - 1))].map((x) => x.line).join("\n");
+      if (maxContextLines === 1) return quotedEntry.line;
+      return [quotedEntry, ...formatted.slice(-(maxContextLines - 1))].map((x) => x.line).join("\n");
     } catch (e) {
       log("warn", "个人 Web 触发 Agent 经网关读取会话背景失败（继续执行 Agent）", { conv: opts.conv, err: errMsg(e) });
       return "";

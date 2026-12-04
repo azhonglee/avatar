@@ -151,21 +151,6 @@ describe("Subagent Review 回归测试（High #1-#3 & Medium #4-#6）", () => {
       assert.equal(snap.globalOverview, "");
       assert.equal(snap.projectContext, "");
 
-      let sawResume = true;
-      await app.sync.runBrainSession(
-        { channel: "owner_dm", actorId: "ou_stranger" },
-        {
-          harness: "claude",
-          invoke: async (ctx) => {
-            sawResume = ctx.isResume;
-            return { ok: true, exitCode: 0, text: "ok", stderr: "", timedOut: false, aborted: false, durationMs: 1, sessionId: "sess_should_not_persist" };
-          },
-          parse: (r) => r.text,
-        },
-      );
-      assert.equal(sawResume, false);
-      assert.equal(ctxSvc.store.sessions().length, 0, "未认证 owner_dm 不得写入或复用滚动大脑会话");
-
       const prop = await app.sync.proposeKbEntry(
         { channel: "owner_dm", actorId: "ou_stranger" },
         { title: "越权沉淀", content: "bad", provenance: { source: "owner_dm", refId: "om_1" } },

@@ -20,6 +20,7 @@ const env = {
   STUB_STATE: path.join(tmp, "stub-state.json"),
   STUB_LOG: path.join(tmp, "lark-calls.ndjson"),
   STUB_ACPX_LOG: path.join(tmp, "acpx-calls.ndjson"),
+  STUB_ACPX_SESSIONS: path.join(tmp, "acpx-sessions"),
   STUB_EVENTS_DIR: path.join(tmp, "events"),
 };
 const state = () => JSON.parse(fs.readFileSync(env.STUB_STATE, "utf8"));
@@ -64,6 +65,7 @@ before(() => {
   execFileSync("git", ["-C", repo, "add", "-A"]);
   execFileSync("git", ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@x", "commit", "-qm", "init"]);
   fs.mkdirSync(env.STUB_EVENTS_DIR);
+  fs.mkdirSync(env.STUB_ACPX_SESSIONS);
   fs.writeFileSync(
     env.PA_CONFIG,
     `
@@ -333,7 +335,7 @@ context:
     const done = () => {
       const s = state();
       const added = s.messages.slice(before) as { msg_type?: string; markdown?: string; card?: unknown }[];
-      const replied = added.some((m) => !m.msg_type);
+      const replied = added.some((m) => m.msg_type === "interactive" || !m.msg_type);
       const rxEvents = (s.reactionEvents ?? []) as Array<{ op: string; message_id: string }>;
       const reactedAndCleared =
         rxEvents.some((r) => r.op === "create" && r.message_id === "om_cmd") &&
@@ -345,9 +347,12 @@ context:
 
     const s = state();
     const added = s.messages.slice(before) as { msg_type?: string; markdown?: string; card?: unknown }[];
-    const replies = added.filter((m) => !m.msg_type);
+    const replies = added.filter((m) => m.msg_type === "interactive" || !m.msg_type);
     assert.equal(replies.length, 1, "重复事件只处理一次，陌生人的消息被忽略");
-    assert.match(replies[0].markdown ?? "", /worker|job|dispatch|✅|❌/);
+    assert.equal(replies[0].msg_type, "interactive", "默认开启美化消息卡片回复");
+    const cardJson = JSON.stringify(replies[0].card ?? "");
+    assert.match(cardJson, /运行状态/);
+    assert.match(cardJson, /worker|job|dispatch|✅|❌|最近 24 小时/);
     const rxEvents = (s.reactionEvents ?? []) as Array<{ op: string; reaction_id: string; message_id: string; emoji_type?: string; as: string }>;
     assert.equal(rxEvents.length, 2, "主人私信指令应先贴一次 Typing、回答后再撤回一次，重复事件与陌生人消息不得贴表情");
     assert.deepEqual(

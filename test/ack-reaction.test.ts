@@ -1198,17 +1198,15 @@ describe("ack reaction lifecycle (add before answering, remove after reply/failu
       await getDeliveryBot(app)!.onPersonalWebTrigger({ ...baseEv, message_id: "msg-no-reply" }, { signal: new AbortController().signal, attempt: 1 }, hooks);
       app.cfg.delivery.gateway.send_replies = true;
 
-      // 3c) Forbidden zero-tool harness (codex-exec) rejects BEFORE react and notifies owner only
-      app.cfg.roles.brain = "codexForbidden";
-      const badHarnessFx = await getDeliveryBot(app)!.onPersonalWebTrigger(
-        { ...baseEv, message_id: "msg-bad-harness" },
+      // 3c) 管理指令 /remember 在个人 Web 拒绝 BEFORE react，仅私信通知主人
+      const rememberBlockedFx = await getDeliveryBot(app)!.onPersonalWebTrigger(
+        { ...baseEv, message_id: "msg-remember-blocked", prompt: "/remember 标题 | 内容" },
         { signal: new AbortController().signal, attempt: 1 },
         hooks,
       );
-      app.cfg.roles.brain = "brain";
-      assert.equal(badHarnessFx.length, 1);
-      assert.equal(badHarnessFx[0].op, "notify");
-      assert.match((badHarnessFx[0] as { args: { markdown: string } }).args.markdown, /处理失败/);
+      assert.equal(rememberBlockedFx.length, 1);
+      assert.equal(rememberBlockedFx[0].op, "notify");
+      assert.match((rememberBlockedFx[0] as { args: { markdown: string } }).args.markdown, /已禁用内置指令/);
 
       await new Promise((r) => setTimeout(r, 30));
       assert.equal(reactCalls, 0, "所有被拒触发路径绝不能调用 hooks.react");

@@ -52,8 +52,10 @@ harnesses:
   #   extraArgs: ["-c", "model_reasoning_effort=medium"]   # 抽取不需要最高推理强度，medium 快很多
 
 roles:
-  brain: claude      # 私聊对话、知识库整理、通用作业
-  reviewer: codex    # 派单结果的交叉审查（仅 delivery.enabled 时生效）；留空则不审查
+  brain: claude      # 日常对话、知识库整理、通用作业
+  worker: ""         # /do、/dev 任务执行者（留空回退 delivery.dispatch.default_harness 或 roles.brain）
+  debug: ""          # /debug 问题排查角色（留空回退 roles.brain）
+  reviewer: codex    # /review 审查角色与派单交叉审查（仅 delivery.enabled 时用于派单审查）；留空则派单不审查
 
 # Web 控制台与 API（默认监听 0.0.0.0，同局域网可直接访问，令牌鉴权；仅限本机可改为 127.0.0.1）
 server:
@@ -102,8 +104,8 @@ context:
   focus:
     spoken_watch_hours: 24    # 群里我发言或被 @ 后的自动观察时长（小时）；未产出未关事项则自动退回冷群
     digest_interval_min: 180  # 大群 / 低密度项目群 / 机器人通知攒批汇总间隔（分钟；0 表示不做定时低频汇总）
-  session:                    # 仅 doubao-cli 生效（覆盖 Layer 1 全局大脑与 Layer 2 项目级上下文）
-    mode: project             # project：全局大脑 1 个 + 每个顶层活跃项目各 1 个滚动长会话；ephemeral：每次无痕新建并清理；
+  session:                    # 仅 doubao-cli 生效（仅覆盖工作上下文理解层：全局图谱与项目级滚动会话）
+    mode: project             # project：全局图谱 1 个 + 每个顶层活跃项目各 1 个滚动长会话；ephemeral：每次无痕新建并清理；
                               # single：所有作用域共用 1 个滚动会话（侧边栏仅 1 行）。代价：全局串行（后台理解时提问需排队）、各项目群原文与主人对话
                               # 共处同一会话历史（跨项目隔离与提示注入面弱于 project）、max_turns 由全部作用域共享（建议调到 60+）、
                               # 仅单一滚动 harness（启用理解且支持滚动时优先 context.harness，否则 roles.brain）使用共享会话，其他 harness 降级为无状态
@@ -156,8 +158,18 @@ delivery:
     read_token_env: FEISHU_GW_READ_TOKEN    # 只读令牌的变量名（勿把明文写进本文件）
     reply_token_env: FEISHU_GW_REPLY_TOKEN  # 回复令牌的变量名（仅 send_replies: true 时使用）
     send_replies: false       # 允许经独立网关向触发会话回复消息（需网关侧同时开启 allow_reply 并提供独立 reply_token）
-    agent_trigger: false      # 仅限本人消息开头 @自己 时触发只读自由问答并以本人身份回复原会话（禁用内置指令与工具）
+    agent_trigger: false      # 本人消息开头 @自己 或全局命令（/do /dev /debug /review）触发代理执行
     deny_chats: []            # 禁止自动代答的会话（chat_id / pw_chat:<id> / 群名关键字；模式 2 关闭工作上下文时仍 fail-closed 生效）
+  chat_session:               # 统一对话会话管理（机器人私聊 / 个人 Web @自己 / pa ask 共用）与美化卡片
+    enabled: true             # false：全部对话入口无状态
+    main_idle_hours: 12       # 主窗口空闲过期小时数
+    thread_idle_days: 7       # 话题空闲过期天数
+    max_turns: 20             # 单会话最多连续复用轮数，达到后自动轮转
+    delete_rotated: true      # 轮转或重置时删除旧 doubao-cli 云端会话
+    max_acpx_sessions: 6      # 最多同时保活的 acpx 对话会话数（超出按 LRU 关闭脱离进程）
+    acpx_idle_minutes: 60     # acpx 对话会话空闲自动关闭分钟数
+    thread_context_limit: 30  # 群话题单次拉取外部消息条数上限
+    card_reply: true          # 机器人私聊与全局命令回执默认发美化 Schema 2.0 交互卡片
   dispatch:
     default_harness: claude   # 任务标题没写 [harness] 前缀时用谁
     max_parallel: 2

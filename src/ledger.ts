@@ -49,9 +49,9 @@ export type Effect =
   | { op: "notify"; args: { markdown: string; kind?: NotifyKind } }
   /**
    * 飞书交互卡片：同一个 key 只有一张卡片——第一次发送，之后原地更新（messages patch）。
-   * card 是完整的卡片 JSON（schema 2.0）。
+   * card 是完整的卡片 JSON（schema 2.0）；可选 reply_to / reply_in_thread 用于首次发送时直接回复指定消息或话题。
    */
-  | { op: "card.upsert"; args: { key: string; card: Record<string, unknown>; kind?: NotifyKind } }
+  | { op: "card.upsert"; args: { key: string; card: Record<string, unknown>; kind?: NotifyKind; reply_to?: string; reply_in_thread?: boolean } }
   /** 以机器人身份给主人私聊发送文件消息（如完整 .patch 补丁或超长审查/校验报告；rel_path 相对 dataDir） */
   | { op: "file.send"; args: { rel_path: string; filename?: string; kind?: NotifyKind } }
   /** 以你本人身份回复一条消息（只在你确认草稿后产生） */

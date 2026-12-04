@@ -5,6 +5,7 @@ import type { App } from "../app.ts";
 import type { WorkItem } from "../ledger.ts";
 import { errMsg, truncate } from "../util.ts";
 import { readDispatchDiffStat, readDispatchPatch } from "./attachments.ts";
+import { getDeliveryChatSessions, parseResetPrefix, parseRoleCommand, type ChatRole } from "./chat-sessions.ts";
 import type { DispatchPayload } from "./dispatch.ts";
 import {
   CURSOR_KV_KEY,
@@ -62,6 +63,66 @@ export async function runDispatchOnce(app: App): Promise<{ enqueued: number; ite
   const before = new Set(app.ledger.active("dispatch").map((w) => w.id));
   await app.engine.drain(["dispatch", "effect"]);
   return { enqueued: before.size, items: [...before].map((id) => app.ledger.get<DispatchPayload>(id)) };
+}
+
+/** 终端 `pa ask [--new] <文字>`：由任务交付域注册（不依赖 delivery.enabled），复用 cli:local 对话会话。 */
+export async function runAskCli(app: App, args: string[]): Promise<void> {
+  let resetFlag = false;
+  const textParts: string[] = [];
+  for (const a of args) {
+    if (!textParts.length && (a === "--help" || a === "-h")) {
+      console.log("用法：pa ask [--new] <问题>\n\n与 superagent 对话（复用 cli:local 会话）；加 --new 或以 /new 开头可开启新会话。支持 /debug、/review 角色前缀。");
+      return;
+    }
+    if (!textParts.length && a === "--new") {
+      resetFlag = true;
+      continue;
+    }
+    textParts.push(a);
+  }
+  const raw = textParts.join(" ").trim();
+  const parsedReset = parseResetPrefix(raw);
+  const wantReset = resetFlag || parsedReset.reset;
+  const content = parsedReset.rest;
+
+  if (wantReset) {
+    const r = await app.commands.exec("chat.reset_session", { key: "cli:local" }, { source: "cli", actor: "owner" });
+    if (!content) {
+      console.log(`${r.ok ? "✅" : "❌"} ${r.message}`);
+      return;
+    }
+  }
+  if (!content) {
+    console.log("用法：pa ask [--new] <问题>");
+    return;
+  }
+  const sessions = getDeliveryChatSessions(app);
+  if (!sessions) throw new Error("对话会话管理器尚未初始化");
+
+  const roleCmd = parseRoleCommand(content, Object.keys(app.cfg.harnesses));
+  let explicitRole: ChatRole | undefined;
+  let harnessOverride: string | undefined;
+  let taskBody = content;
+  if (roleCmd && (roleCmd.cmd === "debug" || roleCmd.cmd === "review")) {
+    explicitRole = roleCmd.cmd === "debug" ? "debug" : "reviewer";
+    harnessOverride = roleCmd.harness;
+    const baseBody = roleCmd.body || roleCmd.rest || content;
+    taskBody = roleCmd.repo ? `${baseBody}\n\n关联仓库：${roleCmd.repo}` : baseBody;
+  }
+
+  const out = await sessions.run({
+    key: "cli:local",
+    entry: "cli",
+    chatId: "local",
+    threadRoot: "",
+    explicitRole,
+    harnessOverride,
+    jobName: "ask",
+    access: { channel: "cli", actorId: "owner" },
+    queryText: taskBody,
+    buildTask: () => ({ task: taskBody }),
+  });
+  console.log(out.result.text);
 }
 
 /** 格式化 `pa delivery ls` 输出（纯函数 + 账本只读查询，便于单测）。 */
@@ -333,12 +394,63 @@ export async function runDeliveryCli(app: App, rest: string[]): Promise<void> {
     return;
   }
 
+  if (sub === "sessions") {
+    const action = more[0] ?? "ls";
+    const sessions = getDeliveryChatSessions(app);
+    if (!sessions) throw new Error("对话会话管理器尚未初始化");
+    if (action === "--help" || action === "-h" || action === "help") {
+      console.log("用法：pa delivery sessions ls [--json] | reset <key> | reset --all");
+      return;
+    }
+    if (action === "ls") {
+      const rows = sessions.list();
+      if (more.includes("--json")) {
+        console.log(JSON.stringify(rows, null, 2));
+        return;
+      }
+      if (!rows.length) {
+        console.log("当前没有活跃的对话代理会话。");
+        return;
+      }
+      const fmt = new Intl.DateTimeFormat("zh-CN", {
+        timeZone: app.cfg.owner.timezone,
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false,
+      });
+      console.log(`活跃对话代理会话（共 ${rows.length} 个）：`);
+      for (const r of rows) {
+        const flag = r.inflight ? " ⚠️ inflight" : "";
+        console.log(`- ${r.key}  [${r.entry}/${r.role}]  ${r.backend}:${r.harness}  轮数=${r.turns}  最近=${fmt.format(new Date(r.updated))}${flag}`);
+      }
+      return;
+    }
+    if (action === "reset") {
+      const target = more[1] ?? "";
+      const isAll = target === "--all" || more.includes("--all");
+      if (!isAll && !target) {
+        throw new Error("用法：pa delivery sessions reset <key> | pa delivery sessions reset --all");
+      }
+      const res = await app.commands.exec(
+        "chat.reset_session",
+        isAll ? { all: true } : { key: target },
+        { source: "cli", actor: "owner" },
+      );
+      console.log(`${res.ok ? "✅" : "❌"} ${res.message}`);
+      return;
+    }
+    throw new Error("用法：pa delivery sessions ls [--json] | reset <key> | reset --all");
+  }
+
   if (sub === "web-unbind") {
     const { previousOwnerId } = unbindPersonalWebAccount(app);
+    const retired = await getDeliveryChatSessions(app)?.retireByEntry("pw");
     console.log(
       previousOwnerId
-        ? `已解除当前工作区与个人 Web 账号 ${previousOwnerId} 的绑定，并重置网关游标与状态缓存。`
-        : "当前工作区尚未绑定个人 Web 账号，已重置网关游标与状态缓存。",
+        ? `已解除当前工作区与个人 Web 账号 ${previousOwnerId} 的绑定，并重置网关游标与状态缓存${retired ? `（清理 ${retired} 个个人会话记忆）` : ""}。`
+        : `当前工作区尚未绑定个人 Web 账号，已重置网关游标与状态缓存${retired ? `（清理 ${retired} 个个人会话记忆）` : ""}。`,
     );
     console.log("下次连接个人 Web 网关时将自动绑定网关当前账号并从新事件库重新同步。");
     return;
@@ -468,6 +580,6 @@ export async function runDeliveryCli(app: App, rest: string[]): Promise<void> {
   }
 
   throw new Error(
-    "用法：pa delivery ls [--state <过滤>] [--limit N] | diff <id> [--stat] | log <id> [--step <步骤>] | propose-kb <id> [选项] | web-setup [选项] | web-status [--verify] | web-unbind | web-logout",
+    "用法：pa delivery ls [--state <过滤>] [--limit N] | diff <id> [--stat] | log <id> [--step <步骤>] | propose-kb <id> [选项] | sessions ls|reset | web-setup [选项] | web-status [--verify] | web-unbind | web-logout",
   );
 }

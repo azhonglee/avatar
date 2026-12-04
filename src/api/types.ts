@@ -15,13 +15,22 @@ import type { CtxConvOverride, CtxDraftKind, CtxItemKind, CtxPriority } from "..
 // ───────── 命令参数映射（供 Web 前端类型安全调用） ─────────
 
 export interface CommandArgs {
-  "dispatch.create": { summary: string; description?: string; harness?: string; repo?: string };
+  "dispatch.create": {
+    summary: string;
+    description?: string;
+    harness?: string;
+    repo?: string;
+    task_kind?: "general" | "dev";
+    ref?: string;
+    source_chat?: { entry: "bot" | "pw" | "cli"; chat_id: string; conv_name?: string; message_id?: string };
+  };
   "dispatch.cancel": { id: string };
   "dispatch.retry": { id: string };
   "dispatch.rework": { id: string; feedback: string };
   "dispatch.switch_harness": { id: string; harness: string };
   "dispatch.send_patch": { id: string };
   "dispatch.release_session": { id: string };
+  "chat.reset_session": { key?: string; all?: boolean };
   "delivery.create_pr": { id: string; title?: string; draft?: boolean };
   "delivery.merge_local": { id: string; target_branch?: string };
   "delivery.discard": { id: string };
