@@ -296,7 +296,7 @@ export class ContextService {
               rep.conflicts += r.conflicts;
               rep.rejected += r.rejected;
               created.push(...r.created);
-              for (const c of r.convs) kv.db.prepare("DELETE FROM kv WHERE k = ?").run(`ctx.fail.${c}`);
+              for (const c of r.convs) kv.db.prepare("DELETE FROM ctx_kv WHERE k = ?").run(`ctx.fail.${c}`);
               return;
             }
             const failedConvs = groups[gi].convs;
@@ -488,7 +488,7 @@ export class ContextService {
   /** 响应 DomainSync.clearConvAliases：由工作上下文域排他清理 ctx_pw_alias 及旧版缓存键。 */
   clearConvAliases(): void {
     this.store.db.exec("DELETE FROM ctx_pw_alias");
-    this.app.store.db.prepare("DELETE FROM kv WHERE k = ?").run("ctx.personal_web.spoken_groups");
+    this.app.store.db.prepare("DELETE FROM ctx_kv WHERE k = ?").run("ctx.personal_web.spoken_groups");
   }
 
   /**

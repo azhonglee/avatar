@@ -8,7 +8,7 @@
 
 ![Avatar 架构图](docs/assets/avatar-target-architecture.png)
 
-设计文档：[产品化架构](docs/产品化架构.md) · [工作上下文](docs/工作上下文.md) · [总体方案](docs/方案.md) · [可靠性设计](docs/可靠性设计.md) · [开发规范](docs/开发规范.md)（AI Agent 速查见 [AGENTS.md](AGENTS.md)）。
+设计文档：[多包拆分方案](docs/多包拆分方案.md) · [产品化架构](docs/产品化架构.md) · [工作上下文](docs/工作上下文.md) · [总体方案](docs/方案.md) · [可靠性设计](docs/可靠性设计.md) · [开发规范](docs/开发规范.md)（AI Agent 速查见 [AGENTS.md](AGENTS.md)）。
 
 ## 快速开始
 
@@ -17,13 +17,16 @@
 ```bash
 # 1. 依赖（Node ≥ 22.13，飞书交互卡片需 lark-cli ≥ 1.0.100；acpx 仅使用 acpx 类 harness 时需要）
 npm i -g @larksuite/cli acpx
-npm install
+npm run install:all
 
 # 2. 逐一引导选择运行模式（完整 / 仅工作上下文 / 仅任务交付 / 仅确定性采集）、飞书登录、可选个人 Web 网关并启动
 bin/pa setup
 
 # 从旧版（v1）config.yaml 升级到 config_version: 2（保注释原子迁移）：
 bin/pa setup repair
+
+# 将存量单库 state.db 幂等拆分为 avatar.db / workflow.db / context.db（启动时也会自动 fail-closed 检查）：
+bin/pa setup migrate-dbs [--export-card-keys] [--json]
 
 # 日常一键联动启停（若启用了本机个人 Web 网关，会一并启停 feishu-gateway）
 bin/pa up
@@ -45,9 +48,9 @@ lark-cli config init --new
 lark-cli auth login --recommend
 
 # 3. 本项目
-npm install
-npm run build:web                      # 构建本机 Web 控制台
-cp config.example.yaml config.yaml     # 配置含 config_version: 2；按需改 harness、仓库、交付平台与模式开关
+npm run install:all
+npm run build:web                              # 构建本机 Web 控制台
+cp apps/avatar/config.example.yaml config.yaml # 配置含 config_version: 2；按需改 harness、仓库、交付平台与模式开关
 bin/pa doctor                          # 逐项体检（缺项与旧版配置均附修复指引）
 bin/pa init                            # 记录主人 open_id 并按需初始化知识库空间
 bin/pa publish-doc docs/方案.md --parent 项目   # 把方案发布成飞书文档
@@ -82,6 +85,7 @@ bin/pa console                         # 打印带令牌的控制台登录链接
 ```
 pa setup [--no-start] [-y|--yes]       交互式引导三模式配置、飞书登录、可选个人 Web 网关并启动
 pa setup repair                        将旧版 v1 config.yaml 原子迁移至 config_version: 2（保留注释）
+pa setup migrate-dbs [--json]          将存量 state.db 幂等拆分为三库（avatar.db / workflow.db / context.db；半迁移态退出 78）
 pa up | down [--gateway-config <f>]    一键联动后台启停（启用本机个人 Web 网关时同步启停 feishu-gateway）
 pa doctor | init | run [-v] | stop | dispatch | status
 pa context run | today | digest [morning|evening] [--print] | split <项目>
@@ -100,39 +104,34 @@ pa job <名称> | ask <文字> | publish-doc <file.md> [--title] [--parent 节�
 pa guard-check <none|readonly|agent> -- <lark-cli 参数…>
 ```
 
-## 代码结构
+## 代码结构（无 `workspaces` 提升的 Monorepo 多包布局）
+
+每个子包与 `apps/avatar` 均持有独立 `package.json` + `package-lock.json` + CLI（`--json` + 本地 HTTP/Socket），可按需独立运行或 `git subtree split` 迁出：
 
 ```
-src/
-  cli.ts              命令入口（装配根 src/modules.ts 的唯一运行期导入方）
-  modules.ts          装配根：注册共享平台模块 + context 与 delivery 两对等域
-  app.ts / runtime.ts 薄共享内核（账本、引擎、注册表与常驻生命周期，零反向导入业务域）
-  sync.ts             跨领域强类型同步契约（DomainSync）+ sync-types.ts 纯类型定义
-  bus.ts              进程内事件总线（刷新 SSE、驱动卡片与生命周期事件）
-  ledger.ts           账本：work（event/effect/dispatch/job/delivery/context/chat）+ steps + audit，租约与 fencing
-  engine.ts           工作引擎：领取、心跳续约、退避重试、耗尽落终态、取消与优雅退出
-  effects.ts          outbox 发布器（含 card.upsert / file.send / im.* / meego.* / doc.create / pw.reply）
-  commands.ts         统一命令层（校验、前置条件、审计）+ core-commands.ts
-  api/                types.ts（仅面向 Web 的纯类型聚合）、queries.ts（平台只读视图）
-  server/             本机 HTTP API + SSE + 静态 SPA 托管（RouteRegistry + 令牌鉴权 + 同源防 CSRF）
-  cards/              内核交互卡片外壳（primitives.ts 纯 UI 原语 + templates.ts + card.action.trigger 分发）
-  context/            左域·工作上下文：connectors（lark-cli 拉取）· understand · store（独占 ctx_* 表）·
-                      views · drafts · cards（主动卡片）· brain · kb / llm-wiki / kb-sync · cli · index
-  delivery/           右域·任务交付：dispatch（本地/ctx 派单）· cards（≤20KB 自包含派单卡片）· attachments（.patch/溢出报告）·
-                      commands · providers（GitHub/GitLab/Codebase）· bot（私聊 /do /list）· personal-web（网关客户端）· cli · index
-  gateway/            独立部署边界的飞书个人 Web 常驻网关（0 处依赖 Avatar 业务模块）：
-                      config / store / service / server / client / cli（bin/feishu-gateway）/ feishu-web
-  config.ts / settings.ts / doctor.ts / setup.ts / usage.ts / notify-prefs.ts / lark.ts / guard.ts / harness.ts / events.ts / store.ts / jobs.ts
-web/                  React 19 + Vite + TypeScript 本机看板 SPA（工作上下文 + 平台运维）
-prompts/              各角色提示词（可直接改）
-deploy/               Avatar（含 RestartPreventExitStatus=78）与 feishu-gateway 的 systemd 单元、守护脚本、Dockerfile.gateway
-test/                 离线测试（含 9 条零豁免 AST 架构边界测试、三模式矩阵测试与端到端测试）
-.github/workflows/    CI（npm run check）、新 PR 自动 Claude review、@claude 交互
+package.json                  根编排脚本（name: personal-agent，零依赖，无 workspaces）
+bin/                          根薄转发脚本：pa → apps/avatar/bin/pa · feishu-gateway · guard/lark-cli
+packages/
+  feishu-gateway/             独立部署的飞书个人 Web 常驻网关（gw_* 表，零包外源码依赖）
+  feishu/                     纯飞书通道与 Schema 2.0 卡片底座（official / cards / gateway-client / feishu-cli）
+  workflow/                   Headless 通道无关任务交付工作流引擎（workflow.db: wf_*，可选 adapters/feishu/）
+  context/                    工作上下文引擎（context.db: ctx_*）+ 内聚 8 页 Web 看板（packages/context/web/）
+apps/avatar/                  顶层组合装配应用（avatar.db: work/steps/audit/kv/usage_records/chat_session）
+  src/
+    cli.ts                    命令入口（modules.ts 与 migrate.ts 的唯一运行期导入方）
+    modules.ts                装配根：注册共享平台模块 + context 与 delivery 两对等域
+    migrate.ts                state.db → 三库四态 fail-closed 幂等拆库迁移器（异常退出码 78）
+    chat/                     统一单轨对话与 chat_session 表（bot / chat-sessions / chat-cards / chat-card-binding）
+    context/ · delivery/      两域宿主薄适配器（真实挂载 context.db 与 workflow.db）
+    app.ts / runtime.ts / ledger.ts / engine.ts / effects.ts / commands.ts / sync.ts / usage.ts / harness.ts / server/ / cards/ / api/
+  web/                        宿主 React 19 + Vite SPA 壳（单向挂载 packages/context/web + 5 个平台运维页）
+  prompts/ · deploy/ · test/  提示词、systemd 单元（RestartPreventExitStatus=78）与跨包集成/架构测试（11 条 AST 守卫）
+.github/workflows/            CI（5 个独立 lockfile 缓存 + npm run check）、Claude 自动 review
 ```
 
 ## 可靠性与安全边界
 
-- **9 条架构隔离硬红线（零豁免）**：由 `test/architecture.test.ts` 通过 TypeScript AST 传递闭包自动守护，保证 `src/gateway/` 独立部署、`src/context/` 与 `src/delivery/` 零互引、左域零网关依赖、右域零 Web 控制台依赖、共享内核零反向依赖，以及 `ctx_*` 表仅限 `src/context/**` 读写。详见 [docs/开发规范.md](docs/开发规范.md)。
+- **11 条架构隔离硬红线**：由 `apps/avatar/test/architecture.test.ts` 通过 TypeScript AST 传递闭包自动守护，保证 5 单元依赖自包含、`feishu-gateway` 独立部署、主应用零导入 `feishu-gateway`、双域零互引、所有 `packages/**` 禁导 `apps/avatar/**`、共享内核零反向依赖，以及 `ctx_*`/`wf_*`/`gw_*`/`chat_session` 表严格归属各自包/目录。详见 [docs/开发规范.md](docs/开发规范.md) 与 [docs/多包拆分方案.md](docs/多包拆分方案.md)。
 - **能重启就能续跑**：所有工作和飞书写操作均记在本地 SQLite 账本，租约过期或持有者进程已死即被接管并从 git 检查点继续。详见 [docs/可靠性设计.md](docs/可靠性设计.md)。
 - **完成 = 达标**：派单能否通过验收（`accepted`）由验收关卡决定（确定性校验 + 结构化审查），未通过/无校验/审查器故障落 `needs_human`（需人工介入）。
 - **草稿确认与知识沉淀防注入**：工作上下文草稿与来自派单/私聊的知识沉淀提案（`proposeKbEntry`）均须经主人在卡片或看板显式确认后才发出或落库；`personal_web` 通道硬禁止调用知识沉淀，且群聊 `@自己` 检索严格按 `avatar_root_project_id` 执行跨项目隔离与共同项目群共享。
@@ -145,16 +144,18 @@ test/                 离线测试（含 9 条零豁免 AST 架构边界测试�
 开发约定、模块边界与提交前清单见 [docs/开发规范.md](docs/开发规范.md) 与 [AGENTS.md](AGENTS.md)。
 
 ```bash
-npm run check                          # 聚合校验（前后端类型检查 + 全部测试 + 前端构建）
-npm test                               # 后端测试（含 9 条 AST 架构边界 + 三模式矩阵 + 端到端）
-npm run typecheck                      # 后端类型检查
-npm run build:web                      # 构建前端控制台到 web/dist/
-npm run test:web                       # 前端 Vitest 组件测试
-npm run typecheck:web                  # 前端类型检查
+npm run install:all                    # 为 5 个独立单元分别安装依赖
+npm run check                          # 5 包全量聚合校验（gateway / feishu / workflow / context / avatar）
+npm run check:avatar                   # 仅校验 apps/avatar（前后端类型检查 + 全部测试 + 前端构建）
+npm test                               # apps/avatar 后端测试（含 11 条 AST 架构边界 + 拆库迁移 + 三模式矩阵 + 端到端）
+npm run typecheck                      # apps/avatar 后端类型检查
+npm run build:web                      # 构建 apps/avatar 前端控制台到 apps/avatar/web/dist/
+npm run test:web                       # apps/avatar 前端 Vitest 组件测试
+npm run typecheck:web                  # apps/avatar 前端类型检查
 npm run dev:web                        # Vite 开发服务器（代理 /api 到 127.0.0.1:7878）
 
 # 无需飞书账号，在本地用桩数据预览完整控制台：
-node --experimental-strip-types --disable-warning=ExperimentalWarning web/scripts/demo-server.ts
+node --experimental-strip-types --disable-warning=ExperimentalWarning apps/avatar/web/scripts/demo-server.ts
 ```
 
 ### CI 与 Claude 自动 Review（`.github/workflows/`）

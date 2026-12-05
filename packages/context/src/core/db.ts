@@ -458,6 +458,83 @@ export class ContextDatabase {
     return Number(r?.m ?? 0) || 0;
   }
 
+  recentEffects(since: number): ContextWorkItem<ContextEffect>[] {
+    const rows = this.db
+      .prepare("SELECT *, 'effect' AS kind FROM ctx_effect WHERE (terminal = 0 OR updated >= ?) ORDER BY updated ASC")
+      .all(since) as unknown as RawRow[];
+    return rows.map((r) => hydrate<ContextEffect>(r));
+  }
+
+  revive(id: string): boolean {
+    return this.tx(() => {
+      const now = Date.now();
+      const fx = this.db.prepare("SELECT *, 'effect' AS kind FROM ctx_effect WHERE id = ?").get(id) as RawRow | undefined;
+      if (fx) {
+        const r = this.db
+          .prepare(
+            `UPDATE ctx_effect
+             SET state = 'pending', terminal = 0, outcome = '', reason = '', attempts = 0, next_at = 0,
+                 lease_owner = '', lease_until = 0, cancel = 0, error = '', updated = ?
+             WHERE id = ? AND terminal = 1 AND state IN ('dead', 'errored')`,
+          )
+          .run(now, id);
+        if (Number(r.changes) === 1) {
+          this.queueChanged({ id, kind: "effect", ref: fx.ref, state: "pending", terminal: false });
+          return true;
+        }
+        return false;
+      }
+      const w = this.db.prepare("SELECT * FROM ctx_work WHERE id = ?").get(id) as RawRow | undefined;
+      if (!w) return false;
+      const r = this.db
+        .prepare(
+          `UPDATE ctx_work
+           SET state = 'pending', terminal = 0, outcome = '', reason = '', attempts = 0, next_at = 0,
+               lease_owner = '', lease_until = 0, cancel = 0, error = '', updated = ?
+           WHERE id = ? AND terminal = 1 AND state IN ('dead', 'errored')`,
+        )
+        .run(now, id);
+      if (Number(r.changes) === 1) {
+        this.queueChanged({ id, kind: w.kind, ref: w.ref, state: "pending", terminal: false });
+        return true;
+      }
+      return false;
+    });
+  }
+
+  acknowledge(id: string): boolean {
+    return this.tx(() => {
+      const now = Date.now();
+      const fx = this.db.prepare("SELECT *, 'effect' AS kind FROM ctx_effect WHERE id = ?").get(id) as RawRow | undefined;
+      if (fx) {
+        const r = this.db
+          .prepare(
+            `UPDATE ctx_effect SET outcome = 'acknowledged', updated = ?
+             WHERE id = ? AND terminal = 1 AND state IN ('dead', 'errored')`,
+          )
+          .run(now, id);
+        if (Number(r.changes) === 1) {
+          this.queueChanged({ id, kind: "effect", ref: fx.ref, state: fx.state, terminal: true });
+          return true;
+        }
+        return false;
+      }
+      const w = this.db.prepare("SELECT * FROM ctx_work WHERE id = ?").get(id) as RawRow | undefined;
+      if (!w) return false;
+      const r = this.db
+        .prepare(
+          `UPDATE ctx_work SET outcome = 'acknowledged', updated = ?
+           WHERE id = ? AND terminal = 1 AND state IN ('dead', 'errored')`,
+        )
+        .run(now, id);
+      if (Number(r.changes) === 1) {
+        this.queueChanged({ id, kind: w.kind, ref: w.ref, state: w.state, terminal: true });
+        return true;
+      }
+      return false;
+    });
+  }
+
   settleEffect(
     id: string,
     patch: { state: string; terminal?: boolean; outcome?: string; reason?: string; error?: string; next_at?: number; bumpAttempts?: boolean },

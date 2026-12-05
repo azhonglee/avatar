@@ -29,11 +29,11 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: |
-            package-lock.json
             packages/feishu-gateway/package-lock.json
             packages/feishu/package-lock.json
             packages/workflow/package-lock.json
             packages/context/package-lock.json
+            apps/avatar/package-lock.json
 
       - run: npm run install:all
 

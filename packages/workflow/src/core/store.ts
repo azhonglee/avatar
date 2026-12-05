@@ -613,6 +613,67 @@ export class WorkflowDatabase implements WorkflowKvPort {
       .run(Date.now(), a.source, a.actor ?? "", a.command, a.target ?? "", JSON.stringify(a.args ?? {}), a.ok ? 1 : 0, a.message ?? "");
   }
 
+  auditLog(
+    limit = 50,
+    target?: string,
+  ): Array<{ id: number; at: number; source: string; actor: string; command: string; target: string; args: string; ok: number; message: string }> {
+    type Row = { id: number; at: number; source: string; actor: string; command: string; target: string; args: string; ok: number; message: string };
+    if (target) {
+      return this.db
+        .prepare("SELECT * FROM wf_audit WHERE target = ? ORDER BY at DESC, id DESC LIMIT ?")
+        .all(target, limit) as unknown as Row[];
+    }
+    return this.db.prepare("SELECT * FROM wf_audit ORDER BY at DESC, id DESC LIMIT ?").all(limit) as unknown as Row[];
+  }
+
+  recent(kinds: string[], since: number): WorkflowWorkItem[] {
+    if (!kinds.length) return [];
+    const ph = kinds.map(() => "?").join(",");
+    const rows = this.db
+      .prepare(`SELECT * FROM wf_work WHERE kind IN (${ph}) AND (terminal = 0 OR updated >= ?) ORDER BY updated ASC`)
+      .all(...kinds, since) as unknown as RawWorkRow[];
+    return rows.map((r) => hydrateWork(r)!);
+  }
+
+  revive(id: string): boolean {
+    return this.tx(() => {
+      const r = this.db
+        .prepare(
+          `UPDATE wf_work
+           SET state = 'pending', terminal = 0, outcome = '', reason = '', attempts = 0, next_at = 0,
+               lease_owner = '', lease_until = 0, cancel = 0, error = '', updated = ?
+           WHERE id = ? AND terminal = 1 AND state IN ('dead', 'errored')`,
+        )
+        .run(Date.now(), id);
+      if (Number(r.changes) === 1) {
+        this.queueNotify(id);
+        return true;
+      }
+      return false;
+    });
+  }
+
+  acknowledge(id: string): boolean {
+    return this.tx(() => {
+      const r = this.db
+        .prepare(
+          `UPDATE wf_work SET outcome = 'acknowledged', updated = ?
+           WHERE id = ? AND terminal = 1 AND state IN ('dead', 'errored')`,
+        )
+        .run(Date.now(), id);
+      if (Number(r.changes) === 1) {
+        this.queueNotify(id);
+        return true;
+      }
+      return false;
+    });
+  }
+
+  maxUpdated(): number {
+    const r = this.db.prepare("SELECT COALESCE(MAX(updated), 0) AS m FROM wf_work").get() as { m?: number } | undefined;
+    return Number(r?.m ?? 0) || 0;
+  }
+
   pendingOutbox(limit = 100, now?: number): WorkflowOutboxRow[] {
     if (now === undefined) {
       return this.db

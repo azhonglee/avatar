@@ -367,7 +367,7 @@ async function doSyncContextKnowledgeToLlmWiki(
   const validProjectIds = new Set(allProjects.map((p) => p.id));
   for (const prefix of [KV_RESCAN_PENDING_PREFIX, KV_SYNC_DEFERRED_PREFIX, KV_LAST_RESCAN_PREFIX]) {
     const rows = app.store.db
-      .prepare("SELECT k FROM kv WHERE k LIKE ? ESCAPE '\\' AND v != ''")
+      .prepare("SELECT k FROM ctx_kv WHERE k LIKE ? ESCAPE '\\' AND v != ''")
       .all(likePrefix(prefix)) as { k: string }[];
     for (const r of rows) {
       if (!r.k.startsWith(prefix)) continue;
@@ -628,7 +628,7 @@ async function doSyncContextKnowledgeToLlmWiki(
 export function hasPendingLlmWikiSync(kv: App["store"]): boolean {
   if (kv.get("kb.llm_wiki.sync_pending")) return true;
   const row = kv.db
-    .prepare("SELECT 1 AS ok FROM kv WHERE (k LIKE ? ESCAPE '\\' OR k LIKE ? ESCAPE '\\') AND v != '' LIMIT 1")
+    .prepare("SELECT 1 AS ok FROM ctx_kv WHERE (k LIKE ? ESCAPE '\\' OR k LIKE ? ESCAPE '\\') AND v != '' LIMIT 1")
     .get(likePrefix(KV_RESCAN_PENDING_PREFIX), likePrefix(KV_SYNC_DEFERRED_PREFIX));
   return Boolean(row);
 }
@@ -648,7 +648,7 @@ export function hasDueLlmWikiSync(kv: App["store"], cooldownMin: number, now = D
     return isCooldownReady(last, now, cooldownMs);
   }
   const rows = kv.db
-    .prepare("SELECT k FROM kv WHERE (k LIKE ? ESCAPE '\\' OR k LIKE ? ESCAPE '\\') AND v != ''")
+    .prepare("SELECT k FROM ctx_kv WHERE (k LIKE ? ESCAPE '\\' OR k LIKE ? ESCAPE '\\') AND v != ''")
     .all(likePrefix(KV_RESCAN_PENDING_PREFIX), likePrefix(KV_SYNC_DEFERRED_PREFIX)) as { k: string }[];
   for (const r of rows) {
     const pid = r.k.startsWith(KV_RESCAN_PENDING_PREFIX)
