@@ -15,7 +15,7 @@ import type { CommandResult, DoctorReport, Meta, SettingsUpdateResult, SettingsV
 import { loadConfig } from "../src/config.ts";
 import { buildDispatchCardView } from "../src/delivery/cards.ts";
 import { formatDeliveryDiff } from "../src/delivery/cli.ts";
-import type { DispatchPayload } from "../src/delivery/dispatch.ts";
+import type { DispatchPayload } from "../packages/workflow/src/dispatch.ts";
 import { serverToken, startServer, type ConsoleServer } from "../src/server/index.ts";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");

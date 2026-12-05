@@ -31,6 +31,7 @@ jobs:
           cache-dependency-path: |
             package-lock.json
             packages/feishu-gateway/package-lock.json
+            packages/workflow/package-lock.json
 
       - run: npm run install:all
 

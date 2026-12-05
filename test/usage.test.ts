@@ -14,7 +14,7 @@ import { runHarness } from "../src/harness.ts";
 import type { WorkItem } from "../src/ledger.ts";
 import { budgetGuard, costOf, localDay, parseUsage, usageSummary } from "../src/usage.ts";
 import { getDeliveryDispatcher } from "../src/delivery/index.ts";
-import type { DispatchPayload } from "../src/delivery/dispatch.ts";
+import type { DispatchPayload } from "../packages/workflow/src/dispatch.ts";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const STUBS = path.join(ROOT, "test", "stubs");

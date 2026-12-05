@@ -11,7 +11,7 @@ import { isDefiniteReplyFallbackError, type Lark } from "../lark.ts";
 import type { Store } from "../store.ts";
 import type { AccessContext, DomainSync } from "../sync.ts";
 import { errMsg, log, truncate, truncateLine } from "../util.ts";
-import { truncateUtf8 } from "./attachments.ts";
+import { truncateUtf8 } from "./chat-util.ts";
 import {
   chatReplyCard,
   parseReviewMeta,
@@ -26,7 +26,7 @@ import {
   type ChatRole,
   type ChatSessionManager,
 } from "./chat-sessions.ts";
-import type { Dispatcher, DispatchPayload } from "./dispatch.ts";
+import type { Dispatcher, DispatchPayload } from "../../packages/workflow/src/index.ts";
 
 /** 超过该时效的历史重放或积压消息不再自动触发个人 Web Agent 回复 */
 export const MAX_AGENT_TRIGGER_AGE_MS = 10 * 60_000;

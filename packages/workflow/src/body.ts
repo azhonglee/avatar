@@ -1,6 +1,6 @@
-import type { DeliveryStatus } from "../sync.ts";
-import { truncate } from "../util.ts";
+import { truncate } from "./core/util.ts";
 import type { CheckResult, DispatchPayload } from "./dispatch.ts";
+import type { DeliveryStatus } from "./types.ts";
 
 /** 交付的纯函数：标题、正文、前置条件判断（单元测试覆盖）。 */
 

@@ -16,7 +16,7 @@ import {
 } from "../src/delivery/chat-sessions.ts";
 import { PersonalWebBridge, SENT_REPLY_IDS_KV_KEY, unbindPersonalWebAccount } from "../src/delivery/personal-web.ts";
 import { getDeliveryBot, getDeliveryChatSessions, getPersonalWebBridge } from "../src/delivery/index.ts";
-import { parseHarness, parseRepo } from "../src/delivery/dispatch.ts";
+import { parseHarness, parseRepo } from "../packages/workflow/src/dispatch.ts";
 import { escapePromptBoundaries, superagentContext, superagentResumePrompt, type AgentJobOpts, type AgentJobResult } from "../src/jobs.ts";
 import { createApp } from "../src/modules.ts";
 

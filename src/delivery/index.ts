@@ -1,42 +1,56 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { z } from "zod";
+import {
+  availableActions,
+  buildDeliveryLifecycleEvent,
+  createDeliveryHandler,
+  deliveryStatusOfLedger,
+  Dispatcher,
+  findLegacyBoardDispatches,
+  latestDelivery,
+  maskUrl,
+  readDispatchDiffStat,
+  readDispatchPatch,
+  registerDeliveryCommands,
+  registerDispatchCommands,
+  registerScrubbedEnvKeys as registerWorkflowScrubbedEnvKeys,
+  resolveProvider,
+  WorkflowCommandError,
+  type AgentRunner,
+  type CommandRegistryPort,
+  type DeliveryPayload,
+  type DispatchPayload,
+  type WorkflowConfig,
+  type WorkflowKvPort,
+  type WorkflowLedgerPort,
+} from "../../packages/workflow/src/index.ts";
 import type { App } from "../app.ts";
 import { CommandError } from "../commands.ts";
-import { repoSpec, type Config, type RepoSpec } from "../config.ts";
+import type { Config } from "../config.ts";
 import { notify, PermanentEffectError } from "../effects.ts";
 import type { Handler } from "../engine.ts";
-import type { Effect, Ledger, NotifyKind, WorkItem } from "../ledger.ts";
-import type { DeliveryLifecycleEvent, DeliveryStatus, DispatchState, SourceRef } from "../sync.ts";
-import { errMsg, expandHome, log, truncate } from "../util.ts";
-import { denyReason, prBody, prTitle, retentionText, type DeliveryAction, type DeliveryPayload } from "./body.ts";
+import {
+  acpxSessionRef,
+  loadPrompt,
+  parseAcpxSessionRef,
+  retireAcpxSession,
+  runHarness,
+  supportsAcpxSession,
+} from "../harness.ts";
+import type { Effect, Ledger, WorkItem } from "../ledger.ts";
+import type { Store } from "../store.ts";
+import { errMsg, expandHome, log, onScrubbedEnvKeysRegistered, truncate } from "../util.ts";
 import { BotHandler, getDeliveryBot, setDeliveryBot } from "./bot.ts";
 import { bindDeliveryCards } from "./cards.ts";
 import {
   ChatSessionManager,
   getDeliveryChatSessions,
   registerChatSessionCommands,
+  resolveRoleHarness,
   setDeliveryChatSessions,
 } from "./chat-sessions.ts";
 import { runAskCli, runDeliveryCli, runDispatchOnce } from "./cli.ts";
-import { availableActions, registerDispatchCommands } from "./commands.ts";
-import { Dispatcher, getDeliveryDispatcher, nextDeliveryRevInTx, parseRepo, setDeliveryDispatcher, type DispatchPayload } from "./dispatch.ts";
-import {
-  branchExists,
-  commitAll,
-  currentBranch,
-  diffStat,
-  git,
-  isAncestor,
-  isClean,
-  parseRemote,
-  pushBranch,
-  remoteDefaultBranch,
-  remoteUrl,
-  revParse,
-  tryGit,
-} from "./git.ts";
 import {
   evaluateLocalGatewayDenyChats,
   getPersonalWebBridge,
@@ -50,120 +64,193 @@ import {
   setPersonalWebBridge,
 } from "./personal-web.ts";
 import { runPersonalWebSetup } from "./personal-web-setup.ts";
-import { DeliveryError, HttpError, makeProvider, openOrReuse, type ProviderCfg } from "./providers.ts";
 
-export { availableActions, getDeliveryBot, getDeliveryChatSessions, getDeliveryDispatcher, getPersonalWebBridge };
+// 将宿主动态登记的敏感环境变量（*_token_env）实时扇出到 packages/workflow，防止自包含 util 单例分裂
+onScrubbedEnvKeysRegistered((keys) => registerWorkflowScrubbedEnvKeys(keys));
 
-/**
- * 任务交付域（右域）：
- *   - 独占 feishu-gateway 个人 Web 实时通道（PersonalWebBridge）与主人机器人私聊（BotHandler）；
- *   - 独占编码派单（Dispatcher）、验收/交叉审查、交付（PR/MR、本地快进合并、放弃与延迟清理、恢复）；
- *   - 独占自包含飞书派单/表单卡片（20 KB 预算 + .patch/超长报告文件私聊）与 `pa delivery ls/diff/log`。
- *
- * 严格零依赖 src/context/* 与 src/server/*；跨工作上下文的交互一律经 app.sync（src/sync.ts）。
- */
+const dispatchers = new WeakMap<App, Dispatcher>();
+export function setDeliveryDispatcher(app: App, d: Dispatcher): void {
+  dispatchers.set(app, d);
+}
+export function getDeliveryDispatcher(app: App): Dispatcher | undefined {
+  return dispatchers.get(app);
+}
 
-const DAY = 86_400_000;
-const MAX_ATTEMPTS = 3;
+/** 在当前 SQLite 事务内原子递增并返回 `kv['delivery.rev']` 单调修订号（过渡期共享 state.db）。 */
+export function nextDeliveryRevInTx(store: Store): number {
+  const row = store.db.prepare("SELECT v FROM kv WHERE k = 'delivery.rev'").get() as { v: string } | undefined;
+  const next = (Number(row?.v ?? 0) || 0) + 1;
+  store.db.prepare("INSERT OR REPLACE INTO kv (k, v) VALUES ('delivery.rev', ?)").run(String(next));
+  return next;
+}
 
-const ACTION_TEXT: Record<DeliveryPayload["action"], string> = {
-  create_pr: "创建 PR",
-  merge_local: "合并到本地分支",
-  discard: "放弃",
-  restore: "恢复",
-  cleanup: "清理",
+export {
+  availableActions,
+  buildDeliveryLifecycleEvent,
+  deliveryStatusOfLedger,
+  findLegacyBoardDispatches,
+  getDeliveryBot,
+  getDeliveryChatSessions,
+  getPersonalWebBridge,
+  latestDelivery,
+  maskUrl,
+  readDispatchDiffStat,
+  readDispatchPatch,
+  resolveProvider,
 };
 
-type Dispatch = WorkItem<DispatchPayload>;
-type Item = WorkItem<DeliveryPayload>;
-
-/** 最新一项非清理的交付工作（清理是放弃的附属动作，不改变交付状态）。 */
-export function latestDelivery(ledger: Ledger, dispatchId: string): Item | undefined {
-  return ledger.list<DeliveryPayload>({ kinds: ["delivery"], ref: dispatchId, limit: 50 }).find((d) => d.payload.action !== "cleanup");
-}
-
-/** 派单的交付状态（由最新非清理的 delivery 工作推导）。 */
-export function deliveryStatusOfLedger(ledger: Ledger, dispatchId: string): { status: DeliveryStatus; url: string } {
-  const d = latestDelivery(ledger, dispatchId);
-  if (!d) return { status: "none", url: "" };
-  if (!d.terminal) return { status: "pending", url: "" };
-  if (d.state !== "done") return { status: "failed", url: "" };
-  const url = d.payload.url ?? "";
-  switch (d.payload.action) {
-    case "create_pr":
-      return { status: "pr_open", url };
-    case "merge_local":
-      return { status: "merged_local", url };
-    case "discard":
-      return { status: "discarded", url };
-    default:
-      return { status: "none", url };
-  }
-}
-
-/** 构造供 DomainSync 实时推送与重启对账共用的 DeliveryLifecycleEvent（单调 rev 取派单与最新交付修订号最大值）。 */
-export function buildDeliveryLifecycleEvent(ledger: Ledger, dispatchId: string): DeliveryLifecycleEvent | undefined {
-  const w = ledger.get<DispatchPayload>(dispatchId);
-  if (!w || w.kind !== "dispatch") return undefined;
-  const d = latestDelivery(ledger, dispatchId);
-  const del = deliveryStatusOfLedger(ledger, dispatchId);
-  const rev = Math.max(w.payload.delivery_rev ?? 0, d?.payload.delivery_rev ?? 0) || w.seq;
-  const sourceRef: SourceRef | undefined =
-    w.payload.source_ref ?? (w.ref.startsWith("ctx:") ? { domain: "context", item_id: w.ref.slice(4) } : undefined);
+function toWorkflowConfig(cfg: Config): WorkflowConfig {
   return {
-    rev,
-    dispatchId: w.id,
-    ...(sourceRef ? { sourceRef } : {}),
-    state: w.state as DispatchState,
-    delivery: del.status,
-    deliveryUrl: del.url,
-    summary: (w.payload.summary ?? "").replace(/^\s*\[[\w-]+\]\s*/, "") || w.ref,
-    updated: Math.max(w.updated, d?.updated ?? 0),
+    dataDir: cfg.dataDir,
+    timezone: cfg.owner.timezone,
+    applinkHost: cfg.applink_host,
+    cliPrefix: "pa",
+    bins: {
+      acpx: cfg.bins.acpx,
+      bytedcli: cfg.bins.bytedcli,
+    },
+    roles: {
+      brain: cfg.roles.brain,
+      worker: cfg.roles.worker,
+      reviewer: cfg.roles.reviewer,
+    },
+    harnesses: cfg.harnesses,
+    dispatch: cfg.delivery.dispatch,
+    acceptance: cfg.delivery.acceptance,
+    delivery: {
+      default_provider: cfg.delivery.default_provider,
+      draft_pr: cfg.delivery.draft_pr,
+      discard_retention_days: cfg.delivery.discard_retention_days,
+      providers: cfg.delivery.providers,
+    },
+    engine: {
+      lease_sec: cfg.engine.lease_sec,
+      tick_ms: cfg.engine.tick_ms,
+      retry_base_ms: cfg.engine.retry_base_ms,
+      retry_max_ms: cfg.engine.retry_max_ms,
+    },
+    cardsEnabled: cfg.cards.enabled,
   };
 }
 
-function dispatchTaskUrl(cfg: Config, ref: string): string {
-  if (!ref || ref.startsWith("local:") || ref.startsWith("ctx:")) return "";
-  return `https://${cfg.applink_host}/client/todo/detail?guid=${encodeURIComponent(ref)}`;
+function adaptKv(store: Store): WorkflowKvPort {
+  return {
+    get: (k) => store.get(k),
+    set: (k, v) => store.set(k, v),
+    nextDeliveryRevInTx: () => nextDeliveryRevInTx(store),
+  };
 }
 
-/** 派单所在仓库（优先显式 repo_override，其次任务描述里的 `repo:`）。 */
-function repoOf(cfg: Config, d: DispatchPayload): RepoSpec | undefined {
-  const ref = d.repo_override?.trim() || parseRepo({ description: d.description ?? "" });
-  return ref ? repoSpec(cfg, ref) : undefined;
+function adaptLedger(ledger: Ledger): WorkflowLedgerPort {
+  return {
+    tx: (fn) => ledger.tx(fn),
+    get: (id) => ledger.get(id),
+    latest: (kind, ref) => ledger.latest(kind, ref),
+    list: (f) => ledger.list(f),
+    active: (kind) => ledger.active(kind),
+    enqueue: (w, effects) => ledger.enqueue(w, effects as Effect[] | undefined),
+    enqueueInTx: (w, effects) => ledger.enqueueInTx(w, effects as Effect[] | undefined),
+    transition: (item, patch, effects) => ledger.transition(item as WorkItem<never>, patch as never, effects as Effect[] | undefined) as never,
+    transitionWith: (item, build) =>
+      ledger.transitionWith(item as WorkItem<never>, () => {
+        const res = build();
+        return { patch: res.patch as never, effects: res.effects as Effect[] | undefined };
+      }) as never,
+    emit: (ref, effects, dedupe) => ledger.emit(ref, effects as Effect[], dedupe),
+    requestCancel: (id) => ledger.requestCancel(id),
+    isCancelled: (id) => ledger.isCancelled(id),
+    notifyChanged: (id) => ledger.notifyChanged(id),
+    startStep: (s) => ledger.startStep(s),
+    setStepPid: (id, pid) => ledger.setStepPid(id, pid),
+    setStepSession: (id, session) => ledger.setStepSession(id, session),
+    endStep: (id, status, summary) => ledger.endStep(id, status, summary ?? ""),
+  };
 }
 
-/** 交付平台：仓库的 provider → delivery.default_provider → 只配置了一个时用它。 */
-export function resolveProvider(cfg: Config, spec: RepoSpec): { name: string; cfg: ProviderCfg } | { error: string } {
-  const all = cfg.delivery.providers;
-  const names = Object.keys(all);
-  const name = spec.provider || cfg.delivery.default_provider || (names.length === 1 ? names[0] : "");
-  if (!name) return { error: names.length ? "没有指定交付平台：请设置 delivery.default_provider 或仓库的 provider" : "没有配置交付平台（delivery.providers）" };
-  if (!all[name]) return { error: `未定义的交付平台：${name}` };
-  return { name, cfg: all[name] };
+/** 便捷构造绑定 Avatar 完整 harness 与 state.db 的 Dispatcher（供集成测试与 registerDelivery 复用）。 */
+export function createAvatarDispatcher(cfg: Config, ledger: Ledger, store: Store): Dispatcher {
+  return new Dispatcher(() => toWorkflowConfig(cfg), adaptLedger(ledger), adaptKv(store), adaptAgentRunner(() => cfg), {
+    promptLoader: loadPrompt,
+  });
 }
 
-/** 去掉文本里 URL 的账号密码（remote 地址可能内嵌令牌，git 的报错会原样带出）。 */
-export function maskUrl(text: string): string {
-  return text.replace(/([a-z][a-z0-9+.-]*:\/\/)[^@\s/]+@/gi, "$1***@");
+function adaptAgentRunner(getCfg: () => Config): AgentRunner {
+  return {
+    listHarnesses: () => Object.keys(getCfg().harnesses),
+    defaultHarness: (role) => resolveRoleHarness(getCfg(), role ?? "worker"),
+    resolveRoleHarness: (role, explicit) => resolveRoleHarness(getCfg(), role, explicit),
+    supportsNamedSession: (harness) => supportsAcpxSession(getCfg(), harness),
+    prepareNamedSession: ({ harness, name, cwd }) => acpxSessionRef(getCfg(), harness, cwd, name),
+    parseNamedSession: (raw) => parseAcpxSessionRef(raw),
+    retireSession: (ref) => retireAcpxSession(getCfg(), ref),
+    async run(req) {
+      const cfg = getCfg();
+      const r = await runHarness(cfg, {
+        harness: req.harness,
+        prompt: req.prompt,
+        ...(req.session?.key ? { session: req.session.key } : {}),
+        cwd: req.cwd ?? cfg.dataDir,
+        tools: req.tools ?? "write",
+        requireWrite: req.requireWrite,
+        lark: req.guardMode === "none" ? "none" : req.guardMode === "strict" ? "readonly" : "agent",
+        timeoutSec: req.timeoutSec ?? cfg.delivery.dispatch.timeout_sec,
+        logFile: req.logFile ?? path.join(cfg.dataDir, "logs", `workflow-${Date.now()}.log`),
+        signal: req.signal,
+        onSpawn: req.onSpawn,
+        stepId: req.stepId,
+      });
+      return {
+        ok: r.ok,
+        text: r.text,
+        exitCode: r.exitCode,
+        timedOut: r.timedOut,
+        aborted: r.aborted,
+        sessionClosed: r.sessionClosed,
+      };
+    },
+  };
 }
 
-function isPermanent(e: unknown): boolean {
-  return e instanceof DeliveryError || (e instanceof HttpError && e.permanent);
+function adaptCommands(commands: App["commands"]): CommandRegistryPort {
+  return {
+    register(def) {
+      commands.register({
+        name: def.name,
+        title: def.title,
+        schema: def.schema,
+        target: def.target,
+        run: async (args) => {
+          try {
+            return await def.run(args);
+          } catch (e) {
+            if (e instanceof WorkflowCommandError) {
+              throw new CommandError(e.code, e.message);
+            }
+            throw e;
+          }
+        },
+      });
+    },
+  };
 }
 
 const codeSpan = (s: string) => "`" + s + "`";
 
-/** 扫描尚未终结且使用旧版飞书看板任务 guid 作为 ref 的遗留派单（升级后提醒手动排空/取消）。 */
-export function findLegacyBoardDispatches(ledger: Ledger): WorkItem<DispatchPayload>[] {
-  return ledger
-    .active<DispatchPayload>("dispatch")
-    .filter((w) => !!w.ref && !w.ref.startsWith("local:") && !w.ref.startsWith("ctx:"));
-}
-
+/**
+ * 任务交付域（右域）：
+ *   - 独占 feishu-gateway 个人 Web 实时通道（PersonalWebBridge）与主人机器人私聊（BotHandler）；
+ *   - 进程内装配 Headless `packages/workflow`（Dispatcher + 交付引擎 + 11 个校验命令），注入完整 `harness.ts` AgentRunner；
+ *   - 独占自包含飞书派单/表单卡片（20 KB 预算 + .patch/超长报告文件私聊）与 `pa delivery ls/diff/log`。
+ *
+ * 严格零依赖 src/context/* 与 src/server/*；跨工作上下文的交互一律经 app.sync（src/sync.ts）。
+ */
 export function registerDelivery(app: App): void {
   const { cfg, ledger, engine, commands, effects, events, doctor, daemon, cli } = app;
-  const deps = { bytedcli: cfg.bins.bytedcli };
+  const getWfCfg = () => toWorkflowConfig(app.cfg);
+  const wfLedger = adaptLedger(ledger);
+  const wfKv = adaptKv(app.store);
+  const wfRunner = adaptAgentRunner(() => app.cfg);
+  const cardsOnFn = () => Boolean(app.ext.cards && app.cfg.cards.enabled);
 
   // 引导/体检/CLI 始终注册（即使 delivery.enabled=false，仍允许诊断、查询历史派单或配置网关）
   app.ext.personalWebSetup = {
@@ -241,16 +328,16 @@ export function registerDelivery(app: App): void {
   );
 
   // 构造领域核心实例（即使 delivery.enabled=false 也不注册运行时引擎/命令/订阅，保持模式 1 彻底静默）
-  const dispatcher = new Dispatcher(cfg, ledger, app.store);
-  dispatcher.guard = (it) => app.ext.usage?.checkDispatchBudget(it);
-  dispatcher.cardsEnabled = () => Boolean(app.ext.cards && cfg.cards.enabled);
+  const dispatcher = new Dispatcher(getWfCfg, wfLedger, wfKv, wfRunner, { promptLoader: loadPrompt });
+  dispatcher.guard = (it) => app.ext.usage?.checkDispatchBudget(it as WorkItem<DispatchPayload>);
+  dispatcher.cardsEnabled = cardsOnFn;
   setDeliveryDispatcher(app, dispatcher);
 
   const bot = new BotHandler(cfg, app.lark, app.store, ledger, dispatcher, () => engine.kick());
   bot.sync = app.sync;
   bot.sessions = chatSessions;
   bot.commands = commands;
-  bot.cardsEnabled = () => Boolean(app.ext.cards && cfg.cards.enabled);
+  bot.cardsEnabled = cardsOnFn;
   setDeliveryBot(app, bot);
 
   const todayIso = () => new Intl.DateTimeFormat("en-CA", { timeZone: cfg.owner.timezone }).format(new Date());
@@ -335,15 +422,20 @@ export function registerDelivery(app: App): void {
 
   daemon.setFeature("delivery", () => true);
 
-  // 引擎注册派单处理器与并发上限
+  // 引擎注册 Headless workflow 派单与交付处理器
   engine.setGlobalLimit("dispatch", cfg.delivery.dispatch.max_parallel);
-  engine.register(dispatcher.handler());
+  engine.register(dispatcher.handler() as unknown as Handler<DispatchPayload>);
+  engine.register(
+    createDeliveryHandler({ getConfig: getWfCfg, ledger: wfLedger, kv: wfKv, cardsEnabled: cardsOnFn }) as unknown as Handler<DeliveryPayload>,
+  );
 
-  // 绑定自包含飞书派单/表单卡片（含 20 KB 预算门控与后期 cards.registered 重挂）
+  // 绑定自包含飞书派单/表单卡片（含 20 KB 预算门控与后期 cards.registered 重挂；Phase 3 随 packages/feishu 拆分）
   bindDeliveryCards(app, bot);
 
-  // 注册派单命令（dispatch.{create,cancel,retry,rework,switch_harness,send_patch}）
-  registerDispatchCommands(app, dispatcher);
+  // 注册 11 个派单与交付命令
+  const wfCmds = adaptCommands(commands);
+  registerDispatchCommands(wfCmds, { getConfig: getWfCfg, ledger: wfLedger, dispatcher, cardsEnabled: cardsOnFn });
+  registerDeliveryCommands(wfCmds, { getConfig: getWfCfg, ledger: wfLedger, kv: wfKv, cardsEnabled: cardsOnFn });
 
   // 注册唯一右 → 左 DomainSync 提供者（能力查询、强幂等 ctx:<item_id> 委托、重启对账查询）
   app.sync.registerDeliveryProvider({
@@ -377,7 +469,7 @@ export function registerDelivery(app: App): void {
         source_ref: { ...req.source_ref, item_id: req.source_ref.item_id.trim() },
       });
       engine.kick();
-      const cardsOn = Boolean(app.ext.cards && cfg.cards.enabled);
+      const cardsOn = cardsOnFn();
       return {
         ok: true,
         dispatchId: res.id,
@@ -500,317 +592,4 @@ export function registerDelivery(app: App): void {
       );
     },
   });
-
-  // ───────────────────────── 交付命令：校验并入队 ─────────────────────────
-
-  /** 派单存在、已结束、是该任务最新的一次、有分支，且当前交付状态允许这个动作。 */
-  function checkTarget(id: string, action: DeliveryAction): { w: Dispatch; status: DeliveryStatus } {
-    const w = ledger.get<DispatchPayload>(id);
-    if (!w || w.kind !== "dispatch") throw new CommandError("not_found", `没有这项派单：${id}`);
-    if (!w.terminal) throw new CommandError("conflict", "派单还在进行中，结束后才能交付");
-    const latest = ledger.latest("dispatch", w.ref);
-    if (latest && latest.id !== w.id) throw new CommandError("conflict", "这张卡片已经有更新的派单，请操作最新的一次");
-    if (!w.payload.branch) throw new CommandError("conflict", "这次派单没有在 git worktree 中执行（任务描述里没有 repo:），没有可交付的分支");
-    const { status } = deliveryStatusOfLedger(ledger, id);
-    const why = denyReason(action, w.state, status);
-    if (why) throw new CommandError("conflict", why);
-    if (action !== "discard" && !fs.existsSync(w.payload.cwd)) throw new CommandError("conflict", `worktree 已不存在：${w.payload.cwd}`);
-    if (!repoOf(cfg, w.payload)) throw new CommandError("conflict", "找不到派单所在的仓库（任务描述里的 repo:）");
-    return { w, status };
-  }
-
-  function enqueue(w: Dispatch, action: DeliveryAction, extra: Partial<DeliveryPayload> = {}): string {
-    const id = `delivery:${w.id}:${action}:${Date.now()}`;
-    const added = ledger.tx(() => {
-      const rev = nextDeliveryRevInTx(app.store);
-      const payload: DeliveryPayload = { action, dispatch_id: w.id, guid: w.ref || w.payload.guid || "", ...extra, delivery_rev: rev };
-      return ledger.enqueueInTx({ id, kind: "delivery", ref: w.id, state: "pending", payload });
-    });
-    if (!added) throw new CommandError("conflict", "操作太频繁，请稍后再试");
-    ledger.notifyChanged(id);
-    return id;
-  }
-
-  const Id = z.string().min(1);
-
-  commands.register({
-    name: "delivery.create_pr",
-    title: "推送分支并创建 PR / MR",
-    schema: z.object({ id: Id, title: z.string().trim().max(250).optional(), draft: z.boolean().optional() }),
-    target: (a) => a.id,
-    run: async (a) => {
-      const { w } = checkTarget(a.id, "create_pr");
-      const p = resolveProvider(cfg, repoOf(cfg, w.payload)!);
-      if ("error" in p) throw new CommandError("conflict", p.error);
-      enqueue(w, "create_pr", { title: a.title || undefined, draft: a.draft ?? cfg.delivery.draft_pr, provider: p.name });
-      const cardsOn = Boolean(app.ext.cards && cfg.cards.enabled);
-      return {
-        ok: true,
-        message: `正在推送分支并创建${(a.draft ?? cfg.delivery.draft_pr) ? "草稿 " : " "}${prLabel(p.cfg.type)}，完成后会${cardsOn ? "更新派单卡片" : "通过飞书私信通知"}`,
-        target: w.id,
-      };
-    },
-  });
-
-  commands.register({
-    name: "delivery.merge_local",
-    title: "快进合并到本地分支",
-    schema: z.object({ id: Id, target_branch: z.string().trim().min(1).max(200).optional() }),
-    target: (a) => a.id,
-    run: async (a) => {
-      const { w } = checkTarget(a.id, "merge_local");
-      if (a.target_branch && (await tryGit(w.payload.cwd, ["check-ref-format", "--branch", a.target_branch])).code !== 0)
-        throw new CommandError("invalid", `分支名不合法：${a.target_branch}`);
-      enqueue(w, "merge_local", { target_branch: a.target_branch });
-      return { ok: true, message: `正在快进合并到本地分支${a.target_branch ? ` ${a.target_branch}` : ""}`, target: w.id };
-    },
-  });
-
-  commands.register({
-    name: "delivery.discard",
-    title: "放弃（保留一段时间后清理）",
-    schema: z.object({ id: Id }),
-    target: (a) => a.id,
-    run: async (a) => {
-      const { w } = checkTarget(a.id, "discard");
-      enqueue(w, "discard");
-      const days = cfg.delivery.discard_retention_days;
-      return { ok: true, message: days ? `已放弃，worktree 与分支保留 ${days} 天，期间可以恢复` : "已放弃，worktree 与分支将立即清理", target: w.id };
-    },
-  });
-
-  commands.register({
-    name: "delivery.restore",
-    title: "恢复已放弃的派单",
-    schema: z.object({ id: Id }),
-    target: (a) => a.id,
-    run: async (a) => {
-      const { w } = checkTarget(a.id, "restore");
-      const cleanup = pendingCleanup(w.id);
-      if (!cleanup) throw new CommandError("conflict", "已超过保留期，worktree 和分支已经清理，无法恢复");
-      ledger.requestCancel(cleanup.id);
-      enqueue(w, "restore", { cleanup_id: cleanup.id });
-      return { ok: true, message: "已恢复，可以重新创建 PR 或合并", target: w.id };
-    },
-  });
-
-  /** 还没执行的清理（放弃后保留期内）。 */
-  function pendingCleanup(dispatchId: string): Item | undefined {
-    const discard = latestDelivery(ledger, dispatchId);
-    if (discard?.payload.action !== "discard" || discard.state !== "done") return undefined;
-    const c = discard.payload.cleanup_id ? ledger.get<DeliveryPayload>(discard.payload.cleanup_id) : undefined;
-    return c && !c.terminal ? c : undefined;
-  }
-
-  // ───────────────────────── 交付执行 ─────────────────────────
-
-  function loadDispatch(id: string): Dispatch {
-    const w = ledger.get<DispatchPayload>(id);
-    if (!w || w.kind !== "dispatch") throw new DeliveryError(`派单不存在：${id}`);
-    return w;
-  }
-
-  function needWorktree(d: DispatchPayload): RepoSpec {
-    if (!d.branch || !d.cwd || !fs.existsSync(d.cwd)) throw new DeliveryError(`worktree 不存在：${d.cwd || "（无）"}`);
-    const spec = repoOf(cfg, d);
-    if (!spec) throw new DeliveryError("找不到派单所在的仓库（任务描述里的 repo:）");
-    return spec;
-  }
-
-  const say = (_guid: string, text: string, kind: NotifyKind = "result"): Effect[] =>
-    app.ext.cards && cfg.cards.enabled ? [] : [notify(text, kind)];
-
-  function finish(item: Item, payload: DeliveryPayload, fx: Effect[], state = "done"): void {
-    ledger.transitionWith(item, () => ({
-      patch: {
-        state,
-        terminal: true,
-        outcome: state,
-        payload: payload.action === "cleanup" ? payload : { ...payload, delivery_rev: nextDeliveryRevInTx(app.store) },
-      },
-      effects: fx,
-    }));
-    log("info", "交付完成", { work: item.id, action: payload.action, state });
-  }
-
-  async function createPr(item: Item): Promise<void> {
-    const p = item.payload;
-    const w = loadDispatch(p.dispatch_id);
-    const d = w.payload;
-    const spec = needWorktree(d);
-    const prov = resolveProvider(cfg, spec);
-    if ("error" in prov) throw new DeliveryError(prov.error);
-    const raw = await remoteUrl(d.cwd, prov.cfg.remote).catch((e) => {
-      throw new DeliveryError(errMsg(e));
-    });
-    const remote = parseRemote(raw);
-    if (!remote) throw new DeliveryError(`无法从 remote ${prov.cfg.remote} 的地址识别仓库：${maskUrl(raw)}`);
-    const provider = makeProvider(prov.cfg, remote, deps);
-
-    await commitAll(d.cwd, "pa: 交付前提交未提交的改动");
-    const target = spec.target_branch || (await remoteDefaultBranch(d.cwd, prov.cfg.remote)) || (await currentBranch(spec.path)) || "main";
-    if (target === d.branch) throw new DeliveryError(`目标分支与源分支相同（${target}）`);
-    const pushed = await pushBranch(d.cwd, prov.cfg.remote, d.branch);
-    if (!pushed.ok) {
-      const msg = `推送 ${d.branch} 到 ${prov.cfg.remote} 失败：${maskUrl(pushed.message)}`;
-      throw pushed.rejected ? new DeliveryError(`${msg}\n远端分支有本地没有的提交，请检查后重试。`) : new Error(msg);
-    }
-    const body = prBody(d, { taskUrl: dispatchTaskUrl(cfg, w.ref), dispatchId: w.id, diffStat: await diffStat(d.cwd, d.base) });
-    const pr = await openOrReuse(provider, { source: d.branch, target, title: prTitle(d.summary, p.title), body, draft: !!p.draft });
-    const label = prLabel(prov.cfg.type);
-    const message = `已${pr.reused ? "复用已有的" : "创建"} ${label}${p.draft && !pr.reused ? "（草稿）" : ""}：${pr.url}`;
-    finish(item, { ...p, provider: prov.name, url: pr.url, number: pr.number, reused: pr.reused, target_branch: target, message }, say(p.guid, `🔗 ${message}\n分支：${d.branch} → ${target}`));
-  }
-
-  async function mergeLocal(item: Item): Promise<void> {
-    const p = item.payload;
-    const d = loadDispatch(p.dispatch_id).payload;
-    const spec = needWorktree(d);
-    const repo = spec.path;
-    const target = p.target_branch || spec.target_branch || (await currentBranch(repo));
-    if (!target) throw new DeliveryError(`主仓库 ${repo} 处于游离 HEAD，请指定目标分支`);
-    if (target === d.branch) throw new DeliveryError(`目标分支与源分支相同（${target}）`);
-    if (!(await branchExists(repo, target))) throw new DeliveryError(`主仓库 ${repo} 没有本地分支 ${target}`);
-    await commitAll(d.cwd, "pa: 交付前提交未提交的改动");
-    const from = await revParse(repo, `refs/heads/${target}`);
-    const to = await revParse(repo, `refs/heads/${d.branch}`);
-    const range = `${from.slice(0, 7)}..${to.slice(0, 7)}`;
-    if (from !== to) {
-      if (!(await isAncestor(repo, from, to)))
-        throw new DeliveryError(
-          `无法快进：${target} 上有 ${d.branch} 没有的新提交。可以改用“创建 PR”，或在 worktree（${d.cwd}）里 rebase 到 ${target} 后再合并。`,
-        );
-      try {
-        if ((await currentBranch(repo)) === target) {
-          if (!(await isClean(repo))) throw new DeliveryError(`主仓库 ${repo} 当前检出了 ${target} 且有未提交的改动，为避免覆盖没有合并。请先提交或暂存后重试。`);
-          await git(repo, ["merge", "--ff-only", "-q", `refs/heads/${d.branch}`]);
-        } else {
-          await git(repo, ["fetch", "-q", ".", `refs/heads/${d.branch}:refs/heads/${target}`]);
-        }
-      } catch (e) {
-        if (e instanceof DeliveryError) throw e;
-        throw new DeliveryError(`合并到 ${target} 失败：${errMsg(e)}`);
-      }
-    }
-    const message = from === to ? `本地分支 ${target} 已包含这些改动` : `已快进合并到本地分支 ${target}（${range}）`;
-    finish(item, { ...p, target_branch: target, from, to, message }, say(p.guid, `✅ ${message}\n仓库：${repo}`));
-  }
-
-  async function discard(item: Item): Promise<void> {
-    const p = item.payload;
-    const d = loadDispatch(p.dispatch_id).payload;
-    const cleanupAt = item.created + cfg.delivery.discard_retention_days * DAY;
-    const cleanupId = `delivery:${p.dispatch_id}:cleanup:${item.created}`;
-    ledger.enqueue({
-      id: cleanupId,
-      kind: "delivery",
-      ref: p.dispatch_id,
-      state: "pending",
-      next_at: cleanupAt,
-      payload: { action: "cleanup", dispatch_id: p.dispatch_id, guid: p.guid, discard_id: item.id } satisfies DeliveryPayload,
-    });
-    const pr = ledger
-      .list<DeliveryPayload>({ kinds: ["delivery"], ref: p.dispatch_id, limit: 50 })
-      .find((x) => x.payload.action === "create_pr" && x.state === "done" && x.payload.url);
-    const keep = cfg.delivery.discard_retention_days
-      ? `worktree（${d.cwd}）和分支 ${d.branch} 保留到 ${retentionText(cleanupAt, cfg.owner.timezone)}，期间可以“恢复”。`
-      : `worktree 和分支 ${d.branch} 将立即清理。`;
-    const prNote = pr ? `\n已创建的 PR/MR 不会自动关闭，请到平台上处理：${pr.payload.url}` : "";
-    const message = `已放弃这次派单的结果。${keep}${prNote}`;
-    finish(item, { ...p, cleanup_id: cleanupId, cleanup_at: cleanupAt, message }, say(p.guid, `🗑️ ${message}`));
-  }
-
-  async function restore(item: Item): Promise<void> {
-    const p = item.payload;
-    const d = loadDispatch(p.dispatch_id).payload;
-    const c = p.cleanup_id ? ledger.get<DeliveryPayload>(p.cleanup_id) : undefined;
-    if (c?.state === "done") throw new DeliveryError("已超过保留期，worktree 和分支已经清理，无法恢复");
-    if (c && !c.terminal) ledger.requestCancel(c.id);
-    const message = `已恢复：worktree（${d.cwd}）和分支 ${d.branch} 继续保留，可以重新创建 PR 或合并。`;
-    finish(item, { ...p, message }, say(p.guid, `↩️ ${message}`));
-  }
-
-  async function cleanup(item: Item): Promise<void> {
-    const p = item.payload;
-    const skip = (why: string) => finish(item, { ...p, message: why }, [], "cancelled");
-    if (ledger.isCancelled(item.id)) return skip("已恢复，取消清理");
-    const latest = latestDelivery(ledger, p.dispatch_id);
-    if (!latest || latest.id !== p.discard_id || latest.state !== "done") return skip("放弃已被撤销，不清理");
-    const w = ledger.get<DispatchPayload>(p.dispatch_id);
-    if (!w) return skip("派单记录已不存在");
-    const newest = ledger.latest("dispatch", w.ref);
-    if (newest && newest.id !== w.id) return skip("这张卡片已重新派单，worktree 继续使用，不清理");
-    const d = w.payload;
-    const spec = repoOf(cfg, d);
-    const removed: string[] = [];
-    if (spec && fs.existsSync(spec.path)) {
-      if (d.cwd && fs.existsSync(d.cwd)) {
-        await git(spec.path, ["worktree", "remove", "--force", d.cwd]);
-        removed.push(`worktree ${d.cwd}`);
-      }
-      await tryGit(spec.path, ["worktree", "prune"]);
-      if (d.branch.startsWith("pa/") && (await branchExists(spec.path, d.branch))) {
-        await git(spec.path, ["branch", "-D", d.branch]);
-        removed.push(`本地分支 ${d.branch}`);
-      }
-    }
-    if (w.ref) app.store.set(`worktree.${w.ref}.base`, "");
-    const message = removed.length ? `已清理放弃的派单：删除${removed.join("、")}` : "放弃的派单没有需要清理的 worktree 或分支";
-    finish(item, { ...p, message }, removed.length ? say(p.guid, `🧹 ${message}`) : []);
-  }
-
-  const handler: Handler<DeliveryPayload> = {
-    kind: "delivery",
-    concurrency: 1,
-    maxAttempts: MAX_ATTEMPTS,
-    async run(item) {
-      const p = item.payload;
-      try {
-        switch (p.action) {
-          case "create_pr":
-            return await createPr(item);
-          case "merge_local":
-            return await mergeLocal(item);
-          case "discard":
-            return await discard(item);
-          case "restore":
-            return await restore(item);
-          case "cleanup":
-            return await cleanup(item);
-          default:
-            throw new DeliveryError(`未知的交付动作：${String((p as { action?: unknown }).action)}`);
-        }
-      } catch (e) {
-        if (!isPermanent(e)) throw e;
-        const msg = maskUrl(errMsg(e));
-        ledger.transitionWith(item, () => ({
-          patch: {
-            state: "errored",
-            terminal: true,
-            outcome: "errored",
-            error: msg,
-            payload: p.action === "cleanup" ? { ...p, message: msg } : { ...p, message: msg, delivery_rev: nextDeliveryRevInTx(app.store) },
-          },
-          effects: say(p.guid, `❌ ${ACTION_TEXT[p.action] ?? "交付"}失败：${msg}`, "failure"),
-        }));
-        log("warn", "交付失败", { work: item.id, action: p.action, err: msg });
-      }
-    },
-    onExhausted: (item, err) => ({
-      patch: {
-        state: "errored",
-        outcome: "errored",
-        payload:
-          item.payload.action === "cleanup"
-            ? { ...item.payload, message: maskUrl(err) }
-            : { ...item.payload, message: maskUrl(err), delivery_rev: nextDeliveryRevInTx(app.store) },
-      },
-      effects: say(item.payload.guid, `❌ ${ACTION_TEXT[item.payload.action] ?? "交付"}失败（已尝试 ${MAX_ATTEMPTS} 次）：${maskUrl(err)}`, "failure"),
-    }),
-  };
-  engine.register(handler);
-}
-
-function prLabel(type: ProviderCfg["type"]): string {
-  return type === "github" ? "PR" : "MR";
 }

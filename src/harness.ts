@@ -746,8 +746,16 @@ export function resolveOptionalBin(bin: string, searchPath = process.env.PATH ??
 }
 
 export function loadPrompt(name: string): string {
-  const p = path.isAbsolute(name) ? name : path.join(ROOT, name.includes("/") ? name : `prompts/${name}`);
-  return fs.readFileSync(p, "utf8");
+  if (path.isAbsolute(name)) return fs.readFileSync(name, "utf8");
+  const rel = name.includes("/") ? name : `prompts/${name}`;
+  const direct = path.join(ROOT, rel);
+  if (fs.existsSync(direct)) return fs.readFileSync(direct, "utf8");
+  // 兼容已迁入 packages/workflow/prompts/ 的派单/审查提示词
+  if (rel === `prompts/${path.basename(rel)}`) {
+    const wfPrompt = path.join(ROOT, "packages", "workflow", "prompts", path.basename(rel));
+    if (fs.existsSync(wfPrompt)) return fs.readFileSync(wfPrompt, "utf8");
+  }
+  return fs.readFileSync(direct, "utf8");
 }
 
 /**

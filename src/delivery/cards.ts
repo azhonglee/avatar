@@ -21,18 +21,20 @@ import type { CommandName } from "../platform-types.ts";
 import type { DeliveryStatus } from "../sync.ts";
 import { truncate } from "../util.ts";
 import {
+  availableActions,
   MAX_CARD_DIFF_STAT_BYTES,
   MAX_CARD_REVIEW_BYTES,
   MAX_CARD_VERIFY_BYTES,
   MAX_DISPATCH_CARD_BYTES,
   tailUtf8,
   truncateUtf8,
-} from "./attachments.ts";
+  workerSessionReleased,
+  type CheckResult,
+  type DispatchPayload,
+} from "../../packages/workflow/src/index.ts";
 import type { BotHandler } from "./bot.ts";
 import { chatReplyCard, type ChatCardView } from "./chat-cards.ts";
 import { resolveRoleHarness } from "./chat-sessions.ts";
-import { availableActions } from "./commands.ts";
-import { workerSessionReleased, type CheckResult, type DispatchPayload } from "./dispatch.ts";
 
 /**
  * 任务交付域自包含飞书交互卡片（Schema 2.0，零 src/server/* 与 Web 派单页依赖）：

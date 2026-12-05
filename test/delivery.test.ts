@@ -17,13 +17,13 @@ import { createApp } from "../src/modules.ts";
 import type { CommandName, DeliveryStatus } from "../src/api/types.ts";
 import { CommandError } from "../src/commands.ts";
 import { loadConfig } from "../src/config.ts";
-import { denyReason, prBody, prTitle, type DeliveryAction, type DeliveryPayload } from "../src/delivery/body.ts";
+import { denyReason, prBody, prTitle, type DeliveryAction, type DeliveryPayload } from "../packages/workflow/src/body.ts";
 import { buildDispatchCardView } from "../src/delivery/cards.ts";
-import { availableActions } from "../src/delivery/commands.ts";
-import type { DispatchPayload } from "../src/delivery/dispatch.ts";
+import { availableActions } from "../packages/workflow/src/commands.ts";
+import type { DispatchPayload } from "../packages/workflow/src/dispatch.ts";
 import { deliveryStatusOfLedger, maskUrl } from "../src/delivery/index.ts";
-import { parseRemote } from "../src/delivery/git.ts";
-import { apiMessage, codebasePermanent, httpError, parseCodebaseMr } from "../src/delivery/providers.ts";
+import { parseRemote } from "../packages/workflow/src/git.ts";
+import { apiMessage, codebasePermanent, httpError, parseCodebaseMr } from "../packages/workflow/src/providers.ts";
 import type { WorkItem } from "../src/ledger.ts";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -687,4 +687,41 @@ test("命令前置条件：不存在 404；进行中 / 非最新 / 无分支 / �
 test("控制台元信息：交付功能已启用", async () => {
   const { meta } = await import("../src/api/queries.ts");
   assert.equal(meta(app, "test").features.delivery, true);
+});
+
+test("安全边界：宿主 registerScrubbedEnvKeys 动态扇出与静态清单 1:1 对齐", async () => {
+  const { onScrubbedEnvKeysRegistered, registerScrubbedEnvKeys, scrubPersonalWebEnv } = await import("../src/util.ts");
+  const { runProcess: wfRunProcess, STATIC_SCRUBBED_ENV_KEYS } = await import("../packages/workflow/src/index.ts");
+
+  // 静态剥离清单必须与宿主 scrubPersonalWebEnv 删除的静态键 1:1 一致
+  const utilSrc = fs.readFileSync(path.resolve(import.meta.dirname, "../src/util.ts"), "utf8");
+  const hostStaticKeys = [...utilSrc.matchAll(/delete out\.([A-Z0-9_]+);/g)].map((m) => m[1]!).sort();
+  assert.deepEqual([...STATIC_SCRUBBED_ENV_KEYS].sort(), hostStaticKeys);
+  const sampleEnv: NodeJS.ProcessEnv = Object.fromEntries(hostStaticKeys.map((k) => [k, "secret"]));
+  const scrubbed = scrubPersonalWebEnv(sampleEnv);
+  for (const k of hostStaticKeys) assert.equal(scrubbed[k], undefined);
+
+  // 先登记后订阅时立即回放历史键
+  const earlyKey = "TEST_AVATAR_EARLY_REPLAY_TOKEN";
+  registerScrubbedEnvKeys([earlyKey]);
+  const replayed: string[] = [];
+  const off = onScrubbedEnvKeysRegistered((keys) => replayed.push(...keys));
+  try {
+    assert.ok(replayed.includes(earlyKey));
+  } finally {
+    off();
+  }
+
+  const key = "TEST_AVATAR_FANOUT_PROVIDER_TOKEN";
+  const prev = process.env[key];
+  process.env[key] = "secret-fanout-value";
+  registerScrubbedEnvKeys([key]);
+  try {
+    const r = await wfRunProcess(process.execPath, ["-e", `process.stdout.write(String(process.env.${key} ?? "SCRUBBED"))`]);
+    assert.equal(r.code, 0);
+    assert.equal(r.stdout, "SCRUBBED");
+  } finally {
+    if (prev === undefined) delete process.env[key];
+    else process.env[key] = prev;
+  }
 });

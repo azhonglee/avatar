@@ -1,4 +1,4 @@
-import { runProcess, scrubPersonalWebEnv, type ProcResult } from "../util.ts";
+import { runProcess, scrubPersonalWebEnv, type ProcResult } from "./core/util.ts";
 
 /** 交付用到的 git 操作。所有命令都显式指定 -C 目录，不依赖进程当前目录；不弹交互式认证提示。 */
 

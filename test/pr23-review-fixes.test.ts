@@ -22,9 +22,9 @@ import { health } from "../src/api/queries.ts";
 import { failureWorthy } from "../src/cards/index.ts";
 import { loadConfig } from "../src/config.ts";
 import { getContextApi } from "../src/context/index.ts";
-import type { DeliveryPayload } from "../src/delivery/body.ts";
+import type { DeliveryPayload } from "../packages/workflow/src/body.ts";
 import { proposeDispatchKb } from "../src/delivery/cli.ts";
-import type { DispatchPayload } from "../src/delivery/dispatch.ts";
+import type { DispatchPayload } from "../packages/workflow/src/dispatch.ts";
 import { getDeliveryBot, getDeliveryDispatcher } from "../src/delivery/index.ts";
 import {
   ALIAS_OPEN_GROUP_PREFIX,

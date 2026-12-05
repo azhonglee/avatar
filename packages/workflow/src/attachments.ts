@@ -1,9 +1,7 @@
 import fs from "node:fs";
-import { sendFile } from "../effects.ts";
-import { writeAttachmentFile } from "../lark.ts";
-import type { Effect, NotifyKind } from "../ledger.ts";
-import { runProcess } from "../util.ts";
+import { runProcess, writeAttachmentFile } from "./core/util.ts";
 import type { CheckResult } from "./dispatch.ts";
+import { wfSendFile, type NotifyKind, type WorkflowEffect } from "./types.ts";
 
 /** 飞书 Schema 2.0 卡片 JSON 上限约 30 KB，强制将派单卡片控制在 20 KB 安全预算以内。 */
 export const MAX_DISPATCH_CARD_BYTES = 20_480;
@@ -103,16 +101,18 @@ export async function buildDispatchPatchAttachment(
   cwd: string,
   base: string,
   suffix = "",
+  cliPrefix: "pa" | "workflow" = "pa",
 ): Promise<PatchAttachmentResult | undefined> {
   const patch = await readDispatchPatch(cwd, base);
   if (!patch.trim()) return undefined;
   const origBytes = Buffer.byteLength(patch, "utf8");
   const truncated = origBytes > MAX_ATTACHMENT_BYTES;
+  const diffCmd = cliPrefix === "workflow" ? `workflow diff ${dispatchId}` : `pa delivery diff ${dispatchId}`;
   const content = truncated
     ? truncateUtf8(
         patch,
         MAX_ATTACHMENT_BYTES,
-        `\n# ... 补丁超过 2 MiB 上限已截断（原大小 ${Math.round(origBytes / 1024)} KiB），请运行 \`pa delivery diff ${dispatchId}\` 查看完整 diff。\n`,
+        `\n# ... 补丁超过 2 MiB 上限已截断（原大小 ${Math.round(origBytes / 1024)} KiB），请运行 \`${diffCmd}\` 查看完整 diff。\n`,
       )
     : patch;
   const filename = `${safeAttachmentSlug(dispatchId)}${suffix}.patch`;
@@ -128,10 +128,12 @@ export function buildOverflowCheckEffects(
   dispatchId: string,
   checks: CheckResult[],
   kind: NotifyKind = "result",
-): { effects: Effect[]; filenames: string[] } {
-  const effects: Effect[] = [];
+  cliPrefix: "pa" | "workflow" = "pa",
+): { effects: WorkflowEffect[]; filenames: string[] } {
+  const effects: WorkflowEffect[] = [];
   const filenames: string[] = [];
   const slug = safeAttachmentSlug(dispatchId);
+  const logCmd = cliPrefix === "workflow" ? `workflow log ${dispatchId}` : `pa delivery log ${dispatchId}`;
 
   const reviewParts = checks
     .filter((c) => c.kind === "review" && Buffer.byteLength(c.detail, "utf8") > MAX_CARD_REVIEW_BYTES)
@@ -141,10 +143,10 @@ export function buildOverflowCheckEffects(
     const body = truncateUtf8(
       reviewParts.join("\n\n---\n\n"),
       MAX_ATTACHMENT_BYTES,
-      `\n\n... 审查报告超过 2 MiB 已截断，请运行 \`pa delivery log ${dispatchId}\` 查看完整日志。\n`,
+      `\n\n... 审查报告超过 2 MiB 已截断，请运行 \`${logCmd}\` 查看完整日志。\n`,
     );
     const relPath = writeAttachmentFile(dataDir, filename, body);
-    effects.push(sendFile(relPath, filename, kind));
+    effects.push(wfSendFile(relPath, filename, kind));
     filenames.push(filename);
   }
 
@@ -156,10 +158,10 @@ export function buildOverflowCheckEffects(
     const body = truncateUtf8(
       verifyParts.join("\n\n"),
       MAX_ATTACHMENT_BYTES,
-      `\n... 校验输出超过 2 MiB 已截断，请运行 \`pa delivery log ${dispatchId}\` 查看完整日志。\n`,
+      `\n... 校验输出超过 2 MiB 已截断，请运行 \`${logCmd}\` 查看完整日志。\n`,
     );
     const relPath = writeAttachmentFile(dataDir, filename, body);
-    effects.push(sendFile(relPath, filename, kind));
+    effects.push(wfSendFile(relPath, filename, kind));
     filenames.push(filename);
   }
 

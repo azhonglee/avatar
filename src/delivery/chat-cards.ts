@@ -15,7 +15,7 @@ import {
 } from "../cards/primitives.ts";
 import { writeAttachmentFile } from "../lark.ts";
 import { truncateLine } from "../util.ts";
-import { MAX_DISPATCH_CARD_BYTES, safeAttachmentSlug, truncateUtf8 } from "./attachments.ts";
+import { MAX_CHAT_CARD_BYTES as MAX_DISPATCH_CARD_BYTES, safeAttachmentSlug, truncateUtf8 } from "./chat-util.ts";
 import type { ChatRole } from "./chat-sessions.ts";
 
 /**

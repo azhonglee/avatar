@@ -12,7 +12,8 @@ import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { loadConfig } from "../src/config.ts";
 import { collectOwnedRunningSessions } from "../src/daemon.ts";
-import { availableActions } from "../src/delivery/commands.ts";
+import { createAvatarDispatcher } from "../src/delivery/index.ts";
+import { availableActions } from "../packages/workflow/src/commands.ts";
 import {
   dispatchShortId,
   Dispatcher,
@@ -20,7 +21,7 @@ import {
   workerSessionReleased,
   type DispatchPayload,
   type WorkerSession as DispatchWorkerSession,
-} from "../src/delivery/dispatch.ts";
+} from "../packages/workflow/src/dispatch.ts";
 import {
   acpxSessionRef,
   acpxStepSessionRetirer,
@@ -739,7 +740,7 @@ test("进程内：最后一次尝试退役失败 → session_unretired 带会话
   const store = new Store(dir);
   const ledger = new Ledger(store.db);
   try {
-    const d = new Dispatcher(cfg, ledger, store);
+    const d = createAvatarDispatcher(cfg, ledger, store);
     const ws: DispatchWorkerSession = { ...acpxSessionRef(cfg, "codex", dir, "pa-inproc-1"), turns: 0, inflight: true };
     const payload: DispatchPayload = {
       guid: "ctx:inproc",

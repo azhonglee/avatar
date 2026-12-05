@@ -31,6 +31,10 @@ const SRC_DIR = path.join(ROOT, "src");
 const GATEWAY_PKG_DIR = path.join(ROOT, "packages", "feishu-gateway");
 const GATEWAY_DIR = path.join(GATEWAY_PKG_DIR, "src");
 const GATEWAY_TEST_DIR = path.join(GATEWAY_PKG_DIR, "test");
+const WORKFLOW_PKG_DIR = path.join(ROOT, "packages", "workflow");
+const WORKFLOW_DIR = path.join(WORKFLOW_PKG_DIR, "src");
+const WORKFLOW_TEST_DIR = path.join(WORKFLOW_PKG_DIR, "test");
+const WORKFLOW_ADAPTERS_DIR = path.join(WORKFLOW_DIR, "adapters");
 const CONTEXT_DIR = path.join(SRC_DIR, "context");
 const DELIVERY_DIR = path.join(SRC_DIR, "delivery");
 const SERVER_DIR = path.join(SRC_DIR, "server");
@@ -139,7 +143,7 @@ function extractModuleRefs(file: string): ModuleRef[] {
 /** 构建全仓 src/ 文件级有向依赖图，并计算任意起点的传递可达集（附最短路径供报错诊断）。 */
 function buildSrcImportGraph(): Map<string, string[]> {
   const graph = new Map<string, string[]>();
-  for (const file of [...listTsFiles(SRC_DIR), ...listTsFiles(GATEWAY_DIR)]) {
+  for (const file of [...listTsFiles(SRC_DIR), ...listTsFiles(GATEWAY_DIR), ...listTsFiles(WORKFLOW_DIR)]) {
     const edges: string[] = [];
     for (const ref of extractModuleRefs(file)) {
       const resolved = resolveLocalPath(file, ref.specifier);
@@ -245,6 +249,8 @@ test("编码规范 #4：全仓 Node 内置模块导入必须显式带 node: 前�
     ...listTsFiles(SRC_DIR),
     ...listTsFiles(GATEWAY_DIR),
     ...listTsFiles(GATEWAY_TEST_DIR),
+    ...listTsFiles(WORKFLOW_DIR),
+    ...listTsFiles(WORKFLOW_TEST_DIR),
     ...listTsFiles(path.join(ROOT, "test")),
     ...listTsFiles(path.join(ROOT, "scripts")),
     ...listTsFiles(WEB_SRC_DIR),
@@ -312,13 +318,49 @@ test("架构边界 #5：双域传递闭包零互引、两域禁导 src/api/types
   );
 });
 
-test("架构边界 #6：工作上下文传递闭包零网关依赖", () => {
+test("架构边界 #4b：packages/workflow 核心零飞书 / 零 Web / 零包外依赖，且主入口禁导 adapters/", () => {
+  const violations: string[] = [];
+  for (const file of listTsFiles(WORKFLOW_DIR)) {
+    const inAdapter = isInside(file, WORKFLOW_ADAPTERS_DIR);
+    for (const ref of extractModuleRefs(file)) {
+      const resolved = resolveLocalPath(file, ref.specifier);
+      if (resolved) {
+        if (inAdapter && isInside(resolved, SRC_DIR)) {
+          violations.push(`${relFromRoot(file)}:${ref.line} -> ${ref.specifier} (workflow adapters 禁止反向引用根 src/**)`);
+        }
+        if (!inAdapter && !isInside(resolved, WORKFLOW_DIR)) {
+          violations.push(`${relFromRoot(file)}:${ref.line} -> ${ref.specifier} (workflow 核心禁止引用 src/ 之外路径)`);
+        }
+        if (file === path.join(WORKFLOW_DIR, "index.ts") && isInside(resolved, WORKFLOW_ADAPTERS_DIR)) {
+          violations.push(`${relFromRoot(file)}:${ref.line} -> ${ref.specifier} (主入口禁导 adapters/)`);
+        }
+        if (!inAdapter && isInside(resolved, WORKFLOW_ADAPTERS_DIR)) {
+          violations.push(`${relFromRoot(file)}:${ref.line} -> ${ref.specifier} (核心模块禁导 adapters/)`);
+        }
+      }
+      if (!inAdapter && /(?:^|[\/@_-])(?:lark|feishu)/i.test(ref.specifier)) {
+        violations.push(`${relFromRoot(file)}:${ref.line} -> ${ref.specifier} (workflow 核心禁止飞书依赖)`);
+      }
+    }
+  }
+  for (const file of listTsFiles(WORKFLOW_TEST_DIR)) {
+    for (const ref of extractModuleRefs(file)) {
+      const resolved = resolveLocalPath(file, ref.specifier);
+      if (resolved && !isInside(resolved, WORKFLOW_PKG_DIR)) {
+        violations.push(`${relFromRoot(file)}:${ref.line} -> ${ref.specifier} (test 禁止引用包外路径)`);
+      }
+    }
+  }
+  assert.deepEqual(violations, [], `packages/workflow 独立 Headless 边界违例：\n${violations.join("\n")}`);
+});
+
+test("架构边界 #6：工作上下文传递闭包零网关与零工作流依赖", () => {
   const graph = buildSrcImportGraph();
   const violations: string[] = [];
   for (const file of listTsFiles(CONTEXT_DIR)) {
     const reach = reachableWithPath(graph, file);
     for (const [target, trail] of reach) {
-      if (isInside(target, GATEWAY_PKG_DIR)) {
+      if (isInside(target, GATEWAY_PKG_DIR) || isInside(target, WORKFLOW_PKG_DIR)) {
         violations.push(`${trail.map(relFromRoot).join(" -> ")}`);
         break;
       }
@@ -327,7 +369,7 @@ test("架构边界 #6：工作上下文传递闭包零网关依赖", () => {
   assert.deepEqual(
     violations,
     [],
-    `src/context/ 传递闭包禁止依赖 packages/feishu-gateway/：\n${violations.join("\n")}`,
+    `src/context/ 传递闭包禁止依赖 packages/feishu-gateway/ 或 packages/workflow/：\n${violations.join("\n")}`,
   );
 });
 
@@ -359,7 +401,8 @@ test("架构边界 #8：共享内核反向隔离（除 modules.ts 与 api/types.
       if (!resolved) continue;
       const inContext = isInside(resolved, CONTEXT_DIR);
       const inDelivery = isInside(resolved, DELIVERY_DIR);
-      if (!inContext && !inDelivery) continue;
+      const inWorkflow = isInside(resolved, WORKFLOW_PKG_DIR);
+      if (!inContext && !inDelivery && !inWorkflow) continue;
 
       if (file === MODULES_FILE && (resolved === CONTEXT_INDEX_FILE || resolved === DELIVERY_INDEX_FILE)) continue;
       if (file === API_TYPES_FILE && resolved === CONTEXT_TYPES_FILE && ref.typeOnly) continue;
@@ -370,21 +413,23 @@ test("架构边界 #8：共享内核反向隔离（除 modules.ts 与 api/types.
   assert.deepEqual(
     violations,
     [],
-    `共享内核禁止反向导入 src/context/** 或 src/delivery/**：\n${violations.join("\n")}`,
+    `共享内核禁止反向导入 src/context/**、src/delivery/** 或 packages/workflow/**：\n${violations.join("\n")}`,
   );
 });
 
 test("架构边界 #9：SQLite 表归属（ctx_* 仅限 src/context/**、gw_* 仅限 packages/feishu-gateway/src/**、零 signals 读写）与已下线 Web 路由清理", () => {
   const ctxViolations: string[] = [];
   const gwViolations: string[] = [];
+  const wfViolations: string[] = [];
   const signalsViolations: string[] = [];
   const removedRouteViolations: string[] = [];
   const CTX_TABLE_RE = /\bctx_[a-z][a-z0-9_]*\b/g;
-  const GW_TABLE_SQL_RE = /\b(?:FROM|INTO|UPDATE|DELETE\s+FROM|CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?|DROP\s+TABLE|ALTER\s+TABLE|ON)\s+gw_[a-z][a-z0-9_]*\b/gi;
+  const GW_TABLE_SQL_RE = /\b(?:FROM|INTO|UPDATE|DELETE\s+FROM|CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?|DROP\s+TABLE(?:\s+IF\s+EXISTS)?|ALTER\s+TABLE|JOIN|ON)\s+["'`]?gw_[a-z][a-z0-9_]*["'`]?\b/gi;
+  const WF_TABLE_SQL_RE = /\b(?:FROM|INTO|UPDATE|DELETE\s+FROM|CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?|DROP\s+TABLE(?:\s+IF\s+EXISTS)?|ALTER\s+TABLE|JOIN|ON)\s+["'`]?wf_[a-z][a-z0-9_]*["'`]?\b/gi;
   const SIGNALS_SQL_RE = /\b(?:FROM|INTO|UPDATE|DELETE\s+FROM|CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?|DROP\s+TABLE)\s+signals\b/gi;
   const REMOVED_WEB_LITERALS = ["/api/overview", "/api/dispatches", "/api/steps/", "/api/candidates", "DispatchesPage", "CandidatesPage"] as const;
 
-  for (const file of [...listTsFiles(SRC_DIR), ...listTsFiles(GATEWAY_DIR)]) {
+  for (const file of [...listTsFiles(SRC_DIR), ...listTsFiles(GATEWAY_DIR), ...listTsFiles(WORKFLOW_DIR)]) {
     const code = fs.readFileSync(file, "utf8");
     const rel = relFromRoot(file);
     if (!isInside(file, CONTEXT_DIR)) {
@@ -394,6 +439,10 @@ test("架构边界 #9：SQLite 表归属（ctx_* 仅限 src/context/**、gw_* �
     if (!isInside(file, GATEWAY_DIR)) {
       const gm = code.match(GW_TABLE_SQL_RE);
       if (gm) gwViolations.push(`${rel}: ${[...new Set(gm)].join(", ")}`);
+    }
+    if (!isInside(file, WORKFLOW_DIR)) {
+      const wm = code.match(WF_TABLE_SQL_RE);
+      if (wm) wfViolations.push(`${rel}: ${[...new Set(wm)].join(", ")}`);
     }
     const sm = code.match(SIGNALS_SQL_RE);
     if (sm) signalsViolations.push(`${rel}: ${[...new Set(sm)].join(", ")}`);
@@ -409,6 +458,7 @@ test("架构边界 #9：SQLite 表归属（ctx_* 仅限 src/context/**、gw_* �
 
   assert.deepEqual(ctxViolations, [], `ctx_* 表名仅允许出现在 src/context/**：\n${ctxViolations.join("\n")}`);
   assert.deepEqual(gwViolations, [], `gw_* 表仅允许出现在 packages/feishu-gateway/src/**：\n${gwViolations.join("\n")}`);
+  assert.deepEqual(wfViolations, [], `wf_* 表仅允许出现在 packages/workflow/src/**：\n${wfViolations.join("\n")}`);
   assert.deepEqual(signalsViolations, [], `src/** 禁止任何 signals 表 SQL 读写：\n${signalsViolations.join("\n")}`);
   assert.deepEqual(removedRouteViolations, [], `src/server/** 与 web/src/** 禁止残留已下线派单/候选页面与 API 路由：\n${removedRouteViolations.join("\n")}`);
 });
@@ -417,7 +467,7 @@ test("架构边界 #10：chat_session SQLite 表读写仅允许出现在 src/del
   const violations: string[] = [];
   const CHAT_SESSION_SQL_RE =
     /\b(?:FROM|INTO|UPDATE|DELETE\s+FROM|CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?|DROP\s+TABLE|ALTER\s+TABLE|ON)\s+chat_session\b/gi;
-  for (const file of [...listTsFiles(SRC_DIR), ...listTsFiles(GATEWAY_DIR)]) {
+  for (const file of [...listTsFiles(SRC_DIR), ...listTsFiles(GATEWAY_DIR), ...listTsFiles(WORKFLOW_DIR)]) {
     if (isInside(file, DELIVERY_DIR)) continue;
     const code = fs.readFileSync(file, "utf8");
     const m = code.match(CHAT_SESSION_SQL_RE);
@@ -434,40 +484,44 @@ function barePackageName(specifier: string): string {
   return specifier.split("/")[0]!;
 }
 
-test("架构边界 #11：已拆出子包依赖自包含且 CLI 可独立启动（feishu-gateway）", () => {
-  const gwPkg = JSON.parse(fs.readFileSync(path.join(GATEWAY_PKG_DIR, "package.json"), "utf8")) as {
-    dependencies?: Record<string, string>;
-    devDependencies?: Record<string, string>;
-  };
-  const gwDeps = new Set(Object.keys(gwPkg.dependencies ?? {}));
-  const gwAllDeps = new Set([...gwDeps, ...Object.keys(gwPkg.devDependencies ?? {})]);
-  const depViolations: string[] = [];
-
-  // 校验所有裸包名导入均显式声明在子包 package.json 且存在于子包自身 node_modules（防止向上回溯父目录 node_modules 遮蔽漏声明）
-  for (const [files, allowed, scopeLabel] of [
-    [listTsFiles(GATEWAY_DIR), gwDeps, "dependencies"],
-    [listTsFiles(GATEWAY_TEST_DIR), gwAllDeps, "dependencies/devDependencies"],
+test("架构边界 #11：已拆出子包依赖自包含且 CLI 可独立启动（feishu-gateway / workflow）", () => {
+  for (const [pkgDir, srcDir, testDir, binName] of [
+    [GATEWAY_PKG_DIR, GATEWAY_DIR, GATEWAY_TEST_DIR, "feishu-gateway"],
+    [WORKFLOW_PKG_DIR, WORKFLOW_DIR, WORKFLOW_TEST_DIR, "workflow"],
   ] as const) {
-    for (const file of files) {
-      for (const ref of extractModuleRefs(file)) {
-        if (resolveLocalPath(file, ref.specifier) !== undefined || ref.specifier.startsWith("node:")) continue;
-        const pkgName = barePackageName(ref.specifier);
-        if (!allowed.has(pkgName)) {
-          depViolations.push(`${relFromRoot(file)}:${ref.line} -> "${pkgName}" 未声明在 feishu-gateway ${scopeLabel}`);
-        } else if (!fs.existsSync(path.join(GATEWAY_PKG_DIR, "node_modules", ...pkgName.split("/")))) {
-          depViolations.push(`${relFromRoot(file)}:${ref.line} -> "${pkgName}" 缺失于 packages/feishu-gateway/node_modules`);
+    const pkg = JSON.parse(fs.readFileSync(path.join(pkgDir, "package.json"), "utf8")) as {
+      dependencies?: Record<string, string>;
+      devDependencies?: Record<string, string>;
+    };
+    const deps = new Set(Object.keys(pkg.dependencies ?? {}));
+    const allDeps = new Set([...deps, ...Object.keys(pkg.devDependencies ?? {})]);
+    const depViolations: string[] = [];
+    for (const [files, allowed, scopeLabel] of [
+      [listTsFiles(srcDir), deps, "dependencies"],
+      [listTsFiles(testDir), allDeps, "dependencies/devDependencies"],
+    ] as const) {
+      for (const file of files) {
+        for (const ref of extractModuleRefs(file)) {
+          if (resolveLocalPath(file, ref.specifier) !== undefined || ref.specifier.startsWith("node:")) continue;
+          const pkgName = barePackageName(ref.specifier);
+          if (!allowed.has(pkgName)) {
+            depViolations.push(`${relFromRoot(file)}:${ref.line} -> "${pkgName}" 未声明在 ${binName} ${scopeLabel}`);
+          } else if (!fs.existsSync(path.join(pkgDir, "node_modules", ...pkgName.split("/")))) {
+            depViolations.push(`${relFromRoot(file)}:${ref.line} -> "${pkgName}" 缺失于 ${relFromRoot(pkgDir)}/node_modules`);
+          }
         }
       }
     }
-  }
-  assert.deepEqual(depViolations, [], `feishu-gateway 独立依赖边界违例：\n${depViolations.join("\n")}`);
+    assert.deepEqual(depViolations, [], `${binName} 独立依赖边界违例：\n${depViolations.join("\n")}`);
 
-  const pkgBin = path.join(GATEWAY_PKG_DIR, "bin", "feishu-gateway");
-  const rootBin = path.join(ROOT, "bin", "feishu-gateway");
-  const outPkg = execFileSync(pkgBin, ["--help"], { cwd: GATEWAY_PKG_DIR, encoding: "utf8", timeout: 10_000 });
-  const outRoot = execFileSync(rootBin, ["--help"], { cwd: ROOT, encoding: "utf8", timeout: 10_000 });
-  assert.match(outPkg, /feishu-gateway/);
-  assert.equal(outRoot, outPkg);
+    const pkgBin = path.join(pkgDir, "bin", binName);
+    const outPkg = execFileSync(pkgBin, ["--help"], { cwd: pkgDir, encoding: "utf8", timeout: 10_000 });
+    assert.match(outPkg, new RegExp(binName));
+    if (binName === "feishu-gateway") {
+      const outRoot = execFileSync(path.join(ROOT, "bin", "feishu-gateway"), ["--help"], { cwd: ROOT, encoding: "utf8", timeout: 10_000 });
+      assert.equal(outRoot, outPkg);
+    }
+  }
 
   const rootPkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")) as {
     dependencies?: Record<string, string>;

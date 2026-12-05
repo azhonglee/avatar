@@ -2,17 +2,26 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import type { App } from "../app.ts";
-import { repoSpec, type Config } from "../config.ts";
-import { notify, sendFile } from "../effects.ts";
-import { checkpoint, type Ctx, type Handler } from "../engine.ts";
-import { acpxSessionRef, loadPrompt, parseAcpxSessionRef, retireAcpxSession, runHarness, supportsAcpxSession, type AcpxSessionRef } from "../harness.ts";
-import type { Effect, Ledger, NotifyKind, Patch, WorkItem } from "../ledger.ts";
-import type { Store } from "../store.ts";
-import type { SourceRef } from "../sync.ts";
-import { errMsg, log, render, runProcess, truncate } from "../util.ts";
 import { buildDispatchPatchAttachment, buildOverflowCheckEffects, readDispatchDiffStat } from "./attachments.ts";
-import { resolveRoleHarness } from "./chat-sessions.ts";
+import { resolveRepoSpec } from "./config.ts";
+import { errMsg, loadWorkflowPrompt, log, render, runProcess, truncate } from "./core/util.ts";
+import {
+  wfCheckpoint,
+  wfNotify,
+  wfSendFile,
+  type AcpxSessionRef,
+  type AgentRunner,
+  type NotifyKind,
+  type SourceRef,
+  type WorkflowConfig,
+  type WorkflowCtx,
+  type WorkflowEffect,
+  type WorkflowHandler,
+  type WorkflowKvPort,
+  type WorkflowLedgerPort,
+  type WorkflowPatch,
+  type WorkflowWorkItem,
+} from "./types.ts";
 
 export interface DispatchTask {
   guid: string;
@@ -195,21 +204,24 @@ export function idleWorkerSessionReusable(
 const releasedKey = (name: string) => `dispatch.worker_session_released.${name}`;
 
 /** 主人已人工确认该执行者会话已结束（经 dispatch.release_session 命令登记），不再继承、不再要求退役成功。 */
-export function workerSessionReleased(store: Store, name: string): boolean {
+export function workerSessionReleased(store: Pick<WorkflowKvPort, "get">, name: string): boolean {
   return !!store.get(releasedKey(name));
 }
 
 /** 上一项派单终态时仍带着无法确认已停止的执行者会话：新派单（同 ref、同工作区）继承它，动工作区前先退役。 */
-function inheritUnretiredSession(last: WorkItem<DispatchPayload> | undefined, store: Store): Pick<DispatchPayload, "worker_session"> {
+function inheritUnretiredSession(last: WorkflowWorkItem<DispatchPayload> | undefined, store: Pick<WorkflowKvPort, "get">): Pick<DispatchPayload, "worker_session"> {
   const ws = last?.payload?.worker_session;
   return ws?.inflight && !workerSessionReleased(store, ws.name) ? { worker_session: ws } : {};
 }
 
-function unretiredSessionText(name: string, id: string): string {
+function unretiredSessionText(name: string, id: string, cliPrefix: "pa" | "workflow" = "pa"): string {
+  const hint =
+    cliPrefix === "workflow"
+      ? `执行 workflow release-session ${id}`
+      : `在卡片点「已确认会话已结束」或执行 pa command dispatch.release_session '{"id":"${id}"}'`;
   return (
     `无法确认执行者会话 ${name} 已停止（acpx sessions close 未成功），为避免旧执行者与新一轮同时改动工作区，未继续执行。` +
-    `重试前会先再次尝试关闭它；若一直无法关闭，请人工确认该会话的 acpx 进程已结束后，在卡片点「已确认会话已结束」` +
-    `或执行 pa command dispatch.release_session '{"id":"${id}"}'，再重试`
+    `重试前会先再次尝试关闭它；若一直无法关闭，请人工确认该会话的 acpx 进程已结束后，${hint}，再重试`
   );
 }
 
@@ -218,47 +230,49 @@ export function newWorkerSessionName(guid: string): string {
   return `pa-${dispatchShortId(guid)}-${randomUUID().replace(/-/g, "").slice(0, 6)}`;
 }
 
-/** 在当前 SQLite 事务内原子递增并返回 `kv['delivery.rev']` 单调修订号。 */
-export function nextDeliveryRevInTx(store: Store): number {
-  const row = store.db.prepare("SELECT v FROM kv WHERE k = 'delivery.rev'").get() as { v: string } | undefined;
-  const next = (Number(row?.v ?? 0) || 0) + 1;
-  store.db.prepare("INSERT OR REPLACE INTO kv (k, v) VALUES ('delivery.rev', ?)").run(String(next));
-  return next;
+/** 在当前 SQLite 事务内原子递增并返回 `delivery.rev` 单调修订号。 */
+export function nextWorkflowDeliveryRevInTx(kv: Pick<WorkflowKvPort, "nextDeliveryRevInTx">): number {
+  return kv.nextDeliveryRevInTx();
 }
 
-type Item = WorkItem<DispatchPayload>;
-
-const dispatchers = new WeakMap<App, Dispatcher>();
-export function setDeliveryDispatcher(app: App, d: Dispatcher): void {
-  dispatchers.set(app, d);
-}
-export function getDeliveryDispatcher(app: App): Dispatcher | undefined {
-  return dispatchers.get(app);
-}
+type Item = WorkflowWorkItem<DispatchPayload>;
 
 /**
- * 派单：queued → executing(第 n 轮) → verifying(第 n 轮) → [executing(n+1) | 终态]
- * 终态：accepted（通过）/ unverified（未验证）/ needs_human（需人工介入）/ errored（执行出错）/ cancelled（已取消）
+ * 派单状态机（通道无关 Headless 核心）：
+ *   queued → executing(第 n 轮) → verifying(第 n 轮) → [executing(n+1) | 终态]
+ *   终态：accepted（通过）/ unverified（未验证）/ needs_human（需人工介入）/ errored（执行出错）/ cancelled（已取消）
  *
- * 每一步结束都用 ledger.transition 持久化；崩溃后从当前状态与检查点继续。
- * 进度与结果通过飞书交互卡片原地刷新；终态自动把完整 .patch 与超长报告作为文件发往主人私聊。
+ * 每一步结束都经 ledger.transition 持久化；崩溃后从当前状态与检查点继续。
  */
 export class Dispatcher {
-  cfg: Config;
-  ledger: Ledger;
-  store: Store;
+  private readonly readCfg: () => WorkflowConfig;
+  ledger: WorkflowLedgerPort;
+  store: WorkflowKvPort;
+  runner: AgentRunner;
+  promptLoader: (name: string) => string;
   /**
    * 每次运行 harness 之前调用：返回非空字符串表示不能继续（如超出预算），派单收尾为“需人工介入”。
-   * 由用量模块通过 app.ext.usage.checkDispatchBudget 提供。
    */
-  guard?: (it: WorkItem<DispatchPayload>) => string | undefined;
-  /** 可选：判断交互卡片服务是否已启动且启用（与 ContextService.cardsOn 保持一致，避免热切换 cards.enabled 时漏通知或重复通知）。 */
+  guard?: (it: WorkflowWorkItem<DispatchPayload>) => string | undefined;
+  /** 可选：判断交互卡片服务是否已启动且启用，避免热切换时漏通知或重复通知。 */
   cardsEnabled?: () => boolean;
 
-  constructor(cfg: Config, ledger: Ledger, store: Store) {
-    this.cfg = cfg;
+  constructor(
+    cfg: WorkflowConfig | (() => WorkflowConfig),
+    ledger: WorkflowLedgerPort,
+    store: WorkflowKvPort,
+    runner: AgentRunner,
+    opts: { promptLoader?: (name: string) => string } = {},
+  ) {
+    this.readCfg = typeof cfg === "function" ? cfg : () => cfg;
     this.ledger = ledger;
     this.store = store;
+    this.runner = runner;
+    this.promptLoader = opts.promptLoader ?? loadWorkflowPrompt;
+  }
+
+  get cfg(): WorkflowConfig {
+    return this.readCfg();
   }
 
   /**
@@ -282,7 +296,7 @@ export class Dispatcher {
     const res = this.ledger.tx(() => {
       const existing = this.ledger.latest<DispatchPayload>("dispatch", ref);
       if (existing && !existing.terminal) return { id: existing.id, reused: true };
-      const rev = nextDeliveryRevInTx(this.store);
+      const rev = this.store.nextDeliveryRevInTx();
       let id = `dispatch:${ref}:${Date.now()}`;
       if (this.ledger.get(id)) id = `${id}-${randomUUID().slice(0, 4)}`;
       const added = this.ledger.enqueueInTx({
@@ -342,7 +356,7 @@ export class Dispatcher {
     const id = this.ledger.tx(() => {
       const last = this.ledger.latest<DispatchPayload>("dispatch", ref);
       if (last && !last.terminal) throw new Error("该任务已有进行中的派单，请先取消或等它结束");
-      const rev = nextDeliveryRevInTx(this.store);
+      const rev = this.store.nextDeliveryRevInTx();
       let nextId = `dispatch:${ref}:${Date.now()}`;
       if (this.ledger.get(nextId)) nextId = `${nextId}-${randomUUID().slice(0, 4)}`;
       const p = last?.payload;
@@ -373,7 +387,7 @@ export class Dispatcher {
    * 主人人工确认某项终态派单记录的执行者会话已结束（acpx 进程已不在、不会再改工作区）后登记：重试 / 同 ref 新派单不再继承它，
    * 已继承它的派单重入时也不再要求退役成功。只经 dispatch.release_session 命令调用（审计 + 卡片二次确认）。
    */
-  releaseWorkerSession(w: WorkItem<DispatchPayload>): string {
+  releaseWorkerSession(w: WorkflowWorkItem<DispatchPayload>): string {
     const ws = w.payload.worker_session;
     if (!ws?.inflight) throw new Error("该派单没有未确认停止的执行者会话");
     this.store.set(releasedKey(ws.name), String(Date.now()));
@@ -382,13 +396,12 @@ export class Dispatcher {
     return ws.name;
   }
 
-  handler(): Handler<DispatchPayload> {
+  handler(): WorkflowHandler<DispatchPayload> {
     return {
       kind: "dispatch",
-      concurrency: this.cfg.delivery.dispatch.max_parallel,
-      maxAttempts: this.cfg.delivery.dispatch.max_attempts,
+      concurrency: this.cfg.dispatch.max_parallel,
+      maxAttempts: this.cfg.dispatch.max_attempts,
       run: (item, ctx) => this.advance(item, ctx),
-      // 落 errored 之前（仍持租约、副作用不进事务）退役执行者会话，并把结果写回 payload，让终态如实反映是否确认停止
       beforeExhausted: async (item) => {
         if (!item.payload.worker_session) return;
         const r = await this.retireWorkerSession(item.payload);
@@ -398,10 +411,11 @@ export class Dispatcher {
     };
   }
 
-  private exhaustedPatch(item: Item, err: string): { patch: Patch<DispatchPayload>; effects: Effect[] } {
+  private exhaustedPatch(item: Item, err: string): { patch: WorkflowPatch<DispatchPayload>; effects: WorkflowEffect[] } {
     const ws = item.payload.worker_session;
     // beforeExhausted 未能确认关闭仍在执行的会话：如实落 session_unretired，并把会话名写进错误与通知
-    const unretired = ws?.inflight ? unretiredSessionText(ws.name, item.id) : "";
+    const cliPrefix = this.cfg.cliPrefix === "workflow" ? "workflow" : "pa";
+    const unretired = ws?.inflight ? unretiredSessionText(ws.name, item.id, cliPrefix) : "";
     const error = unretired ? `${unretired}\n最后的错误：${err}` : undefined;
     return {
       patch: {
@@ -409,7 +423,7 @@ export class Dispatcher {
         outcome: "errored",
         reason: unretired ? "session_unretired" : "errored",
         ...(error ? { error } : {}),
-        payload: { ...item.payload, delivery_rev: nextDeliveryRevInTx(this.store) },
+        payload: { ...item.payload, delivery_rev: this.store.nextDeliveryRevInTx() },
       },
       effects: this.fallbackNotify(
         `❌ 派单执行出错：${item.payload.summary || item.id}\nID：\`${item.id}\`\n${unretired ? `${unretired}\n` : ""}错误：${truncate(err, 400)}`,
@@ -427,13 +441,13 @@ export class Dispatcher {
   ): Promise<{ cancelled: boolean; closed: boolean } | undefined> {
     const ws = p.worker_session;
     if (!ws) return undefined;
-    const ref = parseAcpxSessionRef(ws);
-    if (!ref) {
-      log("error", "执行者会话记录不完整，无法退役", { task: p.summary, session: ws.name });
+    const ref = this.runner.parseNamedSession ? this.runner.parseNamedSession(ws) : undefined;
+    if (!ref || !this.runner.retireSession) {
+      log("error", "执行者会话记录不完整或 runner 不支持退役，无法确认停止", { task: p.summary, session: ws.name });
       return { cancelled: false, closed: false };
     }
     try {
-      const r = await retireAcpxSession(this.cfg, ref);
+      const r = await this.runner.retireSession(ref);
       log(r.cancelled || r.closed ? "info" : "warn", "退役执行者会话", { task: p.summary, session: ref.name, ...r });
       return r;
     } catch (e) {
@@ -450,7 +464,7 @@ export class Dispatcher {
    * 或另起执行者。已取消或已是最后一次尝试时直接落 errored(session_unretired)（不再交给引擎重领 / 耗尽后重复退役），
    * 会话名写进错误与通知，由主人人工核实；之后的重新派单会继承该会话并再次先退役。
    */
-  private async retireStaleWorkerSession(it: Item, ctx: Ctx): Promise<Item> {
+  private async retireStaleWorkerSession(it: Item, ctx: WorkflowCtx): Promise<Item> {
     const ws = it.payload.worker_session;
     if (!ws?.inflight) return it;
     if (workerSessionReleased(this.store, ws.name)) {
@@ -459,10 +473,10 @@ export class Dispatcher {
     }
     const r = await this.retireWorkerSession(it.payload);
     if (r && !r.closed) {
-      const why = unretiredSessionText(ws.name, it.id);
+      const why = unretiredSessionText(ws.name, it.id, this.cfg.cliPrefix === "workflow" ? "workflow" : "pa");
       // 已取消的派单：引擎对“已取消 + 中止”的失败会退回尝试次数并立即重领，抛错会无限循环且永不落终态。
       // 最后一次尝试：与引擎判定耗尽用同一个上限（注册时的值），避免热改配置后两处不一致。
-      const maxAttempts = ctx.maxAttempts ?? this.cfg.delivery.dispatch.max_attempts;
+      const maxAttempts = ctx.maxAttempts ?? this.cfg.dispatch.max_attempts;
       if (this.ledger.isCancelled(it.id) || ctx.attempt >= maxAttempts) {
         this.finish(it, "errored", "session_unretired", [], { ...it.payload, feedback: why }, why);
         return this.ledger.get<DispatchPayload>(it.id)!;
@@ -474,9 +488,9 @@ export class Dispatcher {
   }
 
   /** cards.enabled=false（或卡片服务未注册）时以普通私信（notify）承接派单关键节点反馈；开启卡片时交由派单卡片原地刷新不重复刷屏。 */
-  private fallbackNotify(markdown: string, kind: NotifyKind): Effect[] {
-    const cardsOn = this.cardsEnabled ? this.cardsEnabled() : this.cfg.cards.enabled;
-    return cardsOn ? [] : [notify(markdown, kind)];
+  private fallbackNotify(markdown: string, kind: NotifyKind): WorkflowEffect[] {
+    const cardsOn = this.cardsEnabled ? this.cardsEnabled() : Boolean(this.cfg.cardsEnabled);
+    return cardsOn ? [] : [wfNotify(markdown, kind)];
   }
 
   private formatTerminalFallbackNotify(it: Item, state: string, reason: string, p: DispatchPayload): string {
@@ -493,7 +507,11 @@ export class Dispatcher {
     if (p.feedback && (state === "needs_human" || reason === "session_unretired")) lines.push(`说明：${truncate(p.feedback.trim(), 400)}`);
     if (p.diff_stat) lines.push(`改动概览：\n\`\`\`\n${truncate(p.diff_stat.trim(), 800)}\n\`\`\``);
     if (p.branch && ["accepted", "unverified", "needs_human"].includes(state)) {
-      lines.push(`终端审阅：\`pa delivery diff ${it.id}\` · 合并/提 PR：\`pa command delivery.merge_local '{"id":"${it.id}"}'\``);
+      const reviewCmd =
+        this.cfg.cliPrefix === "workflow"
+          ? `终端审阅：\`workflow diff ${it.id}\` · 合并/提 PR：\`workflow merge ${it.id}\``
+          : `终端审阅：\`pa delivery diff ${it.id}\` · 合并/提 PR：\`pa command delivery.merge_local '{"id":"${it.id}"}'\``;
+      lines.push(reviewCmd);
     }
     return lines.join("\n");
   }
@@ -502,7 +520,7 @@ export class Dispatcher {
     return path.join(this.cfg.dataDir, "runs", dispatchShortId(ref));
   }
 
-  async advance(start: Item, ctx: Ctx): Promise<void> {
+  async advance(start: Item, ctx: WorkflowCtx): Promise<void> {
     await this.advanceSteps(start, ctx);
     // 落到终态（通过 / 需人工 / 已取消等）后关闭空闲的执行者会话；未到终态（中止、失去租约、待重试）时保留，由重入逻辑决定续接或换新。
     // session_unretired 刚刚退役失败，不立刻重复等待（会话记录保留给重新派单再退役）。
@@ -510,7 +528,7 @@ export class Dispatcher {
     if (cur?.terminal && cur.reason !== "session_unretired" && cur.payload.worker_session) await this.retireWorkerSession(cur.payload);
   }
 
-  private async advanceSteps(start: Item, ctx: Ctx): Promise<void> {
+  private async advanceSteps(start: Item, ctx: WorkflowCtx): Promise<void> {
     let it = await this.retireStaleWorkerSession(start, ctx);
     if (it.terminal) return;
     for (;;) {
@@ -518,7 +536,7 @@ export class Dispatcher {
         this.finish(it, "cancelled", "cancelled", []);
         return;
       }
-      checkpoint(ctx);
+      wfCheckpoint(ctx);
       if ((it.state === "executing" || it.state === "verifying") && this.guard) {
         const why = this.guard(it);
         if (why) {
@@ -534,7 +552,7 @@ export class Dispatcher {
     }
   }
 
-  private finish(it: Item, state: string, reason: string, effects: Effect[], payload?: DispatchPayload, error?: string): void {
+  private finish(it: Item, state: string, reason: string, effects: WorkflowEffect[], payload?: DispatchPayload, error?: string): void {
     const finalPayload = payload ?? it.payload;
     const notifyKind: NotifyKind = state === "errored" ? "failure" : "result";
     const allEffects = [...effects, ...this.fallbackNotify(this.formatTerminalFallbackNotify(it, state, reason, finalPayload), notifyKind)];
@@ -545,7 +563,7 @@ export class Dispatcher {
         outcome: state,
         reason,
         ...(error ? { error } : {}),
-        payload: { ...finalPayload, delivery_rev: nextDeliveryRevInTx(this.store) },
+        payload: { ...finalPayload, delivery_rev: this.store.nextDeliveryRevInTx() },
       },
       effects: allEffects,
     }));
@@ -560,7 +578,10 @@ export class Dispatcher {
       description: it.payload.description ?? "",
     };
     const override = it.payload.harness_override && this.cfg.harnesses[it.payload.harness_override] ? it.payload.harness_override : undefined;
-    const harness = resolveRoleHarness(this.cfg, "worker", override ?? parseHarness(t, Object.keys(this.cfg.harnesses)));
+    const explicitHarness = override ?? parseHarness(t, Object.keys(this.cfg.harnesses));
+    const harness = this.runner.resolveRoleHarness
+      ? this.runner.resolveRoleHarness("worker", explicitHarness)
+      : (explicitHarness || this.cfg.roles.worker || this.cfg.dispatch.default_harness || this.cfg.roles.brain);
     const reviewer = pickReviewer(this.cfg.roles, harness);
     const prev = it.payload.redispatch_of ? this.ledger.get<DispatchPayload>(it.payload.redispatch_of)?.payload : undefined;
     const ws = await this.prepareWorkspace(t, prev, it.payload.repo_override);
@@ -576,7 +597,7 @@ export class Dispatcher {
       branch: ws.branch,
       base: ws.base,
       round: 1,
-      maxRounds: 1 + this.cfg.delivery.dispatch.fix_rounds,
+      maxRounds: 1 + this.cfg.dispatch.fix_rounds,
       checkpoints: {},
       report: "",
       feedback: it.payload.initial_feedback ?? "",
@@ -594,31 +615,25 @@ export class Dispatcher {
       "progress",
     );
     return this.ledger.transitionWith(it, () => ({
-      patch: { state: "executing", payload: { ...basePayload, delivery_rev: nextDeliveryRevInTx(this.store) } },
+      patch: { state: "executing", payload: { ...basePayload, delivery_rev: this.store.nextDeliveryRevInTx() } },
       effects: startEffects,
     }));
   }
 
   /** executing：在本轮检查点上运行 worker；成功则提交本轮改动，进入 verifying。 */
-  private async execute(it: Item, ctx: Ctx): Promise<Item> {
+  private async execute(it: Item, ctx: WorkflowCtx): Promise<Item> {
     let p = it.payload;
     const round = String(p.round);
-    // 执行者会话（实验开关）。被中断的 inflight 会话已在 advanceSteps 入口 fail-closed 退役；
-    // 这里只处理开关被热关闭：上一轮的会话此刻空闲（不在跑提示词），尽力关闭后改走无状态 exec。
-    // 以及 harness 配置变了（agent / agentCommand / extraArgs，冷配置重启后生效）：续接轮的 ensure 与提示词会按当前配置发出，
-    // 与账本里记录的建会话身份不一致，会悄悄另建一个会话、退役时却找错对象，因此同样关闭旧会话后换新会话。
-    const wantSession = this.cfg.delivery.dispatch.worker_session && supportsAcpxSession(this.cfg, p.harness);
-    const curRef = wantSession ? acpxSessionRef(this.cfg, p.harness, p.cwd, "probe") : undefined;
-    // 会话身份日后无法安全还原（如 agent 以 - 开头、agentCommand 全空白）时不建会话、回退无状态 exec：
-    // 必须在落 inflight 之前判定，否则建会话被拒后会留下一个“关不掉”的记录，把派单卡进 session_unretired
-    const useSession = !!curRef && !!parseAcpxSessionRef(curRef);
+    const wantSession = Boolean(this.cfg.dispatch.worker_session && this.runner.supportsNamedSession?.(p.harness));
+    const curRef = wantSession ? this.runner.prepareNamedSession?.({ harness: p.harness, name: "probe", cwd: p.cwd }) : undefined;
+    const useSession = !!curRef && Boolean(this.runner.parseNamedSession?.(curRef)) && Boolean(this.runner.retireSession);
     if (curRef && !useSession) log("warn", "执行者 harness 的 acpx 会话身份无法安全还原，本轮回退为无状态调用", { task: p.summary, harness: p.harness });
     let ws = p.worker_session;
     if (ws && !idleWorkerSessionReusable(ws, { useSession, cwd: p.cwd, ref: curRef })) {
       await this.retireWorkerSession(p);
       ws = undefined;
     }
-    checkpoint(ctx);
+    wfCheckpoint(ctx);
     if (p.base) {
       const cp = p.checkpoints[round];
       if (cp) {
@@ -633,7 +648,12 @@ export class Dispatcher {
       }
     }
     if (useSession) {
-      ws = ws ? { ...ws, inflight: true } : { ...acpxSessionRef(this.cfg, p.harness, p.cwd, newWorkerSessionName(p.guid)), turns: 0, inflight: true };
+      if (ws) {
+        ws = { ...ws, inflight: true };
+      } else {
+        const prepared = this.runner.prepareNamedSession?.({ harness: p.harness, name: newWorkerSessionName(p.guid), cwd: p.cwd });
+        if (prepared) ws = { ...prepared, turns: 0, inflight: true };
+      }
     }
     if (ws !== p.worker_session) {
       p = { ...p, worker_session: ws };
@@ -642,16 +662,14 @@ export class Dispatcher {
     // 续接会话的返工轮只发审查意见：执行者仍记得任务、上一轮的思路与改动
     const prompt =
       ws && ws.turns > 0
-        ? render(loadPrompt("worker-followup.md"), {
+        ? render(this.promptLoader("worker-followup.md"), {
             round,
             cwd: p.cwd,
-            // 万一 acpx 未能续接原会话（owner 过期且适配器不支持 session/load 时可能悄悄新建会话），执行者仍有任务原文可依
             summary: p.summary.replace(/^\s*\[[\w-]+\]\s*/, ""),
-            // 不截断：owner 空闲 TTL（默认 300 秒）可能短于校验 + 审查耗时，适配器不支持 session/load 时这里是唯一的任务原文
             description: p.description,
             feedback: p.feedback || "（无）",
           })
-        : render(loadPrompt("worker.md"), {
+        : render(this.promptLoader("worker.md"), {
             summary: p.summary.replace(/^\s*\[[\w-]+\]\s*/, ""),
             description:
               p.task_kind === "dev"
@@ -661,25 +679,31 @@ export class Dispatcher {
             feedback: p.feedback || "（无）",
           });
     const logFile = path.join(this.logDir(p.guid), `worker-${round}-${ctx.attempt}.log`);
-    const step = this.ledger.startStep({ work_id: it.id, name: `worker#${round}`, harness: p.harness, log: logFile });
-    // 登记本步骤使用的会话：`pa stop` 超时强杀时据此对脱离的 owner 执行 cancel/close（进程组清理覆盖不到它）
-    const stepRef = ws && parseAcpxSessionRef(ws);
+    const stepName = `worker#${round}`;
+    const step = this.ledger.startStep({ work_id: it.id, name: stepName, harness: p.harness, log: logFile });
+    const stepRef = ws ? this.runner.parseNamedSession?.(ws) : undefined;
     if (stepRef) this.ledger.setStepSession(step, JSON.stringify(stepRef));
-    let r: Awaited<ReturnType<typeof runHarness>>;
+    let r: Awaited<ReturnType<AgentRunner["run"]>>;
     try {
-      r = await runHarness(this.cfg, {
+      r = await this.runner.run({
         harness: p.harness,
+        role: "worker",
         prompt,
-        ...(ws ? { session: ws.name } : {}),
+        ...(ws ? { session: { key: ws.name, mode: "named" as const } } : {}),
         cwd: p.cwd,
         tools: "write",
         requireWrite: true,
-        lark: "agent",
-        timeoutSec: this.cfg.delivery.dispatch.timeout_sec,
+        guardMode: "agent",
+        timeoutSec: this.cfg.dispatch.timeout_sec,
         logFile,
         signal: ctx.signal,
         onSpawn: (pid) => this.ledger.setStepPid(step, pid),
         stepId: step,
+        workId: it.id,
+        workKind: "dispatch",
+        workRef: it.ref,
+        workSummary: p.summary,
+        stepName,
       });
     } catch (e) {
       this.ledger.endStep(step, "failed", truncate(errMsg(e), 500));
@@ -690,7 +714,7 @@ export class Dispatcher {
       this.ledger.endStep(step, "failed", r.aborted ? "中止" : truncate(report, 500));
       // runHarness 已在非成功结束时退役会话；确认关闭（owner 已结束）则清掉记录，重入时直接回检查点，不必再等一次退役
       if (ws && r.sessionClosed) it = this.ledger.transition(it, { payload: { ...p, worker_session: undefined } });
-      checkpoint(ctx);
+      wfCheckpoint(ctx);
       throw new Error(`${p.harness} 执行失败（exit ${r.exitCode}${r.timedOut ? "，超时" : ""}）：${truncate(report, 800)}`);
     }
     let checkpoints = p.checkpoints;
@@ -702,12 +726,12 @@ export class Dispatcher {
     this.ledger.endStep(step, "ok", truncate(report, 500));
     const worker_session = ws ? { ...ws, turns: ws.turns + 1, inflight: false } : undefined;
     return this.ledger.transitionWith(it, () => ({
-      patch: { state: "verifying", payload: { ...p, checkpoints, report, worker_session, delivery_rev: nextDeliveryRevInTx(this.store) } },
+      patch: { state: "verifying", payload: { ...p, checkpoints, report, worker_session, delivery_rev: this.store.nextDeliveryRevInTx() } },
     }));
   }
 
   /** verifying：先确保 worktree 回到本轮已提交的干净基线（防止崩溃前审查或校验残留）→ 确定性校验 → LLM 审查 → 验收关卡决定下一步。 */
-  private async verify(it: Item, ctx: Ctx): Promise<Item> {
+  private async verify(it: Item, ctx: WorkflowCtx): Promise<Item> {
     const p = it.payload;
     const expectedHead = p.base ? p.checkpoints[`verified:${p.round}`] : undefined;
     if (p.base && expectedHead) {
@@ -732,30 +756,31 @@ export class Dispatcher {
     if (p.verify) checks.push(await this.runVerifyCommand(it, ctx));
     // 确定性校验没过就不必再花钱审查，直接返工
     if (p.reviewer && !checks.some((c) => c.status === "fail")) checks.push(await this.runReview(it, ctx));
-    checkpoint(ctx);
+    wfCheckpoint(ctx);
 
-    const d = decideRound(p.round, p.maxRounds, checks, this.cfg.delivery.acceptance.on_unverified);
+    const d = decideRound(p.round, p.maxRounds, checks, this.cfg.acceptance.on_unverified);
     const history = [...p.history, { round: p.round, checks }];
 
     if (d.next === "rework") {
       const feedback = checks.filter((c) => c.status === "fail").map((c) => `### ${c.name}\n${c.detail}`).join("\n\n");
       return this.ledger.transitionWith(it, () => ({
-        patch: { state: "executing", payload: { ...p, history, round: p.round + 1, feedback, delivery_rev: nextDeliveryRevInTx(this.store) } },
+        patch: { state: "executing", payload: { ...p, history, round: p.round + 1, feedback, delivery_rev: this.store.nextDeliveryRevInTx() } },
       }));
     }
 
     // 终态前采集 diff --stat 并原子生成 .patch 与超长报告文件发送副作用（同事务落库，绝不漏发）
     const diff_stat = p.base ? await readDispatchDiffStat(p.cwd, p.base) : "";
-    const terminalEffects: Effect[] = [];
+    const terminalEffects: WorkflowEffect[] = [];
     const attachments: string[] = [];
+    const cliPrefix = this.cfg.cliPrefix === "workflow" ? "workflow" : "pa";
     if (p.base && p.cwd && fs.existsSync(p.cwd)) {
-      const patch = await buildDispatchPatchAttachment(this.cfg.dataDir, it.id, p.cwd, p.base);
+      const patch = await buildDispatchPatchAttachment(this.cfg.dataDir, it.id, p.cwd, p.base, "", cliPrefix);
       if (patch) {
-        terminalEffects.push(sendFile(patch.relPath, patch.filename, "result"));
+        terminalEffects.push(wfSendFile(patch.relPath, patch.filename, "result"));
         attachments.push(patch.filename);
       }
     }
-    const overflow = buildOverflowCheckEffects(this.cfg.dataDir, it.id, checks, "result");
+    const overflow = buildOverflowCheckEffects(this.cfg.dataDir, it.id, checks, "result", cliPrefix);
     terminalEffects.push(...overflow.effects);
     attachments.push(...overflow.filenames);
 
@@ -775,7 +800,7 @@ export class Dispatcher {
     return this.ledger.get<DispatchPayload>(it.id)!;
   }
 
-  private async runVerifyCommand(it: Item, ctx: Ctx): Promise<CheckResult> {
+  private async runVerifyCommand(it: Item, ctx: WorkflowCtx): Promise<CheckResult> {
     const p = it.payload;
     const name = `校验命令 \`${p.verify}\``;
     fs.mkdirSync(this.logDir(p.guid), { recursive: true });
@@ -784,43 +809,45 @@ export class Dispatcher {
     try {
       const r = await runProcess("bash", ["-lc", p.verify], {
         cwd: p.cwd,
-        timeoutMs: this.cfg.delivery.acceptance.verify_timeout_sec * 1000,
+        timeoutMs: this.cfg.acceptance.verify_timeout_sec * 1000,
         group: true,
         signal: ctx.signal,
         onSpawn: (pid) => this.ledger.setStepPid(step, pid),
       });
       const out = `${r.stdout}\n${r.stderr}`.trim();
       fs.writeFileSync(logFile, `# exit=${r.code} timedOut=${r.timedOut}\n${out}`);
-      checkpoint(ctx);
+      wfCheckpoint(ctx);
       const ok = r.code === 0 && !r.timedOut;
       this.ledger.endStep(step, ok ? "ok" : "failed", `exit ${r.code}`);
       const detail = ok ? "通过" : `${r.timedOut ? "超时" : `退出码 ${r.code}`}，输出末尾：\n${out.slice(-8000)}`;
       return { kind: "command", name, status: ok ? "pass" : "fail", detail };
     } catch (e) {
       this.ledger.endStep(step, "failed", String(e));
-      checkpoint(ctx);
+      wfCheckpoint(ctx);
       return { kind: "command", name, status: "error", detail: `无法运行：${String(e)}` };
     }
   }
 
   /** LLM 交叉审查；审查器故障会重试，仍失败返回 error（不是 fail）。 */
-  private async runReview(it: Item, ctx: Ctx): Promise<CheckResult> {
+  private async runReview(it: Item, ctx: WorkflowCtx): Promise<CheckResult> {
     const p = it.payload;
     const name = `${p.reviewer} 审查`;
     fs.mkdirSync(this.logDir(p.guid), { recursive: true });
     const diff = p.base ? await gitDiff(p.cwd, p.base) : "";
     let lastErr = "";
-    for (let i = 0; i <= this.cfg.delivery.acceptance.review_retries; i++) {
-      checkpoint(ctx);
+    for (let i = 0; i <= this.cfg.acceptance.review_retries; i++) {
+      wfCheckpoint(ctx);
       const before = p.base ? await gitWorktreeSnapshot(p.cwd) : undefined;
       const logFile = path.join(this.logDir(p.guid), `review-${p.round}-${ctx.attempt}-${i + 1}.log`);
-      const step = this.ledger.startStep({ work_id: it.id, name: `review#${p.round}`, harness: p.reviewer, log: logFile });
-      let rv: Awaited<ReturnType<typeof runHarness>>;
+      const stepName = `review#${p.round}`;
+      const step = this.ledger.startStep({ work_id: it.id, name: stepName, harness: p.reviewer, log: logFile });
+      let rv: Awaited<ReturnType<AgentRunner["run"]>>;
       let dirtyErr = "";
       try {
-        rv = await runHarness(this.cfg, {
+        rv = await this.runner.run({
           harness: p.reviewer,
-          prompt: render(loadPrompt("review.md"), {
+          role: "reviewer",
+          prompt: render(this.promptLoader("review.md"), {
             summary: p.summary,
             description: p.description,
             report: truncate(p.report, 8000),
@@ -828,12 +855,17 @@ export class Dispatcher {
           }),
           cwd: p.cwd,
           tools: "write",
-          lark: "agent",
-          timeoutSec: this.cfg.delivery.acceptance.review_timeout_sec,
+          guardMode: "agent",
+          timeoutSec: this.cfg.acceptance.review_timeout_sec,
           logFile,
           signal: ctx.signal,
           onSpawn: (pid) => this.ledger.setStepPid(step, pid),
           stepId: step,
+          workId: it.id,
+          workKind: "dispatch",
+          workRef: it.ref,
+          workSummary: p.summary,
+          stepName,
         });
         if (before) {
           const after = await gitWorktreeSnapshot(p.cwd);
@@ -860,10 +892,10 @@ export class Dispatcher {
         lastErr = dirtyErr;
         this.ledger.endStep(step, "failed", lastErr);
         log("warn", "审查者改动了工作树，已回滚并判为审查器故障", { task: p.summary, try: i + 1, err: lastErr });
-        checkpoint(ctx);
+        wfCheckpoint(ctx);
         continue;
       }
-      checkpoint(ctx);
+      wfCheckpoint(ctx);
       const parsed = rv.text ? parseReview(rv.text) : undefined;
       if (parsed) {
         this.ledger.endStep(step, "ok", parsed.verdict);
@@ -902,7 +934,7 @@ export class Dispatcher {
       return { cwd, branch: "", base: "", verify: "" };
     }
 
-    const spec = repoSpec(this.cfg, repoRef);
+    const spec = resolveRepoSpec(this.cfg, repoRef);
     const wtRoot = path.join(this.cfg.dataDir, "worktrees");
     const repoCommonDir = fs.realpathSync((await git(spec.path, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim());
     const branchExistsInRepo = async (b: string) =>

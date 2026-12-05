@@ -1,6 +1,6 @@
-import type { Config } from "../config.ts";
-import { deepFind, errMsg, findItems, runProcess, truncate } from "../util.ts";
+import { deepFind, errMsg, findItems, runProcess, truncate } from "./core/util.ts";
 import type { RemoteRef } from "./git.ts";
+import type { ProviderCfg } from "./types.ts";
 
 /**
  * PR / MR 平台：GitHub（REST v3）、GitLab（REST v4）、公司 Codebase（bytedcli）。
@@ -8,7 +8,7 @@ import type { RemoteRef } from "./git.ts";
  * 令牌只从环境变量读取，只放在请求头里，不写日志、不进错误信息。
  */
 
-export type ProviderCfg = Config["delivery"]["providers"][string];
+export type { ProviderCfg };
 
 /** 永久错误：重试也不会好（令牌无效、仓库不存在、无法快进……），直接落定为失败并告诉用户怎么办。 */
 export class DeliveryError extends Error {}

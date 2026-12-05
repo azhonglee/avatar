@@ -122,12 +122,29 @@ export interface RunOpts {
 }
 
 const extraScrubEnvKeys = new Set<string>();
+const scrubKeyListeners = new Set<(keys: Iterable<string>) => void>();
+
+/** 订阅动态敏感环境变量登记（用于将宿主 loadConfig/setup 登记的 *_token_env 扇出到各独立子包，防单例分裂）。 */
+export function onScrubbedEnvKeysRegistered(cb: (keys: Iterable<string>) => void): () => void {
+  scrubKeyListeners.add(cb);
+  if (extraScrubEnvKeys.size > 0) cb([...extraScrubEnvKeys]);
+  return () => {
+    scrubKeyListeners.delete(cb);
+  };
+}
 
 /** 登记当前配置使用的网关令牌等敏感环境变量名，确保所有子进程一律剥离。 */
 export function registerScrubbedEnvKeys(keys: Iterable<string>): void {
+  const added: string[] = [];
   for (const k of keys) {
     const trimmed = k.trim();
-    if (trimmed) extraScrubEnvKeys.add(trimmed);
+    if (trimmed) {
+      extraScrubEnvKeys.add(trimmed);
+      added.push(trimmed);
+    }
+  }
+  if (added.length) {
+    for (const cb of scrubKeyListeners) cb(added);
   }
 }
 
@@ -155,6 +172,8 @@ export function scrubPersonalWebEnv(base: NodeJS.ProcessEnv, extraKeys?: Iterabl
   delete out.FEISHU_GW_DAEMON_READY_FD;
   delete out.FEISHU_GW_RESTART_DELAY_MS;
   delete out.LLM_WIKI_API_TOKEN;
+  delete out.WORKFLOW_CONFIG;
+  delete out.WORKFLOW_HTTP_TOKEN;
   delete out.CREDENTIALS_DIRECTORY;
   for (const k of extraScrubEnvKeys) delete out[k];
   if (extraKeys) {

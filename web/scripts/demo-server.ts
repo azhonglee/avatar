@@ -16,7 +16,7 @@ import { createApp } from "../../src/modules.ts";
 import { loadConfig } from "../../src/config.ts";
 import type { Effect } from "../../src/ledger.ts";
 import { serverToken, startServer } from "../../src/server/index.ts";
-import type { CheckResult, DispatchPayload } from "../../src/delivery/dispatch.ts";
+import type { CheckResult, DispatchPayload } from "../../packages/workflow/src/index.ts";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pa-demo-"));

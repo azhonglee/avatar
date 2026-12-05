@@ -34,7 +34,8 @@ import {
   rollbackReviewerMutation,
   type CheckResult,
   type DispatchPayload,
-} from "../src/delivery/dispatch.ts";
+} from "../packages/workflow/src/dispatch.ts";
+import { createAvatarDispatcher } from "../src/delivery/index.ts";
 import { Ledger } from "../src/ledger.ts";
 import { deepFind, findItems, isoWithOffset, render, truncateLine } from "../src/util.ts";
 
@@ -1301,7 +1302,7 @@ test("dispatch 审查 worktree 快照与回滚边界：detached HEAD、删改原
     const store = new Store(cfg.dataDir);
     const ledger = new Ledger(store.db);
     try {
-      const dispatcher = new Dispatcher(cfg, ledger, store);
+      const dispatcher = createAvatarDispatcher(cfg, ledger, store);
       const payload: DispatchPayload = {
         guid: "task_v_recover",
         summary: "verifying 崩溃恢复",

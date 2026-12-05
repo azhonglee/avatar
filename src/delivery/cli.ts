@@ -4,9 +4,9 @@ import { parseArgs } from "node:util";
 import type { App } from "../app.ts";
 import type { WorkItem } from "../ledger.ts";
 import { errMsg, truncate } from "../util.ts";
-import { readDispatchDiffStat, readDispatchPatch } from "./attachments.ts";
+import type { DispatchPayload } from "../../packages/workflow/src/index.ts";
 import { getDeliveryChatSessions, parseResetPrefix, parseRoleCommand, type ChatRole } from "./chat-sessions.ts";
-import type { DispatchPayload } from "./dispatch.ts";
+import { readDispatchDiffStat, readDispatchPatch } from "./index.ts";
 import {
   CURSOR_KV_KEY,
   createGatewayClientForConfig,
