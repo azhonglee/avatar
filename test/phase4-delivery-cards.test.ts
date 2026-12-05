@@ -22,7 +22,7 @@ import {
   MAX_CARD_VERIFY_BYTES,
   MAX_DISPATCH_CARD_BYTES,
 } from "../packages/workflow/src/attachments.ts";
-import { dispatchCard, type DispatchCardView } from "../src/delivery/cards.ts";
+import { dispatchCard, type DispatchCardView } from "../packages/workflow/src/adapters/feishu/index.ts";
 import { formatDeliveryDiff, formatDeliveryList, formatDeliveryLog } from "../src/delivery/cli.ts";
 import type { DispatchPayload } from "../packages/workflow/src/dispatch.ts";
 import { findLegacyBoardDispatches, getDeliveryBot, getDeliveryDispatcher } from "../src/delivery/index.ts";

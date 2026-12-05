@@ -22,7 +22,7 @@ import { formatDeliveryLog } from "../src/delivery/cli.ts";
 import type { DispatchPayload } from "../packages/workflow/src/dispatch.ts";
 import { nextDeliveryRevInTx } from "../src/delivery/index.ts";
 import { sendFile } from "../src/effects.ts";
-import { resolveSafeDataRelPath } from "../src/lark.ts";
+import { resolveSafeDataRelPath } from "../packages/feishu/src/official/index.ts";
 import { createApp } from "../src/modules.ts";
 import { notifyGate } from "../src/notify-prefs.ts";
 import { runPaSetup } from "../src/setup.ts";

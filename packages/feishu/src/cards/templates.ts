@@ -1,6 +1,4 @@
-import type { CommandName } from "../platform-types.ts";
-import { consoleLinkUrl } from "../server/url.ts";
-import { truncate } from "../util.ts";
+import { truncate } from "../official/util.ts";
 import {
   button,
   buttonRow,
@@ -17,6 +15,31 @@ import {
   type El,
   type RenderCtx,
 } from "./primitives.ts";
+
+function safeConsoleNextPath(raw: string): string {
+  if (!raw || !raw.startsWith("/") || raw.startsWith("//") || raw.startsWith("/\\") || /[\x00-\x1f\x7f]/.test(raw)) return "/";
+  try {
+    const u = new URL(raw, "http://local.invalid");
+    if (u.origin !== "http://local.invalid") return "/";
+    return `${u.pathname}${u.search}${u.hash}`;
+  } catch {
+    return "/";
+  }
+}
+
+export function resolveConsoleLink(
+  ctx: Pick<RenderCtx, "consoleBase" | "consoleTicket" | "formatConsoleLink">,
+  targetPath: string,
+): string {
+  if (ctx.formatConsoleLink) return ctx.formatConsoleLink(targetPath);
+  const base = ctx.consoleBase.trim().replace(/\/+$/, "");
+  if (!base) return "";
+  const next = safeConsoleNextPath(targetPath);
+  if (!ctx.consoleTicket) return `${base}${next}`;
+  const qs = new URLSearchParams({ ticket: ctx.consoleTicket });
+  if (next !== "/") qs.set("next", next);
+  return `${base}/login?${qs.toString()}`;
+}
 
 export {
   button,
@@ -79,12 +102,12 @@ export function failureCard(v: FailureCardView, ctx: RenderCtx): Card {
   if (v.error) elements.push(md(`**最后的错误**\n${grey(esc(truncate(v.error, 600)))}`));
   if (!failed) elements.push(md(v.terminal ? "✅ 重试已成功" : "🔁 已重新排队，正在重试"));
   const buttons: El[] = [];
-  const val = (cmd: CommandName): ActionValue => ({ cmd, args: { id: v.id }, card: key });
+  const val = (cmd: string): ActionValue => ({ cmd, args: { id: v.id }, card: key });
   if (failed && !v.acknowledged) {
     if (v.canRetry) buttons.push(button("重试", val("work.retry")));
     if (v.canAcknowledge) buttons.push(button("忽略", val("work.acknowledge")));
   }
-  const url = consoleLinkUrl(ctx.consoleBase, "/health", ctx.consoleTicket);
+  const url = resolveConsoleLink(ctx, "/health");
   if (url) buttons.push(linkButton("查看详情", url));
   if (buttons.length) elements.push(buttonRow(buttons));
   elements.push(...noticeEl(ctx.notice));
@@ -100,10 +123,10 @@ export interface SetupHandshakeCardView {
 
 export function setupHandshakeCard(
   v: SetupHandshakeCardView,
-  ctx: Pick<RenderCtx, "consoleBase" | "consoleTicket" | "timezone" | "notice">,
+  ctx: Pick<RenderCtx, "consoleBase" | "consoleTicket" | "formatConsoleLink" | "timezone" | "notice">,
 ): Card {
   const key = `setup:${v.nonce}`;
-  const url = consoleLinkUrl(ctx.consoleBase, "/setup", ctx.consoleTicket);
+  const url = resolveConsoleLink(ctx, "/setup");
   if (v.verifiedAt) {
     const elements: El[] = [
       md(

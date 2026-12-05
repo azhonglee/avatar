@@ -1,5 +1,5 @@
 import type { Ctx } from "./engine.ts";
-import type { Subscription } from "./events.ts";
+import type { Subscription } from "../packages/feishu/src/official/index.ts";
 import type { Effect, WorkItem } from "./ledger.ts";
 import type { DoctorCheck, SetupEventChecklistItem } from "./platform-types.ts";
 import { log } from "./util.ts";

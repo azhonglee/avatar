@@ -14,8 +14,8 @@ import {
   verifyGatewayOwnerForWorkspace,
 } from "../src/delivery/personal-web.ts";
 import { runDoctor } from "../src/doctor.ts";
-import { EventSupervisor } from "../src/events.ts";
-import { FeishuGatewayClient } from "../packages/feishu-gateway/src/client.ts";
+import { EventSupervisor } from "../packages/feishu/src/official/index.ts";
+import { FeishuGatewayClient } from "../packages/feishu/src/gateway-client/index.ts";
 import { loadGatewayConfig } from "../packages/feishu-gateway/src/config.ts";
 import { GATEWAY_USER_SENDER_TYPE, type GatewayMessagePayload } from "../packages/feishu-gateway/src/protocol.ts";
 import { startGatewayServer } from "../packages/feishu-gateway/src/server.ts";

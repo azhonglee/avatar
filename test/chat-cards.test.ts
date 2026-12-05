@@ -15,7 +15,7 @@ import {
 } from "../src/delivery/chat-cards.ts";
 import { getDeliveryBot } from "../src/delivery/index.ts";
 import { upsertCard } from "../src/effects.ts";
-import { isDefiniteReplyFallbackError, LarkError } from "../src/lark.ts";
+import { isDefiniteReplyFallbackError, LarkError } from "../packages/feishu/src/official/index.ts";
 import { createApp } from "../src/modules.ts";
 
 function makeTmp(prefix: string): string {

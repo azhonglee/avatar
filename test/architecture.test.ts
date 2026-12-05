@@ -2,8 +2,8 @@
  * 架构与模块边界约束测试（零新增依赖，复用 devDependencies 中的 TypeScript AST 解析器）。
  * 守护 docs/开发规范.md、docs/多包拆分方案.md 与 AGENTS.md 中的 11 条硬约束：
  *   1. packages/feishu-gateway/ 独立部署边界：零依赖包外任何 Avatar 模块；
- *   2. 网关客户端隔离边界：Avatar 主进程仅允许从 packages/feishu-gateway/src/ 导入 {client,protocol,config}.ts（Phase 1–2 过渡白名单，daemon-core.ts 已独立至 src/daemon-core.ts），
- *      且这些公开白名单文件自身的本地依赖也必须封闭在白名单内，防止直接或间接引入网关服务端与 feishu-web 协议层；
+ *   2. 网关客户端隔离边界：主应用及所有其余子包彻底零源码导入 packages/feishu-gateway/
+ *      （独立客户端副本位于 packages/feishu/src/gateway-client/，协议一致性由 test/gateway-protocol-contract.test.ts 守卫）；
  *   3. 前后端契约边界：web/src/ 禁止任何逃出 web/src/ 的本地导入，唯一例外是 web/src/api/types.ts
  *      对 src/api/types.ts 的顶层纯类型导入/再导出（确保 verbatimModuleSyntax 下零运行时依赖）；
  *   4. Node 内置模块必须显式带 node: 前缀；
@@ -31,6 +31,11 @@ const SRC_DIR = path.join(ROOT, "src");
 const GATEWAY_PKG_DIR = path.join(ROOT, "packages", "feishu-gateway");
 const GATEWAY_DIR = path.join(GATEWAY_PKG_DIR, "src");
 const GATEWAY_TEST_DIR = path.join(GATEWAY_PKG_DIR, "test");
+const FEISHU_PKG_DIR = path.join(ROOT, "packages", "feishu");
+const FEISHU_DIR = path.join(FEISHU_PKG_DIR, "src");
+const FEISHU_TEST_DIR = path.join(FEISHU_PKG_DIR, "test");
+const FEISHU_CARDS_DIR = path.join(FEISHU_DIR, "cards");
+const FEISHU_GW_CLIENT_DIR = path.join(FEISHU_DIR, "gateway-client");
 const WORKFLOW_PKG_DIR = path.join(ROOT, "packages", "workflow");
 const WORKFLOW_DIR = path.join(WORKFLOW_PKG_DIR, "src");
 const WORKFLOW_TEST_DIR = path.join(WORKFLOW_PKG_DIR, "test");
@@ -40,12 +45,6 @@ const DELIVERY_DIR = path.join(SRC_DIR, "delivery");
 const SERVER_DIR = path.join(SRC_DIR, "server");
 const MODULES_FILE = path.join(SRC_DIR, "modules.ts");
 const CLI_FILE = path.join(SRC_DIR, "cli.ts");
-// Phase 1–2 过渡白名单：daemon-core.ts 已独立复制到 src/daemon-core.ts，不再允许从网关包导入；Phase 3 将彻底切断
-const GATEWAY_PUBLIC_CLIENT_FILES = new Set([
-  path.join(GATEWAY_DIR, "client.ts"),
-  path.join(GATEWAY_DIR, "protocol.ts"),
-  path.join(GATEWAY_DIR, "config.ts"),
-]);
 const API_TYPES_FILE = path.join(SRC_DIR, "api", "types.ts");
 const CONTEXT_TYPES_FILE = path.join(CONTEXT_DIR, "types.ts");
 const CONTEXT_INDEX_FILE = path.join(CONTEXT_DIR, "index.ts");
@@ -143,7 +142,7 @@ function extractModuleRefs(file: string): ModuleRef[] {
 /** 构建全仓 src/ 文件级有向依赖图，并计算任意起点的传递可达集（附最短路径供报错诊断）。 */
 function buildSrcImportGraph(): Map<string, string[]> {
   const graph = new Map<string, string[]>();
-  for (const file of [...listTsFiles(SRC_DIR), ...listTsFiles(GATEWAY_DIR), ...listTsFiles(WORKFLOW_DIR)]) {
+  for (const file of [...listTsFiles(SRC_DIR), ...listTsFiles(GATEWAY_DIR), ...listTsFiles(FEISHU_DIR), ...listTsFiles(WORKFLOW_DIR)]) {
     const edges: string[] = [];
     for (const ref of extractModuleRefs(file)) {
       const resolved = resolveLocalPath(file, ref.specifier);
@@ -196,32 +195,47 @@ test("架构边界 #1：packages/feishu-gateway/src 不得逃出 src/、test 不
   );
 });
 
-test("架构边界 #2：Avatar 主进程仅允许导入 packages/feishu-gateway/src/{client,protocol,config}.ts 且公开模块不得传递引入服务端/协议层", () => {
+test("架构边界 #2：主应用与其余子包彻底零源码导入 packages/feishu-gateway/（协议一致性由契约单测保障）", () => {
   const violations: string[] = [];
-  for (const file of listTsFiles(SRC_DIR)) {
+  for (const file of [...listTsFiles(SRC_DIR), ...listTsFiles(FEISHU_DIR), ...listTsFiles(WORKFLOW_DIR)]) {
     for (const ref of extractModuleRefs(file)) {
       const resolved = resolveLocalPath(file, ref.specifier);
       if (!resolved) continue;
-      if (isInside(resolved, GATEWAY_PKG_DIR) && !GATEWAY_PUBLIC_CLIENT_FILES.has(resolved)) {
+      if (isInside(resolved, GATEWAY_PKG_DIR)) {
         violations.push(`${relFromRoot(file)}:${ref.line} -> ${ref.specifier}`);
-      }
-    }
-  }
-  for (const file of GATEWAY_PUBLIC_CLIENT_FILES) {
-    assert.ok(fs.existsSync(file), `网关公开白名单文件缺失：${relFromRoot(file)}`);
-    for (const ref of extractModuleRefs(file)) {
-      const resolved = resolveLocalPath(file, ref.specifier);
-      if (!resolved) continue;
-      if (!GATEWAY_PUBLIC_CLIENT_FILES.has(resolved)) {
-        violations.push(`${relFromRoot(file)}:${ref.line} -> ${ref.specifier} (公开白名单文件不得依赖非白名单本地模块)`);
       }
     }
   }
   assert.deepEqual(
     violations,
     [],
-    `Avatar 主进程仅允许通过 packages/feishu-gateway/src/{client,protocol,config}.ts 引用网关包，禁止直接或间接引入网关服务端、daemon-core 或 feishu-web 协议层：\n${violations.join("\n")}`,
+    `Phase 3 起禁止主应用及任何子包源码导入 packages/feishu-gateway/（客户端已独立至 packages/feishu/src/gateway-client/）：\n${violations.join("\n")}`,
   );
+});
+
+test("架构边界 #3b：packages/feishu 零包外依赖、零 Agent / Ledger / chat_session / workflow / context 依赖", () => {
+  const violations: string[] = [];
+  const FORBIDDEN_SPEC = /(?:^|[\/_-])(?:harness|ledger|chat-sessions?|workflow|context)(?:\.|\/|$)/i;
+  for (const file of listTsFiles(FEISHU_DIR)) {
+    for (const ref of extractModuleRefs(file)) {
+      const resolved = resolveLocalPath(file, ref.specifier);
+      if (resolved && !isInside(resolved, FEISHU_DIR)) {
+        violations.push(`${relFromRoot(file)}:${ref.line} -> ${ref.specifier} (feishu/src 禁止引用 src/ 之外路径)`);
+      }
+      if (FORBIDDEN_SPEC.test(ref.specifier)) {
+        violations.push(`${relFromRoot(file)}:${ref.line} -> ${ref.specifier} (feishu 禁止依赖 Agent/Ledger/业务域)`);
+      }
+    }
+  }
+  for (const file of listTsFiles(FEISHU_TEST_DIR)) {
+    for (const ref of extractModuleRefs(file)) {
+      const resolved = resolveLocalPath(file, ref.specifier);
+      if (resolved && !isInside(resolved, FEISHU_PKG_DIR)) {
+        violations.push(`${relFromRoot(file)}:${ref.line} -> ${ref.specifier} (test 禁止引用包外路径)`);
+      }
+    }
+  }
+  assert.deepEqual(violations, [], `packages/feishu 纯飞书底座边界违例：\n${violations.join("\n")}`);
 });
 
 test("架构边界 #3：web/src/ 仅允许 web/src/api/types.ts 顶层纯类型引用 src/api/types.ts", () => {
@@ -249,6 +263,8 @@ test("编码规范 #4：全仓 Node 内置模块导入必须显式带 node: 前�
     ...listTsFiles(SRC_DIR),
     ...listTsFiles(GATEWAY_DIR),
     ...listTsFiles(GATEWAY_TEST_DIR),
+    ...listTsFiles(FEISHU_DIR),
+    ...listTsFiles(FEISHU_TEST_DIR),
     ...listTsFiles(WORKFLOW_DIR),
     ...listTsFiles(WORKFLOW_TEST_DIR),
     ...listTsFiles(path.join(ROOT, "test")),
@@ -325,8 +341,8 @@ test("架构边界 #4b：packages/workflow 核心零飞书 / 零 Web / 零包外
     for (const ref of extractModuleRefs(file)) {
       const resolved = resolveLocalPath(file, ref.specifier);
       if (resolved) {
-        if (inAdapter && isInside(resolved, SRC_DIR)) {
-          violations.push(`${relFromRoot(file)}:${ref.line} -> ${ref.specifier} (workflow adapters 禁止反向引用根 src/**)`);
+        if (inAdapter && !isInside(resolved, WORKFLOW_DIR) && !isInside(resolved, FEISHU_CARDS_DIR)) {
+          violations.push(`${relFromRoot(file)}:${ref.line} -> ${ref.specifier} (workflow adapters 仅允许引用 workflow/src 或 feishu/src/cards)`);
         }
         if (!inAdapter && !isInside(resolved, WORKFLOW_DIR)) {
           violations.push(`${relFromRoot(file)}:${ref.line} -> ${ref.specifier} (workflow 核心禁止引用 src/ 之外路径)`);
@@ -354,13 +370,13 @@ test("架构边界 #4b：packages/workflow 核心零飞书 / 零 Web / 零包外
   assert.deepEqual(violations, [], `packages/workflow 独立 Headless 边界违例：\n${violations.join("\n")}`);
 });
 
-test("架构边界 #6：工作上下文传递闭包零网关与零工作流依赖", () => {
+test("架构边界 #6：工作上下文传递闭包零网关、零 gateway-client 与零工作流依赖", () => {
   const graph = buildSrcImportGraph();
   const violations: string[] = [];
   for (const file of listTsFiles(CONTEXT_DIR)) {
     const reach = reachableWithPath(graph, file);
     for (const [target, trail] of reach) {
-      if (isInside(target, GATEWAY_PKG_DIR) || isInside(target, WORKFLOW_PKG_DIR)) {
+      if (isInside(target, GATEWAY_PKG_DIR) || isInside(target, FEISHU_GW_CLIENT_DIR) || isInside(target, WORKFLOW_PKG_DIR)) {
         violations.push(`${trail.map(relFromRoot).join(" -> ")}`);
         break;
       }
@@ -369,7 +385,7 @@ test("架构边界 #6：工作上下文传递闭包零网关与零工作流依�
   assert.deepEqual(
     violations,
     [],
-    `src/context/ 传递闭包禁止依赖 packages/feishu-gateway/ 或 packages/workflow/：\n${violations.join("\n")}`,
+    `src/context/ 传递闭包禁止依赖 packages/feishu-gateway/、packages/feishu/src/gateway-client/ 或 packages/workflow/：\n${violations.join("\n")}`,
   );
 });
 
@@ -429,7 +445,7 @@ test("架构边界 #9：SQLite 表归属（ctx_* 仅限 src/context/**、gw_* �
   const SIGNALS_SQL_RE = /\b(?:FROM|INTO|UPDATE|DELETE\s+FROM|CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?|DROP\s+TABLE)\s+signals\b/gi;
   const REMOVED_WEB_LITERALS = ["/api/overview", "/api/dispatches", "/api/steps/", "/api/candidates", "DispatchesPage", "CandidatesPage"] as const;
 
-  for (const file of [...listTsFiles(SRC_DIR), ...listTsFiles(GATEWAY_DIR), ...listTsFiles(WORKFLOW_DIR)]) {
+  for (const file of [...listTsFiles(SRC_DIR), ...listTsFiles(GATEWAY_DIR), ...listTsFiles(FEISHU_DIR), ...listTsFiles(WORKFLOW_DIR)]) {
     const code = fs.readFileSync(file, "utf8");
     const rel = relFromRoot(file);
     if (!isInside(file, CONTEXT_DIR)) {
@@ -467,7 +483,7 @@ test("架构边界 #10：chat_session SQLite 表读写仅允许出现在 src/del
   const violations: string[] = [];
   const CHAT_SESSION_SQL_RE =
     /\b(?:FROM|INTO|UPDATE|DELETE\s+FROM|CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?|DROP\s+TABLE|ALTER\s+TABLE|ON)\s+chat_session\b/gi;
-  for (const file of [...listTsFiles(SRC_DIR), ...listTsFiles(GATEWAY_DIR), ...listTsFiles(WORKFLOW_DIR)]) {
+  for (const file of [...listTsFiles(SRC_DIR), ...listTsFiles(GATEWAY_DIR), ...listTsFiles(FEISHU_DIR), ...listTsFiles(WORKFLOW_DIR)]) {
     if (isInside(file, DELIVERY_DIR)) continue;
     const code = fs.readFileSync(file, "utf8");
     const m = code.match(CHAT_SESSION_SQL_RE);
@@ -484,9 +500,10 @@ function barePackageName(specifier: string): string {
   return specifier.split("/")[0]!;
 }
 
-test("架构边界 #11：已拆出子包依赖自包含且 CLI 可独立启动（feishu-gateway / workflow）", () => {
+test("架构边界 #11：已拆出子包依赖自包含且 CLI 可独立启动（feishu-gateway / feishu / workflow）", () => {
   for (const [pkgDir, srcDir, testDir, binName] of [
     [GATEWAY_PKG_DIR, GATEWAY_DIR, GATEWAY_TEST_DIR, "feishu-gateway"],
+    [FEISHU_PKG_DIR, FEISHU_DIR, FEISHU_TEST_DIR, "feishu-cli"],
     [WORKFLOW_PKG_DIR, WORKFLOW_DIR, WORKFLOW_TEST_DIR, "workflow"],
   ] as const) {
     const pkg = JSON.parse(fs.readFileSync(path.join(pkgDir, "package.json"), "utf8")) as {
@@ -520,6 +537,20 @@ test("架构边界 #11：已拆出子包依赖自包含且 CLI 可独立启动�
     if (binName === "feishu-gateway") {
       const outRoot = execFileSync(path.join(ROOT, "bin", "feishu-gateway"), ["--help"], { cwd: ROOT, encoding: "utf8", timeout: 10_000 });
       assert.equal(outRoot, outPkg);
+    }
+    if (binName === "feishu-cli") {
+      let code = 0;
+      try {
+        execFileSync(path.join(ROOT, "bin", "guard", "lark-cli"), ["auth", "status"], {
+          cwd: ROOT,
+          env: { ...process.env, PA_GUARD_PROFILE: "agent", PA_OWNER_OPEN_ID: "ou_1", PA_LARK_REAL: "/bin/true" },
+          stdio: "pipe",
+          timeout: 10_000,
+        });
+      } catch (e) {
+        code = (e as { status?: number }).status ?? 0;
+      }
+      assert.equal(code, 13, "根薄转发 bin/guard/lark-cli 应以退出码 13 拒绝禁止域");
     }
   }
 

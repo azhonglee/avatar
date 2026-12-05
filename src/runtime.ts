@@ -2,7 +2,7 @@ import { Cron } from "croner";
 import type { App } from "./app.ts";
 import { VERSION } from "./app.ts";
 import { notifyPaDaemonReady, watchPaParentDeath } from "./daemon.ts";
-import { EventSupervisor } from "./events.ts";
+import { EventSupervisor } from "../packages/feishu/src/official/index.ts";
 import { startServer, type ConsoleServer } from "./server/index.ts";
 import { errMsg, log } from "./util.ts";
 import { enqueueJob, resolveJobPrompt } from "./jobs.ts";

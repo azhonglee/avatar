@@ -1,8 +1,13 @@
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import type { Config } from "./config.ts";
 import { deepFind, runProcess } from "./util.ts";
+
+export interface LarkConfig {
+  dataDir: string;
+  bins: { lark: string };
+  owner: { open_id: string };
+}
 
 export class LarkError extends Error {
   exitCode: number;
@@ -57,8 +62,8 @@ export type Identity = "user" | "bot";
 
 /** lark-cli 的薄封装：统一身份、JSON 信封解析和错误处理。只有守护进程（superagent）用它写飞书。 */
 export class Lark {
-  cfg: Config;
-  constructor(cfg: Config) {
+  cfg: LarkConfig;
+  constructor(cfg: LarkConfig) {
     this.cfg = cfg;
   }
 

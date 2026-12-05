@@ -2,6 +2,11 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
+  bindWorkflowFeishuCards,
+  buildDispatchCardView as buildWorkflowDispatchCardView,
+  type DispatchCardView,
+} from "../../packages/workflow/src/adapters/feishu/index.ts";
+import {
   availableActions,
   buildDeliveryLifecycleEvent,
   createDeliveryHandler,
@@ -42,7 +47,7 @@ import type { Effect, Ledger, WorkItem } from "../ledger.ts";
 import type { Store } from "../store.ts";
 import { errMsg, expandHome, log, onScrubbedEnvKeysRegistered, truncate } from "../util.ts";
 import { BotHandler, getDeliveryBot, setDeliveryBot } from "./bot.ts";
-import { bindDeliveryCards } from "./cards.ts";
+import { bindChatCards } from "./chat-card-binding.ts";
 import {
   ChatSessionManager,
   getDeliveryChatSessions,
@@ -165,6 +170,23 @@ function adaptLedger(ledger: Ledger): WorkflowLedgerPort {
     setStepSession: (id, session) => ledger.setStepSession(id, session),
     endStep: (id, status, summary) => ledger.endStep(id, status, summary ?? ""),
   };
+}
+
+/** 便捷构造绑定 Avatar state.db 与用量统计的派单卡片视图（委托 `packages/workflow/src/adapters/feishu`）。 */
+export function buildDispatchCardView(app: App, w: WorkItem<DispatchPayload>): DispatchCardView {
+  return buildWorkflowDispatchCardView(
+    {
+      ledger: adaptLedger(app.ledger),
+      kv: adaptKv(app.store),
+      getHarnesses: () => Object.keys(app.cfg.harnesses),
+      getDefaultHarness: () => resolveRoleHarness(app.cfg, "worker"),
+      getRepos: () => Object.keys(app.cfg.delivery.dispatch.repos),
+      getProviderCount: () => Object.keys(app.cfg.delivery.providers).length,
+      hasCommand: (cmd) => app.commands.has(cmd),
+      costOf: (ids) => app.ledger.costOf(ids),
+    },
+    w as never,
+  );
 }
 
 /** 便捷构造绑定 Avatar 完整 harness 与 state.db 的 Dispatcher（供集成测试与 registerDelivery 复用）。 */
@@ -429,8 +451,25 @@ export function registerDelivery(app: App): void {
     createDeliveryHandler({ getConfig: getWfCfg, ledger: wfLedger, kv: wfKv, cardsEnabled: cardsOnFn }) as unknown as Handler<DeliveryPayload>,
   );
 
-  // 绑定自包含飞书派单/表单卡片（含 20 KB 预算门控与后期 cards.registered 重挂；Phase 3 随 packages/feishu 拆分）
-  bindDeliveryCards(app, bot);
+  // 绑定派单/表单飞书卡片（来自 packages/workflow/src/adapters/feishu）与统一对话 chat 卡片（独立 chat-card-binding.ts）
+  const wfCards = bindWorkflowFeishuCards({
+    deps: {
+      ledger: wfLedger,
+      kv: wfKv,
+      getHarnesses: () => Object.keys(app.cfg.harnesses),
+      getDefaultHarness: () => resolveRoleHarness(app.cfg, "worker"),
+      getRepos: () => Object.keys(app.cfg.delivery.dispatch.repos),
+      getProviderCount: () => Object.keys(app.cfg.delivery.providers).length,
+      hasCommand: (cmd) => app.commands.has(cmd),
+      costOf: (ids) => app.ledger.costOf(ids),
+    },
+    getCards: () => app.ext.cards as never,
+    onCardsRegistered: (cb) => {
+      app.bus.on("cards.registered", cb);
+    },
+  });
+  bot.doForm = wfCards.sendDoForm;
+  bindChatCards(app);
 
   // 注册 11 个派单与交付命令
   const wfCmds = adaptCommands(commands);

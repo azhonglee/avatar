@@ -1,9 +1,13 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash } from "node:crypto";
 import readline from "node:readline";
-import type { Config } from "./config.ts";
 import type { Identity } from "./lark.ts";
 import { errMsg, log, scrubPersonalWebEnv } from "./util.ts";
+
+export interface EventSupervisorConfig {
+  dataDir: string;
+  bins: { lark: string };
+}
 
 export interface Subscription {
   key: string;
@@ -54,12 +58,12 @@ export function parseEventStderr(lines: string[]): { message: string; hint?: str
  * 停止时关闭 stdin 让它优雅退出（不要 kill -9，妙记/会议类事件会残留服务端订阅）。
  */
 export class EventSupervisor {
-  cfg: Config;
+  cfg: EventSupervisorConfig;
   onEvent: OnEvent;
   private procs = new Map<string, ChildProcessWithoutNullStreams>();
   private stopping = false;
 
-  constructor(cfg: Config, onEvent: OnEvent) {
+  constructor(cfg: EventSupervisorConfig, onEvent: OnEvent) {
     this.cfg = cfg;
     this.onEvent = onEvent;
   }

@@ -1,21 +1,23 @@
+import {
+  CardServiceBase,
+  failureCard,
+  setupHandshakeCard,
+  type Card,
+  type CardKeyResolver,
+  type CardRenderer,
+  type FailureCardView,
+  type RenderCtx,
+} from "../../packages/feishu/src/cards/index.ts";
 import type { App } from "../app.ts";
 import type { BusEvents } from "../bus.ts";
 import { card as cardEffect, notify } from "../effects.ts";
 import type { FailureCardDescriptor } from "../ext.ts";
 import { isDraftManagedEffect, type Effect, type NotifyKind, type WorkItem } from "../ledger.ts";
 import type { CommandName } from "../platform-types.ts";
-import { consoleBaseUrl, serverToken, signLoginTicket } from "../server/url.ts";
-import { errMsg, log, truncate } from "../util.ts";
-import { parseAction } from "./actions.ts";
-import { failureCard, setupHandshakeCard, type Card, type FailureCardView, type RenderCtx } from "./templates.ts";
+import { consoleBaseUrl, consoleLinkUrl, serverToken, signLoginTicket } from "../server/url.ts";
+import { truncate } from "../util.ts";
 
-/**
- * 卡片服务（内核薄外壳）：
- *   - 维护开放平台卡片按钮回调（card.action.trigger，经 inbox）到命令层的统一分发、主人鉴权与幂等去重；
- *   - 提供按卡片 key 去抖/立即刷新与 outbox（card.upsert）发送原语；
- *   - 内置内核卡片（failure:<work id>、setup:<nonce>），各业务域通过 app.ext.cards.register() 自主注册自身卡片类型
- *     （如工作上下文的 ctx-item/ctx-morning/ctx-draft，任务交付的 dispatch/do），内核零业务域依赖。
- */
+export type { CardKeyResolver, CardRenderer };
 
 export interface CardOptions {
   /** 进行中变化的去抖时间 */
@@ -35,49 +37,87 @@ const BASE_EVENT_TEXT: Record<string, string> = {
   "card.action.trigger": "卡片按钮操作",
 };
 
-interface ActionResult {
-  ok: boolean;
-  message: string;
-  target: string;
-}
-
-export type CardRenderer = (
-  id: string,
-  notice: string,
-  cmd: string,
-  args: Record<string, unknown>,
-  res: { ok: boolean; message: string; target: string },
-) => void;
-
-export type CardKeyResolver = (cmd: string, args: Record<string, unknown>) => string | undefined;
-
+/**
+ * Avatar 内核卡片服务薄外壳：委托纯飞书底座 `packages/feishu/src/cards/CardServiceBase` 处理
+ * 去抖调度、`card.action.trigger` 回调鉴权/幂等与 `KvStore` 反查，并挂载 `failure:` / `setup:` 内核卡片。
+ */
 export class CardService {
   app: App;
-  debounceMs: number;
-  /** 业务域注册的卡片：key 前缀 → 操作后的重新渲染 */
-  renderers = new Map<string, CardRenderer>();
-  /** 业务域注册的卡片：key 前缀 → 表单兜底时补上的操作对象参数 */
-  targetResolvers = new Map<string, (id: string) => Record<string, unknown>>();
-  /** 业务域注册的回调反推卡片 key 解析器 */
-  keyResolvers: CardKeyResolver[] = [];
-  /** 业务域注册的失败告警文案构造器（按 work.kind） */
+  readonly base: CardServiceBase;
   failureFormatters = new Map<string, (w: WorkItem) => FailureCardDescriptor | undefined>();
-  /** 各模块动态注册的命令与事件中文展示名 */
-  cmdLabels = new Map<string, string>(Object.entries(BASE_CMD_TEXT) as [string, string][]);
-  eventLabels = new Map<string, string>(Object.entries(BASE_EVENT_TEXT));
   workWatchers: ((e: BusEvents["work.changed"]) => void)[] = [];
-  private timers = new Map<string, { t: NodeJS.Timeout; fn: () => unknown }>();
   private offs: (() => void)[] = [];
 
   constructor(app: App, o: CardOptions = {}) {
     this.app = app;
-    this.debounceMs = o.debounceMs ?? 800;
+    this.base = new CardServiceBase(
+      {
+        kv: app.store,
+        getOwnerOpenId: () => app.cfg.owner.open_id,
+        getRenderCtx: (notice) => this.ctx(notice),
+        emitCard: (key, json, kind, dedupeKey) => {
+          app.ledger.emit(`card:${key}`, [cardEffect(key, json, kind)], dedupeKey);
+        },
+        emitNotify: (ref, markdown, kind, dedupeKey) => {
+          app.ledger.emit(ref, [notify(markdown, kind)], dedupeKey);
+        },
+        execCommand: (cmd, args, meta) => app.commands.exec(cmd as CommandName, args, meta),
+        describeCommandTitle: (cmd) => app.commands.describe(cmd)?.title,
+        isExpiredLegacyCard: ({ cmd, key }) =>
+          cmd.startsWith("candidate.") ||
+          Boolean(key?.startsWith("candidate:")) ||
+          Boolean(key?.startsWith("brief:")) ||
+          Boolean(
+            key?.startsWith("dispatch:") &&
+              !key.startsWith("dispatch:local:") &&
+              !key.startsWith("dispatch:ctx:") &&
+              !app.ledger.latest("dispatch", key.slice("dispatch:".length)),
+          ),
+        afterEmit: () => app.engine.kick(),
+      },
+      o,
+    );
+    this.base.registerCommandLabels(BASE_CMD_TEXT as Record<string, string>);
+    this.base.registerEventLabels(BASE_EVENT_TEXT);
+    this.base.register(
+      "failure",
+      (id, notice) => this.renderFailure(id, notice),
+      (id) => ({ id }),
+    );
+    this.base.register("setup", (id, notice, _cmd, _args, res) => {
+      const verifiedAt = res.ok ? Date.now() : undefined;
+      this.emit(`setup:${id}`, setupHandshakeCard({ nonce: id, verifiedAt }, this.ctx(res.ok ? undefined : notice)));
+    });
+    this.base.registerKeyResolver((cmd, args) => {
+      const id = typeof args.id === "string" ? args.id : "";
+      if (cmd.startsWith("work.") && id && app.store.get(`cards.failure.${id}`)) return `failure:${id}`;
+      if (cmd === "setup.verify_card" && typeof args.nonce === "string" && args.nonce) return `setup:${args.nonce}`;
+      return undefined;
+    });
+  }
+
+  get debounceMs(): number {
+    return this.base.debounceMs;
+  }
+  get renderers(): Map<string, CardRenderer> {
+    return this.base.renderers;
+  }
+  get targetResolvers(): Map<string, (id: string) => Record<string, unknown>> {
+    return this.base.targetResolvers;
+  }
+  get keyResolvers(): CardKeyResolver[] {
+    return this.base.keyResolvers;
+  }
+  get cmdLabels(): Map<string, string> {
+    return this.base.cmdLabels;
+  }
+  get eventLabels(): Map<string, string> {
+    return this.base.eventLabels;
   }
 
   register(): void {
     const { app } = this;
     this.offs.push(app.bus.on("work.changed", (e) => this.onWork(e)));
-    // effect 终结由 ledger.transitionWith 经 effect.settled 派发（不发 work.changed），需一并订阅才能为 pw.reply/file.send 等永久失败发告警卡并在重试成功后刷新
     this.offs.push(
       app.bus.on("effect.settled", (e) =>
         this.onMaybeFailure({ id: e.id, kind: "effect", ref: e.ref, state: e.state, terminal: true }),
@@ -94,19 +134,10 @@ export class CardService {
       schedule: (key, fn) => this.schedule(key, fn),
       now: (key, fn) => this.now(key, fn),
       cancel: (key) => this.cancel(key),
-      register: (type, render, target) => {
-        this.renderers.set(type, render);
-        if (target) this.targetResolvers.set(type, target);
-      },
-      registerKeyResolver: (fn) => {
-        this.keyResolvers.push(fn);
-      },
-      registerCommandLabels: (labels) => {
-        for (const [k, v] of Object.entries(labels)) this.cmdLabels.set(k, v);
-      },
-      registerEventLabels: (labels) => {
-        for (const [k, v] of Object.entries(labels)) this.eventLabels.set(k, v);
-      },
+      register: (type, render, target) => this.base.register(type, render, target),
+      registerKeyResolver: (fn) => this.base.registerKeyResolver(fn),
+      registerCommandLabels: (labels) => this.base.registerCommandLabels(labels),
+      registerEventLabels: (labels) => this.base.registerEventLabels(labels),
       registerFailureFormatter: (kind, fn) => {
         this.failureFormatters.set(kind, fn);
       },
@@ -118,83 +149,48 @@ export class CardService {
   }
 
   stop(): void {
-    for (const { t } of this.timers.values()) clearTimeout(t);
-    this.timers.clear();
+    this.base.stop();
     this.offs.splice(0).forEach((off) => off());
   }
 
-  /** 立即执行所有待发的刷新（测试、退出前用）。 */
   async flush(): Promise<void> {
-    const pending = [...this.timers.entries()];
-    this.timers.clear();
-    for (const [key, { t, fn }] of pending) {
-      clearTimeout(t);
-      await this.run(key, fn);
-    }
+    await this.base.flush();
   }
 
   ctx(notice?: string): RenderCtx {
     const { cfg } = this.app;
+    const consoleBase = cfg.server.enabled ? consoleBaseUrl(cfg.server.host, cfg.server.port) : "";
+    const consoleTicket = cfg.server.enabled ? signLoginTicket(serverToken(this.app)) : undefined;
     return {
       harnesses: Object.keys(cfg.harnesses),
-      consoleBase: cfg.server.enabled ? consoleBaseUrl(cfg.server.host, cfg.server.port) : "",
-      consoleTicket: cfg.server.enabled ? signLoginTicket(serverToken(this.app)) : undefined,
+      consoleBase,
+      consoleTicket,
+      formatConsoleLink: (targetPath) => consoleLinkUrl(consoleBase, targetPath, consoleTicket),
       timezone: cfg.owner.timezone,
       notice,
     };
   }
 
-  // ───────── 调度 ─────────
-
-  private async run(key: string, fn: () => unknown): Promise<void> {
-    try {
-      await fn();
-    } catch (e) {
-      log("warn", "刷新卡片失败", { card: key, err: errMsg(e) });
-    }
-  }
-
   cancel(key: string): void {
-    const p = this.timers.get(key);
-    if (p) clearTimeout(p.t);
-    this.timers.delete(key);
+    this.base.cancel(key);
   }
-
-  /** 去抖：同一张卡片在窗口内的多次变化只渲染最后一次。 */
   schedule(key: string, fn: () => unknown): void {
-    this.cancel(key);
-    const t = setTimeout(() => {
-      this.timers.delete(key);
-      void this.run(key, fn);
-    }, this.debounceMs);
-    t.unref();
-    this.timers.set(key, { t, fn });
+    this.base.schedule(key, fn);
   }
-
-  /** 立即渲染（终态、按钮操作之后）；失败时退回去抖重试一次。 */
   now(key: string, fn: () => void): void {
-    this.cancel(key);
-    try {
-      fn();
-    } catch (e) {
-      log("warn", "刷新卡片失败，稍后重试", { card: key, err: errMsg(e) });
-      this.schedule(key, fn);
-    }
+    this.base.now(key, fn);
   }
-
   emit(key: string, json: Card, kind?: NotifyKind, dedupeKey?: string): void {
-    this.app.ledger.emit(`card:${key}`, [cardEffect(key, json, kind)], dedupeKey);
-    this.app.engine.kick();
+    this.base.emit(key, json, kind, dedupeKey);
   }
-
-  // ───────── 账本变化 ─────────
 
   private onWork(e: BusEvents["work.changed"]): void {
     for (const w of this.workWatchers) w(e);
-    if (e.kind === "event" || e.kind === "chat" || e.kind === "job" || e.kind === "delivery" || e.kind === "effect") this.onMaybeFailure(e);
+    if (e.kind === "event" || e.kind === "chat" || e.kind === "job" || e.kind === "delivery" || e.kind === "effect") {
+      this.onMaybeFailure(e);
+    }
   }
 
-  /** 失败落定的事件 / 作业 / 交付 / 飞书写入 → 告警卡片；之后它的状态变化（重试、忽略）更新同一张卡片。 */
   private onMaybeFailure(e: BusEvents["work.changed"]): void {
     const marker = `cards.failure.${e.id}`;
     const key = `failure:${e.id}`;
@@ -205,8 +201,6 @@ export class CardService {
     this.app.store.set(marker, "1");
     this.now(key, () => this.renderFailure(e.id));
   }
-
-  // ───────── 失败告警卡片（内核） ─────────
 
   failureView(w: WorkItem): FailureCardView {
     const { app } = this;
@@ -273,103 +267,8 @@ export class CardService {
     this.emit(`failure:${id}`, failureCard(this.failureView(w), this.ctx(notice)), "failure");
   }
 
-  // ───────── 按钮回调 ─────────
-
-  /**
-   * 处理一次卡片操作：只认主人；同一事件只执行一次命令（inbox 重试时直接用上次的结果）；
-   * 执行后原地刷新这张卡片，失败时额外私信一句原因。
-   */
   async onAction(raw: Record<string, unknown>): Promise<void> {
-    const { app } = this;
-    const p = parseAction(raw, app.cfg.owner.open_id);
-    if (!p.ok) {
-      log("warn", "忽略卡片操作", { reason: p.reason, operator: p.actor });
-      return;
-    }
-    const key = p.card ?? (p.messageId ? this.keyOfMessage(p.messageId) : undefined);
-    // 升级后仍被点击的旧版已下线卡片（如候选任务卡 / 旧简报卡 / 失联旧版看板派单卡）：温和提示已过期，不报内部错误
-    const isExpiredLegacyCard =
-      p.cmd.startsWith("candidate.") ||
-      key?.startsWith("candidate:") ||
-      key?.startsWith("brief:") ||
-      (key?.startsWith("dispatch:") &&
-        !key.startsWith("dispatch:local:") &&
-        !key.startsWith("dispatch:ctx:") &&
-        !app.ledger.latest("dispatch", key.slice("dispatch:".length)));
-    if (isExpiredLegacyCard) {
-      await app.store.once(`card.action.${p.eventKey}`, async () => {
-        app.ledger.emit("card:expired", [notify("ℹ️ 该旧版卡片已失效，请重新发起。")], `card-exp-${p.eventKey}`);
-        return "expired";
-      });
-      app.engine.kick();
-      return;
-    }
-    // 兜底识别出的表单提交：操作对象按卡片补上（不能被表单字段覆盖）
-    const args = p.inferred ? { ...p.args, ...(key ? this.targetArgs(key) : {}) } : p.args;
-    const label = this.cmdLabels.get(p.cmd) ?? app.commands.describe(p.cmd)?.title ?? p.cmd;
-    const out = await app.store.once(`card.action.${p.eventKey}`, async () => {
-      try {
-        const r = await app.commands.exec(p.cmd, args, { source: "card", actor: p.actor });
-        return JSON.stringify({ ok: r.ok, message: r.message, target: r.target ?? "" } satisfies ActionResult);
-      } catch (e) {
-        const msg = errMsg(e);
-        app.ledger.emit("card:action-errors", [notify(`⚠️ 卡片操作「${label}」没有成功：${truncate(msg, 500)}`, "failure")], `card-err-${p.eventKey}`);
-        return JSON.stringify({ ok: false, message: msg, target: "" } satisfies ActionResult);
-      }
-    });
-    const res = JSON.parse(out) as ActionResult;
-    this.afterAction(p.cmd, args, key ?? this.keyFor(p.cmd, args), res, label);
-    app.engine.kick();
-  }
-
-  /** 操作之后原地刷新卡片，底部显示操作结果。 */
-  private afterAction(cmd: string, args: Record<string, unknown>, key: string | undefined, res: ActionResult, label: string): void {
-    if (!key) return;
-    const notice = `${res.ok ? "✅" : "⚠️"} ${label}：${truncate(res.message, 200)}`;
-    const i = key.indexOf(":");
-    const type = key.slice(0, i);
-    const id = key.slice(i + 1);
-    this.cancel(key);
-    if (type === "failure") {
-      this.renderFailure(id, notice);
-      return;
-    }
-    if (type === "setup") {
-      const verifiedAt = res.ok ? Date.now() : undefined;
-      this.emit(key, setupHandshakeCard({ nonce: id, verifiedAt }, this.ctx(res.ok ? undefined : notice)));
-      return;
-    }
-    const r = this.renderers.get(type);
-    if (r) r(id, notice, cmd, args, res);
-  }
-
-  /** 卡片 message_id → key（发送时记在 kv：card.msg.<key> = message_id）。 */
-  private keyOfMessage(messageId: string): string | undefined {
-    const r = this.app.store.db.prepare("SELECT k FROM kv WHERE k LIKE 'card.msg.%' AND v = ?").get(messageId) as { k: string } | undefined;
-    return r?.k.slice("card.msg.".length);
-  }
-
-  /** 卡片 key → 命令的操作对象参数。 */
-  private targetArgs(key: string): Record<string, unknown> {
-    const i = key.indexOf(":");
-    const type = key.slice(0, i);
-    const id = key.slice(i + 1);
-    const ext = this.targetResolvers.get(type);
-    if (ext) return ext(id);
-    if (type === "failure") return { id };
-    return {};
-  }
-
-  /** 回调值里没带卡片 key 时，按命令和参数推断该刷新哪张卡片。 */
-  private keyFor(cmd: string, args: Record<string, unknown>): string | undefined {
-    for (const resolve of this.keyResolvers) {
-      const k = resolve(cmd, args);
-      if (k) return k;
-    }
-    const id = typeof args.id === "string" ? args.id : "";
-    if (cmd.startsWith("work.") && id && this.app.store.get(`cards.failure.${id}`)) return `failure:${id}`;
-    if (cmd === "setup.verify_card" && typeof args.nonce === "string" && args.nonce) return `setup:${args.nonce}`;
-    return undefined;
+    await this.base.onAction(raw);
   }
 }
 

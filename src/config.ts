@@ -3,7 +3,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import YAML, { isMap, isPair, isScalar, Pair, Scalar, YAMLMap, type Document } from "yaml";
 import { z } from "zod";
-import { ENV_NAME_RE, expandHome, parseHHMM, registerScrubbedEnvKeys, validateLlmWikiSourceSubdir, validateLlmWikiUrl, validateLoopbackGatewayUrl } from "./util.ts";
+import { registerScrubbedEnvKeys as registerFeishuScrubbedEnvKeys } from "../packages/feishu/src/official/index.ts";
+import { ENV_NAME_RE, expandHome, onScrubbedEnvKeysRegistered, parseHHMM, registerScrubbedEnvKeys, validateLlmWikiSourceSubdir, validateLlmWikiUrl, validateLoopbackGatewayUrl } from "./util.ts";
+
+onScrubbedEnvKeysRegistered(registerFeishuScrubbedEnvKeys);
 
 /** 项目根目录（prompts/、bin/guard/ 都相对它）。 */
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");

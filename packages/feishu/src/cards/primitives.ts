@@ -1,17 +1,16 @@
-import type { CommandName } from "../platform-types.ts";
-import { truncate } from "../util.ts";
+import { truncate } from "../official/util.ts";
 
 /**
  * 飞书交互卡片纯函数 UI 原语（JSON 2.0，零 server / 零业务域依赖）。
- * 供内核卡片模板（src/cards/templates.ts）、工作上下文卡片（src/context/cards.ts）与任务交付卡片（src/delivery/cards.ts）共同使用。
+ * 供通用卡片模板、工作上下文卡片与任务交付卡片适配器共同使用。
  */
 
 export type Card = Record<string, unknown>;
 export type El = Record<string, unknown>;
 
 /** 按钮回调值。card 是这张卡片的 key，操作后据此原地刷新。 */
-export interface ActionValue {
-  cmd: CommandName;
+export interface ActionValue<C extends string = string> {
+  cmd: C;
   args: Record<string, unknown>;
   card?: string;
 }
@@ -20,8 +19,10 @@ export interface RenderCtx {
   harnesses: string[];
   /** 控制台地址（如 http://<局域网IP>:7878），没启用控制台时为空 */
   consoleBase: string;
-  /** 短期签名登录票据（见 server/index.ts）；提供时控制台链接经 /login?ticket=...&next=... 免登 */
+  /** 短期签名登录票据；提供时控制台链接经 /login?ticket=...&next=... 免登 */
   consoleTicket?: string;
+  /** 可选自定义控制台链接格式化器（替代硬编码 server/url.ts） */
+  formatConsoleLink?: (targetPath: string) => string;
   timezone: string;
   /** 刚执行的操作结果，显示在卡片底部 */
   notice?: string;
@@ -125,7 +126,7 @@ export function input(name: string, o: { placeholder: string; label?: string; re
  * 表单：字段在回调的 form_value 里按 name 回传；提交按钮同时带回调值（cmd / args / card），
  * 没带回来时按提交按钮的 name 兜底识别（见 actions.ts 的 FORM_SUBMIT）。
  */
-export const FORM_SUBMIT: Record<string, CommandName> = {
+export const FORM_SUBMIT: Record<string, string> = {
   btn_rework: "dispatch.rework",
   btn_switch: "dispatch.switch_harness",
   btn_do: "dispatch.create",
@@ -133,7 +134,7 @@ export const FORM_SUBMIT: Record<string, CommandName> = {
   btn_ctx_snooze: "context.item_snooze",
 };
 
-export function form(name: string, fields: El[], submit: { text: string; name: keyof typeof FORM_SUBMIT; value: ActionValue; type?: BtnType }): El {
+export function form(name: string, fields: El[], submit: { text: string; name: string; value: ActionValue; type?: BtnType }): El {
   return {
     tag: "form",
     name,

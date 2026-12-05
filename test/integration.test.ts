@@ -13,7 +13,7 @@ import { initApp, type App } from "../src/app.ts";
 import { createApp } from "../src/modules.ts";
 import type { CommandResult, DoctorReport, Meta, SettingsUpdateResult, SettingsView, UsageSummary } from "../src/api/types.ts";
 import { loadConfig } from "../src/config.ts";
-import { buildDispatchCardView } from "../src/delivery/cards.ts";
+import { buildDispatchCardView } from "../src/delivery/index.ts";
 import { formatDeliveryDiff } from "../src/delivery/cli.ts";
 import type { DispatchPayload } from "../packages/workflow/src/dispatch.ts";
 import { serverToken, startServer, type ConsoleServer } from "../src/server/index.ts";

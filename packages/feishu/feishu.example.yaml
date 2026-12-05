@@ -1,0 +1,21 @@
+# packages/feishu 独立运行最小配置模板（feishu-cli init 生成）
+data_dir: ~/.avatar-feishu
+
+bins:
+  lark: lark-cli
+
+owner:
+  open_id: ""
+  timezone: Asia/Shanghai
+
+# 可选：个人 Web 独立网关客户端配置（对应 packages/feishu-gateway）
+gateway:
+  enabled: false
+  # 留空时由 feishu-cli pw setup 自动发现 gateway.yaml 端点（如 ~/.feishu-gateway/run/gateway.sock）
+  gateway_socket: ""
+  gateway_url: ""
+  read_token_env: FEISHU_GW_READ_TOKEN
+  reply_token_env: FEISHU_GW_REPLY_TOKEN
+  agent_trigger: false
+  send_replies: false
+  deny_chats: []

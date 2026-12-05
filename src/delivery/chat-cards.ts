@@ -12,8 +12,8 @@ import {
   type ActionValue,
   type Card,
   type El,
-} from "../cards/primitives.ts";
-import { writeAttachmentFile } from "../lark.ts";
+} from "../../packages/feishu/src/cards/index.ts";
+import { writeAttachmentFile } from "../../packages/feishu/src/official/index.ts";
 import { truncateLine } from "../util.ts";
 import { MAX_CHAT_CARD_BYTES as MAX_DISPATCH_CARD_BYTES, safeAttachmentSlug, truncateUtf8 } from "./chat-util.ts";
 import type { ChatRole } from "./chat-sessions.ts";

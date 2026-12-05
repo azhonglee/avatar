@@ -1,4 +1,3 @@
-import type { App } from "../app.ts";
 import {
   button,
   buttonRow,
@@ -14,14 +13,13 @@ import {
   select,
   type ActionValue,
   type Card,
+  type CardActionResult,
+  type CardNotifyKind,
   type El,
-} from "../cards/primitives.ts";
-import type { WorkItem } from "../ledger.ts";
-import type { CommandName } from "../platform-types.ts";
-import type { DeliveryStatus } from "../sync.ts";
-import { truncate } from "../util.ts";
+} from "../../../../feishu/src/cards/index.ts";
 import {
   availableActions,
+  deliveryStatusOfLedger,
   MAX_CARD_DIFF_STAT_BYTES,
   MAX_CARD_REVIEW_BYTES,
   MAX_CARD_VERIFY_BYTES,
@@ -30,11 +28,13 @@ import {
   truncateUtf8,
   workerSessionReleased,
   type CheckResult,
+  type DeliveryStatus,
   type DispatchPayload,
-} from "../../packages/workflow/src/index.ts";
-import type { BotHandler } from "./bot.ts";
-import { chatReplyCard, type ChatCardView } from "./chat-cards.ts";
-import { resolveRoleHarness } from "./chat-sessions.ts";
+  type WorkflowCommandName,
+  type WorkflowKvPort,
+  type WorkflowLedgerPort,
+  type WorkflowWorkItem,
+} from "../../index.ts";
 
 /**
  * 任务交付域自包含飞书交互卡片（Schema 2.0，零 src/server/* 与 Web 派单页依赖）：
@@ -78,7 +78,7 @@ export interface DispatchCardView {
   deliveryUrl: string;
   deliveryError: string;
   /** 当前可执行的命令（已按注册情况过滤） */
-  actions: CommandName[];
+  actions: WorkflowCommandName[];
   /** 任务类型：general（/do）| dev（/dev） */
   taskKind?: "general" | "dev";
   /** 触发来源会话展示名 */
@@ -130,7 +130,7 @@ const DELIVERY_TEXT: Record<DeliveryStatus, string> = {
   failed: "❌ 交付失败",
 };
 
-const DELIVERY_ACTION_TEXT: Record<string, string> = {
+export const DELIVERY_ACTION_TEXT: Record<string, string> = {
   create_pr: "创建 PR",
   merge_local: "合并到本地分支",
   discard: "放弃",
@@ -138,7 +138,7 @@ const DELIVERY_ACTION_TEXT: Record<string, string> = {
   cleanup: "清理",
 };
 
-const DELIVERY_CMD_LABELS: Record<string, string> = {
+export const DELIVERY_CMD_LABELS: Record<string, string> = {
   "dispatch.create": "新建派单",
   "dispatch.cancel": "取消",
   "dispatch.retry": "重试",
@@ -185,7 +185,7 @@ function buildDispatchCardRaw(
   const key = `dispatch:${v.guid}`;
   const st = STATE[v.state] ?? { text: v.state, color: "grey" };
   const stateText = v.cancelRequested && !v.terminal ? "正在取消…" : st.text;
-  const val = (cmd: CommandName, args: Record<string, unknown> = {}): ActionValue => ({ cmd, args: { id: v.id, ...args }, card: key });
+  const val = (cmd: WorkflowCommandName, args: Record<string, unknown> = {}): ActionValue => ({ cmd, args: { id: v.id, ...args }, card: key });
 
   const facts = [
     `**进度**　${stageLine(v)}`,
@@ -263,7 +263,7 @@ function buildDispatchCardRaw(
   }
 
   // 操作：按钮一行；需要输入的（返工意见、换执行者）各一个表单
-  const has = (c: CommandName) => v.actions.includes(c);
+  const has = (c: WorkflowCommandName) => v.actions.includes(c);
   const buttons: El[] = [];
   if (has("delivery.create_pr")) buttons.push(button("创建 PR", val("delivery.create_pr")));
   if (has("delivery.merge_local"))
@@ -369,39 +369,48 @@ export function doFormCard(v: DoFormView, ctx: Pick<DeliveryCardCtx, "notice">):
   return card(header("新建派单", "blue", "填好后点「派单」，进度会实时更新"), elements, "新建派单");
 }
 
-function deliveryOfLedger(app: App, dispatchId: string): { status: DeliveryStatus; url: string } {
-  const d = app.ledger
-    .list<{ action?: string; url?: string }>({ kinds: ["delivery"], ref: dispatchId, limit: 50 })
-    .find((x) => x.payload.action !== "cleanup");
-  if (!d) return { status: "none", url: "" };
-  if (!d.terminal) return { status: "pending", url: "" };
-  if (d.state !== "done") return { status: "failed", url: "" };
-  const url = d.payload.url ?? "";
-  switch (d.payload.action) {
-    case "create_pr":
-      return { status: "pr_open", url };
-    case "merge_local":
-      return { status: "merged_local", url };
-    case "discard":
-      return { status: "discarded", url };
-    default:
-      return { status: "none", url };
-  }
+export interface WorkflowCardDeps {
+  ledger: Pick<WorkflowLedgerPort, "get" | "latest" | "list">;
+  kv: Pick<WorkflowKvPort, "get">;
+  getHarnesses(): string[];
+  getDefaultHarness(): string;
+  getRepos(): string[];
+  getProviderCount(): number;
+  hasCommand(cmd: WorkflowCommandName): boolean;
+  costOf?(workIds: string[]): number;
 }
 
-export function buildDispatchCardView(app: App, w: WorkItem<DispatchPayload>): DispatchCardView {
+export interface WorkflowCardServicePort {
+  emit(key: string, json: Card, kind?: CardNotifyKind, dedupeKey?: string): void;
+  schedule(key: string, fn: () => unknown): void;
+  now(key: string, fn: () => void): void;
+  register(
+    type: string,
+    render: (id: string, notice: string, cmd: string, args: Record<string, unknown>, res: CardActionResult) => void,
+    target?: (id: string) => Record<string, unknown>,
+  ): void;
+  registerKeyResolver(fn: (cmd: string, args: Record<string, unknown>) => string | undefined): void;
+  registerCommandLabels(labels: Record<string, string>): void;
+  registerFailureFormatter(
+    kind: string,
+    fn: (w: { ref: string; payload: unknown }) => { title: string; detail: string; impact: string } | undefined,
+  ): void;
+  registerWorkWatcher(fn: (e: { kind: string; ref: string; terminal: boolean }) => void): void;
+}
+
+export function buildDispatchCardView(deps: WorkflowCardDeps, w: WorkflowWorkItem<DispatchPayload>): DispatchCardView {
   const p = w.payload;
-  const del = deliveryOfLedger(app, w.id);
-  const all = app.ledger.list<DispatchPayload>({ kinds: ["dispatch"], ref: w.ref, limit: 100 });
+  const del = deliveryStatusOfLedger(deps.ledger, w.id);
+  const all = deps.ledger.list<DispatchPayload>({ kinds: ["dispatch"], ref: w.ref, limit: 100 });
   const last = (p.history ?? []).at(-1);
-  const latest = app.ledger.latest("dispatch", w.ref);
+  const latest = deps.ledger.latest("dispatch", w.ref);
   const actions = availableActions(w, {
     delivery: del.status,
-    providers: Object.keys(app.cfg.delivery.providers).length,
-    deliveryEnabled: app.commands.has("delivery.merge_local"),
+    providers: deps.getProviderCount(),
+    deliveryEnabled: deps.hasCommand("delivery.merge_local"),
     isLatest: latest?.id === w.id,
-    sessionReleased: !!p.worker_session && workerSessionReleased(app.store, p.worker_session.name),
-  }).filter((a) => app.commands.has(a));
+    sessionReleased: !!p.worker_session && workerSessionReleased(deps.kv, p.worker_session.name),
+  }).filter((a) => deps.hasCommand(a));
   return {
     id: w.id,
     guid: w.ref,
@@ -417,7 +426,7 @@ export function buildDispatchCardView(app: App, w: WorkItem<DispatchPayload>): D
     attempts: w.attempts,
     cancelRequested: w.cancel,
     elapsedMs: (w.terminal ? w.updated : Date.now()) - w.created,
-    costUsd: app.ledger.costOf(all.map((x) => x.id)),
+    costUsd: deps.costOf ? deps.costOf(all.map((x) => x.id)) : 0,
     dispatchNo: all.findIndex((x) => x.id === w.id) >= 0 ? all.length - all.findIndex((x) => x.id === w.id) : all.length,
     checks: last?.checks ?? [],
     checksRound: last?.round ?? 0,
@@ -426,43 +435,47 @@ export function buildDispatchCardView(app: App, w: WorkItem<DispatchPayload>): D
     attachments: p.attachments,
     delivery: del.status,
     deliveryUrl: del.url,
-    deliveryError: del.status === "failed" ? (app.ledger.latest("delivery", w.id)?.error ?? "") : "",
+    deliveryError: del.status === "failed" ? (deps.ledger.latest("delivery", w.id)?.error ?? "") : "",
     actions,
     taskKind: p.task_kind,
     sourceLabel: p.source_chat?.conv_name || (p.source_chat?.entry === "bot" ? "机器人私聊" : undefined),
   };
 }
 
-function buildDoView(app: App, key: string, extra: Partial<DoFormView> = {}): DoFormView {
-  const { cfg } = app;
+function buildDoView(deps: WorkflowCardDeps, key: string, extra: Partial<DoFormView> = {}): DoFormView {
   return {
     key,
-    harnesses: Object.keys(cfg.harnesses),
-    defaultHarness: resolveRoleHarness(cfg, "worker"),
-    repos: Object.keys(cfg.delivery.dispatch.repos),
+    harnesses: deps.getHarnesses(),
+    defaultHarness: deps.getDefaultHarness(),
+    repos: deps.getRepos(),
     ...extra,
   };
 }
 
 /**
- * 将任务交付域卡片能力（dispatch 进度/验收卡、/do 表单卡、交付失败告警文案、账本变更监听）挂载到内核 CardService。
- * 同时监听 bus 的 `cards.registered` 事件，确保无论模块装配顺序或测试后注册卡片服务都能正确挂载。
+ * 可选飞书卡片适配器：将 `dispatch` 进度/验收卡与 `/do` 表单卡注册到给定 `CardService`。
+ * 零 `chat` 卡片、零 `apps/avatar` 耦合；`packages/workflow/src/index.ts` 严禁导入本模块。
  */
-export function bindDeliveryCards(app: App, bot: BotHandler): void {
-  let boundCardsRef: App["ext"]["cards"] | undefined;
+export function bindWorkflowFeishuCards(opts: {
+  deps: WorkflowCardDeps;
+  getCards: () => WorkflowCardServicePort | undefined;
+  onCardsRegistered?: (cb: () => void) => void;
+}): { sendDoForm: (messageId: string) => boolean; renderDispatch: (guid: string, notice?: string) => void } {
+  const { deps, getCards } = opts;
+  let boundCardsRef: WorkflowCardServicePort | undefined;
 
   const renderDispatch = (guid: string, notice?: string): void => {
-    const cards = app.ext.cards;
+    const cards = getCards();
     if (!cards) return;
-    const w = app.ledger.latest<DispatchPayload>("dispatch", guid);
+    const w = deps.ledger.latest<DispatchPayload>("dispatch", guid);
     if (!w) return;
-    const view = buildDispatchCardView(app, w);
-    const json = dispatchCard(view, { harnesses: Object.keys(app.cfg.harnesses), notice });
+    const view = buildDispatchCardView(deps, w);
+    const json = dispatchCard(view, { harnesses: deps.getHarnesses(), notice });
     cards.emit(`dispatch:${guid}`, json, w.terminal ? "result" : "progress");
   };
 
   const queueDispatch = (guid: string, immediate: boolean): void => {
-    const cards = app.ext.cards;
+    const cards = getCards();
     if (!cards || !guid) return;
     const key = `dispatch:${guid}`;
     const fn = () => renderDispatch(guid);
@@ -471,57 +484,28 @@ export function bindDeliveryCards(app: App, bot: BotHandler): void {
   };
 
   const sendDoForm = (messageId: string): boolean => {
-    const cards = app.ext.cards;
+    const cards = getCards();
     if (!cards) return false;
     const key = `do:${messageId}`;
-    cards.emit(key, doFormCard(buildDoView(app, key), {}), undefined, `card-do-${messageId}`);
+    cards.emit(key, doFormCard(buildDoView(deps, key), {}), undefined, `card-do-${messageId}`);
     return true;
   };
 
-  bot.doForm = sendDoForm;
-
   const attach = (): void => {
-    const cards = app.ext.cards;
+    const cards = getCards();
     if (!cards || boundCardsRef === cards) return;
     boundCardsRef = cards;
 
     cards.registerCommandLabels(DELIVERY_CMD_LABELS);
-    cards.registerEventLabels({
-      "im.message.receive_v1": "私聊机器人的消息",
-      "personal_web.agent_trigger": "个人会话 @自己 触发",
-    });
 
     cards.register(
       "dispatch",
       (guid, notice) => renderDispatch(guid, notice),
       (guid) => {
-        const w = app.ledger.latest("dispatch", guid);
+        const w = deps.ledger.latest("dispatch", guid);
         return w ? { id: w.id } : {};
       },
     );
-
-    cards.register("chat", (id, notice, cmd, _args, res) => {
-      const cardKey = `chat:${id}`;
-      const raw = app.store.get(`chat.card.${id}`);
-      if (!raw) return;
-      try {
-        const saved = JSON.parse(raw) as ChatCardView;
-        const next: ChatCardView = { ...saved, cardKey };
-        if (cmd === "dispatch.create" && res.ok) {
-          next.canCreateDev = false;
-          next.devHandoff = undefined;
-          try {
-            app.store.set(`chat.card.${id}`, JSON.stringify(next));
-          } catch {
-            // 忽略
-          }
-        }
-        const { card: rebuilt } = chatReplyCard({ ...next, notice });
-        cards.emit(cardKey, rebuilt);
-      } catch {
-        // 忽略损坏快照
-      }
-    });
 
     cards.register("do", (msgId, notice, _cmd, args, res) => {
       const key = `do:${msgId}`;
@@ -532,15 +516,15 @@ export function bindDeliveryCards(app: App, bot: BotHandler): void {
         repo: String(args.repo ?? ""),
       };
       const view = res.ok
-        ? buildDoView(app, key, { submitted: { summary: values.summary, message: res.message, dispatchId: res.target } })
-        : buildDoView(app, key, { values });
+        ? buildDoView(deps, key, { submitted: { summary: values.summary, message: res.message, dispatchId: res.target } })
+        : buildDoView(deps, key, { values });
       cards.emit(key, doFormCard(view, { notice: res.ok ? undefined : notice }));
     });
 
     cards.registerKeyResolver((cmd, args) => {
       const id = typeof args.id === "string" ? args.id : "";
       if ((cmd.startsWith("dispatch.") || cmd.startsWith("delivery.")) && id) {
-        const w = app.ledger.get(id);
+        const w = deps.ledger.get(id);
         return w?.kind === "dispatch" ? `dispatch:${w.ref}` : undefined;
       }
       return undefined;
@@ -548,7 +532,7 @@ export function bindDeliveryCards(app: App, bot: BotHandler): void {
 
     cards.registerFailureFormatter("delivery", (w) => {
       const p = w.payload as Record<string, unknown>;
-      const d = app.ledger.get<DispatchPayload>(w.ref);
+      const d = deps.ledger.get<DispatchPayload>(w.ref);
       return {
         title: `交付失败：${DELIVERY_ACTION_TEXT[String(p.action ?? "")] ?? String(p.action ?? "")}`,
         detail: d ? (d.payload.summary ?? "").replace(/^\s*\[[\w-]+\]\s*/, "") || d.ref : w.ref,
@@ -559,12 +543,13 @@ export function bindDeliveryCards(app: App, bot: BotHandler): void {
     cards.registerWorkWatcher((e) => {
       if (e.kind === "dispatch") queueDispatch(e.ref, e.terminal);
       else if (e.kind === "delivery") {
-        const d = app.ledger.get(e.ref);
+        const d = deps.ledger.get(e.ref);
         if (d?.kind === "dispatch") queueDispatch(d.ref, e.terminal);
       }
     });
   };
 
   attach();
-  app.bus.on("cards.registered", attach);
+  opts.onCardsRegistered?.(attach);
+  return { sendDoForm, renderDispatch };
 }

@@ -18,7 +18,7 @@ import type { CommandName, DeliveryStatus } from "../src/api/types.ts";
 import { CommandError } from "../src/commands.ts";
 import { loadConfig } from "../src/config.ts";
 import { denyReason, prBody, prTitle, type DeliveryAction, type DeliveryPayload } from "../packages/workflow/src/body.ts";
-import { buildDispatchCardView } from "../src/delivery/cards.ts";
+import { buildDispatchCardView } from "../src/delivery/index.ts";
 import { availableActions } from "../packages/workflow/src/commands.ts";
 import type { DispatchPayload } from "../packages/workflow/src/dispatch.ts";
 import { deliveryStatusOfLedger, maskUrl } from "../src/delivery/index.ts";

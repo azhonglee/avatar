@@ -26,8 +26,13 @@ import {
   type ParsedLarkAuthStatus,
 } from "./doctor.ts";
 import type { DoctorCheck, DoctorReport } from "./platform-types.ts";
-import { GatewayConfigSchema, expandHomePath } from "../packages/feishu-gateway/src/config.ts";
-import { ENV_NAME_RE, isLoopbackHostname, validateLoopbackGatewayUrl } from "../packages/feishu-gateway/src/protocol.ts";
+import {
+  ENV_NAME_RE,
+  expandHomePath,
+  GatewayConfigSchema,
+  isLoopbackHostname,
+  validateLoopbackGatewayUrl,
+} from "../packages/feishu/src/gateway-client/index.ts";
 import { acpxStepSessionRetirer, inspectCodexSandbox, resolveBin } from "./harness.ts";
 import { consoleBaseUrl, isLoopbackHost, resolveConsoleHost, serverToken, signLoginTicket } from "./server/index.ts";
 import { applyConfigYamlPatch, validateConfig, writeConfigAtomic } from "./settings.ts";

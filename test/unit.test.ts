@@ -9,8 +9,7 @@ import { createApp } from "../src/modules.ts";
 import { getContextKb } from "../src/context/kb.ts";
 import { KnowledgeBase } from "../src/context/kb.ts";
 import { loadConfig, ROOT } from "../src/config.ts";
-import { parseEventStderr } from "../src/events.ts";
-import { decide } from "../src/guard.ts";
+import { decide, extractOwnerOpenId, Lark, LarkError, parseEventStderr } from "../packages/feishu/src/official/index.ts";
 import {
   assertStrictNoToolsHarness,
   deleteDoubaoSession,
@@ -21,7 +20,6 @@ import {
   resolveOptionalBin,
   runHarness,
 } from "../src/harness.ts";
-import { extractOwnerOpenId, Lark, LarkError } from "../src/lark.ts";
 import { Store } from "../src/store.ts";
 import {
   Dispatcher,

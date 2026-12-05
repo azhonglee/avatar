@@ -7,6 +7,7 @@ export interface CardRenderContext {
   harnesses: string[];
   consoleBase: string;
   consoleTicket?: string;
+  formatConsoleLink?: (targetPath: string) => string;
   timezone: string;
   notice?: string;
 }

@@ -12,10 +12,16 @@ import { z } from "zod";
 import { initApp, type App } from "../src/app.ts";
 import { createApp } from "../src/modules.ts";
 import { getDeliveryBot } from "../src/delivery/index.ts";
-import { parseAction } from "../src/cards/actions.ts";
+import {
+  failureCard,
+  input,
+  INPUT_MAX_LENGTH,
+  parseAction,
+  type FailureCardView,
+  type RenderCtx,
+} from "../packages/feishu/src/cards/index.ts";
+import { dispatchCard, doFormCard, stageLine, type DispatchCardView } from "../packages/workflow/src/adapters/feishu/index.ts";
 import { CardService, failureWorthy, registerCards } from "../src/cards/index.ts";
-import { failureCard, input, INPUT_MAX_LENGTH, type FailureCardView, type RenderCtx } from "../src/cards/templates.ts";
-import { dispatchCard, doFormCard, stageLine, type DispatchCardView } from "../src/delivery/cards.ts";
 import { CommandError } from "../src/commands.ts";
 import { loadConfig } from "../src/config.ts";
 import type { Ctx } from "../src/engine.ts";

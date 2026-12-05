@@ -3,11 +3,18 @@ import type { Commands } from "../commands.ts";
 import type { Config } from "../config.ts";
 import { card, notify, sendFile, upsertCard } from "../effects.ts";
 import { checkpoint, type Ctx } from "../engine.ts";
-import { GatewayHttpError, MAX_REPLY_TEXT_BYTES, type GatewayAnchor } from "../../packages/feishu-gateway/src/protocol.ts";
+import {
+  GatewayHttpError,
+  hasTrailingPwDisclaimer,
+  MAX_AGENT_TRIGGER_AGE_MS,
+  MAX_REPLY_TEXT_BYTES,
+  type GatewayAnchor,
+  type PersonalWebReactArgs,
+} from "../../packages/feishu/src/gateway-client/index.ts";
 import { loadPrompt } from "../harness.ts";
 import { escapePromptBoundaries, runAgentJob, statusText, type AgentReplyMode } from "../jobs.ts";
 import type { Effect, Ledger } from "../ledger.ts";
-import { isDefiniteReplyFallbackError, type Lark } from "../lark.ts";
+import { isDefiniteReplyFallbackError, type Lark } from "../../packages/feishu/src/official/index.ts";
 import type { Store } from "../store.ts";
 import type { AccessContext, DomainSync } from "../sync.ts";
 import { errMsg, log, truncate, truncateLine } from "../util.ts";
@@ -28,8 +35,7 @@ import {
 } from "./chat-sessions.ts";
 import type { Dispatcher, DispatchPayload } from "../../packages/workflow/src/index.ts";
 
-/** 超过该时效的历史重放或积压消息不再自动触发个人 Web Agent 回复 */
-export const MAX_AGENT_TRIGGER_AGE_MS = 10 * 60_000;
+export { hasTrailingPwDisclaimer, MAX_AGENT_TRIGGER_AGE_MS, type PersonalWebReactArgs };
 
 /** 飞书消息处理中确认表情（敲键盘） */
 export const ACK_REACTION_EMOJI = "Typing";
@@ -43,13 +49,6 @@ function parsePendingPwAckEmoji(saved: string | undefined): string | undefined {
   if (saved.startsWith("added:")) return saved.slice("added:".length).trim() || undefined;
   if (saved.startsWith("pending:")) return saved.slice("pending:".length).trim() || undefined;
   return undefined;
-}
-
-export interface PersonalWebReactArgs {
-  chat_id: string;
-  message_id: string;
-  reaction_type: string;
-  conv_name?: string;
 }
 
 const HELP = [
@@ -84,21 +83,6 @@ const ICON: Record<string, string> = {
   dead: "💀",
   done: "✅",
 };
-
-const PW_EXACT_DIVIDER_LINE_RE = /^[ \t]*─{8,}[ \t]*$/;
-
-/**
- * 判断消息末尾是否带有 Avatar 个人 Web 代答的精确尾标（`─{8,}` 分隔线 + 精确 `AI 代答，未经本人确认，仅供参考。`）。
- * 用作 SSE 回流早于 `sendVerifiedReply` 返回时的纵深防自触发校验，避免误伤用户手工粘贴的 `---` 普通引用。
- */
-export function hasTrailingPwDisclaimer(text: string): boolean {
-  const lines = text.replace(/\r\n/g, "\n").trim().split("\n");
-  while (lines.length > 0 && !lines[lines.length - 1].trim()) lines.pop();
-  if (lines.length === 0 || lines[lines.length - 1].trim() !== PW_REPLY_MARK) return false;
-  lines.pop();
-  while (lines.length > 0 && !lines[lines.length - 1].trim()) lines.pop();
-  return lines.length > 0 && PW_EXACT_DIVIDER_LINE_RE.test(lines[lines.length - 1]);
-}
 
 /**
  * 剥离模型末尾可能自发输出的独立免责声明行及其上方紧邻的分隔线。

@@ -14,7 +14,7 @@ import {
   type PaLockHandle,
 } from "./daemon.ts";
 import { formatReport, runDoctor } from "./doctor.ts";
-import { decide, type Profile } from "./guard.ts";
+import { decide, type Profile } from "../packages/feishu/src/official/index.ts";
 import { statusText } from "./jobs.ts";
 import { createApp } from "./modules.ts";
 import {

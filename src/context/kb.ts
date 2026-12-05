@@ -1,7 +1,7 @@
 import YAML from "yaml";
 import type { App } from "../app.ts";
 import type { Config } from "../config.ts";
-import type { Lark } from "../lark.ts";
+import type { Lark } from "../../packages/feishu/src/official/index.ts";
 import type { Store } from "../store.ts";
 import type { AccessContext, KbSearchHit, KbSearchOpts, KbSearchResult } from "../sync.ts";
 import { deepFind, errMsg, findItems, log, truncate } from "../util.ts";

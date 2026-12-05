@@ -1,9 +1,10 @@
 import type { Config } from "./config.ts";
 import type { Handler } from "./engine.ts";
-import { isDefiniteReplyFallbackError, resolveSafeDataRelPath, type Lark } from "./lark.ts";
+import { upsertCardViaLark } from "../packages/feishu/src/cards/index.ts";
+import { isDefiniteReplyFallbackError, resolveSafeDataRelPath, type Lark } from "../packages/feishu/src/official/index.ts";
 import type { Effect, Ledger, NotifyKind, WorkItem } from "./ledger.ts";
 import type { Store } from "./store.ts";
-import { deepFind, errMsg } from "./util.ts";
+import { errMsg } from "./util.ts";
 
 /** 确定不可重试的副作用失败：立刻落 dead 终态，不进入 10 次退避重试循环 */
 export class PermanentEffectError extends Error {
@@ -183,51 +184,5 @@ export async function upsertCard(
   c: Record<string, unknown>,
   opts: { replyTo?: string; replyInThread?: boolean } = {},
 ): Promise<string> {
-  const k = `card.msg.${key}`;
-  const content = JSON.stringify(c);
-  const existing = store.get(k);
-  if (existing) {
-    try {
-      await lark.run(["im", "messages", "patch", "--params", JSON.stringify({ message_id: existing }), "--data", JSON.stringify({ content })], { as: "bot" });
-      return existing;
-    } catch {
-      // 更新失败：重新发一张
-    }
-  }
-  const idem = `card-${key}`.slice(0, 50) + (existing ? `-${Date.now() % 100000}` : "");
-  const replyTo = opts.replyTo?.trim();
-  let sent: unknown;
-  if (replyTo) {
-    const replyArgs = [
-      "im",
-      "+messages-reply",
-      "--message-id",
-      replyTo,
-      ...(opts.replyInThread ? ["--reply-in-thread"] : []),
-      "--msg-type",
-      "interactive",
-      "--content",
-      "-",
-      "--idempotency-key",
-      idem.slice(0, 50),
-    ];
-    try {
-      sent = await lark.run(replyArgs, { as: "bot", input: content });
-    } catch (err) {
-      if (!isDefiniteReplyFallbackError(err)) throw err;
-      sent = await lark.run(
-        ["im", "+messages-send", "--user-id", owner, "--msg-type", "interactive", "--content", "-", "--idempotency-key", idem.slice(0, 50)],
-        { as: "bot", input: content },
-      );
-    }
-  } else {
-    sent = await lark.run(
-      ["im", "+messages-send", "--user-id", owner, "--msg-type", "interactive", "--content", "-", "--idempotency-key", idem.slice(0, 50)],
-      { as: "bot", input: content },
-    );
-  }
-  const id = String(deepFind(sent, "message_id") ?? "");
-  if (!id) throw new Error(`发送卡片失败：${JSON.stringify(sent).slice(0, 200)}`);
-  store.set(k, id);
-  return id;
+  return upsertCardViaLark(lark, store, owner, key, c, opts);
 }

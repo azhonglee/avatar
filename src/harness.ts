@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { ROOT, type Config, type Harness } from "./config.ts";
-import type { Profile } from "./guard.ts";
+import type { Profile } from "../packages/feishu/src/official/index.ts";
 import { errMsg, log, runProcess, scrubPersonalWebEnv } from "./util.ts";
 
 export interface HarnessRun {
@@ -76,9 +76,14 @@ export interface HarnessResult {
 
 export { scrubPersonalWebEnv } from "./util.ts";
 
-const GUARD_DIR = path.join(ROOT, "bin", "guard");
+const GUARD_DIR = path.join(ROOT, "packages", "feishu", "bin", "guard");
+const LEGACY_GUARD_DIR = path.join(ROOT, "bin", "guard");
 const TOOLS_DIR = path.join(ROOT, "bin", "tools");
 const BRAIN_BIN_DIR = path.join(ROOT, "bin", "brain");
+
+function wrapperDirSet(): Set<string> {
+  return new Set([canonicalDir(GUARD_DIR), canonicalDir(LEGACY_GUARD_DIR), canonicalDir(TOOLS_DIR), canonicalDir(BRAIN_BIN_DIR)]);
+}
 
 function canonicalDir(dir: string): string {
   const resolved = path.resolve(dir);
@@ -99,7 +104,7 @@ function isExecutableFile(p: string): boolean {
 
 /** 目标文件或其软链终点是否落在 bin/guard、bin/tools 或 bin/brain 中（防止自递归调用）。 */
 function isWrapperBin(p: string): boolean {
-  const skipDirs = new Set([canonicalDir(GUARD_DIR), canonicalDir(TOOLS_DIR), canonicalDir(BRAIN_BIN_DIR)]);
+  const skipDirs = wrapperDirSet();
   if (skipDirs.has(canonicalDir(path.dirname(p)))) return true;
   try {
     return skipDirs.has(canonicalDir(path.dirname(fs.realpathSync(p))));
@@ -241,7 +246,7 @@ function buildHarnessEnv(cfg: Config, run: HarnessRun, h: Config["harnesses"][st
     log("warn", "未找到真实 lark-cli，agent 调用飞书将被守卫拒绝", { harness: run.harness, bin: cfg.bins.lark });
   }
 
-  const wrapperDirs = new Set([canonicalDir(GUARD_DIR), canonicalDir(TOOLS_DIR), canonicalDir(BRAIN_BIN_DIR)]);
+  const wrapperDirs = wrapperDirSet();
   const cleanedBaseParts = basePath.split(path.delimiter).filter((d) => d && !wrapperDirs.has(canonicalDir(d)));
   const pathParts: string[] = [GUARD_DIR];
   if (run.exposePaConfig && allowExternalTools) pathParts.push(BRAIN_BIN_DIR);
@@ -722,7 +727,7 @@ export function acpxStepSessionRetirer(cfg: Config): (sessions: string[]) => Pro
 export function resolveBin(bin: string, searchPath = process.env.PATH ?? ""): string {
   if (path.isAbsolute(bin)) return bin;
   if (bin.includes(path.sep)) return path.resolve(bin);
-  const skipDirs = new Set([canonicalDir(GUARD_DIR), canonicalDir(TOOLS_DIR), canonicalDir(BRAIN_BIN_DIR)]);
+  const skipDirs = wrapperDirSet();
   for (const dir of searchPath.split(path.delimiter)) {
     if (!dir || skipDirs.has(canonicalDir(dir))) continue;
     const p = path.join(dir, bin);

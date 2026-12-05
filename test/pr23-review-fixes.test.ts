@@ -42,7 +42,7 @@ import {
   verifyGatewayOwnerForWorkspace,
 } from "../src/delivery/personal-web.ts";
 import { GATEWAY_USER_SENDER_TYPE, type GatewayMessagePayload } from "../packages/feishu-gateway/src/protocol.ts";
-import { pruneAttachmentFiles, writeAttachmentFile } from "../src/lark.ts";
+import { pruneAttachmentFiles, writeAttachmentFile } from "../packages/feishu/src/official/index.ts";
 import { createApp } from "../src/modules.ts";
 import { Store } from "../src/store.ts";
 

@@ -12,9 +12,10 @@
     "feishu-gateway": "bin/feishu-gateway"
   },
   "scripts": {
-    "install:all": "npm ci && npm --prefix packages/feishu-gateway ci && npm --prefix packages/workflow ci",
-    "check": "npm run check:gateway && npm run check:workflow && npm run typecheck && npm run typecheck:web && npm test && npm run test:web && npm run build:web",
+    "install:all": "npm ci && npm --prefix packages/feishu-gateway ci && npm --prefix packages/feishu ci && npm --prefix packages/workflow ci",
+    "check": "npm run check:gateway && npm run check:feishu && npm run check:workflow && npm run typecheck && npm run typecheck:web && npm test && npm run test:web && npm run build:web",
     "check:gateway": "npm --prefix packages/feishu-gateway run check",
+    "check:feishu": "npm --prefix packages/feishu run check",
     "check:workflow": "npm --prefix packages/workflow run check",
     "typecheck": "tsc",
     "test": "node --experimental-strip-types --disable-warning=ExperimentalWarning --test test/*.test.ts",

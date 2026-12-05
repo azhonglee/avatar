@@ -7,12 +7,19 @@ import { effectHandler, EffectRegistry, notify, type EffectHooks } from "./effec
 import { Engine, type Handler } from "./engine.ts";
 import type { Extensions } from "./ext.ts";
 import { enqueueJob, jobHandler, resolveJobPrompt, type JobPayload } from "./jobs.ts";
-import { extractOwnerOpenId, Lark } from "./lark.ts";
+import {
+  extractOwnerOpenId,
+  Lark,
+  registerScrubbedEnvKeys as registerFeishuScrubbedEnvKeys,
+} from "../packages/feishu/src/official/index.ts";
 import { Ledger } from "./ledger.ts";
 import { CliRegistry, DaemonRegistry, DoctorRegistry, EventRegistry, RouteRegistry } from "./registries.ts";
 import { Store } from "./store.ts";
 import { DomainSync } from "./sync.ts";
-import { log, truncate } from "./util.ts";
+import { log, onScrubbedEnvKeysRegistered, truncate } from "./util.ts";
+
+// 与 src/config.ts 共用同一函数引用（Set 自动去重），保证单独导入 app.ts 或 config.ts 均生效
+onScrubbedEnvKeysRegistered(registerFeishuScrubbedEnvKeys);
 
 export const VERSION = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version as string;
 

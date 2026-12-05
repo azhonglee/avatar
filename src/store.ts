@@ -5,8 +5,13 @@ import path from "node:path";
  * 本地状态：kv（游标、知识库 ID、幂等操作结果）。
  * 工作的进度与副作用在账本里（ledger.ts，和本类共用同一个 SQLite 文件）。
  */
+function escapeLikePrefix(prefix: string): string {
+  return prefix.replace(/[\\%_]/g, "\\$&") + "%";
+}
+
 export class Store {
   db: DatabaseSync;
+  private txDepth = 0;
 
   constructor(dataDir: string) {
     this.db = new DatabaseSync(path.join(dataDir, "state.db"));
@@ -30,6 +35,49 @@ export class Store {
 
   set(k: string, v: string): void {
     this.db.prepare("INSERT INTO kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v").run(k, v);
+  }
+
+  delete(k: string): void {
+    this.db.prepare("DELETE FROM kv WHERE k = ?").run(k);
+  }
+
+  deletePrefix(prefix: string): number {
+    const r = this.db.prepare("DELETE FROM kv WHERE k LIKE ? ESCAPE '\\'").run(escapeLikePrefix(prefix));
+    return Number(r.changes);
+  }
+
+  listPrefix(prefix: string): Array<{ key: string; value: string }> {
+    const rows = this.db
+      .prepare("SELECT k, v FROM kv WHERE k LIKE ? ESCAPE '\\' ORDER BY k ASC")
+      .all(escapeLikePrefix(prefix)) as Array<{ k: string; v: string }>;
+    return rows.map((r) => ({ key: r.k, value: r.v }));
+  }
+
+  findKeyByValue(prefix: string, value: string): string | undefined {
+    const r = this.db
+      .prepare("SELECT k FROM kv WHERE k LIKE ? ESCAPE '\\' AND v = ? LIMIT 1")
+      .get(escapeLikePrefix(prefix), value) as { k: string } | undefined;
+    return r?.k;
+  }
+
+  tx<T>(fn: () => T): T {
+    if (this.txDepth > 0 || this.db.isTransaction) return fn();
+    this.db.exec("BEGIN IMMEDIATE");
+    this.txDepth++;
+    try {
+      const out = fn();
+      this.db.exec("COMMIT");
+      this.txDepth--;
+      return out;
+    } catch (e) {
+      this.txDepth--;
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore rollback error
+      }
+      throw e;
+    }
   }
 
   /** 旧版去重表的写入（只保留给兼容测试；新代码用 ledger.enqueue 的主键去重）。 */

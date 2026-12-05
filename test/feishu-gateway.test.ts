@@ -21,7 +21,8 @@ import {
   GATEWAY_EXIT_CODES,
   writeExclusive0600,
 } from "../packages/feishu-gateway/src/cli.ts";
-import { FeishuGatewayClient } from "../packages/feishu-gateway/src/client.ts";
+import { GatewayHttpError as ServerGatewayHttpError } from "../packages/feishu-gateway/src/protocol.ts";
+import { FeishuGatewayClient, GatewayHttpError, type GatewayEvent } from "../packages/feishu/src/gateway-client/index.ts";
 import { loadGatewayConfig } from "../packages/feishu-gateway/src/config.ts";
 import {
   CHAT_KIND_GROUP,
@@ -50,7 +51,6 @@ import {
   type WebMessage,
 } from "../packages/feishu-gateway/src/feishu-web/index.ts";
 import { initGateway } from "../packages/feishu-gateway/src/init.ts";
-import { GatewayHttpError, type GatewayEvent } from "../packages/feishu-gateway/src/protocol.ts";
 import { startGatewayServer } from "../packages/feishu-gateway/src/server.ts";
 import { commitGatewayLogin, FeishuGatewayService, GATEWAY_BOUND_OWNER_KEY, performGatewayLogout } from "../packages/feishu-gateway/src/service.ts";
 import { GatewayStore } from "../packages/feishu-gateway/src/store.ts";
@@ -1254,7 +1254,7 @@ describe("independent feishu-gateway daemon (Unix socket, scope isolation, SSE c
         gwService.readContext({
           anchor: { id: "m1", conversationId: "chat-toctou", rootId: "", parentId: "", threadId: "", position: 1, createdAtMs: Date.now() },
         }),
-        (e: unknown) => e instanceof GatewayHttpError && e.statusCode === 503 && e.code === "offline",
+        (e: unknown) => e instanceof ServerGatewayHttpError && e.statusCode === 503 && e.code === "offline",
         "过期旧账号 client 不得响应 readContext",
       );
       gwCfg.allow_reply = true;
@@ -1266,7 +1266,7 @@ describe("independent feishu-gateway daemon (Unix socket, scope isolation, SSE c
           cid: "cid-stale-owner-01",
           expected_owner_id: "20002",
         }),
-        (e: unknown) => e instanceof GatewayHttpError && e.statusCode === 409 && e.code === "account_mismatch",
+        (e: unknown) => e instanceof ServerGatewayHttpError && e.statusCode === 409 && e.code === "account_mismatch",
         "bound_owner_id 优先于过期 this.client，必须拒绝旧 expected_owner_id",
       );
       gwCfg.allow_reply = false;
@@ -1710,7 +1710,7 @@ describe("independent feishu-gateway daemon (Unix socket, scope isolation, SSE c
       assert.equal(gwService.status().state, "needs_login");
       await assert.rejects(
         () => gwService.verifyStatus(),
-        (e: unknown) => e instanceof GatewayHttpError && e.code === "logout_fence_active",
+        (e: unknown) => e instanceof ServerGatewayHttpError && e.code === "logout_fence_active",
       );
 
       // Second official logout attempt refuses blind retry while fence is unknown
@@ -2452,11 +2452,11 @@ describe("independent feishu-gateway daemon (Unix socket, scope isolation, SSE c
       assert.equal(assertTerminalWidthForQr(sampleQr, 20, true), false);
       assert.equal(assertTerminalWidthForQr(sampleQr, 120, false), true);
 
-      assert.equal(classifyCliExitCode(new GatewayHttpError(401, "unauthorized", "bad")), GATEWAY_EXIT_CODES.AUTH_ERROR);
-      assert.equal(classifyCliExitCode(new GatewayHttpError(409, "ambiguous_delivery", "unknown")), GATEWAY_EXIT_CODES.OUTCOME_UNKNOWN);
-      assert.equal(classifyCliExitCode(new GatewayHttpError(409, "logout_fence_active", "fence")), GATEWAY_EXIT_CODES.NEEDS_LOGIN);
-      assert.equal(classifyCliExitCode(new GatewayHttpError(409, "account_mismatch", "mismatch")), GATEWAY_EXIT_CODES.MANUAL_INTERVENTION);
-      assert.equal(classifyCliExitCode(new GatewayHttpError(504, "timeout", "slow")), GATEWAY_EXIT_CODES.TIMEOUT);
+      assert.equal(classifyCliExitCode(new ServerGatewayHttpError(401, "unauthorized", "bad")), GATEWAY_EXIT_CODES.AUTH_ERROR);
+      assert.equal(classifyCliExitCode(new ServerGatewayHttpError(409, "ambiguous_delivery", "unknown")), GATEWAY_EXIT_CODES.OUTCOME_UNKNOWN);
+      assert.equal(classifyCliExitCode(new ServerGatewayHttpError(409, "logout_fence_active", "fence")), GATEWAY_EXIT_CODES.NEEDS_LOGIN);
+      assert.equal(classifyCliExitCode(new ServerGatewayHttpError(409, "account_mismatch", "mismatch")), GATEWAY_EXIT_CODES.MANUAL_INTERVENTION);
+      assert.equal(classifyCliExitCode(new ServerGatewayHttpError(504, "timeout", "slow")), GATEWAY_EXIT_CODES.TIMEOUT);
 
       // 4) Subprocess CLI: capabilities (side-effect-free) and delivery <cid>
       const cliFile = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../packages/feishu-gateway/src/cli.ts");

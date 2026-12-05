@@ -1,6 +1,6 @@
 import type { CommandName } from "../platform-types.ts";
 import type { CtxConflictView, CtxDraftView, CtxItemDetail, CtxItemView, CtxMeeting, CtxToday, CtxUpdateView } from "./types.ts";
-import { button, buttonRow, card, esc, form, grey, header, input, INPUT_MAX_LENGTH, linkButton, md, noticeEl, type ActionValue, type Card } from "../cards/templates.ts";
+import { button, buttonRow, card, esc, form, grey, header, input, INPUT_MAX_LENGTH, linkButton, md, noticeEl, type ActionValue, type Card } from "../../packages/feishu/src/cards/index.ts";
 import { consoleLinkUrl } from "../server/url.ts";
 import { truncate } from "../util.ts";
 
