@@ -1,0 +1,26 @@
+{
+  "name": "workflow",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Headless 任务交付工作流引擎：git worktree 隔离、执行、确定性校验、交叉审查、.patch 生成与 PR/MR 或本地快进合并（零飞书依赖）",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "bin": {
+    "workflow": "bin/workflow"
+  },
+  "scripts": {
+    "check": "npm run typecheck && npm test",
+    "typecheck": "tsc",
+    "test": "node --experimental-strip-types --disable-warning=ExperimentalWarning --test test/*.test.ts"
+  },
+  "dependencies": {
+    "yaml": "^2.8.1",
+    "zod": "^4.1.12"
+  },
+  "devDependencies": {
+    "@types/node": "^22.18.0",
+    "typescript": "^5.9.3"
+  }
+}

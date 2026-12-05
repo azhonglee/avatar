@@ -1,0 +1,59 @@
+# Headless workflow 独立配置示例（复制到 workflow.yaml 后按需修改）
+data_dir: ~/.avatar-workflow
+timezone: Asia/Shanghai
+
+bins:
+  acpx: acpx
+  bytedcli: bytedcli
+
+roles:
+  brain: claude
+  worker: claude
+  reviewer: ""
+
+harnesses:
+  claude:
+    type: acpx
+    agent: claude
+  codex:
+    type: codex-exec
+    sandbox: danger-full-access
+
+dispatch:
+  default_harness: ""
+  max_parallel: 2
+  max_attempts: 3
+  timeout_sec: 1800
+  fix_rounds: 2
+  worker_session: false
+  repos: {}
+    # demo:
+    #   path: ~/code/demo
+    #   verify: npm test
+    #   provider: github
+    #   target_branch: main
+
+acceptance:
+  on_unverified: needs_human
+  verify_timeout_sec: 600
+  review_timeout_sec: 600
+  review_retries: 1
+
+delivery:
+  default_provider: ""
+  draft_pr: true
+  discard_retention_days: 7
+  providers: {}
+    # github:
+    #   type: github
+    #   remote: origin
+    #   token_env: GITHUB_TOKEN
+    # codebase:
+    #   type: codebase
+    #   remote: origin
+
+engine:
+  lease_sec: 120
+  tick_ms: 1000
+  retry_base_ms: 5000
+  retry_max_ms: 300000

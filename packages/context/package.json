@@ -1,0 +1,43 @@
+{
+  "name": "context",
+  "version": "0.1.0",
+  "private": true,
+  "description": "工作上下文、知识库（Feishu / LLM Wiki）与内聚 Web 看板（仅依赖 packages/feishu official + cards，零 gateway-client / 零 workflow）",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "bin": {
+    "context": "bin/context"
+  },
+  "scripts": {
+    "check": "npm run typecheck && npm run typecheck:web && npm test && npm run test:web && npm run build:web",
+    "typecheck": "tsc",
+    "typecheck:web": "tsc -p web/tsconfig.json",
+    "test": "node --experimental-strip-types --disable-warning=ExperimentalWarning --test test/*.test.ts",
+    "test:web": "vitest run --config web/vite.config.ts",
+    "build:web": "vite build --config web/vite.config.ts",
+    "dev:web": "vite --config web/vite.config.ts"
+  },
+  "dependencies": {
+    "croner": "^9.1.0",
+    "yaml": "^2.8.1",
+    "zod": "^4.1.12"
+  },
+  "devDependencies": {
+    "@testing-library/dom": "^10.4.2",
+    "@testing-library/react": "^16.3.3",
+    "@testing-library/user-event": "^14.6.13",
+    "@types/node": "^22.18.0",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.0",
+    "jsdom": "^31.0.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-router-dom": "^7.18.6",
+    "typescript": "^5.9.3",
+    "vite": "^8.3.8",
+    "vitest": "^5.1.1"
+  }
+}
