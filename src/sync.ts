@@ -10,6 +10,7 @@ import type {
   DeliveryLifecycleEvent,
   KbSearchOpts,
   KbSearchResult,
+  KbSummary,
   KbSyncResult,
   ProposeKbEntryRequest,
   ProposeKbEntryResult,
@@ -31,6 +32,7 @@ export type * from "./sync-types.ts";
 
 export interface ContextSyncProvider {
   kbSearch?(access: AccessContext, query: string, opts?: KbSearchOpts): Promise<KbSearchResult>;
+  kbSummary?(): KbSummary;
   brainSnapshot?(access: AccessContext, req: BrainSnapshotRequest): BrainSnapshotResult;
   isConvDenied?(convIds: string[], convName: string, chatNameResolved: boolean): boolean;
   convDenyRules?(): ConvDenyRules;
@@ -51,6 +53,7 @@ export interface DeliverySyncProvider {
 }
 
 const EMPTY_KB: KbSearchResult = { text: "", hits: [] };
+const EMPTY_KB_SUMMARY: KbSummary = { initialized: false, enabled: false, provider: "feishu" };
 const EMPTY_BRAIN: BrainSnapshotResult = {
   globalOverview: "",
   projectContext: "",
@@ -100,6 +103,15 @@ export class DomainSync {
     } catch (e) {
       log("warn", "跨域知识库检索失败，降级为空", { channel: access.channel, err: errMsg(e) });
       return EMPTY_KB;
+    }
+  }
+
+  kbSummary(): KbSummary {
+    try {
+      return this.ctx?.kbSummary?.() ?? EMPTY_KB_SUMMARY;
+    } catch (e) {
+      log("warn", "获取知识库摘要失败，降级为未初始化", { err: errMsg(e) });
+      return EMPTY_KB_SUMMARY;
     }
   }
 

@@ -1991,7 +1991,7 @@ async function runLarkAuthAndInitFlow(
       !app.cfg.context.enabled ||
       !app.cfg.context.kb.enabled ||
       app.cfg.context.kb.provider === "llm_wiki" ||
-      Boolean(app.store.get("kb.space"));
+      app.sync.kbSummary().initialized;
     if (hasOwner && hasKb) {
       initialized = true;
       tuiStep(io, "ok", "主人身份与知识库已就绪", `主人 ${app.cfg.owner.open_id}`);
@@ -2587,7 +2587,7 @@ async function collectExistingStatusSnapshot(
       !app.cfg.context.enabled ||
       !app.cfg.context.kb.enabled ||
       app.cfg.context.kb.provider === "llm_wiki" ||
-      Boolean(app.store.get("kb.space"));
+      app.sync.kbSummary().initialized;
     initialized = hasOwner && hasKb;
 
     const [larkAuth, pwInspected] = await Promise.all([

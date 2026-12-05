@@ -2075,6 +2075,7 @@ context:
         deps: {
           rootDir,
           home: dir,
+          createApp,
           nodeVersion: "22.15.0",
           isBinExecutable: (bin) => ["lark-cli", "git", "acpx", "claude"].includes(bin),
           resolveBin: (bin) => bin,

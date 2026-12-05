@@ -46,11 +46,15 @@ export function useLiveState(): LiveState {
 /**
  * 订阅 /api/events：按事件 invalidate 受影响的资源。断线后自动重连，重连成功时整体刷新一次（补上断线期间的变化）。
  */
-export function useServerEvents(enabled: boolean, o: { url?: string; retryMs?: number; onEvent?: (e: ServerEvent) => void } = {}): LiveState {
+export function useServerEvents(
+  enabled: boolean,
+  o: { url?: string; retryMs?: number; onEvent?: (e: ServerEvent) => void; onReconnect?: () => void } = {},
+): LiveState {
   const [state, setState] = useState<LiveState>(enabled ? "connecting" : "off");
   const url = o.url ?? "/api/events";
   const retryMs = o.retryMs ?? 5000;
   const onEvent = o.onEvent;
+  const onReconnect = o.onReconnect;
   useEffect(() => {
     if (!enabled || typeof EventSource === "undefined") {
       setState("off");
@@ -64,7 +68,10 @@ export function useServerEvents(enabled: boolean, o: { url?: string; retryMs?: n
       es = new EventSource(url);
       es.onopen = () => {
         setState("open");
-        if (hadError) invalidate("all");
+        if (hadError) {
+          invalidate("all");
+          onReconnect?.();
+        }
         hadError = false;
       };
       es.onmessage = (m) => {
@@ -93,6 +100,6 @@ export function useServerEvents(enabled: boolean, o: { url?: string; retryMs?: n
       if (timer) clearTimeout(timer);
       es?.close();
     };
-  }, [enabled, url, retryMs, onEvent]);
+  }, [enabled, url, retryMs, onEvent, onReconnect]);
   return state;
 }

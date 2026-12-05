@@ -172,6 +172,8 @@ export function scrubPersonalWebEnv(base: NodeJS.ProcessEnv, extraKeys?: Iterabl
   delete out.FEISHU_GW_DAEMON_READY_FD;
   delete out.FEISHU_GW_RESTART_DELAY_MS;
   delete out.FEISHU_CONFIG;
+  delete out.CONTEXT_CONFIG;
+  delete out.CONTEXT_HTTP_TOKEN;
   delete out.LLM_WIKI_API_TOKEN;
   delete out.WORKFLOW_CONFIG;
   delete out.WORKFLOW_HTTP_TOKEN;

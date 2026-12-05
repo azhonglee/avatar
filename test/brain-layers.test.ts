@@ -20,10 +20,9 @@ import {
   scopeForConv,
   SINGLE_SCOPE,
   SINGLE_TITLE,
-} from "../src/context/brain.ts";
+} from "../packages/context/src/index.ts";
 import { ContextService } from "../src/context/index.ts";
-import { ContextStore } from "../src/context/store.ts";
-import { UnderstandParseError } from "../src/context/understand.ts";
+import { ContextStore, UnderstandParseError } from "../packages/context/src/index.ts";
 import { isHotPath } from "../src/settings.ts";
 import { getDeliveryBot, getDeliveryChatSessions } from "../src/delivery/index.ts";
 import { enqueueJob, runAgentJob, superagentContext } from "../src/jobs.ts";
@@ -644,7 +643,10 @@ describe("核心 Brain 两层能力与项目级滚动会话", () => {
       assert.ok(extCall.argv.includes("ask_always"), "非可信调用必须降级为 tools=none（ask_always）");
       assert.equal(extCall.paConfig, null);
       assert.doesNotMatch(extCall.prompt!, /tl_secret_board_999|sp_secret_kb_888|nd_secret_node_777|ou_owner/);
-      assert.doesNotMatch(superagentContext(app.cfg, app.store, { trustedOwner: false }), /tl_secret_board_999|sp_secret_kb_888|nd_secret_node_777/);
+      assert.doesNotMatch(
+        superagentContext(app.cfg, app.store, { trustedOwner: false, kbSummary: app.sync.kbSummary() }),
+        /tl_secret_board_999|sp_secret_kb_888|nd_secret_node_777/,
+      );
 
       // codex-exec 的 tools=none 仍是只读沙箱（可读本机文件），非可信调用必须直接拒绝而不是假装已禁用工具
       app.cfg.harnesses.codexRo = { type: "codex-exec", cmd: stub.script, extraArgs: [], env: {} };
@@ -982,7 +984,11 @@ describe("核心 Brain 两层能力与项目级滚动会话", () => {
       app.cfg.context.kb.provider = "feishu";
       app.store.set("kb.space", "sp_feishu_1");
       app.store.set("kb.node.项目", "nd_proj_1");
-      const feishuPrompt = superagentContext(app.cfg, app.store, { trustedOwner: true, contextEnabled: true });
+      const feishuPrompt = superagentContext(app.cfg, app.store, {
+        trustedOwner: true,
+        contextEnabled: true,
+        kbSummary: app.sync.kbSummary(),
+      });
       assert.match(feishuPrompt, /知识空间 space_id：sp_feishu_1/);
       assert.match(feishuPrompt, /项目=nd_proj_1/);
       assert.doesNotMatch(feishuPrompt, /pa kb search/);

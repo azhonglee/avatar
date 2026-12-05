@@ -1,0 +1,53 @@
+# packages/context 独立运行最小配置模板（context init 生成）
+config_version: 2
+data_dir: ~/.avatar-context
+
+owner:
+  open_id: ""
+  timezone: Asia/Shanghai
+
+bins:
+  lark: lark-cli
+  acpx: acpx
+  bytedcli: bytedcli
+
+applink_host: applink.feishu.cn
+lark_web: https://feishu.cn
+
+roles:
+  brain: claude
+
+harnesses:
+  claude:
+    type: acpx
+    agent: claude
+
+cards:
+  enabled: false
+
+server:
+  enabled: true
+  host: 127.0.0.1
+  port: 7880
+
+context:
+  enabled: true
+  understand: true
+  lookback_days: 7
+  groups: smart
+  schedule:
+    active_start: "10:00"
+    active_end: "23:30"
+    active_interval_min: 10
+    idle_interval_min: 60
+  sources:
+    meego: false
+    im: true
+    minutes: true
+    calendar: true
+    tasks: true
+    docs: true
+  kb:
+    enabled: true
+    provider: feishu
+    space_name: 个人知识库

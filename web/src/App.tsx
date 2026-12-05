@@ -1,21 +1,33 @@
 import { useCallback, useEffect, useState } from "react";
 import { NavLink, Navigate, Route, Routes, useLocation } from "react-router-dom";
+import {
+  ContextWebBridge,
+  ConvsPage,
+  DraftsPage,
+  invalidateContextQueries,
+  ItemDetailPage,
+  ItemsPage,
+  KnowledgePage,
+  onContextUnauthorized,
+  PeoplePage,
+  ProjectDetailPage,
+  ProjectsPage,
+  TodayPage,
+  UpdatesPage,
+} from "../../packages/context/web/src/index.ts";
 import { ApiRequestError, api, onUnauthorized } from "./api/client.ts";
-import type { Meta } from "./api/types.ts";
+import type { Meta, ServerEvent } from "./api/types.ts";
 import { ErrorState, Loading } from "./components/ui.tsx";
-import { LiveProvider, useServerEvents, type LiveState } from "./lib/events.ts";
+import { eventTags, LiveProvider, useServerEvents, type LiveState } from "./lib/events.ts";
 import { MetaProvider } from "./lib/meta.ts";
 import { useQuery } from "./lib/query.ts";
-import { ConvsPage, DraftsPage, KnowledgePage, PeoplePage, UpdatesPage } from "./pages/ContextMisc.tsx";
+import { useToast } from "./lib/toast.tsx";
 import { HealthPage } from "./pages/Health.tsx";
-import { ItemDetailPage, ItemsPage } from "./pages/Items.tsx";
 import { JobsPage } from "./pages/Jobs.tsx";
 import { NeedLogin } from "./pages/NeedLogin.tsx";
 import { NotFound } from "./pages/NotFound.tsx";
-import { ProjectDetailPage, ProjectsPage } from "./pages/Projects.tsx";
 import { SettingsPage } from "./pages/Settings.tsx";
 import { SetupPage } from "./pages/Setup.tsx";
-import { TodayPage } from "./pages/Today.tsx";
 import { UsagePage } from "./pages/Usage.tsx";
 
 interface NavItem {
@@ -57,6 +69,7 @@ const LIVE_LABEL: Record<LiveState, string> = {
 function Shell({ meta, live }: { meta: Meta; live: LiveState }) {
   const [menu, setMenu] = useState(false);
   const loc = useLocation();
+  const toast = useToast();
   useEffect(() => setMenu(false), [loc.pathname]);
   const logout = async () => {
     try {
@@ -118,26 +131,28 @@ function Shell({ meta, live }: { meta: Meta; live: LiveState }) {
       </nav>
       {menu && <div className="nav-scrim" onClick={() => setMenu(false)} aria-hidden />}
       <main id="main" className="main" tabIndex={-1}>
-        <Routes>
-          <Route path="/" element={ctx(meta) ? <TodayPage /> : <HealthPage />} />
-          <Route path="/today" element={<Navigate to="/" replace />} />
-          <Route path="/projects" element={<ProjectsPage />} />
-          <Route path="/projects/:id" element={<ProjectDetailPage />} />
-          <Route path="/items" element={<ItemsPage />} />
-          <Route path="/items/:id" element={<ItemDetailPage />} />
-          <Route path="/knowledge" element={<KnowledgePage />} />
-          <Route path="/updates" element={<UpdatesPage />} />
-          <Route path="/people" element={<PeoplePage />} />
-          <Route path="/convs" element={<ConvsPage />} />
-          <Route path="/drafts" element={<DraftsPage />} />
-          <Route path="/jobs" element={<JobsPage />} />
-          <Route path="/health" element={<HealthPage />} />
-          <Route path="/usage" element={<UsagePage />} />
-          <Route path="/settings" element={<SettingsPage />} />
-          <Route path="/setup" element={<SetupPage />} />
-          <Route path="/login" element={<Navigate to="/" replace />} />
-          <Route path="*" element={<NotFound />} />
-        </Routes>
+        <ContextWebBridge meta={meta} live={live} onToast={toast.push}>
+          <Routes>
+            <Route path="/" element={ctx(meta) ? <TodayPage /> : <HealthPage />} />
+            <Route path="/today" element={<Navigate to="/" replace />} />
+            <Route path="/projects" element={<ProjectsPage />} />
+            <Route path="/projects/:id" element={<ProjectDetailPage />} />
+            <Route path="/items" element={<ItemsPage />} />
+            <Route path="/items/:id" element={<ItemDetailPage />} />
+            <Route path="/knowledge" element={<KnowledgePage />} />
+            <Route path="/updates" element={<UpdatesPage />} />
+            <Route path="/people" element={<PeoplePage />} />
+            <Route path="/convs" element={<ConvsPage />} />
+            <Route path="/drafts" element={<DraftsPage />} />
+            <Route path="/jobs" element={<JobsPage />} />
+            <Route path="/health" element={<HealthPage />} />
+            <Route path="/usage" element={<UsagePage />} />
+            <Route path="/settings" element={<SettingsPage />} />
+            <Route path="/setup" element={<SetupPage />} />
+            <Route path="/login" element={<Navigate to="/" replace />} />
+            <Route path="*" element={<NotFound />} />
+          </Routes>
+        </ContextWebBridge>
       </main>
     </div>
   );
@@ -146,11 +161,23 @@ function Shell({ meta, live }: { meta: Meta; live: LiveState }) {
 /** 鉴权与元数据：401 → 需要登录；其余错误 → 整页错误；之后才渲染控制台。 */
 export function App({ live: liveOverride }: { live?: boolean } = {}) {
   const [needLogin, setNeedLogin] = useState(false);
-  useEffect(() => onUnauthorized(() => setNeedLogin(true)), []);
+  useEffect(() => {
+    const offHost = onUnauthorized(() => setNeedLogin(true));
+    const offCtx = onContextUnauthorized(() => setNeedLogin(true));
+    return () => {
+      offHost();
+      offCtx();
+    };
+  }, []);
   const meta = useQuery<Meta>("/api/meta", { tags: ["meta"] });
   const unauthorized = needLogin || (meta.error instanceof ApiRequestError && meta.error.unauthorized);
-  const onEvent = useCallback(() => undefined, []);
-  const live = useServerEvents(!!meta.data && !unauthorized && liveOverride !== false, { onEvent });
+  const onEvent = useCallback((e: ServerEvent) => {
+    invalidateContextQueries(eventTags(e));
+  }, []);
+  const onReconnect = useCallback(() => {
+    invalidateContextQueries("all");
+  }, []);
+  const live = useServerEvents(!!meta.data && !unauthorized && liveOverride !== false, { onEvent, onReconnect });
 
   if (unauthorized) return <NeedLogin onRetry={() => (setNeedLogin(false), void meta.refetch())} />;
   if (!meta.data) {

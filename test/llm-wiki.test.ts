@@ -7,32 +7,32 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import YAML from "yaml";
 import { createApp } from "../src/modules.ts";
-import { getContextKb } from "../src/context/kb.ts";
+import {
+  bestEffortSyncKnowledgeToLlmWiki,
+  ContextService,
+  Drafter,
+  getContextKb,
+  syncContextKnowledgeToLlmWiki,
+} from "../src/context/index.ts";
 import { loadConfig, ROOT } from "../src/config.ts";
-import { draftCard } from "../src/context/cards.ts";
-import { Drafter } from "../src/context/drafts.ts";
-import { ContextService } from "../src/context/index.ts";
 import {
   activeIsoWeekKeys,
-  bestEffortSyncKnowledgeToLlmWiki,
+  ContextStore,
+  draftCard,
+  formatWikiSourceDoc,
   hasDueLlmWikiSync,
   hasPendingLlmWikiRescan,
   hasPendingLlmWikiSync,
   isoWeekKey,
-  safeProjectFileId,
-  syncContextKnowledgeToLlmWiki,
-} from "../src/context/kb-sync.ts";
-import { ContextStore } from "../src/context/store.ts";
-import { DatabaseSync } from "node:sqlite";
-import { GATEWAY_USER_SENDER_TYPE } from "../packages/feishu-gateway/src/protocol.ts";
-import { runDoctor } from "../src/doctor.ts";
-import {
-  formatWikiSourceDoc,
   LlmWikiClient,
+  safeProjectFileId,
   sanitizeWikiSegment,
   validateLlmWikiSourceSubdir,
   validateLlmWikiUrl,
-} from "../src/context/llm-wiki.ts";
+} from "../packages/context/src/index.ts";
+import { DatabaseSync } from "node:sqlite";
+import { GATEWAY_USER_SENDER_TYPE } from "../packages/feishu-gateway/src/protocol.ts";
+import { runDoctor } from "../src/doctor.ts";
 import { isHotPath, SettingsService } from "../src/settings.ts";
 import { getPersonalWebBridge } from "../src/delivery/index.ts";
 import { scrubPersonalWebEnv } from "../src/util.ts";
@@ -485,13 +485,13 @@ describe("LLM Wiki 知识库集成", () => {
       assert.match(fs.readFileSync(path.join(weeklyDir, weeklyFiles[0]), "utf8"), /接入 LLM Wiki/);
 
       // 5) Brain 提示词与定时任务提示词适配 + 外部 /pa 隔离
-      const ownerPrompt = superagentContext(app.cfg, app.store, { trustedOwner: true });
+      const ownerPrompt = superagentContext(app.cfg, app.store, { trustedOwner: true, kbSummary: app.sync.kbSummary() });
       assert.match(ownerPrompt, /LLM Wiki/);
       assert.match(ownerPrompt, /kb search/);
       assert.match(ownerPrompt, /command kb\.write/);
       assert.doesNotMatch(ownerPrompt, /知识空间 space_id/);
 
-      const externalPrompt = superagentContext(app.cfg, app.store, { trustedOwner: false });
+      const externalPrompt = superagentContext(app.cfg, app.store, { trustedOwner: false, kbSummary: app.sync.kbSummary() });
       assert.doesNotMatch(externalPrompt, /kb search/);
       assert.doesNotMatch(externalPrompt, /command kb\.write/);
       assert.doesNotMatch(externalPrompt, /127\.0\.0\.1/);

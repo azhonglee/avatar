@@ -1,0 +1,6 @@
+node_modules/
+web/dist/
+context.yaml
+context.yaml.bak
+.data/
+*.log

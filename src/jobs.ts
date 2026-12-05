@@ -6,7 +6,7 @@ import type { Handler } from "./engine.ts";
 import { acpxSessionRef, assertStrictNoToolsHarness, loadPrompt, parseAcpxSessionRef, runHarness, type HarnessResult } from "./harness.ts";
 import type { Ledger } from "./ledger.ts";
 import type { Store } from "./store.ts";
-import type { AccessContext, DomainSync } from "./sync.ts";
+import type { AccessContext, DomainSync, KbSummary } from "./sync.ts";
 import { errMsg, log, render, truncate } from "./util.ts";
 
 /**
@@ -30,6 +30,8 @@ export interface SuperagentContextOpts {
   role?: "brain" | "debug" | "reviewer";
   /** 仅用于个人 Web 模式的只读知识库预检索结果 */
   kbContext?: string;
+  /** 由 DomainSync.kbSummary() 提供的只读知识库状态摘要（避免跨库直读 store.get("kb.*")） */
+  kbSummary?: KbSummary;
 }
 
 export function escapePromptBoundaries(text: string): string {
@@ -96,7 +98,7 @@ export function resolveJobPrompt(cfg: Config, promptPath: string): string {
 }
 
 /** 给 agent 的公共上下文：主人模式注入精简静态前缀 + 尾部轻量工作图谱索引；非可信或个人 Web 隔离模式严禁泄露私有资源与工作图谱。 */
-export function superagentContext(cfg: Config, store: Store, opts: SuperagentContextOpts = {}): string {
+export function superagentContext(cfg: Config, _store: Store, opts: SuperagentContextOpts = {}): string {
   const now = new Date().toLocaleString("zh-CN", { timeZone: cfg.owner.timezone });
   if (opts.trustedOwner === false) {
     return [
@@ -171,15 +173,16 @@ export function superagentContext(cfg: Config, store: Store, opts: SuperagentCon
     return parts.join("\n");
   }
   const kbCfg = cfg.context.kb;
+  const kbSum = opts.kbSummary;
   const useLlmWiki = kbCfg.enabled && kbCfg.provider === "llm_wiki";
   const hasContext = Boolean(opts.contextEnabled ?? (opts.globalOverview || opts.projectContext));
   const kbResources = !kbCfg.enabled
     ? "- 个人知识库：未启用（`context.kb.enabled = false`）"
     : useLlmWiki
-      ? `- 知识库：本机 **LLM Wiki**（项目 \`${store.get("kb.llm_wiki.project_name") || kbCfg.llm_wiki.project}\`，源目录 \`raw/sources/${kbCfg.llm_wiki.source_subdir}/\`）`
+      ? `- 知识库：本机 **LLM Wiki**（项目 \`${kbSum?.llmWikiProjectName || kbCfg.llm_wiki.project}\`，源目录 \`raw/sources/${kbCfg.llm_wiki.source_subdir}/\`）`
       : [
-          `- 知识空间 space_id：${store.get("kb.space") ?? "（未初始化）"}`,
-          `- 知识库节点：${kbCfg.nodes.map((n) => `${n}=${store.get(`kb.node.${n}`) ?? "未初始化"}`).join("｜")}`,
+          `- 知识空间 space_id：${kbSum?.spaceId ?? "（未初始化）"}`,
+          `- 知识库节点：${kbCfg.nodes.map((n) => `${n}=${kbSum?.nodes?.[n] ?? "未初始化"}`).join("｜")}`,
         ].join("\n");
   const kbBoundary = !kbCfg.enabled
     ? "- 个人知识库当前未启用（`context.kb.enabled = false`），不要往个人知识库写入文档。"
@@ -357,8 +360,9 @@ export async function runAgentJob(
         ...(isPersonalWeb && trustedOwner && job.kbContext?.trim() ? { kbContext: job.kbContext } : {}),
       };
     }
-    if (!hasContext || !job.sync) return { trustedOwner, contextEnabled: false, replyMode: job.replyMode };
-    if (!injectSnapshot) return { trustedOwner, contextEnabled: true, replyMode: job.replyMode };
+    const kbSummary = job.sync?.kbSummary();
+    if (!hasContext || !job.sync) return { trustedOwner, contextEnabled: false, replyMode: job.replyMode, kbSummary };
+    if (!injectSnapshot) return { trustedOwner, contextEnabled: true, replyMode: job.replyMode, kbSummary };
     const brainCtx = job.sync.brainSnapshot(access, {
       text: job.queryText ?? job.task,
       conv: job.conv,
@@ -372,6 +376,7 @@ export async function runAgentJob(
       matchedProjectName: brainCtx.matchedProjectName,
       matchedProjectId: brainCtx.matchedProjectId,
       replyMode: job.replyMode,
+      kbSummary,
     };
   };
   const sess = job.session;

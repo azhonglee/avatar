@@ -12,8 +12,8 @@
  *   7. 任务交付传递闭包零 Web 控制台依赖；
  *   8. 内核反向隔离：除 modules.ts（仅导入域 index.ts）与 src/api/types.ts（仅纯类型导出 context/types.ts）外，
  *      共享内核禁止导入 src/context/** 或 src/delivery/**；
- *   9. SQLite 表归属与下线清理：ctx_* 表名仅允许出现在 src/context/**，gw_* 表仅允许出现在 packages/feishu-gateway/src/**，
- *      禁止读写 signals 表，src/server/** 与 web/src/** 禁止残留已下线派单/候选页面与 API 路由；
+ *   9. SQLite 表归属与下线清理：ctx_* 表名仅允许出现在 packages/context/src/**，gw_* 表仅允许出现在 packages/feishu-gateway/src/**，
+ *      禁止读写 signals 表，src/server/**、packages/context/src/cli.ts、web/src/** 与 packages/context/web/src/** 禁止残留已下线派单/候选页面与 API 路由；
  *  10. 对话会话表归属：chat_session SQLite 表读写仅允许出现在 src/delivery/**；
  *  11. 已拆出子包独立依赖与 CLI 启动校验（裸包名声明完整 + 独立 node_modules + --help 透传）。
  */
@@ -34,19 +34,27 @@ const GATEWAY_TEST_DIR = path.join(GATEWAY_PKG_DIR, "test");
 const FEISHU_PKG_DIR = path.join(ROOT, "packages", "feishu");
 const FEISHU_DIR = path.join(FEISHU_PKG_DIR, "src");
 const FEISHU_TEST_DIR = path.join(FEISHU_PKG_DIR, "test");
+const FEISHU_OFFICIAL_DIR = path.join(FEISHU_DIR, "official");
 const FEISHU_CARDS_DIR = path.join(FEISHU_DIR, "cards");
 const FEISHU_GW_CLIENT_DIR = path.join(FEISHU_DIR, "gateway-client");
 const WORKFLOW_PKG_DIR = path.join(ROOT, "packages", "workflow");
 const WORKFLOW_DIR = path.join(WORKFLOW_PKG_DIR, "src");
 const WORKFLOW_TEST_DIR = path.join(WORKFLOW_PKG_DIR, "test");
 const WORKFLOW_ADAPTERS_DIR = path.join(WORKFLOW_DIR, "adapters");
+const CONTEXT_PKG_DIR = path.join(ROOT, "packages", "context");
+const CONTEXT_PKG_SRC_DIR = path.join(CONTEXT_PKG_DIR, "src");
+const CONTEXT_PKG_TEST_DIR = path.join(CONTEXT_PKG_DIR, "test");
+const CONTEXT_WEB_SRC_DIR = path.join(CONTEXT_PKG_DIR, "web", "src");
+const CONTEXT_WEB_ENTRY_FILE = path.join(CONTEXT_WEB_SRC_DIR, "index.ts");
+const CONTEXT_WEB_API_TYPES_FILE = path.join(CONTEXT_WEB_SRC_DIR, "api", "types.ts");
+const CONTEXT_PKG_API_TYPES_FILE = path.join(CONTEXT_PKG_SRC_DIR, "api-types.ts");
 const CONTEXT_DIR = path.join(SRC_DIR, "context");
 const DELIVERY_DIR = path.join(SRC_DIR, "delivery");
 const SERVER_DIR = path.join(SRC_DIR, "server");
 const MODULES_FILE = path.join(SRC_DIR, "modules.ts");
 const CLI_FILE = path.join(SRC_DIR, "cli.ts");
 const API_TYPES_FILE = path.join(SRC_DIR, "api", "types.ts");
-const CONTEXT_TYPES_FILE = path.join(CONTEXT_DIR, "types.ts");
+const CONTEXT_TYPES_FILE = path.join(CONTEXT_PKG_SRC_DIR, "types.ts");
 const CONTEXT_INDEX_FILE = path.join(CONTEXT_DIR, "index.ts");
 const DELIVERY_INDEX_FILE = path.join(DELIVERY_DIR, "index.ts");
 const WEB_SRC_DIR = path.join(ROOT, "web", "src");
@@ -142,7 +150,13 @@ function extractModuleRefs(file: string): ModuleRef[] {
 /** 构建全仓 src/ 文件级有向依赖图，并计算任意起点的传递可达集（附最短路径供报错诊断）。 */
 function buildSrcImportGraph(): Map<string, string[]> {
   const graph = new Map<string, string[]>();
-  for (const file of [...listTsFiles(SRC_DIR), ...listTsFiles(GATEWAY_DIR), ...listTsFiles(FEISHU_DIR), ...listTsFiles(WORKFLOW_DIR)]) {
+  for (const file of [
+    ...listTsFiles(SRC_DIR),
+    ...listTsFiles(GATEWAY_DIR),
+    ...listTsFiles(FEISHU_DIR),
+    ...listTsFiles(WORKFLOW_DIR),
+    ...listTsFiles(CONTEXT_PKG_SRC_DIR),
+  ]) {
     const edges: string[] = [];
     for (const ref of extractModuleRefs(file)) {
       const resolved = resolveLocalPath(file, ref.specifier);
@@ -197,7 +211,12 @@ test("架构边界 #1：packages/feishu-gateway/src 不得逃出 src/、test 不
 
 test("架构边界 #2：主应用与其余子包彻底零源码导入 packages/feishu-gateway/（协议一致性由契约单测保障）", () => {
   const violations: string[] = [];
-  for (const file of [...listTsFiles(SRC_DIR), ...listTsFiles(FEISHU_DIR), ...listTsFiles(WORKFLOW_DIR)]) {
+  for (const file of [
+    ...listTsFiles(SRC_DIR),
+    ...listTsFiles(FEISHU_DIR),
+    ...listTsFiles(WORKFLOW_DIR),
+    ...listTsFiles(CONTEXT_PKG_SRC_DIR),
+  ]) {
     for (const ref of extractModuleRefs(file)) {
       const resolved = resolveLocalPath(file, ref.specifier);
       if (!resolved) continue;
@@ -238,23 +257,65 @@ test("架构边界 #3b：packages/feishu 零包外依赖、零 Agent / Ledger / 
   assert.deepEqual(violations, [], `packages/feishu 纯飞书底座边界违例：\n${violations.join("\n")}`);
 });
 
-test("架构边界 #3：web/src/ 仅允许 web/src/api/types.ts 顶层纯类型引用 src/api/types.ts", () => {
+test("架构边界 #3：前后端契约与单向 Web 挂载边界（web/src 与 packages/context/web/src）", () => {
   const violations: string[] = [];
   for (const file of listTsFiles(WEB_SRC_DIR)) {
     for (const ref of extractModuleRefs(file)) {
       const resolved = resolveLocalPath(file, ref.specifier);
       if (!resolved) continue;
       if (isInside(resolved, WEB_SRC_DIR)) continue;
-      const allowed = file === WEB_API_TYPES_FILE && resolved === API_TYPES_FILE && ref.typeOnly;
-      if (!allowed) {
+      const allowedTypes = file === WEB_API_TYPES_FILE && resolved === API_TYPES_FILE && ref.typeOnly;
+      const allowedContextUi = resolved === CONTEXT_WEB_ENTRY_FILE;
+      if (!allowedTypes && !allowedContextUi) {
         violations.push(`${relFromRoot(file)}:${ref.line} -> ${ref.specifier} (typeOnly=${ref.typeOnly})`);
       }
+    }
+  }
+  for (const file of listTsFiles(CONTEXT_WEB_SRC_DIR)) {
+    for (const ref of extractModuleRefs(file)) {
+      const resolved = resolveLocalPath(file, ref.specifier);
+      if (!resolved) continue;
+      if (isInside(resolved, CONTEXT_WEB_SRC_DIR)) continue;
+      const allowedTypes = file === CONTEXT_WEB_API_TYPES_FILE && resolved === CONTEXT_PKG_API_TYPES_FILE && ref.typeOnly;
+      if (!allowedTypes) {
+        violations.push(`${relFromRoot(file)}:${ref.line} -> ${ref.specifier} (typeOnly=${ref.typeOnly})`);
+      }
+    }
+  }
+  // 校验 packages/context/src/api-types.ts 及其传递类型文件零运行时语句、零 node: 依赖
+  const visitedTypes = new Set<string>();
+  const typeQueue = [CONTEXT_PKG_API_TYPES_FILE];
+  while (typeQueue.length) {
+    const tf = typeQueue.shift()!;
+    if (visitedTypes.has(tf) || !fs.existsSync(tf)) continue;
+    visitedTypes.add(tf);
+    const code = fs.readFileSync(tf, "utf8");
+    const sf = ts.createSourceFile(tf, code, ts.ScriptTarget.Latest, false, ts.ScriptKind.TS);
+    for (const stmt of sf.statements) {
+      const pure =
+        ts.isInterfaceDeclaration(stmt) ||
+        ts.isTypeAliasDeclaration(stmt) ||
+        (ts.isImportDeclaration(stmt) && isImportTypeOnly(stmt)) ||
+        (ts.isExportDeclaration(stmt) && isExportTypeOnly(stmt)) ||
+        ts.isEmptyStatement(stmt);
+      if (!pure) {
+        const { line } = sf.getLineAndCharacterOfPosition(stmt.getStart(sf));
+        violations.push(`${relFromRoot(tf)}:${line + 1} 包含非纯类型顶层语句（api-types 必须零运行时）`);
+      }
+    }
+    for (const ref of extractModuleRefs(tf)) {
+      if (ref.specifier.startsWith("node:") || isBuiltin(ref.specifier)) {
+        violations.push(`${relFromRoot(tf)}:${ref.line} -> ${ref.specifier} (api-types 传递闭包禁止 Node 内置模块)`);
+        continue;
+      }
+      const resolved = resolveLocalPath(tf, ref.specifier);
+      if (resolved) typeQueue.push(resolved);
     }
   }
   assert.deepEqual(
     violations,
     [],
-    `web/src/ 禁止本地导入逃出 web/src/，仅允许 web/src/api/types.ts 顶层纯类型再导出 src/api/types.ts：\n${violations.join("\n")}`,
+    `前端契约与跨包 UI 挂载违例（web/src 仅允许 api/types.ts 纯类型引用及单向导入 packages/context/web/src/index.ts；packages/context/web/src 仅允许 api/types.ts 纯类型引用零运行时 api-types.ts）：\n${violations.join("\n")}`,
   );
 });
 
@@ -267,6 +328,10 @@ test("编码规范 #4：全仓 Node 内置模块导入必须显式带 node: 前�
     ...listTsFiles(FEISHU_TEST_DIR),
     ...listTsFiles(WORKFLOW_DIR),
     ...listTsFiles(WORKFLOW_TEST_DIR),
+    ...listTsFiles(CONTEXT_PKG_SRC_DIR),
+    ...listTsFiles(CONTEXT_PKG_TEST_DIR),
+    ...listTsFiles(CONTEXT_WEB_SRC_DIR),
+    path.join(CONTEXT_PKG_DIR, "web", "vite.config.ts"),
     ...listTsFiles(path.join(ROOT, "test")),
     ...listTsFiles(path.join(ROOT, "scripts")),
     ...listTsFiles(WEB_SRC_DIR),
@@ -293,7 +358,7 @@ test("架构边界 #5：双域传递闭包零互引、两域禁导 src/api/types
   const graph = buildSrcImportGraph();
   const violations: string[] = [];
 
-  for (const file of listTsFiles(CONTEXT_DIR)) {
+  for (const file of [...listTsFiles(CONTEXT_DIR), ...listTsFiles(CONTEXT_PKG_SRC_DIR)]) {
     const reach = reachableWithPath(graph, file);
     for (const [target, trail] of reach) {
       if (isInside(target, DELIVERY_DIR)) {
@@ -302,13 +367,16 @@ test("架构边界 #5：双域传递闭包零互引、两域禁导 src/api/types
       if (target === API_TYPES_FILE) {
         violations.push(`[context -> api/types] ${trail.map(relFromRoot).join(" -> ")}`);
       }
+      if (file !== CONTEXT_PKG_API_TYPES_FILE && target === CONTEXT_PKG_API_TYPES_FILE) {
+        violations.push(`[context -> context/api-types] ${trail.map(relFromRoot).join(" -> ")}`);
+      }
     }
   }
 
   for (const file of listTsFiles(DELIVERY_DIR)) {
     const reach = reachableWithPath(graph, file);
     for (const [target, trail] of reach) {
-      if (isInside(target, CONTEXT_DIR)) {
+      if (isInside(target, CONTEXT_DIR) || isInside(target, CONTEXT_PKG_SRC_DIR)) {
         violations.push(`[delivery -> context] ${trail.map(relFromRoot).join(" -> ")}`);
       }
       if (target === API_TYPES_FILE) {
@@ -370,10 +438,32 @@ test("架构边界 #4b：packages/workflow 核心零飞书 / 零 Web / 零包外
   assert.deepEqual(violations, [], `packages/workflow 独立 Headless 边界违例：\n${violations.join("\n")}`);
 });
 
-test("架构边界 #6：工作上下文传递闭包零网关、零 gateway-client 与零工作流依赖", () => {
+test("架构边界 #6：packages/context 仅允许引用 feishu/{official,cards}，工作上下文传递闭包零网关与零工作流依赖", () => {
   const graph = buildSrcImportGraph();
   const violations: string[] = [];
-  for (const file of listTsFiles(CONTEXT_DIR)) {
+  for (const file of listTsFiles(CONTEXT_PKG_SRC_DIR)) {
+    for (const ref of extractModuleRefs(file)) {
+      const resolved = resolveLocalPath(file, ref.specifier);
+      if (!resolved) continue;
+      if (
+        !isInside(resolved, CONTEXT_PKG_SRC_DIR) &&
+        !isInside(resolved, FEISHU_OFFICIAL_DIR) &&
+        !isInside(resolved, FEISHU_CARDS_DIR)
+      ) {
+        violations.push(`${relFromRoot(file)}:${ref.line} -> ${ref.specifier} (packages/context/src 仅允许依赖自身与 feishu/src/{official,cards})`);
+      }
+    }
+  }
+  for (const file of listTsFiles(CONTEXT_PKG_TEST_DIR)) {
+    for (const ref of extractModuleRefs(file)) {
+      const resolved = resolveLocalPath(file, ref.specifier);
+      if (!resolved) continue;
+      if (!isInside(resolved, CONTEXT_PKG_DIR) && !isInside(resolved, FEISHU_OFFICIAL_DIR) && !isInside(resolved, FEISHU_CARDS_DIR)) {
+        violations.push(`${relFromRoot(file)}:${ref.line} -> ${ref.specifier} (context test 禁止引用越界路径)`);
+      }
+    }
+  }
+  for (const file of [...listTsFiles(CONTEXT_DIR), ...listTsFiles(CONTEXT_PKG_SRC_DIR)]) {
     const reach = reachableWithPath(graph, file);
     for (const [target, trail] of reach) {
       if (isInside(target, GATEWAY_PKG_DIR) || isInside(target, FEISHU_GW_CLIENT_DIR) || isInside(target, WORKFLOW_PKG_DIR)) {
@@ -385,7 +475,7 @@ test("架构边界 #6：工作上下文传递闭包零网关、零 gateway-clien
   assert.deepEqual(
     violations,
     [],
-    `src/context/ 传递闭包禁止依赖 packages/feishu-gateway/、packages/feishu/src/gateway-client/ 或 packages/workflow/：\n${violations.join("\n")}`,
+    `工作上下文传递闭包禁止依赖 packages/feishu-gateway/、packages/feishu/src/gateway-client/、packages/workflow/ 或宿主 src/：\n${violations.join("\n")}`,
   );
 });
 
@@ -415,7 +505,7 @@ test("架构边界 #8：共享内核反向隔离（除 modules.ts 与 api/types.
     for (const ref of extractModuleRefs(file)) {
       const resolved = resolveLocalPath(file, ref.specifier);
       if (!resolved) continue;
-      const inContext = isInside(resolved, CONTEXT_DIR);
+      const inContext = isInside(resolved, CONTEXT_DIR) || isInside(resolved, CONTEXT_PKG_DIR);
       const inDelivery = isInside(resolved, DELIVERY_DIR);
       const inWorkflow = isInside(resolved, WORKFLOW_PKG_DIR);
       if (!inContext && !inDelivery && !inWorkflow) continue;
@@ -433,7 +523,7 @@ test("架构边界 #8：共享内核反向隔离（除 modules.ts 与 api/types.
   );
 });
 
-test("架构边界 #9：SQLite 表归属（ctx_* 仅限 src/context/**、gw_* 仅限 packages/feishu-gateway/src/**、零 signals 读写）与已下线 Web 路由清理", () => {
+test("架构边界 #9：SQLite 表归属（ctx_* 仅限 packages/context/src/**、gw_* 仅限 packages/feishu-gateway/src/**、零 signals 读写）与已下线 Web 路由清理", () => {
   const ctxViolations: string[] = [];
   const gwViolations: string[] = [];
   const wfViolations: string[] = [];
@@ -445,10 +535,16 @@ test("架构边界 #9：SQLite 表归属（ctx_* 仅限 src/context/**、gw_* �
   const SIGNALS_SQL_RE = /\b(?:FROM|INTO|UPDATE|DELETE\s+FROM|CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?|DROP\s+TABLE)\s+signals\b/gi;
   const REMOVED_WEB_LITERALS = ["/api/overview", "/api/dispatches", "/api/steps/", "/api/candidates", "DispatchesPage", "CandidatesPage"] as const;
 
-  for (const file of [...listTsFiles(SRC_DIR), ...listTsFiles(GATEWAY_DIR), ...listTsFiles(FEISHU_DIR), ...listTsFiles(WORKFLOW_DIR)]) {
+  for (const file of [
+    ...listTsFiles(SRC_DIR),
+    ...listTsFiles(GATEWAY_DIR),
+    ...listTsFiles(FEISHU_DIR),
+    ...listTsFiles(WORKFLOW_DIR),
+    ...listTsFiles(CONTEXT_PKG_SRC_DIR),
+  ]) {
     const code = fs.readFileSync(file, "utf8");
     const rel = relFromRoot(file);
-    if (!isInside(file, CONTEXT_DIR)) {
+    if (!isInside(file, CONTEXT_PKG_SRC_DIR)) {
       const m = code.match(CTX_TABLE_RE);
       if (m) ctxViolations.push(`${rel}: ${[...new Set(m)].join(", ")}`);
     }
@@ -464,7 +560,12 @@ test("架构边界 #9：SQLite 表归属（ctx_* 仅限 src/context/**、gw_* �
     if (sm) signalsViolations.push(`${rel}: ${[...new Set(sm)].join(", ")}`);
   }
 
-  for (const file of [...listTsFiles(SERVER_DIR), ...listTsFiles(WEB_SRC_DIR)]) {
+  for (const file of [
+    ...listTsFiles(SERVER_DIR),
+    ...listTsFiles(WEB_SRC_DIR),
+    ...listTsFiles(CONTEXT_WEB_SRC_DIR),
+    path.join(CONTEXT_PKG_SRC_DIR, "cli.ts"),
+  ]) {
     const code = fs.readFileSync(file, "utf8");
     const rel = relFromRoot(file);
     for (const lit of REMOVED_WEB_LITERALS) {
@@ -472,7 +573,7 @@ test("架构边界 #9：SQLite 表归属（ctx_* 仅限 src/context/**、gw_* �
     }
   }
 
-  assert.deepEqual(ctxViolations, [], `ctx_* 表名仅允许出现在 src/context/**：\n${ctxViolations.join("\n")}`);
+  assert.deepEqual(ctxViolations, [], `ctx_* 表名仅允许出现在 packages/context/src/**：\n${ctxViolations.join("\n")}`);
   assert.deepEqual(gwViolations, [], `gw_* 表仅允许出现在 packages/feishu-gateway/src/**：\n${gwViolations.join("\n")}`);
   assert.deepEqual(wfViolations, [], `wf_* 表仅允许出现在 packages/workflow/src/**：\n${wfViolations.join("\n")}`);
   assert.deepEqual(signalsViolations, [], `src/** 禁止任何 signals 表 SQL 读写：\n${signalsViolations.join("\n")}`);
@@ -483,7 +584,13 @@ test("架构边界 #10：chat_session SQLite 表读写仅允许出现在 src/del
   const violations: string[] = [];
   const CHAT_SESSION_SQL_RE =
     /\b(?:FROM|INTO|UPDATE|DELETE\s+FROM|CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?|DROP\s+TABLE|ALTER\s+TABLE|ON)\s+chat_session\b/gi;
-  for (const file of [...listTsFiles(SRC_DIR), ...listTsFiles(GATEWAY_DIR), ...listTsFiles(FEISHU_DIR), ...listTsFiles(WORKFLOW_DIR)]) {
+  for (const file of [
+    ...listTsFiles(SRC_DIR),
+    ...listTsFiles(GATEWAY_DIR),
+    ...listTsFiles(FEISHU_DIR),
+    ...listTsFiles(WORKFLOW_DIR),
+    ...listTsFiles(CONTEXT_PKG_SRC_DIR),
+  ]) {
     if (isInside(file, DELIVERY_DIR)) continue;
     const code = fs.readFileSync(file, "utf8");
     const m = code.match(CHAT_SESSION_SQL_RE);
@@ -500,11 +607,12 @@ function barePackageName(specifier: string): string {
   return specifier.split("/")[0]!;
 }
 
-test("架构边界 #11：已拆出子包依赖自包含且 CLI 可独立启动（feishu-gateway / feishu / workflow）", () => {
+test("架构边界 #11：已拆出子包依赖自包含且 CLI 可独立启动（feishu-gateway / feishu / workflow / context）", () => {
   for (const [pkgDir, srcDir, testDir, binName] of [
     [GATEWAY_PKG_DIR, GATEWAY_DIR, GATEWAY_TEST_DIR, "feishu-gateway"],
     [FEISHU_PKG_DIR, FEISHU_DIR, FEISHU_TEST_DIR, "feishu-cli"],
     [WORKFLOW_PKG_DIR, WORKFLOW_DIR, WORKFLOW_TEST_DIR, "workflow"],
+    [CONTEXT_PKG_DIR, CONTEXT_PKG_SRC_DIR, CONTEXT_PKG_TEST_DIR, "context"],
   ] as const) {
     const pkg = JSON.parse(fs.readFileSync(path.join(pkgDir, "package.json"), "utf8")) as {
       dependencies?: Record<string, string>;
@@ -513,10 +621,14 @@ test("架构边界 #11：已拆出子包依赖自包含且 CLI 可独立启动�
     const deps = new Set(Object.keys(pkg.dependencies ?? {}));
     const allDeps = new Set([...deps, ...Object.keys(pkg.devDependencies ?? {})]);
     const depViolations: string[] = [];
-    for (const [files, allowed, scopeLabel] of [
+    const scopes: Array<readonly [string[], Set<string>, string]> = [
       [listTsFiles(srcDir), deps, "dependencies"],
       [listTsFiles(testDir), allDeps, "dependencies/devDependencies"],
-    ] as const) {
+    ];
+    if (binName === "context") {
+      scopes.push([listTsFiles(CONTEXT_WEB_SRC_DIR), allDeps, "web dependencies/devDependencies"]);
+    }
+    for (const [files, allowed, scopeLabel] of scopes) {
       for (const file of files) {
         for (const ref of extractModuleRefs(file)) {
           if (resolveLocalPath(file, ref.specifier) !== undefined || ref.specifier.startsWith("node:")) continue;

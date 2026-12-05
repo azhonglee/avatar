@@ -6,8 +6,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { initApp } from "../src/app.ts";
 import { createApp } from "../src/modules.ts";
-import { getContextKb } from "../src/context/kb.ts";
-import { KnowledgeBase } from "../src/context/kb.ts";
+import { getContextKb, KnowledgeBase } from "../src/context/index.ts";
 import { loadConfig, ROOT } from "../src/config.ts";
 import { decide, extractOwnerOpenId, Lark, LarkError, parseEventStderr } from "../packages/feishu/src/official/index.ts";
 import {

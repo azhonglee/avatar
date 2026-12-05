@@ -1,8 +1,8 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
-import type { Health, Meta } from "./api/types.ts";
+import type { CtxToday, Health, Meta } from "./api/types.ts";
 import { App } from "./App.tsx";
 import { ToastProvider } from "./lib/toast.tsx";
 
@@ -110,5 +110,123 @@ describe("App", () => {
 
     renderApp("/");
     expect(await screen.findByRole("heading", { name: "需要登录" })).toBeTruthy();
+  });
+
+  it("mounts packages/context/web TodayPage via ContextWebBridge and groups ops nav when context enabled", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === "/api/meta") return new Response(JSON.stringify(makeMeta({ context: true })), { status: 200 });
+      if (url === "/api/context/today") {
+        const body: CtxToday = {
+          date: "2026-11-25",
+          focus: [],
+          asks: [],
+          commitments: [],
+          waiting: [],
+          risks: [],
+          due_soon: [],
+          needs_review: [],
+          conflicts: [],
+          drafts: [],
+          meetings: [],
+          changes: [],
+          projects: [],
+          status: {
+            last_cycle: Date.now(),
+            last_error: "",
+            running: false,
+            sources: [],
+            pending_obs: 0,
+            totals: { projects: 0, open_items: 0, knowledge: 0, people: 0 },
+            understand_enabled: true,
+            sessions: [],
+          },
+        };
+        return new Response(JSON.stringify(body), { status: 200 });
+      }
+      return new Response("{}", { status: 200 });
+    });
+
+    renderApp("/");
+    expect(await screen.findByRole("heading", { name: /今天 · 11 月 25 日/ })).toBeTruthy();
+    const nav = screen.getByRole("navigation", { name: "主导航" });
+    for (const n of ["今天", "项目", "事项", "知识", "动态", "人", "会话", "草稿", "作业", "健康", "花费", "设置"]) {
+      expect(within(nav).getByRole("link", { name: new RegExp(`^.?\\s*${n}$`) })).toBeTruthy();
+    }
+    expect(within(nav).getByText("平台运维")).toBeTruthy();
+    expect(within(nav).queryByRole("link", { name: /派单/ })).toBeNull();
+  });
+
+  it("refreshes mounted packages/context/web queries when SSE reconnects after error", async () => {
+    const instances: Array<{ onopen?: () => void; onerror?: () => void; close: () => void; readyState: number }> = [];
+    const OrigES = globalThis.EventSource;
+    class FakeEventSource {
+      readyState = 0;
+      onopen?: () => void;
+      onmessage?: (e: MessageEvent) => void;
+      onerror?: () => void;
+      close() {
+        this.readyState = 2;
+      }
+      constructor() {
+        instances.push(this);
+      }
+    }
+    vi.stubGlobal("EventSource", FakeEventSource);
+    let todayCalls = 0;
+    try {
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const url = String(input);
+        if (url === "/api/meta") return new Response(JSON.stringify(makeMeta({ context: true })), { status: 200 });
+        if (url === "/api/context/today") {
+          todayCalls++;
+          const body: CtxToday = {
+            date: "2026-11-25",
+            focus: [],
+            asks: [],
+            commitments: [],
+            waiting: [],
+            risks: [],
+            due_soon: [],
+            needs_review: [],
+            conflicts: [],
+            drafts: [],
+            meetings: [],
+            changes: [],
+            projects: [],
+            status: {
+              last_cycle: Date.now(),
+              last_error: "",
+              running: false,
+              sources: [],
+              pending_obs: 0,
+              totals: { projects: 0, open_items: 0, knowledge: 0, people: 0 },
+              understand_enabled: true,
+              sessions: [],
+            },
+          };
+          return new Response(JSON.stringify(body), { status: 200 });
+        }
+        return new Response("{}", { status: 200 });
+      });
+
+      render(
+        <MemoryRouter initialEntries={["/"]}>
+          <ToastProvider>
+            <App live={true} />
+          </ToastProvider>
+        </MemoryRouter>,
+      );
+      expect(await screen.findByRole("heading", { name: /今天 · 11 月 25 日/ })).toBeTruthy();
+      await waitFor(() => expect(instances.length).toBe(1));
+      const es = instances[0]!;
+      const before = todayCalls;
+      es.onopen?.();
+      es.onerror?.();
+      es.onopen?.();
+      await waitFor(() => expect(todayCalls).toBeGreaterThan(before));
+    } finally {
+      vi.stubGlobal("EventSource", OrigES);
+    }
   });
 });

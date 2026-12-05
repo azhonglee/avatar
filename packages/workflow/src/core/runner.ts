@@ -5,42 +5,43 @@ import path from "node:path";
 import type { AgentRunRequest, AgentRunResult, AgentRunner, WorkflowConfig } from "../types.ts";
 import { runProcess, scrubPersonalWebEnv } from "./util.ts";
 
-/** 检测 codex-exec `extraArgs` 中显式出现的沙箱覆写参数（对齐 src/harness.ts clap 解析规则，防止默认 read-only 被静默提权，或 requireWrite 误走只读）。 */
+function normalizeCodexSandboxMode(raw: string): "read-only" | "workspace-write" | "danger-full-access" {
+  if (raw === "read-only" || raw === "workspace-write" || raw === "danger-full-access") return raw;
+  // 悬空或未知沙箱值按 fail-closed 视为提权覆盖
+  return "danger-full-access";
+}
+
+/** 检测 codex-exec `extraArgs` 中显式出现的沙箱覆写参数（对齐 Codex CLI 优先级 bypass > cli > config > profile）。 */
 export function inspectCodexExtraArgsSandbox(extraArgs: string[]): {
   bypass: boolean;
   explicitMode?: "read-only" | "workspace-write" | "danger-full-access";
+  hasProfile: boolean;
 } {
   let bypass = false;
-  let explicitMode: "read-only" | "workspace-write" | "danger-full-access" | undefined;
-  const parseMode = (v: string | undefined) => {
-    if (v === "read-only" || v === "workspace-write" || v === "danger-full-access") {
-      explicitMode = v;
-    } else if (v !== undefined) {
-      // 悬空或未知沙箱值按 fail-closed 视为提权覆盖
-      explicitMode = "danger-full-access";
-    }
-  };
+  let cliMode: string | undefined;
+  let configSandbox: string | undefined;
+  let hasProfile = false;
   const parseConfigPair = (raw: string | undefined) => {
     if (!raw) return;
-    const m = raw.match(/^\s*sandbox_mode\s*=\s*["']?(read-only|workspace-write|danger-full-access)["']?\s*$/);
-    if (m) parseMode(m[1]);
+    const m = raw.match(/^\s*sandbox_mode\s*=\s*(.*)$/);
+    if (!m) return;
+    configSandbox = (m[1] ?? "").trim().replace(/^["']|["']$/g, "");
   };
   for (let i = 0; i < extraArgs.length; i++) {
     const a = extraArgs[i] ?? "";
     if (a === "--") break;
     if (a === "--yolo" || a === "--dangerously-bypass-approvals-and-sandbox") {
       bypass = true;
-      explicitMode = "danger-full-access";
     } else if (a === "--full-auto" || a === "--approve-for-me") {
-      explicitMode = "workspace-write";
+      cliMode = "workspace-write";
     } else if (a === "-s" || a === "--sandbox") {
-      parseMode(extraArgs[++i] ?? "");
+      cliMode = extraArgs[++i] ?? "";
     } else if (a.startsWith("--sandbox=")) {
-      parseMode(a.slice("--sandbox=".length));
+      cliMode = a.slice("--sandbox=".length);
     } else if (a.startsWith("-s=")) {
-      parseMode(a.slice("-s=".length));
+      cliMode = a.slice("-s=".length);
     } else if (a.startsWith("-s") && a.length > 2) {
-      parseMode(a.slice(2));
+      cliMode = a.slice(2);
     } else if (a === "-c" || a === "--config") {
       parseConfigPair(extraArgs[++i]);
     } else if (a.startsWith("--config=")) {
@@ -49,11 +50,19 @@ export function inspectCodexExtraArgsSandbox(extraArgs: string[]): {
       parseConfigPair(a.slice("-c=".length));
     } else if (a.startsWith("-c") && a.length > 2) {
       parseConfigPair(a.slice(2));
-    } else if (/^sandbox_mode=/.test(a)) {
+    } else if (a === "-p" || a === "--profile") {
+      hasProfile = true;
+      i++;
+    } else if (a.startsWith("--profile=") || a.startsWith("-p=") || (a.startsWith("-p") && a.length > 2)) {
+      hasProfile = true;
+    } else if (/^\s*sandbox_mode\s*=/.test(a)) {
       parseConfigPair(a);
     }
   }
-  return { bypass, explicitMode };
+  if (bypass) return { bypass: true, explicitMode: "danger-full-access", hasProfile };
+  if (cliMode !== undefined) return { bypass: false, explicitMode: normalizeCodexSandboxMode(cliMode), hasProfile };
+  if (configSandbox !== undefined) return { bypass: false, explicitMode: normalizeCodexSandboxMode(configSandbox), hasProfile };
+  return { bypass: false, explicitMode: undefined, hasProfile };
 }
 
 /**
@@ -123,9 +132,10 @@ export function createDefaultCliRunner(cfg: WorkflowConfig): AgentRunner {
       } else if (h.type === "codex-exec") {
         const configuredSandbox = h.sandbox ?? "read-only";
         const extraCheck = inspectCodexExtraArgsSandbox(extraArgs);
-        if (configuredSandbox === "read-only" && (extraCheck.bypass || (extraCheck.explicitMode && extraCheck.explicitMode !== "read-only"))) {
+        const escalated = extraCheck.bypass || extraCheck.hasProfile || (extraCheck.explicitMode !== undefined && extraCheck.explicitMode !== "read-only");
+        if (configuredSandbox === "read-only" && escalated) {
           throw new Error(
-            `harness ${req.harness} 未配置写沙箱（默认 read-only），禁止在 extraArgs 中静默提权（请显式配置 sandbox: danger-full-access）`,
+            `harness ${req.harness} 未配置写沙箱（默认 read-only），禁止在 extraArgs 中静默提权或使用 -p/--profile（请显式配置 sandbox: danger-full-access）`,
           );
         }
         const effectiveSandbox = tools !== "write" ? "read-only" : (extraCheck.explicitMode ?? configuredSandbox);
@@ -134,8 +144,8 @@ export function createDefaultCliRunner(cfg: WorkflowConfig): AgentRunner {
             `harness ${req.harness} 是只读 codex-exec（sandbox=read-only），不能执行需要写权限的任务；请移除只读 extraArgs 并设置 sandbox: danger-full-access`,
           );
         }
-        if (tools !== "write" && (extraCheck.bypass || (extraCheck.explicitMode && extraCheck.explicitMode !== "read-only"))) {
-          throw new Error(`harness ${req.harness} 在非写工具档位（${tools}）下禁止使用提权 extraArgs`);
+        if (tools !== "write" && escalated) {
+          throw new Error(`harness ${req.harness} 在非写工具档位（${tools}）下禁止使用提权 extraArgs 或 -p/--profile`);
         }
         cmd = h.cmd || "codex";
         // 私有 0700 临时目录 + 随机文件名，防止并发冲突与共享 /tmp 符号链接覆盖

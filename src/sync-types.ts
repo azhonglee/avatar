@@ -69,6 +69,19 @@ export interface KbSearchResult {
   hits: KbSearchHit[];
 }
 
+export interface KbSummary {
+  initialized: boolean;
+  enabled: boolean;
+  provider: "feishu" | "llm_wiki";
+  spaceId?: string;
+  rootToken?: string;
+  nodes?: Record<string, string | undefined>;
+  llmWikiUrl?: string;
+  llmWikiProject?: string;
+  llmWikiProjectName?: string;
+  llmWikiSourceSubdir?: string;
+}
+
 export interface KbSearchOpts {
   topK?: number;
   maxChars?: number;

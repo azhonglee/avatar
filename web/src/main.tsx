@@ -3,7 +3,7 @@ import { createRoot } from "react-dom/client";
 import { BrowserRouter } from "react-router-dom";
 import { App } from "./App.tsx";
 import { ToastProvider } from "./lib/toast.tsx";
-import "./styles.css";
+import "./ops.css";
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

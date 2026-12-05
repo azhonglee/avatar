@@ -33,6 +33,7 @@ jobs:
             packages/feishu-gateway/package-lock.json
             packages/feishu/package-lock.json
             packages/workflow/package-lock.json
+            packages/context/package-lock.json
 
       - run: npm run install:all
 

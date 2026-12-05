@@ -12,8 +12,8 @@ import {
   normalizeReactionItems,
   parseReactionTimeMs,
   snapshotFromMeta,
-} from "../src/context/reactions.ts";
-import type { Obs } from "../src/context/store.ts";
+} from "../packages/context/src/index.ts";
+import type { Obs } from "../packages/context/src/index.ts";
 import { createApp } from "../src/modules.ts";
 
 const STUBS = path.join(ROOT, "test/stubs");

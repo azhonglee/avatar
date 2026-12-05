@@ -8,9 +8,9 @@
 
 export type * from "../platform-types.ts";
 export type * from "../sync-types.ts";
-export type * from "../context/types.ts";
+export type * from "../../packages/context/src/types.ts";
 
-import type { CtxConvOverride, CtxDraftKind, CtxItemKind, CtxPriority } from "../context/types.ts";
+import type { CtxConvOverride, CtxDraftKind, CtxItemKind, CtxPriority } from "../../packages/context/src/types.ts";
 
 // ───────── 命令参数映射（供 Web 前端类型安全调用） ─────────
 

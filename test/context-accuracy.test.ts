@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, describe, test } from "node:test";
 import { loadConfig, ROOT } from "../src/config.ts";
-import { extractMeegoRefsFromText, extractSingleMeegoRef, localTimeZone, parseTime } from "../src/context/connectors.ts";
+import { extractMeegoRefsFromText, extractSingleMeegoRef, localTimeZone, parseTime } from "../packages/context/src/index.ts";
 import { ContextService } from "../src/context/index.ts";
 import { createApp } from "../src/modules.ts";
 

@@ -306,16 +306,15 @@ async function main(): Promise<void> {
       return doctor(app);
     case "init": {
       const notes = await initApp(app);
-      const kbSpace = app.store.get("kb.space");
-      const kbRoot = app.store.get("kb.root");
+      const kbSum = app.sync.kbSummary();
       const kbCfg = cfg.context.kb;
       const kbInfo = !cfg.context.enabled || !kbCfg.enabled
         ? "已关闭"
         : kbCfg.provider === "llm_wiki"
-          ? `LLM Wiki（${kbCfg.llm_wiki.url} · 项目 ${app.store.get("kb.llm_wiki.project_name") || kbCfg.llm_wiki.project}）`
-          : kbRoot
-            ? `${kbSpace}（我的文档库 / 根节点 ${kbRoot}）`
-            : (kbSpace ?? "未初始化");
+          ? `LLM Wiki（${kbCfg.llm_wiki.url} · 项目 ${kbSum.llmWikiProjectName || kbCfg.llm_wiki.project}）`
+          : kbSum.rootToken
+            ? `${kbSum.spaceId}（我的文档库 / 根节点 ${kbSum.rootToken}）`
+            : (kbSum.spaceId ?? "未初始化");
       console.log(`✅ 初始化完成\n主人 open_id：${cfg.owner.open_id}\n知识库：${kbInfo}`);
       for (const line of notes) console.log(line);
       return;

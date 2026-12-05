@@ -10,7 +10,7 @@ import { promisify } from "node:util";
 import YAML from "yaml";
 import { createApp } from "../src/modules.ts";
 import { loadConfig } from "../src/config.ts";
-import { ContextStore } from "../src/context/store.ts";
+import { ContextStore } from "../packages/context/src/index.ts";
 import {
   PersonalWebBridge,
   gatewayEnvFilePath,

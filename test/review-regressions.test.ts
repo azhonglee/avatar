@@ -16,7 +16,7 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { loadConfig } from "../src/config.ts";
 import { getContextApi } from "../src/context/index.ts";
-import { parseItemDelegations } from "../src/context/views.ts";
+import { parseItemDelegations } from "../packages/context/src/index.ts";
 import type { DeliveryPayload } from "../packages/workflow/src/body.ts";
 import { formatDeliveryLog } from "../src/delivery/cli.ts";
 import type { DispatchPayload } from "../packages/workflow/src/dispatch.ts";

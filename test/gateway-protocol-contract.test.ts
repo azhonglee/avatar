@@ -15,11 +15,20 @@ import * as gwProtocol from "../packages/feishu-gateway/src/protocol.ts";
 import * as clientConfig from "../packages/feishu/src/gateway-client/config.ts";
 import * as clientProtocol from "../packages/feishu/src/gateway-client/protocol.ts";
 import {
+  runProcess as contextRunProcess,
+  STATIC_SCRUBBED_ENV_KEYS as CONTEXT_STATIC_KEYS,
+} from "../packages/context/src/index.ts";
+import {
   runProcess as feishuRunProcess,
   STATIC_SCRUBBED_ENV_KEYS as FEISHU_STATIC_KEYS,
 } from "../packages/feishu/src/official/index.ts";
-import { STATIC_SCRUBBED_ENV_KEYS as WF_STATIC_KEYS } from "../packages/workflow/src/index.ts";
+import {
+  runProcess as wfRunProcess,
+  STATIC_SCRUBBED_ENV_KEYS as WF_STATIC_KEYS,
+} from "../packages/workflow/src/index.ts";
 import "../src/app.ts";
+import "../src/context/index.ts";
+import "../src/delivery/index.ts";
 import { registerScrubbedEnvKeys } from "../src/util.ts";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -59,20 +68,29 @@ test("配置与客户端契约：GatewayConfigSchema 默认值与 client.ts 保�
   assert.equal(feishuClientSrc, gwClientSrc, "gateway-client/client.ts 与 feishu-gateway/client.ts 出现漂移，请同步更新");
 });
 
-test("安全边界：静态剥离清单三包 1:1 对齐且宿主 registerScrubbedEnvKeys 实时扇出到 packages/feishu", async () => {
+test("安全边界：静态剥离清单四包 1:1 对齐且宿主 registerScrubbedEnvKeys 实时扇出到 packages/feishu 与 packages/context", async () => {
   const utilSrc = fs.readFileSync(path.join(ROOT, "src", "util.ts"), "utf8");
   const hostStaticKeys = [...utilSrc.matchAll(/delete out\.([A-Z0-9_]+);/g)].map((m) => m[1]!).sort();
   assert.deepEqual([...FEISHU_STATIC_KEYS].sort(), hostStaticKeys);
   assert.deepEqual([...WF_STATIC_KEYS].sort(), hostStaticKeys);
+  assert.deepEqual([...CONTEXT_STATIC_KEYS].sort(), hostStaticKeys);
 
-  const key = "TEST_CROSS_PKG_FEISHU_FANOUT_TOKEN";
+  const key = "TEST_CROSS_PKG_FANOUT_TOKEN";
   const prev = process.env[key];
-  process.env[key] = "top-secret-feishu-token";
+  process.env[key] = "top-secret-cross-pkg-token";
   registerScrubbedEnvKeys([key]);
   try {
-    const r = await feishuRunProcess(process.execPath, ["-e", `process.stdout.write(String(process.env.${key} ?? "SCRUBBED"))`]);
-    assert.equal(r.code, 0);
-    assert.equal(r.stdout, "SCRUBBED");
+    const rf = await feishuRunProcess(process.execPath, ["-e", `process.stdout.write(String(process.env.${key} ?? "SCRUBBED"))`]);
+    assert.equal(rf.code, 0);
+    assert.equal(rf.stdout, "SCRUBBED");
+
+    const rc = await contextRunProcess(process.execPath, ["-e", `process.stdout.write(String(process.env.${key} ?? "SCRUBBED"))`]);
+    assert.equal(rc.code, 0);
+    assert.equal(rc.stdout, "SCRUBBED");
+
+    const rw = await wfRunProcess(process.execPath, ["-e", `process.stdout.write(String(process.env.${key} ?? "SCRUBBED"))`]);
+    assert.equal(rw.code, 0);
+    assert.equal(rw.stdout, "SCRUBBED");
   } finally {
     if (prev === undefined) delete process.env[key];
     else process.env[key] = prev;

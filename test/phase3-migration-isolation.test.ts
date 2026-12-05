@@ -20,9 +20,8 @@ import {
   loadConfig,
   migrateConfigYamlToV2,
 } from "../src/config.ts";
-import { resolveConvProjects } from "../src/context/brain.ts";
-import { ContextService } from "../src/context/index.ts";
-import { syncContextKnowledgeToLlmWiki } from "../src/context/kb-sync.ts";
+import { resolveConvProjects } from "../packages/context/src/index.ts";
+import { ContextService, syncContextKnowledgeToLlmWiki } from "../src/context/index.ts";
 import { getPersonalWebBridge } from "../src/delivery/index.ts";
 import { runPaSupervisor } from "../src/daemon.ts";
 import { GATEWAY_USER_SENDER_TYPE, type GatewayMessagePayload } from "../packages/feishu-gateway/src/protocol.ts";

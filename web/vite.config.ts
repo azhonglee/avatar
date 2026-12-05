@@ -5,12 +5,22 @@ import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
+const rootNodeModules = path.resolve(here, "..", "node_modules");
 const backend = process.env.PA_CONSOLE_URL ?? "http://127.0.0.1:7878";
 
 export default defineConfig({
   root: here,
   base: "/",
   plugins: [react()],
+  resolve: {
+    dedupe: ["react", "react-dom", "react-router-dom"],
+    // 禁用 npm workspaces 提升后，强制跨包挂载的 packages/context/web 共用宿主单一 React / Router 实例
+    alias: {
+      react: path.join(rootNodeModules, "react"),
+      "react-dom": path.join(rootNodeModules, "react-dom"),
+      "react-router-dom": path.join(rootNodeModules, "react-router-dom"),
+    },
+  },
   build: {
     outDir: path.join(here, "dist"),
     emptyOutDir: true,
