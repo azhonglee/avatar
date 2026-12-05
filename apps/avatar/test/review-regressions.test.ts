@@ -227,7 +227,13 @@ describe("Subagent Review 回归测试（High #1-#3 & Medium #4-#6）", () => {
     const stubRoot = path.join(dir, "repo");
     fs.mkdirSync(path.join(stubRoot, "web", "dist"), { recursive: true });
     fs.writeFileSync(path.join(stubRoot, "web", "dist", "index.html"), "<!doctype html>");
-    fs.copyFileSync(path.join(ROOT, "config.example.yaml"), path.join(stubRoot, "config.example.yaml"));
+    fs.writeFileSync(
+      path.join(stubRoot, "config.example.yaml"),
+      fs
+        .readFileSync(path.join(ROOT, "config.example.yaml"), "utf8")
+        .replace(/^data_dir:\s*~\/\.personal-agent\b/m, `data_dir: ${path.join(dir, "data")}`),
+      "utf8",
+    );
 
     const cfgFile = writeCfg(dir, {
       bins: { lark: "lark-cli", acpx: "acpx" },

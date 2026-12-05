@@ -221,7 +221,13 @@ describe("packages/context standalone", () => {
       const help = execFileSync(BIN_PATH, ["--help"], { encoding: "utf8", timeout: 10_000 });
       assert.match(help, /context <命令>/);
 
-      const initOut = JSON.parse(execFileSync(BIN_PATH, ["init", "--config", cfgFile, "--json"], { encoding: "utf8", timeout: 10_000 })) as {
+      const initOut = JSON.parse(
+        execFileSync(BIN_PATH, ["init", "--config", cfgFile, "--json"], {
+          encoding: "utf8",
+          timeout: 10_000,
+          env: { ...process.env, HOME: dir },
+        }),
+      ) as {
         ok: boolean;
         data: { status: string };
       };

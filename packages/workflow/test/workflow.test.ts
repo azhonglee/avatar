@@ -507,7 +507,12 @@ describe("workflow standalone CLI (--json)", () => {
     );
 
     try {
-      const initOut = JSON.parse(execFileSync(BIN, ["init", "--config", cfgFile, "--json"], { encoding: "utf8" })) as {
+      const initOut = JSON.parse(
+        execFileSync(BIN, ["init", "--config", cfgFile, "--json"], {
+          encoding: "utf8",
+          env: { ...process.env, HOME: tmp },
+        }),
+      ) as {
         ok: boolean;
         data: { status: string };
       };

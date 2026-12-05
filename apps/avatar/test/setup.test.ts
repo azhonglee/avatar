@@ -139,11 +139,18 @@ function mockStarted(dataDir: string, pid: number) {
   };
 }
 
-function makeStubRoot(dir: string, opts: { withWebDist?: boolean; withExample?: boolean } = {}): string {
+function makeStubRoot(dir: string, opts: { withWebDist?: boolean; withExample?: boolean; dataDir?: string } = {}): string {
   const rootDir = path.join(dir, "repo");
   fs.mkdirSync(rootDir, { recursive: true });
   if (opts.withExample !== false) {
-    fs.copyFileSync(path.join(ROOT, "config.example.yaml"), path.join(rootDir, "config.example.yaml"));
+    const dataDir = opts.dataDir ?? path.join(dir, "pa-data");
+    const tpl = fs.readFileSync(path.join(ROOT, "config.example.yaml"), "utf8");
+    // 默认把模板中的 data_dir 指向临时目录，防止离线单测触碰宿主 ~/.personal-agent
+    fs.writeFileSync(
+      path.join(rootDir, "config.example.yaml"),
+      tpl.replace(/^data_dir:\s*~\/\.personal-agent\b/m, `data_dir: ${dataDir}`),
+      "utf8",
+    );
   }
   if (opts.withWebDist !== false) {
     fs.mkdirSync(path.join(rootDir, "web", "dist"), { recursive: true });
@@ -463,9 +470,7 @@ describe("pa setup 辅助工具与安全边界", () => {
 
   it("runPaSetup 选用 codex-cli 预设时将 sandbox: danger-full-access 持久化写入 config.yaml", async () => {
     await withTmp("pa-setup-codex-sandbox-", async (dir) => {
-      const rootDir = path.join(dir, "repo");
-      fs.mkdirSync(path.join(rootDir, "web", "dist"), { recursive: true });
-      fs.writeFileSync(path.join(rootDir, "web", "dist", "index.html"), "<!doctype html>");
+      const rootDir = makeStubRoot(dir, { withWebDist: true });
       const cfgFile = path.join(dir, "config.yaml");
       const io = createScriptedIO([
         "custom", // 进入自定义选择
@@ -498,6 +503,7 @@ describe("pa setup 辅助工具与安全边界", () => {
       assert.equal(res.configChanged, true);
       assert.equal(io.remaining(), 0);
       const parsed = loadConfig(cfgFile);
+      assert.equal(parsed.dataDir, path.join(dir, "pa-data"), "单测不得触碰 ~/.personal-agent");
       assert.equal(parsed.roles.brain, "codex-cli");
       assert.equal(parsed.harnesses["codex-cli"]?.type, "codex-exec");
       assert.equal(parsed.harnesses["codex-cli"]?.sandbox, "danger-full-access");

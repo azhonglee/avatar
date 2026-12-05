@@ -469,9 +469,15 @@ describe("Phase 5：反向同步、幂等委托、知识沉淀审批与三模式
       };
 
       const stubRoot = path.join(dir, "repo");
+      const dataDir = path.join(dir, "pa-data");
       fs.mkdirSync(path.join(stubRoot, "web", "dist"), { recursive: true });
       fs.writeFileSync(path.join(stubRoot, "web", "dist", "index.html"), "<!doctype html>");
-      fs.copyFileSync(path.join(ROOT, "config.example.yaml"), path.join(stubRoot, "config.example.yaml"));
+      // 替换模板中的 data_dir 为临时目录，避免 runPaSetup / createApp 写入宿主 ~/.personal-agent
+      fs.writeFileSync(
+        path.join(stubRoot, "config.example.yaml"),
+        fs.readFileSync(path.join(ROOT, "config.example.yaml"), "utf8").replace(/^data_dir:\s*~\/\.personal-agent\b/m, `data_dir: ${dataDir}`),
+        "utf8",
+      );
 
       await runPaSetup({
         configPath: cfgFile,
@@ -500,6 +506,7 @@ describe("Phase 5：反向同步、幂等委托、知识沉淀审批与三模式
       assert.equal(idx, answers.length, "所有脚本化回答应恰好消费完毕");
 
       const loaded = loadConfig(cfgFile);
+      assert.equal(loaded.dataDir, dataDir, "单测不得触碰 ~/.personal-agent");
       assert.equal(loaded.config_version, 2);
       assert.equal(loaded.context.enabled, true);
       assert.equal(loaded.context.understand, true);
@@ -513,7 +520,7 @@ describe("Phase 5：反向同步、幂等委托、知识沉淀审批与三模式
         assert.ok(getDeliveryDispatcher(app));
         assert.equal(app.sync.deliveryCapabilities().enabled, false);
       } finally {
-        app.store.db.close();
+        app.close();
       }
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });

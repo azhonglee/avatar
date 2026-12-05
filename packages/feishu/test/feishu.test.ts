@@ -367,10 +367,11 @@ describe("packages/feishu gateway-client bridge, setup & CLI", () => {
   it("supports feishu-cli --help, init --json, and fails closed when FEISHU_CONFIG points to missing file", async () => {
     const tmp = makeTmp("feishu-cli-");
     const cfgFile = path.join(tmp, "feishu.yaml");
+    const cliEnv = { ...process.env, HOME: tmp, XDG_CONFIG_HOME: path.join(tmp, ".config") };
     try {
-      const help = execFileSync(BIN, ["--help"], { encoding: "utf8" });
+      const help = execFileSync(BIN, ["--help"], { encoding: "utf8", env: cliEnv });
       assert.match(help, /feishu-cli/);
-      const out = JSON.parse(execFileSync(BIN, ["init", "--config", cfgFile, "--json"], { encoding: "utf8" })) as {
+      const out = JSON.parse(execFileSync(BIN, ["init", "--config", cfgFile, "--json"], { encoding: "utf8", env: cliEnv })) as {
         ok: boolean;
         data: { status: string };
       };
@@ -380,19 +381,20 @@ describe("packages/feishu gateway-client bridge, setup & CLI", () => {
       assert.throws(() =>
         execFileSync(BIN, ["pw", "status", "--json"], {
           encoding: "utf8",
-          env: { ...process.env, FEISHU_CONFIG: path.join(tmp, "missing-feishu.yaml") },
+          env: { ...cliEnv, FEISHU_CONFIG: path.join(tmp, "missing-feishu.yaml") },
         }),
       );
 
       // M2: gateway.enabled=false 时 pw listen 与 pw reply 立即 fail-closed 报错而非挂起或绕过发信
       assert.throws(() =>
-        execFileSync(BIN, ["pw", "listen", "--config", cfgFile], { encoding: "utf8", stdio: "pipe", timeout: 5_000 }),
+        execFileSync(BIN, ["pw", "listen", "--config", cfgFile], { encoding: "utf8", stdio: "pipe", timeout: 5_000, env: cliEnv }),
       );
       assert.throws(() =>
         execFileSync(BIN, ["pw", "reply", "--chat-id", "c1", "--message-id", "m1", "--text", "hi", "--config", cfgFile, "--json"], {
           encoding: "utf8",
           stdio: "pipe",
           timeout: 5_000,
+          env: cliEnv,
         }),
       );
 
