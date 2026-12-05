@@ -1,0 +1,5 @@
+node_modules/
+feishu.yaml
+feishu.yaml.bak
+.data/
+*.log

@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# lark-cli 软护栏入口：agent 进程的 PATH 里它排在真正的 lark-cli 前面。
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)"
+exec node --experimental-strip-types --disable-warning=ExperimentalWarning "$ROOT/src/official/guard-cli.ts" "$@"

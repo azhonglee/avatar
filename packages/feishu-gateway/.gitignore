@@ -1,0 +1,5 @@
+node_modules/
+gateway.yaml
+gateway.yaml.bak
+.data/
+*.log

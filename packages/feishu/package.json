@@ -1,0 +1,26 @@
+{
+  "name": "feishu",
+  "version": "0.1.0",
+  "private": true,
+  "description": "纯飞书通道与 Schema 2.0 卡片底座（official lark-cli / events / guard + cards + gateway-client，零 Agent / 零 Ledger）",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "bin": {
+    "feishu-cli": "bin/feishu-cli"
+  },
+  "scripts": {
+    "check": "npm run typecheck && npm test",
+    "typecheck": "tsc",
+    "test": "node --experimental-strip-types --disable-warning=ExperimentalWarning --test test/*.test.ts"
+  },
+  "dependencies": {
+    "yaml": "^2.8.1",
+    "zod": "^4.1.12"
+  },
+  "devDependencies": {
+    "@types/node": "^22.18.0",
+    "typescript": "^5.9.3"
+  }
+}

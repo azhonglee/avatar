@@ -1,0 +1,5 @@
+node_modules/
+workflow.yaml
+workflow.yaml.bak
+.data/
+*.log

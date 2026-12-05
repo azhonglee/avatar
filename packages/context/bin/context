@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+exec node --experimental-strip-types --disable-warning=ExperimentalWarning "$ROOT/src/cli.ts" "$@"
