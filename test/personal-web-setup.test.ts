@@ -19,13 +19,14 @@ import {
   resolveGatewayClientConfig,
   writeGatewayEnvFile,
 } from "../src/delivery/personal-web.ts";
-import { runPersonalWebSetup } from "../src/delivery/personal-web-setup.ts";
+import { readGatewayYamlReadOnly, runPersonalWebSetup } from "../src/delivery/personal-web-setup.ts";
+import { resolveGatewayConfigPath } from "../src/setup.ts";
 import { runDoctor } from "../src/doctor.ts";
-import { loadGatewayConfig } from "../src/gateway/config.ts";
-import { GATEWAY_USER_SENDER_TYPE } from "../src/gateway/protocol.ts";
-import { startGatewayServer } from "../src/gateway/server.ts";
-import { FeishuGatewayService } from "../src/gateway/service.ts";
-import { GatewayStore } from "../src/gateway/store.ts";
+import { defaultGatewayConfigPath, loadGatewayConfig } from "../packages/feishu-gateway/src/config.ts";
+import { GATEWAY_USER_SENDER_TYPE } from "../packages/feishu-gateway/src/protocol.ts";
+import { startGatewayServer } from "../packages/feishu-gateway/src/server.ts";
+import { FeishuGatewayService } from "../packages/feishu-gateway/src/service.ts";
+import { GatewayStore } from "../packages/feishu-gateway/src/store.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -692,6 +693,49 @@ roles: { brain: brain }
       if (prevKey === undefined) delete process.env.FEISHU_GW_KEY;
       else process.env.FEISHU_GW_KEY = prevKey;
       fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("default gateway.yaml lookup stays consistent across defaultGatewayConfigPath, resolveGatewayConfigPath, and readGatewayYamlReadOnly", () => {
+    const tmp = makeTmp("pw-gwcfg-parity-");
+    try {
+      const pkgRoot = path.join(tmp, "packages", "feishu-gateway");
+      fs.mkdirSync(pkgRoot, { recursive: true });
+      fs.writeFileSync(path.join(tmp, "package.json"), JSON.stringify({ name: "personal-agent" }), "utf8");
+      const repoCfg = path.join(tmp, "gateway.yaml");
+      const pkgCfg = path.join(pkgRoot, "gateway.yaml");
+      const explicitCfg = path.join(tmp, "explicit.yaml");
+      fs.writeFileSync(explicitCfg, "allow_reply: true\n", "utf8");
+
+      // Neither exists: setup/web-setup default to repoCfg (preserves existing setup contract); gateway defaults to pkgCfg
+      assert.equal(resolveGatewayConfigPath(undefined, {}, tmp), repoCfg);
+      assert.equal(readGatewayYamlReadOnly(undefined, {}, tmp).file, repoCfg);
+      assert.equal(defaultGatewayConfigPath({ pkgRoot, env: {} }), pkgCfg);
+
+      // Only legacy repoCfg exists -> all three resolve to repoCfg
+      fs.writeFileSync(repoCfg, "allow_reply: false\n", "utf8");
+      assert.equal(resolveGatewayConfigPath(undefined, {}, tmp), repoCfg);
+      assert.equal(readGatewayYamlReadOnly(undefined, {}, tmp).file, repoCfg);
+      assert.equal(readGatewayYamlReadOnly(undefined, {}, tmp).allowReply, false);
+      assert.equal(defaultGatewayConfigPath({ pkgRoot, env: {} }), repoCfg);
+
+      // pkgCfg created (e.g., via `feishu-gateway init`) -> all three resolve to pkgCfg (zero split-brain)
+      fs.writeFileSync(pkgCfg, "allow_reply: true\n", "utf8");
+      assert.equal(resolveGatewayConfigPath(undefined, {}, tmp), pkgCfg);
+      const parsedPkg = readGatewayYamlReadOnly(undefined, {}, tmp);
+      assert.equal(parsedPkg.file, pkgCfg);
+      assert.equal(parsedPkg.exists, true);
+      assert.equal(parsedPkg.allowReply, true);
+      assert.equal(defaultGatewayConfigPath({ pkgRoot, env: {} }), pkgCfg);
+
+      // FEISHU_GW_CONFIG and explicit path always take top precedence
+      assert.equal(resolveGatewayConfigPath(undefined, { FEISHU_GW_CONFIG: explicitCfg }, tmp), explicitCfg);
+      assert.equal(readGatewayYamlReadOnly(undefined, { FEISHU_GW_CONFIG: explicitCfg }, tmp).file, explicitCfg);
+      assert.equal(defaultGatewayConfigPath({ pkgRoot, env: { FEISHU_GW_CONFIG: explicitCfg } }), explicitCfg);
+      assert.equal(resolveGatewayConfigPath(explicitCfg, { FEISHU_GW_CONFIG: repoCfg }, tmp), explicitCfg);
+      assert.equal(readGatewayYamlReadOnly(explicitCfg, { FEISHU_GW_CONFIG: repoCfg }, tmp).file, explicitCfg);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
 });

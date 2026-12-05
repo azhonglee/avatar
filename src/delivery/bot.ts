@@ -3,7 +3,7 @@ import type { Commands } from "../commands.ts";
 import type { Config } from "../config.ts";
 import { card, notify, sendFile, upsertCard } from "../effects.ts";
 import { checkpoint, type Ctx } from "../engine.ts";
-import { GatewayHttpError, MAX_REPLY_TEXT_BYTES, type GatewayAnchor } from "../gateway/protocol.ts";
+import { GatewayHttpError, MAX_REPLY_TEXT_BYTES, type GatewayAnchor } from "../../packages/feishu-gateway/src/protocol.ts";
 import { loadPrompt } from "../harness.ts";
 import { escapePromptBoundaries, runAgentJob, statusText, type AgentReplyMode } from "../jobs.ts";
 import type { Effect, Ledger } from "../ledger.ts";

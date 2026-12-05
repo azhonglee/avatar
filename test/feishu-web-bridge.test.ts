@@ -15,12 +15,12 @@ import {
 } from "../src/delivery/personal-web.ts";
 import { runDoctor } from "../src/doctor.ts";
 import { EventSupervisor } from "../src/events.ts";
-import { FeishuGatewayClient } from "../src/gateway/client.ts";
-import { loadGatewayConfig } from "../src/gateway/config.ts";
-import { GATEWAY_USER_SENDER_TYPE, type GatewayMessagePayload } from "../src/gateway/protocol.ts";
-import { startGatewayServer } from "../src/gateway/server.ts";
-import { FeishuGatewayService } from "../src/gateway/service.ts";
-import { GatewayStore } from "../src/gateway/store.ts";
+import { FeishuGatewayClient } from "../packages/feishu-gateway/src/client.ts";
+import { loadGatewayConfig } from "../packages/feishu-gateway/src/config.ts";
+import { GATEWAY_USER_SENDER_TYPE, type GatewayMessagePayload } from "../packages/feishu-gateway/src/protocol.ts";
+import { startGatewayServer } from "../packages/feishu-gateway/src/server.ts";
+import { FeishuGatewayService } from "../packages/feishu-gateway/src/service.ts";
+import { GatewayStore } from "../packages/feishu-gateway/src/store.ts";
 import { scrubPersonalWebEnv } from "../src/harness.ts";
 
 function makeTmp(prefix: string): string {

@@ -4,7 +4,7 @@ import path from "node:path";
 import type { App } from "../app.ts";
 import type { Config } from "../config.ts";
 import { notify, PermanentEffectError } from "../effects.ts";
-import { FeishuGatewayClient } from "../gateway/client.ts";
+import { FeishuGatewayClient } from "../../packages/feishu-gateway/src/client.ts";
 import {
   ENV_NAME_RE,
   GATEWAY_USER_SENDER_TYPE,
@@ -19,7 +19,7 @@ import {
   type GatewayReactionRequest,
   type GatewayReplyResult,
   type GatewayStatus,
-} from "../gateway/protocol.ts";
+} from "../../packages/feishu-gateway/src/protocol.ts";
 import type { Store } from "../store.ts";
 import { errMsg, expandHome, isRealConvName, log, realConvName, truncate } from "../util.ts";
 import { hasTrailingPwDisclaimer, MAX_AGENT_TRIGGER_AGE_MS, type PersonalWebReactArgs } from "./bot.ts";

@@ -28,13 +28,13 @@ import {
   type StopDaemonOptions,
   type StopDaemonResult,
   type SystemdProbeIo,
-} from "./gateway/daemon-core.ts";
+} from "./daemon-core.ts";
 import { killGroup, spawnDaemonProbeSync, spawnDaemonProcess } from "./util.ts";
 
 /**
  * Avatar (personal-agent) 后台常驻与单实例锁配置。
  *
- * 复用零依赖共享内核 src/gateway/daemon-core.ts，同时注入：
+ * 复用零依赖共享内核 src/daemon-core.ts（与 packages/feishu-gateway 独立），同时注入：
  *   - src/util.ts 的显式守护子进程 helper（spawnDaemonProcess / spawnDaemonProbeSync）；
  *   - 90s 优雅停止超时，以及极端强杀时的账本精确 owner 作用域 detached harness 进程组清理。
  */

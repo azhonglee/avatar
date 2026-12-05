@@ -138,7 +138,7 @@ test/                 离线测试（含 9 条零豁免 AST 架构边界测试�
 - **草稿确认与知识沉淀防注入**：工作上下文草稿与来自派单/私聊的知识沉淀提案（`proposeKbEntry`）均须经主人在卡片或看板显式确认后才发出或落库；`personal_web` 通道硬禁止调用知识沉淀，且群聊 `@自己` 检索严格按 `avatar_root_project_id` 执行跨项目隔离与共同项目群共享。
 - **工具权限与飞书守卫软护栏**：agent 默认在 `PATH` 下经 `bin/guard/lark-cli` 的 `agent` 级守卫调用 `lark-cli`（审计记入 `<data_dir>/logs/guard.log`），`codex-exec` 未显式配置 `sandbox: danger-full-access` 时默认保持 `read-only`；交叉审查者会在审查前后核验 git worktree 未变更。**注意**：`bin/guard/lark-cli` 是默认入口软护栏而非 OS 级沙箱，需要强隔离请使用独立 OS 用户或容器。
 - **控制台鉴权与配置安全**：访问需令牌（HttpOnly Cookie 或 Bearer），写请求校验同源与 JSON；`src/settings.ts` 禁止经 API 修改 `data_dir`、`bins`、网关地址/令牌变量名及高危开关（`delivery.gateway.send_replies`、`delivery.gateway.agent_trigger`、`delivery.dispatch.repos`），并由自动化单测巡检全部敏感叶子键名。
-- **个人 Web 独立常驻网关边界（可选，默认关闭）**：协议、AES-256-GCM 加密会话 Cookie 与长连接完整隔离在独立进程 `bin/feishu-gateway`（[gateway.example.yaml](gateway.example.yaml)、[deploy/feishu-gateway.service](deploy/feishu-gateway.service)、[deploy/Dockerfile.gateway](deploy/Dockerfile.gateway)），通过 `0660` Unix Socket + 读写双令牌与 Avatar 通信；部署、令牌加载、私聊排除与账号切换细则见 [docs/工作上下文.md](docs/工作上下文.md#6-个人-web-实时通道归属任务交付域-srcdelivery可选)。
+- **个人 Web 独立常驻网关边界（可选，默认关闭）**：协议、AES-256-GCM 加密会话 Cookie 与长连接完整隔离在独立进程 `bin/feishu-gateway`（[gateway.example.yaml](packages/feishu-gateway/gateway.example.yaml)、[feishu-gateway.service](packages/feishu-gateway/deploy/feishu-gateway.service)、[Dockerfile.gateway](packages/feishu-gateway/deploy/Dockerfile.gateway)），通过 `0660` Unix Socket + 读写双令牌与 Avatar 通信；部署、令牌加载、私聊排除与账号切换细则见 [docs/工作上下文.md](docs/工作上下文.md#6-个人-web-实时通道归属任务交付域-srcdelivery可选)。
 
 ## 开发与本地演示
 

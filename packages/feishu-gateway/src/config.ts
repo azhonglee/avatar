@@ -6,8 +6,8 @@ import YAML from "yaml";
 import { z } from "zod";
 import { isLoopbackHostname, isValidOctalSocketMode, parseSocketMode } from "./protocol.ts";
 
-/** 仓库根目录（用于默认查找 gateway.yaml）。 */
-const GATEWAY_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+/** 独立网关包根目录（packages/feishu-gateway，或独立迁仓后的仓库根）。 */
+const GATEWAY_PKG_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 export function expandHomePath(p: string): string {
   return p.startsWith("~/") ? path.join(os.homedir(), p.slice(2)) : p;
@@ -49,8 +49,29 @@ export type GatewayConfig = z.infer<typeof GatewaySchema> & {
 
 export const GatewayConfigSchema = GatewaySchema;
 
-export function defaultGatewayConfigPath(): string {
-  return process.env.FEISHU_GW_CONFIG?.trim() || path.join(GATEWAY_ROOT, "gateway.yaml");
+function isAvatarMonorepoRoot(dir: string): boolean {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8")) as { name?: unknown };
+    return parsed.name === "personal-agent";
+  } catch {
+    return false;
+  }
+}
+
+export function defaultGatewayConfigPath(opts: { pkgRoot?: string; env?: NodeJS.ProcessEnv } = {}): string {
+  const env = opts.env ?? process.env;
+  const fromEnv = env.FEISHU_GW_CONFIG?.trim();
+  if (fromEnv) return fromEnv;
+  const pkgRoot = opts.pkgRoot ?? GATEWAY_PKG_ROOT;
+  const pkgCfg = path.join(pkgRoot, "gateway.yaml");
+  if (fs.existsSync(pkgCfg)) return pkgCfg;
+  // 兼容 monorepo 内升级前或经 `pa setup` 放在仓库根目录的 gateway.yaml（校验根 package.json name 防误读无关目录）
+  if (path.basename(path.dirname(pkgRoot)) === "packages") {
+    const repoRoot = path.resolve(pkgRoot, "../..");
+    const repoCfg = path.join(repoRoot, "gateway.yaml");
+    if (isAvatarMonorepoRoot(repoRoot) && fs.existsSync(repoCfg)) return repoCfg;
+  }
+  return pkgCfg;
 }
 
 export function loadGatewayConfig(file = defaultGatewayConfigPath(), opts: { required?: boolean } = {}): GatewayConfig {

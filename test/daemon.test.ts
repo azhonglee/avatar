@@ -24,7 +24,7 @@ import {
   isDirectSystemdParent,
   isNonServiceScopeCgroup,
   type SystemdProbeIo,
-} from "../src/gateway/daemon-core.ts";
+} from "../src/daemon-core.ts";
 import {
   acquireGatewayLock,
   detectManagedForegroundMode,
@@ -34,15 +34,15 @@ import {
   readLockPid,
   startGatewayDaemon,
   stopGatewayDaemon,
-} from "../src/gateway/daemon.ts";
+} from "../packages/feishu-gateway/src/daemon.ts";
 import { Ledger } from "../src/ledger.ts";
 import { Store } from "../src/store.ts";
 import { scrubPersonalWebEnv } from "../src/util.ts";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const GW_CLI = path.join(ROOT, "src", "gateway", "cli.ts");
+const GW_CLI = path.join(ROOT, "packages", "feishu-gateway", "src", "cli.ts");
 const PA_CLI = path.join(ROOT, "src", "cli.ts");
-const GW_FOREVER = path.join(ROOT, "deploy", "feishu-gateway-forever.sh");
+const GW_FOREVER = path.join(ROOT, "packages", "feishu-gateway", "deploy", "feishu-gateway-forever.sh");
 const PA_FOREVER = path.join(ROOT, "deploy", "run-forever.sh");
 const LARK_STUB = path.join(ROOT, "test", "stubs", "lark-cli");
 
@@ -295,7 +295,7 @@ describe("daemon run / run -v / stop & flock single-instance", () => {
       assert.equal(health1.status, 200);
 
       // Verify worker child does not inherit supervisor lock/log control env vars
-      const workersBefore = findChildNodeWorkerPids(pid1, "src/gateway/cli.ts");
+      const workersBefore = findChildNodeWorkerPids(pid1, "packages/feishu-gateway/src/cli.ts");
       assert.ok(workersBefore.length >= 1, "supervisor should have an active worker child");
       const workerEnv = readProcEnvironMap(workersBefore[0]);
       if (workerEnv) {
@@ -326,7 +326,7 @@ describe("daemon run / run -v / stop & flock single-instance", () => {
       // 4. Killing the worker child multiple times triggers auto-restart and log rotation (.1)
       process.kill(workersBefore[0], "SIGKILL");
       const recovered = await waitUntil(async () => {
-        const workersAfter = findChildNodeWorkerPids(pid1, "src/gateway/cli.ts");
+        const workersAfter = findChildNodeWorkerPids(pid1, "packages/feishu-gateway/src/cli.ts");
         if (!workersAfter.length || workersAfter[0] === workersBefore[0]) return false;
         const h = await queryUnixHealth(sockPath, tokens.read_token);
         return h.status === 200;
@@ -334,11 +334,11 @@ describe("daemon run / run -v / stop & flock single-instance", () => {
       assert.equal(recovered, true, "supervisor should restart crashed gateway worker");
 
       // Trigger one more restart to exceed 1024-byte rotation threshold and verify .1 backup
-      const w2 = findChildNodeWorkerPids(pid1, "src/gateway/cli.ts")[0];
+      const w2 = findChildNodeWorkerPids(pid1, "packages/feishu-gateway/src/cli.ts")[0];
       assert.ok(w2);
       process.kill(w2, "SIGKILL");
       const recovered2 = await waitUntil(async () => {
-        const workersAfter = findChildNodeWorkerPids(pid1, "src/gateway/cli.ts");
+        const workersAfter = findChildNodeWorkerPids(pid1, "packages/feishu-gateway/src/cli.ts");
         if (!workersAfter.length || workersAfter[0] === w2) return false;
         const h = await queryUnixHealth(sockPath, tokens.read_token);
         return h.status === 200;
@@ -761,7 +761,7 @@ describe("daemon run / run -v / stop & flock single-instance", () => {
 
       const gwSupPid = readLockPid(path.join(gwData, "daemon.lock"))!;
       const paSupPid = readPaLockPid(path.join(paData, "daemon.lock"))!;
-      gwWorkerPid = findChildNodeWorkerPids(gwSupPid, "src/gateway/cli.ts")[0]!;
+      gwWorkerPid = findChildNodeWorkerPids(gwSupPid, "packages/feishu-gateway/src/cli.ts")[0]!;
       paWorkerPid = findChildNodeWorkerPids(paSupPid, "src/cli.ts")[0]!;
       assert.ok(gwWorkerPid > 1 && paWorkerPid > 1);
 
@@ -1189,7 +1189,7 @@ process.exit(0);
         helperScript,
         `
 import { acquirePaLock, isPaLockHeld } from ${JSON.stringify(path.join(ROOT, "src", "daemon.ts"))};
-import { acquireGatewayLock, isLockHeld } from ${JSON.stringify(path.join(ROOT, "src", "gateway", "daemon.ts"))};
+import { acquireGatewayLock, isLockHeld } from ${JSON.stringify(path.join(ROOT, "packages", "feishu-gateway", "src", "daemon.ts"))};
 const dataDir = process.argv[2];
 const pa = await acquirePaLock({ dataDir, ownerPid: process.pid, mode: "foreground" });
 if (pa.status !== "acquired") process.exit(2);
@@ -1343,26 +1343,42 @@ if (args.includes("--_supervisor")) {
     const otherRepo = path.join(dir, "other-repo");
     const otherPaCli = path.join(otherRepo, "src", "cli.ts");
     const otherGwCli = path.join(otherRepo, "src", "gateway", "cli.ts");
+    const otherGwPkgCli = path.join(otherRepo, "packages", "feishu-gateway", "src", "cli.ts");
     const avatarWorktree = path.join(dir, "avatar-worktree");
     const wtPaCli = path.join(avatarWorktree, "src", "cli.ts");
     const wtGwCli = path.join(avatarWorktree, "src", "gateway", "cli.ts");
+    const wtGwPkgDir = path.join(avatarWorktree, "packages", "feishu-gateway");
+    const wtGwPkgCli = path.join(wtGwPkgDir, "src", "cli.ts");
+    const standaloneGwRepo = path.join(dir, "standalone-feishu-gateway");
+    const standaloneGwCli = path.join(standaloneGwRepo, "src", "cli.ts");
     const mysrcPaCli = path.join(dir, "mysrc", "cli.ts");
     const xbinPa = path.join(dir, "xbin", "pa");
     const xbinGw = path.join(dir, "xbin", "feishu-gateway");
     const linkToOtherPa = path.join(dir, "pa-cli-link.ts");
+    const decoyBinGwLink = path.join(dir, "spoof", "bin", "feishu-gateway");
     const decoyScript = path.join(dir, "decoy.mjs");
     const preloadScript = path.join(dir, "preload.mjs");
     fs.mkdirSync(path.dirname(otherGwCli), { recursive: true });
+    fs.mkdirSync(path.dirname(otherGwPkgCli), { recursive: true });
     fs.mkdirSync(path.dirname(wtGwCli), { recursive: true });
+    fs.mkdirSync(path.dirname(wtGwPkgCli), { recursive: true });
+    fs.mkdirSync(path.dirname(standaloneGwCli), { recursive: true });
     fs.mkdirSync(path.dirname(mysrcPaCli), { recursive: true });
     fs.mkdirSync(path.dirname(xbinPa), { recursive: true });
+    fs.mkdirSync(path.dirname(decoyBinGwLink), { recursive: true });
     const sleeperCode = "setInterval(() => undefined, 10_000);\n";
     fs.writeFileSync(path.join(otherRepo, "package.json"), JSON.stringify({ name: "other-app" }), "utf8");
     fs.writeFileSync(otherPaCli, sleeperCode, "utf8");
     fs.writeFileSync(otherGwCli, sleeperCode, "utf8");
+    fs.writeFileSync(otherGwPkgCli, sleeperCode, "utf8");
     fs.writeFileSync(path.join(avatarWorktree, "package.json"), JSON.stringify({ name: "personal-agent" }), "utf8");
     fs.writeFileSync(wtPaCli, sleeperCode, "utf8");
     fs.writeFileSync(wtGwCli, sleeperCode, "utf8");
+    fs.writeFileSync(path.join(wtGwPkgDir, "package.json"), JSON.stringify({ name: "feishu-gateway" }), "utf8");
+    fs.writeFileSync(wtGwPkgCli, sleeperCode, "utf8");
+    fs.writeFileSync(path.join(standaloneGwRepo, "package.json"), JSON.stringify({ name: "feishu-gateway" }), "utf8");
+    fs.writeFileSync(standaloneGwCli, sleeperCode, "utf8");
+    fs.symlinkSync(otherPaCli, decoyBinGwLink);
     fs.writeFileSync(mysrcPaCli, sleeperCode, "utf8");
     fs.writeFileSync(xbinPa, sleeperCode, "utf8");
     fs.writeFileSync(xbinGw, sleeperCode, "utf8");
@@ -1388,6 +1404,11 @@ if (args.includes("--_supervisor")) {
     const paWorktreeAbs = launch(process.execPath, [...nodeFlags, wtPaCli, "run"]);
     const paWorktreeRel = launch(process.execPath, [...nodeFlags, "src/cli.ts", "run"], avatarWorktree);
     const gwWorktreeAbs = launch(process.execPath, [...nodeFlags, wtGwCli, "run"]);
+    const gwWorktreePkgAbs = launch(process.execPath, [...nodeFlags, wtGwPkgCli, "run"]);
+    const gwOtherPkgAbs = launch(process.execPath, [...nodeFlags, otherGwPkgCli, "run"]);
+    const gwStandaloneAbs = launch(process.execPath, [...nodeFlags, standaloneGwCli, "run"]);
+    const gwStandaloneRel = launch(process.execPath, [...nodeFlags, "src/cli.ts", "run"], standaloneGwRepo);
+    const gwSpoofSymlink = launch(process.execPath, [...nodeFlags, decoyBinGwLink, "run"]);
     // 4. Symlink pointing to otherPaCli
     const paSymlink = launch(process.execPath, [...nodeFlags, linkToOtherPa, "run"]);
     // 5. Prefix-collision paths (must NOT match without leading `/` boundary even when cliFile is omitted)
@@ -1429,6 +1450,22 @@ if (args.includes("--_supervisor")) {
       assert.equal(isExpectedPaProcess(paWorktreeAbs.pid!, PA_CLI), true);
       assert.equal(isExpectedPaProcess(paWorktreeRel.pid!, PA_CLI), true);
       assert.equal(isExpectedGatewayProcess(gwWorktreeAbs.pid!, GW_CLI), true);
+      assert.equal(isExpectedGatewayProcess(gwWorktreePkgAbs.pid!, GW_CLI), true);
+      assert.equal(isExpectedGatewayProcess(gwOtherPkgAbs.pid!, GW_CLI), false);
+      assert.equal(isExpectedGatewayProcess(gwStandaloneAbs.pid!, GW_CLI), true);
+      assert.equal(isExpectedGatewayProcess(gwStandaloneAbs.pid!), true);
+      assert.equal(isExpectedGatewayProcess(gwStandaloneRel.pid!, GW_CLI), true);
+      assert.equal(isExpectedGatewayProcess(gwStandaloneRel.pid!), true);
+      // 严防 `/src/cli.ts` 跨包误匹配与 symlink 伪装 `/bin/feishu-gateway`
+      assert.equal(isExpectedGatewayProcess(paWorktreeAbs.pid!, GW_CLI), false);
+      assert.equal(isExpectedGatewayProcess(paWorktreeAbs.pid!), false);
+      assert.equal(isExpectedGatewayProcess(paWorktreeRel.pid!), false);
+      assert.equal(isExpectedGatewayProcess(paAbsOther.pid!, GW_CLI), false);
+      assert.equal(isExpectedGatewayProcess(paAbsOther.pid!), false);
+      assert.equal(isExpectedGatewayProcess(gwSpoofSymlink.pid!), false);
+      assert.equal(isExpectedGatewayProcess(gwSpoofSymlink.pid!, GW_CLI), false);
+      assert.equal(isExpectedPaProcess(gwWorktreePkgAbs.pid!, PA_CLI), false);
+      assert.equal(isExpectedPaProcess(gwStandaloneAbs.pid!, PA_CLI), false);
 
       // 4. Symlink invocation canonicalized cleanly
       assert.equal(isExpectedPaProcess(paSymlink.pid!, otherPaCli), true);

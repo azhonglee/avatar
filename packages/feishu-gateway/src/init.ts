@@ -11,7 +11,7 @@ import {
 } from "./feishu-web/index.ts";
 import { GatewayStore, type ResolvedGatewayTokens } from "./store.ts";
 
-const GATEWAY_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+const GATEWAY_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 const FALLBACK_GATEWAY_YAML = `# feishu-gateway 独立常驻网关配置（由 feishu-gateway init 生成，请勿提交到版本库）。
 data_dir: ~/.feishu-gateway

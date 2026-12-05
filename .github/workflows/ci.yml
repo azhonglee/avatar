@@ -28,7 +28,10 @@ jobs:
         with:
           node-version: 22
           cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            packages/feishu-gateway/package-lock.json
 
-      - run: npm ci
+      - run: npm run install:all
 
       - run: npm run check

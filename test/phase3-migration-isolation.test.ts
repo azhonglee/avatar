@@ -25,7 +25,7 @@ import { ContextService } from "../src/context/index.ts";
 import { syncContextKnowledgeToLlmWiki } from "../src/context/kb-sync.ts";
 import { getPersonalWebBridge } from "../src/delivery/index.ts";
 import { runPaSupervisor } from "../src/daemon.ts";
-import { GATEWAY_USER_SENDER_TYPE, type GatewayMessagePayload } from "../src/gateway/protocol.ts";
+import { GATEWAY_USER_SENDER_TYPE, type GatewayMessagePayload } from "../packages/feishu-gateway/src/protocol.ts";
 import { createApp } from "../src/modules.ts";
 import { runPaConfigRepair } from "../src/setup.ts";
 

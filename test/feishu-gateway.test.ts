@@ -20,9 +20,9 @@ import {
   CliError,
   GATEWAY_EXIT_CODES,
   writeExclusive0600,
-} from "../src/gateway/cli.ts";
-import { FeishuGatewayClient } from "../src/gateway/client.ts";
-import { loadGatewayConfig } from "../src/gateway/config.ts";
+} from "../packages/feishu-gateway/src/cli.ts";
+import { FeishuGatewayClient } from "../packages/feishu-gateway/src/client.ts";
+import { loadGatewayConfig } from "../packages/feishu-gateway/src/config.ts";
 import {
   CHAT_KIND_GROUP,
   CHAT_MODE_TOPIC,
@@ -48,12 +48,12 @@ import {
   WebLoginStore,
   type WebEndpoints,
   type WebMessage,
-} from "../src/gateway/feishu-web/index.ts";
-import { initGateway } from "../src/gateway/init.ts";
-import { GatewayHttpError, type GatewayEvent } from "../src/gateway/protocol.ts";
-import { startGatewayServer } from "../src/gateway/server.ts";
-import { commitGatewayLogin, FeishuGatewayService, GATEWAY_BOUND_OWNER_KEY, performGatewayLogout } from "../src/gateway/service.ts";
-import { GatewayStore } from "../src/gateway/store.ts";
+} from "../packages/feishu-gateway/src/feishu-web/index.ts";
+import { initGateway } from "../packages/feishu-gateway/src/init.ts";
+import { GatewayHttpError, type GatewayEvent } from "../packages/feishu-gateway/src/protocol.ts";
+import { startGatewayServer } from "../packages/feishu-gateway/src/server.ts";
+import { commitGatewayLogin, FeishuGatewayService, GATEWAY_BOUND_OWNER_KEY, performGatewayLogout } from "../packages/feishu-gateway/src/service.ts";
+import { GatewayStore } from "../packages/feishu-gateway/src/store.ts";
 
 function makeTmp(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -1545,7 +1545,7 @@ describe("independent feishu-gateway daemon (Unix socket, scope isolation, SSE c
     const fakeHome = path.join(dir, "home");
     const cfgPath = path.join(dir, "gateway.yaml");
     const dataDir = path.join(dir, "gw-data");
-    const cliFile = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src/gateway/cli.ts");
+    const cliFile = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../packages/feishu-gateway/src/cli.ts");
     try {
       fs.mkdirSync(fakeHome, { recursive: true });
       const zshrc = path.join(fakeHome, ".zshrc");
@@ -2459,7 +2459,7 @@ describe("independent feishu-gateway daemon (Unix socket, scope isolation, SSE c
       assert.equal(classifyCliExitCode(new GatewayHttpError(504, "timeout", "slow")), GATEWAY_EXIT_CODES.TIMEOUT);
 
       // 4) Subprocess CLI: capabilities (side-effect-free) and delivery <cid>
-      const cliFile = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src/gateway/cli.ts");
+      const cliFile = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../packages/feishu-gateway/src/cli.ts");
       const freshDataDir = path.join(dir, "fresh-caps-data");
       const freshCfgPath = path.join(dir, "fresh-caps.yaml");
       fs.writeFileSync(freshCfgPath, YAML.stringify({ data_dir: freshDataDir, allow_reply: false, listen: { socket: path.join(dir, "c.sock") } }));

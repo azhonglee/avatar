@@ -35,7 +35,7 @@ import { registerScrubbedEnvKeys, type ProcResult, type RunOpts } from "../src/u
 const execFileAsync = promisify(execFile);
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PA_CLI = path.join(ROOT, "src", "cli.ts");
-const GW_CLI = path.join(ROOT, "src", "gateway", "cli.ts");
+const GW_CLI = path.join(ROOT, "packages", "feishu-gateway", "src", "cli.ts");
 
 function makeTmp(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -814,7 +814,7 @@ describe("pa setup 交互引导全流程（离线模拟）", () => {
             };
           }
           // 拦截通过 node 运行 src/gateway/cli.ts 的子进程调用
-          const gwIdx = args.findIndex((a) => a.endsWith(path.join("src", "gateway", "cli.ts")));
+          const gwIdx = args.findIndex((a) => a.endsWith(path.join("packages", "feishu-gateway", "src", "cli.ts")));
           if (gwIdx >= 0) {
             const sub = args[gwIdx + 1];
             gwSubCalls.push({ sub, inherit: o?.inheritStdio });
@@ -1519,7 +1519,7 @@ roles:
                 timedOut: false,
               };
             }
-            const gwIdx = args.findIndex((a) => a.endsWith(path.join("src", "gateway", "cli.ts")));
+            const gwIdx = args.findIndex((a) => a.endsWith(path.join("packages", "feishu-gateway", "src", "cli.ts")));
             if (gwIdx >= 0 && args[gwIdx + 1] === "status") {
               return { code: 0, stdout: JSON.stringify({ logged_in: true, owner_id: "u1" }), stderr: "", timedOut: false };
             }
@@ -1593,7 +1593,7 @@ roles:
                     timedOut: false,
                   };
                 }
-                const gwIdx = args.findIndex((a) => a.endsWith(path.join("src", "gateway", "cli.ts")));
+                const gwIdx = args.findIndex((a) => a.endsWith(path.join("packages", "feishu-gateway", "src", "cli.ts")));
                 if (gwIdx >= 0) {
                   const sub = args[gwIdx + 1];
                   if (sub === "status") return { code: 0, stdout: JSON.stringify({ logged_in: false }), stderr: "", timedOut: false };
@@ -1739,7 +1739,7 @@ context:
                 timedOut: false,
               };
             }
-            const gwIdx = args.findIndex((a) => a.endsWith(path.join("src", "gateway", "cli.ts")));
+            const gwIdx = args.findIndex((a) => a.endsWith(path.join("packages", "feishu-gateway", "src", "cli.ts")));
             if (gwIdx >= 0) {
               const sub = args[gwIdx + 1];
               gwSubs.push(sub);
@@ -2346,7 +2346,7 @@ describe("pa up / pa down 一键联动启停", () => {
       const deps: Partial<SetupDeps> = {
         rootDir: dir,
         runProc: async (_cmd, args) => {
-          const idx = args.findIndex((a) => a.endsWith(path.join("src", "gateway", "cli.ts")));
+          const idx = args.findIndex((a) => a.endsWith(path.join("packages", "feishu-gateway", "src", "cli.ts")));
           const sub = idx >= 0 ? args[idx + 1] : "unknown";
           order.push(`gw:${sub}`);
           if (sub === "status") {
@@ -2419,7 +2419,7 @@ describe("pa up / pa down 一键联动启停", () => {
               lockFile: path.join(dataDir, "daemon.lock"),
             }),
             runProc: async (_cmd, args) => {
-              const idx = args.findIndex((a) => a.endsWith(path.join("src", "gateway", "cli.ts")));
+              const idx = args.findIndex((a) => a.endsWith(path.join("packages", "feishu-gateway", "src", "cli.ts")));
               const sub = idx >= 0 ? args[idx + 1] : "unknown";
               if (sub === "status") {
                 return {

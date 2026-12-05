@@ -7,8 +7,8 @@ import { describe, it } from "node:test";
 import YAML from "yaml";
 import { createApp } from "../src/modules.ts";
 import { loadConfig } from "../src/config.ts";
-import { FeishuGatewayClient } from "../src/gateway/client.ts";
-import { loadGatewayConfig } from "../src/gateway/config.ts";
+import { FeishuGatewayClient } from "../packages/feishu-gateway/src/client.ts";
+import { loadGatewayConfig } from "../packages/feishu-gateway/src/config.ts";
 import {
   CHAT_KIND_GROUP,
   CHAT_KIND_P2P,
@@ -33,11 +33,11 @@ import {
   USER_SENDER_TYPE,
   WebLoginStore,
   type WebEndpoints,
-} from "../src/gateway/feishu-web/index.ts";
-import { GatewayHttpError, MAX_REPLY_TEXT_BYTES } from "../src/gateway/protocol.ts";
-import { startGatewayServer } from "../src/gateway/server.ts";
-import { commitGatewayLogin, FeishuGatewayService } from "../src/gateway/service.ts";
-import { GatewayStore } from "../src/gateway/store.ts";
+} from "../packages/feishu-gateway/src/feishu-web/index.ts";
+import { GatewayHttpError, MAX_REPLY_TEXT_BYTES } from "../packages/feishu-gateway/src/protocol.ts";
+import { startGatewayServer } from "../packages/feishu-gateway/src/server.ts";
+import { commitGatewayLogin, FeishuGatewayService } from "../packages/feishu-gateway/src/service.ts";
+import { GatewayStore } from "../packages/feishu-gateway/src/store.ts";
 import { ACK_REACTION_EMOJI, BotHandler, type PersonalWebReactArgs } from "../src/delivery/bot.ts";
 import { getDeliveryBot, getDeliveryDispatcher, getPersonalWebBridge } from "../src/delivery/index.ts";
 

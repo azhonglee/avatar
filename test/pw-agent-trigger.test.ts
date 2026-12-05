@@ -15,11 +15,11 @@ import {
   MAX_AGENT_TRIGGER_AGE_MS,
   type PersonalWebAgentTrigger,
 } from "../src/delivery/personal-web.ts";
-import { loadGatewayConfig } from "../src/gateway/config.ts";
-import { GATEWAY_USER_SENDER_TYPE, MAX_REPLY_TEXT_BYTES, type GatewayMessagePayload } from "../src/gateway/protocol.ts";
-import { startGatewayServer } from "../src/gateway/server.ts";
-import { FeishuGatewayService } from "../src/gateway/service.ts";
-import { GatewayStore } from "../src/gateway/store.ts";
+import { loadGatewayConfig } from "../packages/feishu-gateway/src/config.ts";
+import { GATEWAY_USER_SENDER_TYPE, MAX_REPLY_TEXT_BYTES, type GatewayMessagePayload } from "../packages/feishu-gateway/src/protocol.ts";
+import { startGatewayServer } from "../packages/feishu-gateway/src/server.ts";
+import { FeishuGatewayService } from "../packages/feishu-gateway/src/service.ts";
+import { GatewayStore } from "../packages/feishu-gateway/src/store.ts";
 import { isHotPath } from "../src/settings.ts";
 import { runAgentJob } from "../src/jobs.ts";
 import { truncateUtf8Bytes } from "../src/delivery/bot.ts";

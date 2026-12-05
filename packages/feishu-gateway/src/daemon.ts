@@ -63,8 +63,17 @@ const GATEWAY_PROFILE: DaemonProfile = {
   },
   processIdentity: {
     allowedBinaryNames: ["feishu-gateway"],
-    scriptSuffixes: ["/src/gateway/cli.ts", "/bin/feishu-gateway"],
-    packageName: "personal-agent",
+    // 无 cliFile 回退时不包含裸 `/src/cli.ts`，避免误匹配主仓或无关仓库的 `src/cli.ts`
+    scriptSuffixes: ["/packages/feishu-gateway/src/cli.ts", "/src/gateway/cli.ts", "/bin/feishu-gateway"],
+    packageName: "feishu-gateway",
+    // `(suffix, packageName)` 精确配对：`/src/cli.ts` 仅匹配独立包 `feishu-gateway`，同时兼容单仓与升级前旧路径
+    checkoutRules: [
+      { suffix: "/src/cli.ts", packageName: "feishu-gateway" },
+      { suffix: "/bin/feishu-gateway", packageName: "feishu-gateway" },
+      { suffix: "/packages/feishu-gateway/src/cli.ts", packageName: "personal-agent" },
+      { suffix: "/src/gateway/cli.ts", packageName: "personal-agent" },
+      { suffix: "/bin/feishu-gateway", packageName: "personal-agent" },
+    ],
   },
   systemdStopHint: (pid) =>
     `当前 feishu-gateway 由 systemd 托管运行（PID ${pid}），请使用 \`sudo systemctl stop feishu-gateway\`（或 \`systemctl --user stop feishu-gateway\`）停止`,

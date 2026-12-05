@@ -29,7 +29,7 @@ import {
   type WebEndpoints,
   type WebLogin,
   type WebMessage,
-} from "../src/gateway/feishu-web/index.ts";
+} from "../src/feishu-web/index.ts";
 
 function buildMessageBytes(opts: {
   id: string;

@@ -5,9 +5,9 @@ import YAML from "yaml";
 import { z } from "zod";
 import type { App } from "../app.ts";
 import { ConfigSchema, ROOT, validateGatewayConfig } from "../config.ts";
-import { FeishuGatewayClient } from "../gateway/client.ts";
-import { GatewayConfigSchema } from "../gateway/config.ts";
-import { GatewayHttpError, isLoopbackHostname, type GatewayStatus } from "../gateway/protocol.ts";
+import { FeishuGatewayClient } from "../../packages/feishu-gateway/src/client.ts";
+import { GatewayConfigSchema } from "../../packages/feishu-gateway/src/config.ts";
+import { GatewayHttpError, isLoopbackHostname, type GatewayStatus } from "../../packages/feishu-gateway/src/protocol.ts";
 import { errMsg, expandHome } from "../util.ts";
 import {
   GATEWAY_ENV_FILENAME,
@@ -87,12 +87,21 @@ function assertNonEmptyOption(value: string | undefined, flag: string): string |
 
 /**
  * 纯只读解析 `gateway.yaml`（复用 `GatewayConfigSchema`，绝不创建目录或修改磁盘）。
+ * 优先级与 `defaultGatewayConfigPath()` / `resolveGatewayConfigPath()` 保持一致：
+ *   显式路径 > FEISHU_GW_CONFIG > packages/feishu-gateway/gateway.yaml（若存在）> <rootDir>/gateway.yaml。
  */
-function readGatewayYamlReadOnly(explicitPath: string | undefined, env: NodeJS.ProcessEnv): ParsedGatewayYaml {
+export function readGatewayYamlReadOnly(
+  explicitPath: string | undefined,
+  env: NodeJS.ProcessEnv,
+  rootDir = ROOT,
+): ParsedGatewayYaml {
   const fromEnv = env.FEISHU_GW_CONFIG?.trim();
-  const rawFile = explicitPath || fromEnv || path.join(ROOT, "gateway.yaml");
+  const explicit = explicitPath?.trim();
+  const pkgCfg = path.join(rootDir, "packages", "feishu-gateway", "gateway.yaml");
+  const defaultFile = fs.existsSync(pkgCfg) ? pkgCfg : path.join(rootDir, "gateway.yaml");
+  const rawFile = explicit || fromEnv || defaultFile;
   const file = path.resolve(expandHome(rawFile));
-  const required = Boolean(explicitPath || fromEnv);
+  const required = Boolean(explicit || fromEnv);
 
   const defaults: ParsedGatewayYaml = {
     file,

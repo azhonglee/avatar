@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import YAML from "yaml";
 import { createApp } from "../src/modules.ts";
 import { getContextKb } from "../src/context/kb.ts";
-import { loadConfig } from "../src/config.ts";
+import { loadConfig, ROOT } from "../src/config.ts";
 import { draftCard } from "../src/context/cards.ts";
 import { Drafter } from "../src/context/drafts.ts";
 import { ContextService } from "../src/context/index.ts";
@@ -24,7 +24,7 @@ import {
 } from "../src/context/kb-sync.ts";
 import { ContextStore } from "../src/context/store.ts";
 import { DatabaseSync } from "node:sqlite";
-import { GATEWAY_USER_SENDER_TYPE } from "../src/gateway/protocol.ts";
+import { GATEWAY_USER_SENDER_TYPE } from "../packages/feishu-gateway/src/protocol.ts";
 import { runDoctor } from "../src/doctor.ts";
 import {
   formatWikiSourceDoc,
@@ -1529,7 +1529,9 @@ describe("LLM Wiki 知识库集成", () => {
       const projUpdFile = path.join(updDir, `project-${safeProjectFileId(proj.id, "prj", 28)}-${curWeek}.md`);
       assert.match(fs.readFileSync(projKnwFile, "utf8"), /网关限流阈值 500 QPS/);
       assert.match(fs.readFileSync(projUpdFile, "utf8"), /网关限流阈值调整为 500 QPS/);
-      assert.doesNotMatch(resolveJobPrompt(app.cfg, "prompts/kb-weekly.md"), /feishu-gateway/);
+      // 剥离插值的仓库根路径前缀（避免 worktree 目录名本身包含 feishu-gateway 时误报）
+      const weeklyPrompt = resolveJobPrompt(app.cfg, "prompts/kb-weekly.md").replaceAll(path.join(ROOT, "bin", "pa"), "bin/pa");
+      assert.doesNotMatch(weeklyPrompt, /feishu-gateway/);
     } finally {
       if (prevToken === undefined) delete process.env.TEST_PW_UNIFIED_TOKEN;
       else process.env.TEST_PW_UNIFIED_TOKEN = prevToken;

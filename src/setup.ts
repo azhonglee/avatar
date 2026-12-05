@@ -26,8 +26,8 @@ import {
   type ParsedLarkAuthStatus,
 } from "./doctor.ts";
 import type { DoctorCheck, DoctorReport } from "./platform-types.ts";
-import { GatewayConfigSchema, expandHomePath } from "./gateway/config.ts";
-import { ENV_NAME_RE, isLoopbackHostname, validateLoopbackGatewayUrl } from "./gateway/protocol.ts";
+import { GatewayConfigSchema, expandHomePath } from "../packages/feishu-gateway/src/config.ts";
+import { ENV_NAME_RE, isLoopbackHostname, validateLoopbackGatewayUrl } from "../packages/feishu-gateway/src/protocol.ts";
 import { acpxStepSessionRetirer, inspectCodexSandbox, resolveBin } from "./harness.ts";
 import { consoleBaseUrl, isLoopbackHost, resolveConsoleHost, serverToken, signLoginTicket } from "./server/index.ts";
 import { applyConfigYamlPatch, validateConfig, writeConfigAtomic } from "./settings.ts";
@@ -115,7 +115,11 @@ export function resolveGatewayConfigPath(
   rootDir = ROOT,
 ): string {
   const raw = explicit?.trim() || env.FEISHU_GW_CONFIG?.trim();
-  return raw ? path.resolve(expandHome(raw)) : path.join(rootDir, "gateway.yaml");
+  if (raw) return path.resolve(expandHome(raw));
+  // 与 packages/feishu-gateway defaultGatewayConfigPath() 保持同一优先级：pkgCfg（若存在）> repoCfg
+  const pkgCfg = path.join(rootDir, "packages", "feishu-gateway", "gateway.yaml");
+  if (fs.existsSync(pkgCfg)) return pkgCfg;
+  return path.join(rootDir, "gateway.yaml");
 }
 
 /**
@@ -564,7 +568,7 @@ export function createDefaultSetupDeps(overrides: Partial<SetupDeps> = {}): Setu
     home: os.homedir(),
     rootDir,
     cliFile: path.join(rootDir, "src", "cli.ts"),
-    gatewayCliFile: path.join(rootDir, "src", "gateway", "cli.ts"),
+    gatewayCliFile: path.join(rootDir, "packages", "feishu-gateway", "src", "cli.ts"),
     nodeExecPath: process.execPath,
     nodeVersion: process.versions.node,
     now: () => Date.now(),
@@ -2105,7 +2109,7 @@ async function runPersonalWebFlow(
             io,
             "info",
             "安全提示：本机同用户模式便于快速上手",
-            "生产如需彻底隔离 worker，请改用 deploy/feishu-gateway.service 或 Docker 部署",
+            "生产如需彻底隔离 worker，请改用 packages/feishu-gateway/deploy/feishu-gateway.service 或 Docker 部署",
           );
           const localGwCfg = resolveGatewayConfigPath(opts.gatewayConfig, deps.env, deps.rootDir);
 

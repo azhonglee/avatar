@@ -41,7 +41,7 @@ import {
   unbindPersonalWebAccount,
   verifyGatewayOwnerForWorkspace,
 } from "../src/delivery/personal-web.ts";
-import { GATEWAY_USER_SENDER_TYPE, type GatewayMessagePayload } from "../src/gateway/protocol.ts";
+import { GATEWAY_USER_SENDER_TYPE, type GatewayMessagePayload } from "../packages/feishu-gateway/src/protocol.ts";
 import { pruneAttachmentFiles, writeAttachmentFile } from "../src/lark.ts";
 import { createApp } from "../src/modules.ts";
 import { Store } from "../src/store.ts";
