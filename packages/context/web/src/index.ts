@@ -7,7 +7,11 @@ import "./styles.css";
 
 export { ContextApp } from "./ContextApp.tsx";
 export { onUnauthorized as onContextUnauthorized } from "./api/client.ts";
+export { BrandMark, Icon } from "./components/icons.tsx";
+export type { IconName } from "./components/icons.tsx";
 export { invalidate as invalidateContextQueries } from "./lib/query.ts";
+export { initTheme, ThemeToggle } from "./lib/theme.tsx";
+export type { ThemeMode } from "./lib/theme.tsx";
 export { ConvsPage, DraftsPage, KnowledgePage, PeoplePage, UpdatesPage } from "./pages/ContextMisc.tsx";
 export { ItemDetailPage, ItemsPage } from "./pages/Items.tsx";
 export { ProjectDetailPage, ProjectsPage } from "./pages/Projects.tsx";

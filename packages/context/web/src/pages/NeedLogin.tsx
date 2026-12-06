@@ -1,10 +1,10 @@
+import { BrandMark } from "../components/icons.tsx";
+
 export function NeedLogin({ onRetry }: { onRetry: () => void }) {
   return (
     <div className="boot">
       <div className="login-card" role="main">
-        <div className="brand-mark brand-mark-lg" aria-hidden>
-          C
-        </div>
+        <BrandMark variant="context" size="lg" />
         <h1>需要登录</h1>
         <p>工作上下文看板仅在回环地址运行，请通过登录链接验证身份。</p>
         <ol className="steps-list">

@@ -13,7 +13,8 @@ import {
   projectHref,
   sourceLabel,
 } from "../components/context.tsx";
-import { Card, Dialog, Empty, ExternalLink, Field, PageHeader, Pill, QueryView, RelTime, Tabs } from "../components/ui.tsx";
+import { Icon } from "../components/icons.tsx";
+import { Card, Dialog, Empty, ExternalLink, Field, PageHeader, Pill, QueryView, RelTime, SearchInput, SkeletonList, Tabs } from "../components/ui.tsx";
 import { useCommand } from "../lib/command.ts";
 import { absTime, pct } from "../lib/format.ts";
 import { useMeta } from "../lib/meta.ts";
@@ -44,7 +45,11 @@ export function ItemsPage() {
   const list = useQuery<CtxItemView[]>(`/api/context/items?${qs}`, { tags: ["context"] });
   return (
     <div className="page">
-      <PageHeader title="事项" subtitle="所有识别出来的待办、请求、承诺和风险。按重要程度排序，每件都能追溯到原始消息。" />
+      <PageHeader
+        title="事项"
+        subtitle="所有识别出来的待办、请求、承诺和风险。按重要程度排序，每件都能追溯到原始消息。"
+        actions={list.data ? <span className="muted small">共 {list.data.length} 件</span> : undefined}
+      />
       <div className="toolbar">
         <Tabs label="状态" value={status} onChange={(v) => set("status", v === "open" ? "" : v)} items={STATUS_TABS} />
         <div className="row-gap">
@@ -56,22 +61,25 @@ export function ItemsPage() {
               </option>
             ))}
           </select>
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              set("q", q.trim());
+          <SearchInput
+            value={q}
+            onChange={(v) => {
+              setQ(v);
+              if (!v && sp.get("q")) set("q", "");
             }}
-          >
-            <input className="input input-sm search" type="search" placeholder="搜索标题、对方、项目" value={q} onChange={(e) => setQ(e.target.value)} aria-label="搜索事项" />
-          </form>
+            onSubmit={() => set("q", q.trim())}
+            onClear={() => set("q", "")}
+            placeholder="搜索标题、对方、项目"
+            ariaLabel="搜索事项"
+          />
         </div>
       </div>
-      <Card>
-        <QueryView q={list} what="事项">
+      <Card flush>
+        <QueryView q={list} what="事项" loading={<SkeletonList />}>
           {(items) => (
             <>
               <ItemList items={items} ranked={status === "open"} empty={<Empty title={status === "review" ? "没有需要确认的识别结果" : "没有符合条件的事项"} icon="✓" />} />
-              {items.length >= 500 && <p className="muted small">只显示前 500 件，请用搜索或筛选缩小范围。</p>}
+              {items.length >= 500 && <p className="muted small card-pad">只显示前 500 件，请用搜索或筛选缩小范围。</p>}
             </>
           )}
         </QueryView>
@@ -155,19 +163,34 @@ export function ItemDetailPage() {
   return (
     <div className="page page-detail">
       <div className="crumbs small">
-        <Link to="/items">事项</Link> /
+        <Link to="/items">事项</Link>
+        {q.data ? (
+          <>
+            <Icon name="chevron-right" size={12} />
+            <span>{q.data.title}</span>
+          </>
+        ) : null}
       </div>
-      <QueryView q={q} what="事项">
+      <QueryView q={q} what="事项" loading={<SkeletonList rows={4} />}>
         {(it) => (
           <>
-            <PageHeader
-              title={
-                <span className="row-gap">
-                  <KindPill kind={it.kind} /> {it.title}
-                </span>
-              }
-              subtitle={it.next_step ? `建议下一步：${it.next_step}` : undefined}
-            />
+            <div className="eyebrow">
+              <KindPill kind={it.kind} />
+              <Pill tone={it.priority === "high" ? "warn" : "neutral"}>{{ high: "高优先级", medium: "中优先级", low: "低优先级" }[it.priority]}</Pill>
+              {it.status !== "open" && <Pill tone="muted">{{ done: "已完成", dismissed: "已忽略", snoozed: "稍后" }[it.status]}</Pill>}
+              {it.needs_review && (
+                <Pill tone="warn" dot>
+                  待确认
+                </Pill>
+              )}
+            </div>
+            <PageHeader title={it.title} />
+            {it.next_step && (
+              <div className="next-step-callout">
+                <Icon name="arrow-right" size={14} />
+                <span>建议下一步：{it.next_step}</span>
+              </div>
+            )}
             <div className="grid-overview">
               <div className="col-main">
                 <Card title="原始消息与依据">
@@ -183,7 +206,9 @@ export function ItemDetailPage() {
                         return (
                           <li key={d.dispatch_id} className="attn-item">
                             <div className="attn-head">
-                              <Pill tone={st.tone}>{st.label}</Pill>
+                              <Pill tone={st.tone} dot>
+                                {st.label}
+                              </Pill>
                               {d.delivery !== "none" && <Pill tone={dlv.tone}>{dlv.label}</Pill>}
                               <code className="small">{d.dispatch_id}</code>
                               {hasPrUrl && <ExternalLink href={d.delivery_url}>查看 PR</ExternalLink>}
@@ -207,15 +232,21 @@ export function ItemDetailPage() {
               </div>
               <div className="col-side">
                 <Card title="操作">
-                  <ItemQuickActions it={it} />
-                  {caps.enabled && it.actions.includes("context.item_delegate") && (
-                    <button className="btn btn-sm" onClick={() => setDelegate(true)}>
-                      交给 Agent…
-                    </button>
-                  )}
+                  <div className="detail-actions">
+                    <ItemQuickActions it={it} />
+                    {caps.enabled && it.actions.includes("context.item_delegate") && (
+                      <div className="detail-delegate-box">
+                        <span className="muted small">自动处理或代码修改</span>
+                        <button className="btn btn-sm" onClick={() => setDelegate(true)}>
+                          <Icon name="bot" size={13} />
+                          交给 Agent…
+                        </button>
+                      </div>
+                    )}
+                  </div>
                 </Card>
                 <Card title="信息">
-                  <dl className="kv">
+                  <dl className="kv kv-ledger">
                     <dt>状态</dt>
                     <dd>
                       {{ open: "未完成", done: "已完成", dismissed: "已忽略", snoozed: "稍后" }[it.status]}
@@ -254,11 +285,24 @@ export function ItemDetailPage() {
                     </dd>
                     <dt>识别把握</dt>
                     <dd>
-                      {pct(it.confidence)} {it.needs_review && <Pill tone="warn">待确认</Pill>}
+                      <div className="conf-meter">
+                        <span className="conf-meter-track" aria-hidden="true">
+                          <span className="conf-meter-fill" style={{ width: `${Math.round((it.confidence ?? 0) * 100)}%` }} />
+                        </span>
+                        <span>{pct(it.confidence)}</span>
+                        {it.needs_review && <Pill tone="warn">待确认</Pill>}
+                      </div>
                     </dd>
                     <dt>排序依据</dt>
                     <dd>
-                      {it.why.join(" · ")}（{it.score} 分）
+                      <div className="ctx-why">
+                        {it.why.map((w) => (
+                          <span key={w} className="chip">
+                            {w}
+                          </span>
+                        ))}
+                        <Pill tone="neutral">{it.score} 分</Pill>
+                      </div>
                     </dd>
                   </dl>
                 </Card>

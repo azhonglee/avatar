@@ -2,10 +2,12 @@ import { useCallback, useEffect, useState } from "react";
 import { NavLink, Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { ApiRequestError, api, onUnauthorized } from "./api/client.ts";
 import type { Meta } from "./api/types.ts";
+import { BrandMark, Icon, type IconName } from "./components/icons.tsx";
 import { ErrorState, Loading } from "./components/ui.tsx";
 import { LiveProvider, useServerEvents, type LiveState } from "./lib/events.ts";
 import { MetaProvider } from "./lib/meta.ts";
 import { useQuery } from "./lib/query.ts";
+import { ThemeToggle } from "./lib/theme.tsx";
 import { ConvsPage, DraftsPage, KnowledgePage, PeoplePage, UpdatesPage } from "./pages/ContextMisc.tsx";
 import { ItemDetailPage, ItemsPage } from "./pages/Items.tsx";
 import { NeedLogin } from "./pages/NeedLogin.tsx";
@@ -16,19 +18,20 @@ import { TodayPage } from "./pages/Today.tsx";
 interface NavItem {
   to: string;
   label: string;
-  icon: string;
+  icon: IconName;
   end?: boolean;
+  secondary?: boolean;
 }
 
 const NAV: NavItem[] = [
-  { to: "/", label: "今天", icon: "☀", end: true },
-  { to: "/projects", label: "项目", icon: "◇" },
-  { to: "/items", label: "事项", icon: "☐" },
-  { to: "/knowledge", label: "知识", icon: "❖" },
-  { to: "/updates", label: "动态", icon: "~" },
-  { to: "/people", label: "人", icon: "☺" },
-  { to: "/convs", label: "会话", icon: "▤" },
-  { to: "/drafts", label: "草稿", icon: "✎" },
+  { to: "/", label: "今天", icon: "sun", end: true },
+  { to: "/projects", label: "项目", icon: "layers" },
+  { to: "/items", label: "事项", icon: "check-square" },
+  { to: "/drafts", label: "草稿", icon: "pen" },
+  { to: "/knowledge", label: "知识", icon: "book", secondary: true },
+  { to: "/updates", label: "动态", icon: "activity", secondary: true },
+  { to: "/people", label: "人", icon: "users", secondary: true },
+  { to: "/convs", label: "会话", icon: "messages", secondary: true },
 ];
 
 const LIVE_LABEL: Record<LiveState, string> = {
@@ -42,6 +45,14 @@ function ContextShell({ meta, live }: { meta: Meta; live: LiveState }) {
   const [menu, setMenu] = useState(false);
   const loc = useLocation();
   useEffect(() => setMenu(false), [loc.pathname]);
+  useEffect(() => {
+    if (!menu) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMenu(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [menu]);
   const logout = async () => {
     try {
       await api.logout();
@@ -62,32 +73,29 @@ function ContextShell({ meta, live }: { meta: Meta; live: LiveState }) {
           aria-controls="sidenav"
           onClick={() => setMenu((v) => !v)}
         >
-          ☰
+          <Icon name={menu ? "x" : "menu"} size={18} />
         </button>
         <span className="brand">
-          <span className="brand-mark" aria-hidden>
-            C
-          </span>
+          <BrandMark variant="context" />
           工作上下文
         </span>
         <span className={`live-dot live-${live}`} title={LIVE_LABEL[live]} aria-label={LIVE_LABEL[live]} role="img" />
       </header>
       <nav id="sidenav" className={`sidenav ${menu ? "sidenav-open" : ""}`} aria-label="主导航">
         <div className="sidenav-brand">
-          <span className="brand-mark" aria-hidden>
-            C
-          </span>
+          <BrandMark variant="context" />
           <div>
             <div className="brand-name">Context</div>
             <div className="brand-sub">工作上下文看板</div>
           </div>
         </div>
         <ul>
-          {NAV.map((n) => (
+          {NAV.map((n, i, all) => (
             <li key={n.to}>
+              {n.secondary && !all[i - 1]?.secondary && <div className="nav-group">上下文</div>}
               <NavLink to={n.to} end={n.end} className={({ isActive }) => `nav-link ${isActive ? "nav-active" : ""}`}>
-                <span className="nav-icon" aria-hidden>
-                  {n.icon}
+                <span className="nav-icon" aria-hidden="true">
+                  <Icon name={n.icon} size={15} />
                 </span>
                 {n.label}
               </NavLink>
@@ -96,16 +104,19 @@ function ContextShell({ meta, live }: { meta: Meta; live: LiveState }) {
         </ul>
         <div className="sidenav-foot">
           <div className={`live live-${live}`}>
-            <span className={`live-dot live-${live}`} aria-hidden />
+            <span className={`live-dot live-${live}`} aria-hidden="true" />
             {LIVE_LABEL[live]}
           </div>
-          <div className="muted small">版本 {meta.version}</div>
-          <button className="btn btn-link small" onClick={() => void logout()}>
-            退出登录
-          </button>
+          <ThemeToggle />
+          <div className="sidenav-foot-meta">
+            <span className="muted small">版本 {meta.version}</span>
+            <button className="btn btn-link small" onClick={() => void logout()}>
+              退出登录
+            </button>
+          </div>
         </div>
       </nav>
-      {menu && <div className="nav-scrim" onClick={() => setMenu(false)} aria-hidden />}
+      {menu && <div className="nav-scrim" onClick={() => setMenu(false)} aria-hidden="true" />}
       <main id="main" className="main" tabIndex={-1}>
         <Routes>
           <Route path="/" element={<TodayPage />} />

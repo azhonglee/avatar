@@ -1,4 +1,5 @@
 import { createContext, useCallback, useContext, useMemo, useRef, useState, type ReactNode } from "react";
+import { Icon } from "../../../../../packages/context/web/src/index.ts";
 
 export type ToastKind = "success" | "error" | "info";
 export interface Toast {
@@ -38,8 +39,8 @@ export function ToastProvider({ children }: { children: ReactNode }) {
         <div aria-live="polite" aria-atomic="false">
           {items.map((t) => (
             <div key={t.id} className={`toast toast-${t.kind}`} role={t.kind === "error" ? "alert" : "status"}>
-              <span className="toast-icon" aria-hidden>
-                {t.kind === "success" ? "✓" : t.kind === "error" ? "!" : "i"}
+              <span className="toast-icon" aria-hidden="true">
+                <Icon name={t.kind === "success" ? "check" : t.kind === "error" ? "alert" : "info"} size={12} />
               </span>
               <span className="toast-msg">{t.message}</span>
               {t.action && (
@@ -48,7 +49,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
                 </a>
               )}
               <button className="toast-close" aria-label="关闭通知" onClick={() => dismiss(t.id)}>
-                ×
+                <Icon name="x" size={14} />
               </button>
             </div>
           ))}

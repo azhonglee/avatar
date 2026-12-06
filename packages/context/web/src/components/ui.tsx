@@ -1,12 +1,24 @@
 import { useEffect, useId, useRef, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { ApiRequestError, errorMessage } from "../api/client.ts";
-import type { QueryState } from "../lib/query.ts";
 import { absTime, relTime, useNow, type Tone } from "../lib/format.ts";
+import type { QueryState } from "../lib/query.ts";
+import { Icon, type IconName } from "./icons.tsx";
 
-export function Pill({ tone = "neutral", children, title }: { tone?: Tone; children: ReactNode; title?: string }) {
+export function Pill({
+  tone = "neutral",
+  children,
+  title,
+  dot = false,
+}: {
+  tone?: Tone;
+  children: ReactNode;
+  title?: string;
+  dot?: boolean;
+}) {
   return (
     <span className={`pill pill-${tone}`} title={title}>
+      {dot && <span className="pill-dot" aria-hidden="true" />}
       {children}
     </span>
   );
@@ -36,11 +48,24 @@ export function Loading({ label = "加载中…" }: { label?: string }) {
   );
 }
 
-export function Empty({ title, children, icon = "○" }: { title: string; children?: ReactNode; icon?: string }) {
+const EMPTY_ICON_MAP: Record<string, IconName> = {
+  "○": "inbox",
+  "✓": "check-circle",
+  "◇": "layers",
+  "❖": "book",
+  "~": "activity",
+  "☺": "users",
+  "▤": "messages",
+  "✎": "pen",
+  "?": "help",
+};
+
+export function Empty({ title, children, icon = "○" }: { title: string; children?: ReactNode; icon?: ReactNode }) {
+  const mapped = typeof icon === "string" ? EMPTY_ICON_MAP[icon] : undefined;
   return (
     <div className="state state-empty">
-      <div className="state-icon" aria-hidden>
-        {icon}
+      <div className="state-icon" aria-hidden="true">
+        {mapped ? <Icon name={mapped} size={18} /> : icon}
       </div>
       <div className="state-title">{title}</div>
       {children && <div className="state-body">{children}</div>}
@@ -51,8 +76,8 @@ export function Empty({ title, children, icon = "○" }: { title: string; childr
 export function Unavailable({ what }: { what?: string }) {
   return (
     <div className="state state-unavailable" role="note">
-      <div className="state-icon" aria-hidden>
-        ◌
+      <div className="state-icon" aria-hidden="true">
+        <Icon name="slash" size={18} />
       </div>
       <div className="state-title">{what ? `${what}未启用` : "未启用"}</div>
       <div className="state-body">这个模块在当前版本或配置中没有启用。升级到包含该模块的版本、或在配置里打开后，重启常驻进程即可使用。</div>
@@ -64,8 +89,8 @@ export function ErrorState({ error, onRetry, what }: { error: unknown; onRetry?:
   if (error instanceof ApiRequestError && error.unavailable) return <Unavailable what={what} />;
   return (
     <div className="state state-error" role="alert">
-      <div className="state-icon" aria-hidden>
-        !
+      <div className="state-icon" aria-hidden="true">
+        <Icon name="alert" size={18} />
       </div>
       <div className="state-title">加载失败</div>
       <div className="state-body">{errorMessage(error)}</div>
@@ -99,18 +124,58 @@ export function QueryView<T>({ q, what, children, loading }: { q: QueryState<T>;
   );
 }
 
-export function Card({ title, actions, children, className = "", id }: { title?: ReactNode; actions?: ReactNode; children: ReactNode; className?: string; id?: string }) {
+export function Card({
+  title,
+  subtitle,
+  actions,
+  children,
+  className = "",
+  id,
+  flush = false,
+  headStack = false,
+}: {
+  title?: ReactNode;
+  subtitle?: ReactNode;
+  actions?: ReactNode;
+  children: ReactNode;
+  className?: string;
+  id?: string;
+  flush?: boolean;
+  headStack?: boolean;
+}) {
   const hid = useId();
+  const hasHead = Boolean(title || subtitle || actions);
+  const titleBlock =
+    title || subtitle ? (
+      <div className="card-head-left">
+        {title && (
+          <h2 className="card-title" id={hid}>
+            {title}
+          </h2>
+        )}
+        {subtitle && <p className="card-sub">{subtitle}</p>}
+      </div>
+    ) : null;
+
   return (
-    <section className={`card ${className}`} aria-labelledby={title ? hid : undefined} id={id}>
-      {(title || actions) && (
-        <header className="card-head">
-          {title && (
-            <h2 className="card-title" id={hid}>
-              {title}
-            </h2>
+    <section className={`card ${flush ? "card-flush" : ""} ${className}`} aria-labelledby={title ? hid : undefined} id={id}>
+      {hasHead && (
+        <header className={`card-head ${headStack ? "card-tabs-head" : ""}`}>
+          {headStack ? (
+            <>
+              {(titleBlock) && <div className="card-head-row">{titleBlock}</div>}
+              {actions && <div className="card-actions">{actions}</div>}
+            </>
+          ) : (
+            <>
+              {subtitle ? titleBlock : title && (
+                <h2 className="card-title" id={hid}>
+                  {title}
+                </h2>
+              )}
+              {actions && <div className="card-actions">{actions}</div>}
+            </>
           )}
-          {actions && <div className="card-actions">{actions}</div>}
         </header>
       )}
       <div className="card-body">{children}</div>
@@ -203,7 +268,7 @@ export function Dialog({
         <header className="modal-head">
           <h2 id={hid}>{title}</h2>
           <button className="icon-btn" aria-label="关闭" onClick={onClose}>
-            ×
+            <Icon name="x" size={15} />
           </button>
         </header>
         <div className="modal-body">{children}</div>
@@ -275,7 +340,17 @@ export function Field({ label, hint, error, children, htmlFor }: { label: string
   );
 }
 
-export function Tabs<K extends string>({ value, onChange, items, label }: { value: K; onChange: (k: K) => void; items: { key: K; label: ReactNode }[]; label: string }) {
+export function Tabs<K extends string>({
+  value,
+  onChange,
+  items,
+  label,
+}: {
+  value: K;
+  onChange: (k: K) => void;
+  items: { key: K; label: ReactNode; count?: number }[];
+  label: string;
+}) {
   return (
     <div className="tabs" role="tablist" aria-label={label}>
       {items.map((it) => (
@@ -298,9 +373,71 @@ export function Tabs<K extends string>({ value, onChange, items, label }: { valu
           }}
         >
           {it.label}
+          {it.count !== undefined && (
+            <>
+              {" "}
+              <span className="tab-count">{it.count}</span>
+            </>
+          )}
         </button>
       ))}
     </div>
+  );
+}
+
+export function SearchInput({
+  value,
+  onChange,
+  onSubmit,
+  onClear,
+  placeholder = "搜索",
+  ariaLabel,
+  className = "",
+}: {
+  value: string;
+  onChange: (v: string) => void;
+  onSubmit?: () => void;
+  onClear?: () => void;
+  placeholder?: string;
+  ariaLabel: string;
+  className?: string;
+}) {
+  const box = (
+    <div className={`search-box ${className}`}>
+      <Icon name="search" size={14} className="search-icon" />
+      <input
+        className="input input-sm"
+        type="search"
+        placeholder={placeholder}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        aria-label={ariaLabel}
+      />
+      {value && (
+        <button
+          type="button"
+          className="search-clear"
+          aria-label="清除搜索"
+          onClick={() => {
+            onChange("");
+            onClear?.();
+          }}
+        >
+          <Icon name="x" size={12} />
+        </button>
+      )}
+    </div>
+  );
+  if (!onSubmit) return box;
+  return (
+    <form
+      onSubmit={(e) => {
+        e.preventDefault();
+        onSubmit();
+      }}
+    >
+      {box}
+    </form>
   );
 }
 
@@ -328,7 +465,7 @@ export function ExternalLink({ href, children }: { href: string; children: React
   return (
     <a href={href} target="_blank" rel="noreferrer noopener" className="ext-link">
       {children}
-      <span aria-hidden> ↗</span>
+      <Icon name="external" size={11} className="ext-icon" />
     </a>
   );
 }
@@ -338,5 +475,62 @@ export function Pre({ children, className = "" }: { children: string; className?
     <pre className={`pre ${className}`} tabIndex={0}>
       {children}
     </pre>
+  );
+}
+
+export function SkeletonList({ rows = 4 }: { rows?: number }) {
+  return (
+    <div className="skeleton-rows" role="status" aria-label="加载中">
+      {Array.from({ length: rows }, (_, i) => (
+        <div key={i} className="skeleton-row">
+          <div className="skel-line skel-title" />
+          <div className="skel-line skel-short" />
+          <div className="skel-line skel-wide" />
+        </div>
+      ))}
+    </div>
+  );
+}
+
+export function SkeletonCards({ count = 4 }: { count?: number }) {
+  return (
+    <div className="know-grid" role="status" aria-label="加载中">
+      {Array.from({ length: count }, (_, i) => (
+        <section key={i} className="card">
+          <div className="card-body">
+            <div className="skel-line skel-short" />
+            <div className="skel-line skel-title" />
+            <div className="skel-line skel-wide" />
+          </div>
+        </section>
+      ))}
+    </div>
+  );
+}
+
+export function SkeletonToday() {
+  return (
+    <div className="skeleton-wrap" role="status" aria-label="加载中">
+      <div className="pulse-strip">
+        {Array.from({ length: 4 }, (_, i) => (
+          <div key={i} className="pulse-card">
+            <div className="skel-line skel-short" />
+            <div className="skel-line skel-title" />
+          </div>
+        ))}
+      </div>
+      <div className="grid-overview">
+        <div className="col-main">
+          <section className="card card-flush">
+            <SkeletonList rows={3} />
+          </section>
+        </div>
+        <div className="col-side">
+          <section className="card">
+            <SkeletonList rows={2} />
+          </section>
+        </div>
+      </div>
+    </div>
   );
 }
