@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useState } from "react";
 import { NavLink, Navigate, Route, Routes, useLocation } from "react-router-dom";
 import {
+  BrandMark,
   ContextWebBridge,
   ConvsPage,
   DraftsPage,
+  Icon,
+  type IconName,
   invalidateContextQueries,
   ItemDetailPage,
   ItemsPage,
@@ -12,6 +15,7 @@ import {
   PeoplePage,
   ProjectDetailPage,
   ProjectsPage,
+  ThemeToggle,
   TodayPage,
   UpdatesPage,
 } from "../../../../packages/context/web/src/index.ts";
@@ -33,9 +37,10 @@ import { UsagePage } from "./pages/Usage.tsx";
 interface NavItem {
   to: string;
   label: string;
-  icon: string;
+  icon: IconName;
   show: (m: Meta) => boolean;
   end?: boolean;
+  secondary?: boolean;
   /** 启用工作上下文时，通用平台运维页收进“运维”分组 */
   more?: boolean;
 }
@@ -43,20 +48,20 @@ interface NavItem {
 const ctx = (m: Meta) => !!m.features.context;
 
 const NAV: NavItem[] = [
-  { to: "/", label: "今天", icon: "☀", show: ctx, end: true },
-  { to: "/projects", label: "项目", icon: "◇", show: ctx },
-  { to: "/items", label: "事项", icon: "☐", show: ctx },
-  { to: "/knowledge", label: "知识", icon: "❖", show: ctx },
-  { to: "/updates", label: "动态", icon: "~", show: ctx },
-  { to: "/people", label: "人", icon: "☺", show: ctx },
-  { to: "/convs", label: "会话", icon: "▤", show: ctx },
-  { to: "/drafts", label: "草稿", icon: "✎", show: ctx },
-  { to: "/", label: "健康", icon: "♥", show: (m) => !ctx(m), end: true },
-  { to: "/jobs", label: "作业", icon: "⏱", show: () => true, more: true },
-  { to: "/health", label: "健康", icon: "♥", show: ctx, more: true },
-  { to: "/usage", label: "花费", icon: "$", show: (m) => m.features.usage, more: true },
-  { to: "/settings", label: "设置", icon: "⚙", show: (m) => m.features.settings, more: true },
-  { to: "/setup", label: "初始化向导", icon: "✓", show: (m) => m.features.doctor, more: true },
+  { to: "/", label: "今天", icon: "sun", show: ctx, end: true },
+  { to: "/projects", label: "项目", icon: "layers", show: ctx },
+  { to: "/items", label: "事项", icon: "check-square", show: ctx },
+  { to: "/drafts", label: "草稿", icon: "pen", show: ctx },
+  { to: "/knowledge", label: "知识", icon: "book", show: ctx, secondary: true },
+  { to: "/updates", label: "动态", icon: "activity", show: ctx, secondary: true },
+  { to: "/people", label: "人", icon: "users", show: ctx, secondary: true },
+  { to: "/convs", label: "会话", icon: "messages", show: ctx, secondary: true },
+  { to: "/", label: "健康", icon: "heart", show: (m) => !ctx(m), end: true },
+  { to: "/jobs", label: "作业", icon: "clock", show: () => true, more: true },
+  { to: "/health", label: "健康", icon: "heart", show: ctx, more: true },
+  { to: "/usage", label: "花费", icon: "coins", show: (m) => m.features.usage, more: true },
+  { to: "/settings", label: "设置", icon: "sliders", show: (m) => m.features.settings, more: true },
+  { to: "/setup", label: "初始化向导", icon: "shield-check", show: (m) => m.features.doctor, more: true },
 ];
 
 const LIVE_LABEL: Record<LiveState, string> = {
@@ -71,6 +76,14 @@ function Shell({ meta, live }: { meta: Meta; live: LiveState }) {
   const loc = useLocation();
   const toast = useToast();
   useEffect(() => setMenu(false), [loc.pathname]);
+  useEffect(() => {
+    if (!menu) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMenu(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [menu]);
   const logout = async () => {
     try {
       await api.logout();
@@ -85,21 +98,17 @@ function Shell({ meta, live }: { meta: Meta; live: LiveState }) {
       </a>
       <header className="topbar">
         <button className="icon-btn menu-btn" aria-label={menu ? "关闭导航" : "打开导航"} aria-expanded={menu} aria-controls="sidenav" onClick={() => setMenu((v) => !v)}>
-          ☰
+          <Icon name={menu ? "x" : "menu"} size={18} />
         </button>
         <span className="brand">
-          <span className="brand-mark" aria-hidden>
-            A
-          </span>
+          <BrandMark variant="avatar" />
           Avatar
         </span>
         <span className={`live-dot live-${live}`} title={LIVE_LABEL[live]} aria-label={LIVE_LABEL[live]} role="img" />
       </header>
       <nav id="sidenav" className={`sidenav ${menu ? "sidenav-open" : ""}`} aria-label="主导航">
         <div className="sidenav-brand">
-          <span className="brand-mark" aria-hidden>
-            A
-          </span>
+          <BrandMark variant="avatar" />
           <div>
             <div className="brand-name">Avatar</div>
             <div className="brand-sub">{ctx(meta) ? "你的工作上下文" : "平台运维控制台"}</div>
@@ -108,10 +117,11 @@ function Shell({ meta, live }: { meta: Meta; live: LiveState }) {
         <ul>
           {NAV.filter((n) => n.show(meta)).map((n, i, all) => (
             <li key={`${n.to}-${n.label}`}>
+              {ctx(meta) && n.secondary && !all[i - 1]?.secondary && <div className="nav-group">上下文</div>}
               {ctx(meta) && n.more && !all[i - 1]?.more && <div className="nav-group">平台运维</div>}
               <NavLink to={n.to} end={n.end} className={({ isActive }) => `nav-link ${isActive ? "nav-active" : ""}`}>
-                <span className="nav-icon" aria-hidden>
-                  {n.icon}
+                <span className="nav-icon" aria-hidden="true">
+                  <Icon name={n.icon} size={15} />
                 </span>
                 {n.label}
               </NavLink>
@@ -120,16 +130,19 @@ function Shell({ meta, live }: { meta: Meta; live: LiveState }) {
         </ul>
         <div className="sidenav-foot">
           <div className={`live live-${live}`}>
-            <span className={`live-dot live-${live}`} aria-hidden />
+            <span className={`live-dot live-${live}`} aria-hidden="true" />
             {LIVE_LABEL[live]}
           </div>
-          <div className="muted small">版本 {meta.version}</div>
-          <button className="btn btn-link small" onClick={() => void logout()}>
-            退出登录
-          </button>
+          <ThemeToggle />
+          <div className="sidenav-foot-meta">
+            <span className="muted small">版本 {meta.version}</span>
+            <button className="btn btn-link small" onClick={() => void logout()}>
+              退出登录
+            </button>
+          </div>
         </div>
       </nav>
-      {menu && <div className="nav-scrim" onClick={() => setMenu(false)} aria-hidden />}
+      {menu && <div className="nav-scrim" onClick={() => setMenu(false)} aria-hidden="true" />}
       <main id="main" className="main" tabIndex={-1}>
         <ContextWebBridge meta={meta} live={live} onToast={toast.push}>
           <Routes>

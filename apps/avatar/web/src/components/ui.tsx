@@ -1,8 +1,9 @@
 import { useEffect, useId, useRef, type ReactNode } from "react";
 import { createPortal } from "react-dom";
+import { Icon, type IconName } from "../../../../../packages/context/web/src/index.ts";
 import { ApiRequestError, errorMessage } from "../api/client.ts";
-import type { QueryState } from "../lib/query.ts";
 import { absTime, relTime, useNow, type Tone } from "../lib/format.ts";
+import type { QueryState } from "../lib/query.ts";
 
 export function Pill({ tone = "neutral", children, title }: { tone?: Tone; children: ReactNode; title?: string }) {
   return (
@@ -36,11 +37,24 @@ export function Loading({ label = "加载中…" }: { label?: string }) {
   );
 }
 
-export function Empty({ title, children, icon = "○" }: { title: string; children?: ReactNode; icon?: string }) {
+const EMPTY_ICON_MAP: Record<string, IconName> = {
+  "○": "inbox",
+  "✓": "check-circle",
+  "◇": "layers",
+  "❖": "book",
+  "~": "activity",
+  "☺": "users",
+  "▤": "messages",
+  "✎": "pen",
+  "?": "help",
+};
+
+export function Empty({ title, children, icon = "○" }: { title: string; children?: ReactNode; icon?: ReactNode }) {
+  const mapped = typeof icon === "string" ? EMPTY_ICON_MAP[icon] : undefined;
   return (
     <div className="state state-empty">
-      <div className="state-icon" aria-hidden>
-        {icon}
+      <div className="state-icon" aria-hidden="true">
+        {mapped ? <Icon name={mapped} size={18} /> : icon}
       </div>
       <div className="state-title">{title}</div>
       {children && <div className="state-body">{children}</div>}
@@ -51,8 +65,8 @@ export function Empty({ title, children, icon = "○" }: { title: string; childr
 export function Unavailable({ what }: { what?: string }) {
   return (
     <div className="state state-unavailable" role="note">
-      <div className="state-icon" aria-hidden>
-        ◌
+      <div className="state-icon" aria-hidden="true">
+        <Icon name="slash" size={18} />
       </div>
       <div className="state-title">{what ? `${what}未启用` : "未启用"}</div>
       <div className="state-body">这个模块在当前版本或配置中没有启用。升级到包含该模块的版本、或在配置里打开后，重启常驻进程即可使用。</div>
@@ -64,8 +78,8 @@ export function ErrorState({ error, onRetry, what }: { error: unknown; onRetry?:
   if (error instanceof ApiRequestError && error.unavailable) return <Unavailable what={what} />;
   return (
     <div className="state state-error" role="alert">
-      <div className="state-icon" aria-hidden>
-        !
+      <div className="state-icon" aria-hidden="true">
+        <Icon name="alert" size={18} />
       </div>
       <div className="state-title">加载失败</div>
       <div className="state-body">{errorMessage(error)}</div>
@@ -203,7 +217,7 @@ export function Dialog({
         <header className="modal-head">
           <h2 id={hid}>{title}</h2>
           <button className="icon-btn" aria-label="关闭" onClick={onClose}>
-            ×
+            <Icon name="x" size={15} />
           </button>
         </header>
         <div className="modal-body">{children}</div>
@@ -328,7 +342,7 @@ export function ExternalLink({ href, children }: { href: string; children: React
   return (
     <a href={href} target="_blank" rel="noreferrer noopener" className="ext-link">
       {children}
-      <span aria-hidden> ↗</span>
+      <Icon name="external" size={11} className="ext-icon" />
     </a>
   );
 }

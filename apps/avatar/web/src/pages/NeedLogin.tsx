@@ -1,10 +1,10 @@
+import { BrandMark } from "../../../../../packages/context/web/src/index.ts";
+
 export function NeedLogin({ onRetry }: { onRetry: () => void }) {
   return (
     <div className="boot">
       <div className="login-card" role="main">
-        <div className="brand-mark brand-mark-lg" aria-hidden>
-          A
-        </div>
+        <BrandMark variant="avatar" size="lg" />
         <h1>需要登录</h1>
         <p>控制台只在你的开发机上运行，用一次性登录链接验证身份。</p>
         <ol className="steps-list">

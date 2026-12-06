@@ -11,8 +11,10 @@ import type {
   DeliveryStatus,
   DispatchState,
 } from "../api/types.ts";
+import { avatarInitial, avatarTone } from "../lib/avatar.ts";
 import { useCommand } from "../lib/command.ts";
-import type { Tone } from "../lib/format.ts";
+import { useNow, type Tone } from "../lib/format.ts";
+import { Icon } from "./icons.tsx";
 import { ConfirmDialog, Empty, ExternalLink, Pill, RelTime } from "./ui.tsx";
 
 /** 工作上下文的共用组件：事项行、证据、草稿编辑、冲突、项目健康。 */
@@ -69,7 +71,9 @@ export function DelegationBadge({ d }: { d: CtxDelegationRecord }) {
   const hasPrUrl = Boolean(d.delivery_url && /^https?:\/\//i.test(d.delivery_url));
   return (
     <span className="row-gap">
-      <Pill tone={badge.tone}>Agent · {badge.label}</Pill>
+      <Pill tone={badge.tone} dot>
+        Agent · {badge.label}
+      </Pill>
       {hasPrUrl && <ExternalLink href={d.delivery_url}>查看 PR</ExternalLink>}
     </span>
   );
@@ -79,20 +83,24 @@ export const itemHref = (id: string) => `/items/${encodeURIComponent(id)}`;
 export const projectHref = (id: string) => `/projects/${encodeURIComponent(id)}`;
 
 export function KindPill({ kind }: { kind: CtxItemKind }) {
-  return <Pill tone={KIND_TONE[kind]}>{KIND_LABEL[kind]}</Pill>;
+  return (
+    <Pill tone={KIND_TONE[kind]} dot>
+      {KIND_LABEL[kind]}
+    </Pill>
+  );
 }
 
 export function sourceLabel(s: string): string {
   return SOURCE_LABEL[s] ?? s;
 }
 
-function dueText(due: number | null): { text: string; tone: Tone } | null {
+function dueText(due: number | null, now: number): { text: string; tone: Tone } | null {
   if (!due) return null;
   const d = new Date(due);
   const p = (n: number) => String(n).padStart(2, "0");
   const s = `${d.getMonth() + 1}/${d.getDate()} ${p(d.getHours())}:${p(d.getMinutes())}`;
-  if (due < Date.now()) return { text: `已逾期 ${s}`, tone: "danger" };
-  if (due < Date.now() + 2 * 86_400_000) return { text: `截止 ${s}`, tone: "warn" };
+  if (due < now) return { text: `已逾期 ${s}`, tone: "danger" };
+  if (due < now + 2 * 86_400_000) return { text: `截止 ${s}`, tone: "warn" };
   return { text: `截止 ${s}`, tone: "neutral" };
 }
 
@@ -104,13 +112,15 @@ export function ItemQuickActions({ it, compact }: { it: CtxItemView; compact?: b
   if (it.status !== "open") {
     return (
       <button className="btn btn-sm" disabled={busy("reopen")} onClick={() => void cmd.run("context.item_reopen", { id: it.id }, { key: k("reopen") })}>
+        <Icon name="undo" size={12} />
         重新打开
       </button>
     );
   }
   return (
     <div className="row-gap">
-      <button className="btn btn-sm btn-primary" disabled={busy("done")} onClick={() => void cmd.run("context.item_done", { id: it.id }, { key: k("done") })}>
+      <button className={`btn btn-sm ${compact ? "btn-done" : "btn-primary"}`} disabled={busy("done")} onClick={() => void cmd.run("context.item_done", { id: it.id }, { key: k("done") })}>
+        <Icon name="check" size={13} />
         完成
       </button>
       <select
@@ -131,11 +141,12 @@ export function ItemQuickActions({ it, compact }: { it: CtxItemView; compact?: b
       </select>
       {it.draft_kind && (
         <button className="btn btn-sm" disabled={busy("draft")} onClick={() => void cmd.run("context.draft_create", { item_id: it.id }, { key: k("draft") })}>
+          <Icon name="pen" size={12} />
           起草{DRAFT_LABEL[it.draft_kind]}
         </button>
       )}
       <button
-        className="btn btn-sm btn-ghost"
+        className="btn btn-sm btn-ghost btn-wrong"
         title="识别错了：移除，并让之后的识别参考这次判断"
         disabled={busy("wrong")}
         onClick={() => void cmd.run("context.feedback", { entity: "item", id: it.id, verdict: "wrong" }, { key: k("wrong") })}
@@ -153,43 +164,61 @@ export function ItemQuickActions({ it, compact }: { it: CtxItemView; compact?: b
 
 /** 一件事（列表行） */
 export function ItemRow({ it, index, showProject = true, actions = true }: { it: CtxItemView; index?: number; showProject?: boolean; actions?: boolean }) {
-  const due = dueText(it.due);
+  const now = useNow();
+  const due = dueText(it.due, now);
   const latestDelegation = it.delegations?.[0];
+  const overdue = Boolean(it.due && it.due < now && it.status === "open");
+  const toneClass =
+    it.status !== "open"
+      ? "ctx-item-closed"
+      : it.kind === "risk" || overdue
+        ? "ctx-item-danger"
+        : it.kind === "ask_me" && it.priority === "high"
+          ? "ctx-item-warn"
+          : "";
   return (
-    <li className="attn-item ctx-item">
-      <div className="attn-head">
-        {index !== undefined && <span className="ctx-rank">{index + 1}</span>}
-        <KindPill kind={it.kind} />
-        <Link to={itemHref(it.id)} className="attn-title">
-          {it.title}
-        </Link>
-        {it.needs_review && <Pill tone="warn">待确认</Pill>}
-        {latestDelegation && <DelegationBadge d={latestDelegation} />}
-        {it.status !== "open" && <Pill tone="muted">{it.status === "done" ? "已完成" : it.status === "snoozed" ? "稍后" : "已忽略"}</Pill>}
-      </div>
-      <div className="attn-meta muted small">
-        {showProject && it.project_name && <Link to={projectHref(it.project_id)}>{it.project_name}</Link>}
-        {it.counterpart && <span>对方 {it.counterpart}</span>}
-        {due && <Pill tone={due.tone}>{due.text}</Pill>}
-        <span>{sourceLabel(it.source)}</span>
-        <RelTime ts={it.last_seen} />
-        {it.url && <ExternalLink href={it.url}>原文</ExternalLink>}
-      </div>
-      {it.next_step && <div className="attn-reason">建议：{it.next_step}</div>}
-      {it.why.length > 0 && (
-        <div className="ctx-why" aria-label="为什么排在这里">
-          {it.why.map((w) => (
-            <span key={w} className="chip">
-              {w}
-            </span>
-          ))}
+    <li className={`attn-item ctx-item ${toneClass}`}>
+      <div className="ctx-item-row">
+        {index !== undefined && <span className={`ctx-rank ${index < 3 ? "ctx-rank-top" : ""}`}>{index + 1}</span>}
+        <div className="ctx-item-body">
+          <div className="attn-head">
+            <KindPill kind={it.kind} />
+            <Link to={itemHref(it.id)} className="attn-title">
+              {it.title}
+            </Link>
+            {it.needs_review && (
+              <Pill tone="warn" dot>
+                待确认
+              </Pill>
+            )}
+            {latestDelegation && <DelegationBadge d={latestDelegation} />}
+            {it.status !== "open" && <Pill tone="muted">{it.status === "done" ? "已完成" : it.status === "snoozed" ? "稍后" : "已忽略"}</Pill>}
+          </div>
+          {it.next_step && <div className="attn-reason">建议：{it.next_step}</div>}
+          <div className="attn-meta muted small">
+            {showProject && it.project_name && <Link to={projectHref(it.project_id)}>{it.project_name}</Link>}
+            {it.counterpart && <span>对方 {it.counterpart}</span>}
+            {due && <Pill tone={due.tone}>{due.text}</Pill>}
+            <span>{sourceLabel(it.source)}</span>
+            <RelTime ts={it.last_seen} />
+            {it.url && <ExternalLink href={it.url}>原文</ExternalLink>}
+          </div>
+          {it.why.length > 0 && (
+            <div className="ctx-why" aria-label="为什么排在这里">
+              {it.why.map((w) => (
+                <span key={w} className="chip">
+                  {w}
+                </span>
+              ))}
+            </div>
+          )}
+          {actions && (
+            <div className="attn-actions">
+              <ItemQuickActions it={it} compact />
+            </div>
+          )}
         </div>
-      )}
-      {actions && (
-        <div className="attn-actions">
-          <ItemQuickActions it={it} compact />
-        </div>
-      )}
+      </div>
     </li>
   );
 }
@@ -209,17 +238,26 @@ export function EvidenceList({ ev, empty = "没有证据" }: { ev: CtxEvidenceVi
   if (!ev.length) return <p className="muted small">{empty}</p>;
   return (
     <ol className="ev-list">
-      {ev.map((e) => (
-        <li key={e.obs_id} className={`ev ${e.is_me ? "ev-me" : ""}`}>
-          <div className="ev-head small">
-            <strong>{e.actor_name || sourceLabel(e.source)}</strong>
-            {e.conv_name && <span className="muted">{e.conv_name}</span>}
-            <RelTime ts={e.time} />
-            {e.url && <ExternalLink href={e.url}>打开</ExternalLink>}
-          </div>
-          <blockquote className="ev-quote">{e.quote}</blockquote>
-        </li>
-      ))}
+      {ev.map((e) => {
+        const actor = e.actor_name || sourceLabel(e.source);
+        return (
+          <li key={e.obs_id} className={`ev ${e.is_me ? "ev-me" : ""}`}>
+            <div className="ev-head small">
+              {e.actor_name && (
+                <span className={`avatar avatar-sm av-${avatarTone(e.actor_name)}`} aria-hidden="true">
+                  {avatarInitial(e.actor_name)}
+                </span>
+              )}
+              <strong>{actor}</strong>
+              {e.is_me && <Pill tone="info">我</Pill>}
+              {e.conv_name && <span className="muted">{e.conv_name}</span>}
+              <RelTime ts={e.time} />
+              {e.url && <ExternalLink href={e.url}>打开</ExternalLink>}
+            </div>
+            <blockquote className="ev-quote">{e.quote}</blockquote>
+          </li>
+        );
+      })}
     </ol>
   );
 }
@@ -252,12 +290,15 @@ export function DraftEditor({ d }: { d: CtxDraftView }) {
   const confirmTitle = d.kind === "weekly_report" ? "新建周报文档？" : isKb ? "确认写入知识库？" : "以你本人的身份发送？";
   const confirmAction = d.kind === "weekly_report" ? "新建" : isKb ? "写入" : "发送";
   const confirmPrefix = d.kind === "weekly_report" ? "将新建文档：" : isKb ? "将写入知识库：" : "将发到：";
+  const dirty = text !== d.content;
   return (
     <div className="draft">
       <div className="draft-head">
         <Pill tone="neutral">{DRAFT_LABEL[d.kind] ?? d.kind}</Pill>
         <span className="draft-target">{d.target_label}</span>
-        <Pill tone={status[d.status].tone}>{status[d.status].label}</Pill>
+        <Pill tone={status[d.status].tone} dot>
+          {status[d.status].label}
+        </Pill>
         <span className="spacer" />
         {d.item_id && (
           <Link className="small" to={itemHref(d.item_id)}>
@@ -273,30 +314,49 @@ export function DraftEditor({ d }: { d: CtxDraftView }) {
             </code>
           ))}
       </div>
-      {d.error && <div className="inline-warn">{d.error}</div>}
-      {editable ? (
-        <>
-          <textarea className="input textarea draft-text" aria-label="草稿内容" value={text} onChange={(e) => setText(e.target.value)} rows={Math.min(14, Math.max(3, text.split("\n").length + 1))} />
-          <div className="row-gap">
-            <button className="btn btn-sm btn-primary" disabled={!text.trim() || cmd.isPending(k("send"))} onClick={() => setConfirm(true)}>
-              {primaryLabel}
-            </button>
-            {text !== d.content && (
-              <button className="btn btn-sm btn-ghost" onClick={() => setText(d.content)}>
-                还原
-              </button>
-            )}
-            <button className="btn btn-sm btn-danger-ghost" disabled={cmd.isPending(k("discard"))} onClick={() => void cmd.run("context.draft_discard", { id: d.id }, { key: k("discard") })}>
-              丢弃
-            </button>
-            <span className="muted small">
-              <RelTime ts={d.updated} prefix="起草于 " />
-            </span>
+      <div className="draft-body">
+        {d.error && (
+          <div className="inline-warn">
+            <Icon name="alert" size={14} />
+            <span>{d.error}</span>
           </div>
-        </>
-      ) : (
-        <pre className="draft-sent wrap">{d.content}</pre>
-      )}
+        )}
+        {editable ? (
+          <>
+            <textarea
+              className="input textarea draft-text"
+              aria-label="草稿内容"
+              value={text}
+              onChange={(e) => setText(e.target.value)}
+              rows={Math.min(14, Math.max(3, text.split("\n").length + 1))}
+            />
+            <div className="draft-foot">
+              <div className="row-gap">
+                <button className="btn btn-sm btn-primary" disabled={!text.trim() || cmd.isPending(k("send"))} onClick={() => setConfirm(true)}>
+                  <Icon name={isKb ? "book" : d.kind === "weekly_report" ? "file-text" : "send"} size={12} />
+                  {primaryLabel}
+                </button>
+                {dirty && (
+                  <>
+                    <span className="draft-dirty">已修改</span>
+                    <button className="btn btn-sm btn-ghost" onClick={() => setText(d.content)}>
+                      还原
+                    </button>
+                  </>
+                )}
+                <button className="btn btn-sm btn-danger-ghost" disabled={cmd.isPending(k("discard"))} onClick={() => void cmd.run("context.draft_discard", { id: d.id }, { key: k("discard") })}>
+                  丢弃
+                </button>
+              </div>
+              <span className="muted small">
+                {text.trim().length} 字 · <RelTime ts={d.updated} prefix="起草于 " />
+              </span>
+            </div>
+          </>
+        ) : (
+          <pre className="draft-sent wrap">{d.content}</pre>
+        )}
+      </div>
       <ConfirmDialog
         open={confirm}
         title={confirmTitle}
@@ -308,7 +368,7 @@ export function DraftEditor({ d }: { d: CtxDraftView }) {
           void cmd.run("context.draft_approve", { id: d.id, content: text }, { key: k("send") });
         }}
       >
-        <p>
+        <p className="confirm-target">
           {confirmPrefix}
           <strong>{d.target_label}</strong>
         </p>
@@ -335,7 +395,7 @@ export function ConflictBox({ c }: { c: CtxConflictView }) {
   const [custom, setCustom] = useState("");
   const k = `resolve:${c.id}`;
   return (
-    <div className="conflict">
+    <div className={`conflict ${c.status === "resolved" ? "conflict-resolved" : ""}`}>
       <div className="conflict-head">
         <strong>{c.topic}</strong>
         {c.project_name && (
@@ -343,15 +403,24 @@ export function ConflictBox({ c }: { c: CtxConflictView }) {
             {c.project_name}
           </Link>
         )}
-        {c.status === "resolved" && <Pill tone="success">已确认：{c.resolution}</Pill>}
+        {c.status === "resolved" && (
+          <Pill tone="success" dot>
+            已确认：{c.resolution}
+          </Pill>
+        )}
       </div>
       <ol className="claims">
         {c.claims.map((cl, i) => (
-          <li key={`${i}-${cl.claim}`} className="claim">
-            <div>
-              <strong>{cl.claim}</strong>
-              <div className="muted small">
-                「{cl.quote}」 <RelTime ts={cl.time} /> {cl.url && <ExternalLink href={cl.url}>原文</ExternalLink>}
+          <li key={`${i}-${cl.claim}`} className="claim-card">
+            <div className="claim-main">
+              <span className="claim-idx" aria-hidden="true">
+                {i + 1}
+              </span>
+              <div>
+                <strong>{cl.claim}</strong>
+                <div className="small claim-quote">
+                  「{cl.quote}」 <RelTime ts={cl.time} /> {cl.url && <ExternalLink href={cl.url}>原文</ExternalLink>}
+                </div>
               </div>
             </div>
             {c.status === "open" && (
@@ -364,14 +433,14 @@ export function ConflictBox({ c }: { c: CtxConflictView }) {
       </ol>
       {c.status === "open" && (
         <form
-          className="input-group"
+          className="conflict-form"
           onSubmit={(e) => {
             e.preventDefault();
             if (custom.trim()) void cmd.run("context.conflict_resolve", { id: c.id, resolution: custom.trim() }, { key: k });
           }}
         >
           <input className="input input-sm" placeholder="都不对？写下最终结论" value={custom} onChange={(e) => setCustom(e.target.value)} aria-label="最终结论" />
-          <button className="btn btn-sm" type="submit" disabled={!custom.trim() || cmd.isPending(k)}>
+          <button className="btn btn-sm btn-primary" type="submit" disabled={!custom.trim() || cmd.isPending(k)}>
             确认
           </button>
         </form>
@@ -384,5 +453,9 @@ export function HealthPill({ p }: { p: Pick<CtxProjectSummary, "health" | "muted
   if (p.muted) return <Pill tone="muted">已静音</Pill>;
   if (p.status !== "active") return <Pill tone="muted">{p.status === "legacy" ? "历史遗留" : "已归档"}</Pill>;
   const h = HEALTH[p.health] ?? HEALTH.unknown;
-  return <Pill tone={h.tone}>{h.label}</Pill>;
+  return (
+    <Pill tone={h.tone} dot>
+      {h.label}
+    </Pill>
+  );
 }
