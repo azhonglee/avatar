@@ -5,14 +5,17 @@ export type ThemeMode = "system" | "light" | "dark";
 
 const STORAGE_KEY = "ctx-theme";
 
+function normalizeTheme(v: string | null | undefined): ThemeMode {
+  return v === "light" || v === "dark" || v === "system" ? v : "system";
+}
+
 function readStoredTheme(): ThemeMode {
   try {
-    const v = window.localStorage?.getItem(STORAGE_KEY);
-    if (v === "light" || v === "dark" || v === "system") return v;
+    return normalizeTheme(window.localStorage?.getItem(STORAGE_KEY));
   } catch {
     // 忽略无存储权限环境
+    return "system";
   }
-  return "system";
 }
 
 function applyTheme(mode: ThemeMode): void {
@@ -44,6 +47,18 @@ export function ThemeToggle() {
   useEffect(() => {
     applyTheme(mode);
   }, [mode]);
+
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === null || e.key === STORAGE_KEY) {
+        const next = e.key === null ? readStoredTheme() : normalizeTheme(e.newValue);
+        setMode(next);
+        applyTheme(next);
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, []);
 
   const select = (next: ThemeMode) => {
     setMode(next);

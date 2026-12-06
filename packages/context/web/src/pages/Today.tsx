@@ -84,7 +84,7 @@ function PulseStrip({
     scrollTo("today-lanes");
   };
   return (
-    <div className="pulse-strip" aria-label="今日工作概览">
+    <div className="pulse-strip" role="group" aria-label="今日工作概览">
       <button type="button" className={`pulse-card ${t.asks.length > 0 ? "pulse-warn" : "pulse-zero"}`} onClick={() => jumpLane("asks")}>
         <span className="pulse-head">
           <span>别人在等你</span>

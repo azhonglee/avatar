@@ -1,12 +1,13 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { CtxConvFocusView, CtxKnowledgeView, CtxPersonView, CtxToday, Meta } from "../api/types.ts";
+import type { CtxConvFocusView, CtxKnowledgeView, CtxPersonView, CtxProjectSummary, CtxToday, Meta } from "../api/types.ts";
 import { MetaProvider } from "../lib/meta.ts";
 import { initTheme, ThemeToggle } from "../lib/theme.tsx";
 import { ToastProvider } from "../lib/toast.tsx";
 import { ConvsPage, KnowledgePage, PeoplePage } from "./ContextMisc.tsx";
+import { ProjectsPage } from "./Projects.tsx";
 import { TodayPage } from "./Today.tsx";
 
 const META: Meta = {
@@ -341,5 +342,123 @@ describe("控制台视觉与交互改进", () => {
     expect(screen.getByText("核心网关值班群")).toBeTruthy();
     expect(screen.queryByText("全员闲聊大群")).toBeNull();
     expect(fetchSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("ProjectsPage 严格保留后端最近活跃排序，交错渲染独立项目与分组项目", async () => {
+    const now = Date.now();
+    const projects: CtxProjectSummary[] = [
+      {
+        id: "prj_top_standalone",
+        name: "最新独立热修",
+        description: "",
+        my_role: "Owner",
+        stage: "进行中",
+        status: "active",
+        muted: false,
+        health: "ok",
+        open_items: 2,
+        high_items: 0,
+        last_activity: now - 60_000,
+        refs: [],
+        parent_id: "",
+        parent_name: "",
+        children: 0,
+      },
+      {
+        id: "prj_mid_parent",
+        name: "较早父项目",
+        description: "",
+        my_role: "Owner",
+        stage: "灰度中",
+        status: "active",
+        muted: false,
+        health: "risk",
+        open_items: 3,
+        high_items: 1,
+        last_activity: now - 3600_000,
+        refs: [],
+        parent_id: "",
+        parent_name: "",
+        children: 1,
+      },
+      {
+        id: "prj_mid_child",
+        name: "子项目 A",
+        description: "",
+        my_role: "",
+        stage: "",
+        status: "active",
+        muted: false,
+        health: "ok",
+        open_items: 1,
+        high_items: 0,
+        last_activity: now - 3600_000,
+        refs: [],
+        parent_id: "prj_mid_parent",
+        parent_name: "较早父项目",
+        children: 0,
+      },
+      {
+        id: "prj_old_standalone",
+        name: "最早独立归档前项目",
+        description: "",
+        my_role: "",
+        stage: "",
+        status: "active",
+        muted: false,
+        health: "ok",
+        open_items: 0,
+        high_items: 0,
+        last_activity: now - 86_400_000,
+        refs: [],
+        parent_id: "",
+        parent_name: "",
+        children: 0,
+      },
+    ];
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify(projects), { status: 200 }));
+
+    render(
+      <MemoryRouter>
+        <ToastProvider>
+          <ProjectsPage />
+        </ToastProvider>
+      </MemoryRouter>,
+    );
+
+    await screen.findByRole("link", { name: "最新独立热修" });
+    const links = screen.getAllByRole("link").map((el) => el.textContent);
+    expect(links).toEqual(["最新独立热修", "较早父项目", "子项目 A", "最早独立归档前项目"]);
+  });
+
+  it("ThemeToggle 监听 storage 事件同步跨标签主题，TodayPage 脉搏条带 group 语义", async () => {
+    const { unmount } = render(<ThemeToggle />);
+
+    act(() => {
+      window.dispatchEvent(new StorageEvent("storage", { key: "ctx-theme", newValue: "dark" }));
+    });
+    expect(document.documentElement.dataset.theme).toBe("dark");
+    expect(screen.getByRole("radio", { name: "深色模式" }).getAttribute("aria-checked")).toBe("true");
+
+    act(() => {
+      window.dispatchEvent(new StorageEvent("storage", { key: "ctx-theme", newValue: null }));
+    });
+    expect(document.documentElement.hasAttribute("data-theme")).toBe(false);
+    expect(screen.getByRole("radio", { name: "跟随系统" }).getAttribute("aria-checked")).toBe("true");
+
+    unmount();
+
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify(makeToday()), { status: 200 }));
+    render(
+      <MemoryRouter>
+        <MetaProvider value={META}>
+          <ToastProvider>
+            <TodayPage />
+          </ToastProvider>
+        </MetaProvider>
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByRole("group", { name: "今日工作概览" })).toBeTruthy();
   });
 });

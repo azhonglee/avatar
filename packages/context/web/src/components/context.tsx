@@ -13,7 +13,7 @@ import type {
 } from "../api/types.ts";
 import { avatarInitial, avatarTone } from "../lib/avatar.ts";
 import { useCommand } from "../lib/command.ts";
-import type { Tone } from "../lib/format.ts";
+import { useNow, type Tone } from "../lib/format.ts";
 import { Icon } from "./icons.tsx";
 import { ConfirmDialog, Empty, ExternalLink, Pill, RelTime } from "./ui.tsx";
 
@@ -94,13 +94,13 @@ export function sourceLabel(s: string): string {
   return SOURCE_LABEL[s] ?? s;
 }
 
-function dueText(due: number | null): { text: string; tone: Tone } | null {
+function dueText(due: number | null, now: number): { text: string; tone: Tone } | null {
   if (!due) return null;
   const d = new Date(due);
   const p = (n: number) => String(n).padStart(2, "0");
   const s = `${d.getMonth() + 1}/${d.getDate()} ${p(d.getHours())}:${p(d.getMinutes())}`;
-  if (due < Date.now()) return { text: `已逾期 ${s}`, tone: "danger" };
-  if (due < Date.now() + 2 * 86_400_000) return { text: `截止 ${s}`, tone: "warn" };
+  if (due < now) return { text: `已逾期 ${s}`, tone: "danger" };
+  if (due < now + 2 * 86_400_000) return { text: `截止 ${s}`, tone: "warn" };
   return { text: `截止 ${s}`, tone: "neutral" };
 }
 
@@ -164,9 +164,10 @@ export function ItemQuickActions({ it, compact }: { it: CtxItemView; compact?: b
 
 /** 一件事（列表行） */
 export function ItemRow({ it, index, showProject = true, actions = true }: { it: CtxItemView; index?: number; showProject?: boolean; actions?: boolean }) {
-  const due = dueText(it.due);
+  const now = useNow();
+  const due = dueText(it.due, now);
   const latestDelegation = it.delegations?.[0];
-  const overdue = Boolean(it.due && it.due < Date.now() && it.status === "open");
+  const overdue = Boolean(it.due && it.due < now && it.status === "open");
   const toneClass =
     it.status !== "open"
       ? "ctx-item-closed"

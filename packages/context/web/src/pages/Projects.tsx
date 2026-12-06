@@ -43,33 +43,37 @@ export function ProjectsPage() {
                 采集并理解消息后，这里会列出你参与的项目。
               </Empty>
             );
-          // 两层：含子项目的顶层项目成组展示，独立顶层项目多列平铺
+          // 两层：保留后端最近活跃排序，按顶层项目顺序渲染分组容器或独立卡片
           const ids = new Set(list.map((p) => p.id));
-          const tops = list.filter((p) => !p.parent_id || !ids.has(p.parent_id));
-          const withKids = tops.filter((t) => list.some((p) => p.parent_id === t.id));
-          const standalone = tops.filter((t) => !list.some((p) => p.parent_id === t.id));
+          const kidsByParent = new Map<string, CtxProjectSummary[]>();
+          const tops: CtxProjectSummary[] = [];
+          for (const p of list) {
+            if (p.parent_id && ids.has(p.parent_id)) {
+              const bucket = kidsByParent.get(p.parent_id);
+              if (bucket) bucket.push(p);
+              else kidsByParent.set(p.parent_id, [p]);
+            } else {
+              tops.push(p);
+            }
+          }
           return (
-            <div className="proj-groups">
-              {withKids.map((t) => {
-                const kids = list.filter((p) => p.parent_id === t.id);
-                return (
-                  <div key={t.id} className="proj-group-box">
-                    <ProjectCard p={t} />
-                    <div className="proj-grid proj-children">
-                      {kids.map((c) => (
-                        <ProjectCard key={c.id} p={c} />
-                      ))}
+            <div className="proj-grid">
+              {tops.map((t) => {
+                const kids = kidsByParent.get(t.id);
+                if (kids?.length) {
+                  return (
+                    <div key={t.id} className="proj-group-box">
+                      <ProjectCard p={t} />
+                      <div className="proj-grid proj-children">
+                        {kids.map((c) => (
+                          <ProjectCard key={c.id} p={c} />
+                        ))}
+                      </div>
                     </div>
-                  </div>
-                );
+                  );
+                }
+                return <ProjectCard key={t.id} p={t} />;
               })}
-              {standalone.length > 0 && (
-                <div className="proj-grid">
-                  {standalone.map((t) => (
-                    <ProjectCard key={t.id} p={t} />
-                  ))}
-                </div>
-              )}
             </div>
           );
         }}
